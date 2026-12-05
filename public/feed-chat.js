@@ -13,7 +13,7 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.47.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.48.0';
 
 const QUICK_REACTIONS = ['❤️', '😂', '🔥', '😮', '👏', '🎬'];
 const STANDARD_EMOJIS = [
@@ -1286,12 +1286,17 @@ export function createFeedChatController(bridge) {
       `;
     }
     const thumb = sanitizeReelThumbUrl(reel.thumbnail_url, ytId);
+    const contentType = reel.content_type || reel.category || 'anime_edit';
+    const isVert = reel.is_vertical === false ? '0' : '1';
     return `
       <button type="button" class="au-chat-reel-card" data-open-reel="${esc(ytId)}"
         data-reel-title="${esc(reel.title || 'Anime Reel')}"
         data-reel-channel="${esc(reel.channel_title || 'YouTube')}"
+        data-reel-channel-id="${esc(reel.channel_id || '')}"
         data-reel-thumb="${esc(thumb)}"
-        data-reel-cat="${esc(reel.category || 'anime_edit')}">
+        data-reel-cat="${esc(contentType)}"
+        data-reel-vertical="${isVert}"
+        data-reel-source="${esc(reel.source || 'youtube')}">
         <div class="au-chat-reel-thumb-wrap">
           <img class="au-chat-reel-thumb" src="${esc(thumb)}" alt="" loading="lazy"
             onerror="this.closest('.au-chat-reel-card')?.classList.add('thumb-fallback'); this.style.display='none';" />
@@ -1864,10 +1869,16 @@ export function createFeedChatController(bridge) {
         const ytId = btn.getAttribute('data-open-reel') || '';
         const reelMeta = {
           youtube_id: ytId,
+          embed_url: `https://www.youtube.com/embed/${ytId}`,
           title: btn.getAttribute('data-reel-title') || 'Shared Anime Reel',
           channel_title: btn.getAttribute('data-reel-channel') || 'YouTube',
+          channel_id: btn.getAttribute('data-reel-channel-id') || '',
           thumbnail_url: sanitizeReelThumbUrl(btn.getAttribute('data-reel-thumb'), ytId),
-          category: btn.getAttribute('data-reel-cat') || 'anime_edit'
+          content_type: btn.getAttribute('data-reel-cat') || 'anime_edit',
+          category: btn.getAttribute('data-reel-cat') || 'anime_edit',
+          is_vertical: btn.getAttribute('data-reel-vertical') !== '0',
+          source: btn.getAttribute('data-reel-source') || 'youtube',
+          from_shared_chat: true
         };
         if (typeof onOpenReel === 'function') onOpenReel(reelMeta);
       };
@@ -2385,11 +2396,16 @@ export function createFeedChatController(bridge) {
       }
       const sharedReel = {
         youtube_id: reel.youtube_id,
+        embed_url: reel.embed_url || `https://www.youtube.com/embed/${reel.youtube_id}`,
         title: String(reel.title || 'Anime Reel').slice(0, 200),
         channel_title: String(reel.channel_title || 'YouTube').slice(0, 120),
+        channel_id: String(reel.channel_id || '').slice(0, 80),
         thumbnail_url: sanitizeReelThumbUrl(reel.thumbnail_url, reel.youtube_id),
-        source: 'YouTube',
-        category: reel.category || 'anime_edit'
+        source: reel.source || 'youtube',
+        content_type: reel.content_type || reel.category || 'anime_edit',
+        category: reel.category || reel.content_type || 'anime_edit',
+        is_vertical: reel.is_vertical !== false,
+        verification_status: 'verified_fan'
       };
       return sendMessage({ text: caption, sharedReel });
     },

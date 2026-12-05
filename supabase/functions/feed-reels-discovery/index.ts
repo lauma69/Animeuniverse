@@ -40,34 +40,31 @@ interface DiscoveryQuery {
   order: "relevance" | "date" | "viewCount";
 }
 
-// Diverse fan-creation query matrix mixed automatically across every discovery cycle
+// Diverse 3:1:1 fan-creation query matrix (60% anime, 20% 3D donghua/animation, 20% AMVs/music edits)
 const UNIFIED_FAN_QUERIES: DiscoveryQuery[] = [
-  // Core fan-made anime edits & Twixtor/velocity
+  // Anime content (60%): 2D anime edits, velocity, transitions, fight, emotional, character, 3D anime
   { q: "anime edit twixtor after effects #shorts", contentType: "anime_edit", language: "en", order: "relevance" },
   { q: "anime velocity edit capcut alight motion #shorts", contentType: "velocity_edit", language: "en", order: "date" },
   { q: "anime flow transition edit 4k #shorts", contentType: "transition_edit", language: "en", order: "relevance" },
   { q: "anime badass character edit #shorts", contentType: "character_edit", language: "en", order: "viewCount" },
-  // Fight, emotional & aesthetic edits
-  { q: "anime fight scene edit #shorts", contentType: "fight_edit", language: "en", order: "relevance" },
+  { q: "anime fight scene sakuga edit #shorts", contentType: "fight_edit", language: "en", order: "relevance" },
   { q: "emotional sad anime edit #shorts", contentType: "emotional_edit", language: "en", order: "relevance" },
-  { q: "aesthetic cinematic anime edit #shorts", contentType: "aesthetic_edit", language: "en", order: "relevance" },
-  // AMVs & fan music edits
+  { q: "aesthetic cinematic 2d anime edit #shorts", contentType: "aesthetic_edit", language: "en", order: "relevance" },
+  { q: "3d anime fan animation blender fight edit #shorts", contentType: "anime_3d", language: "en", order: "relevance" },
+  { q: "anime edit compilation fanmade #shorts", contentType: "compilation_edit", language: "en", order: "relevance" },
+  { q: "anime edit español #shorts", contentType: "anime_edit", language: "es", order: "relevance" },
+  { q: "ايديت انمي #shorts", contentType: "anime_edit", language: "ar", order: "relevance" },
+  // 3D Donghua & 2D/3D Chinese animation (20%)
+  { q: "3d donghua battle through the heavens perfect world edit #shorts", contentType: "donghua_3d", language: "zh", order: "relevance" },
+  { q: "donghua cultivation soul land renegade immortal edit #shorts", contentType: "donghua_3d", language: "zh", order: "date" },
+  { q: "donghua 2d 3d fight edit #shorts", contentType: "donghua_edit", language: "zh", order: "relevance" },
+  { q: "国漫 3D 剪辑 踩点 #shorts", contentType: "donghua_3d", language: "zh", order: "relevance" },
+  // AMVs & anime music edits (20%)
   { q: "anime amv edit #shorts", contentType: "amv", language: "en", order: "relevance" },
   { q: "best anime amv flow edit #shorts", contentType: "amv", language: "en", order: "viewCount" },
   { q: "anime typography music edit #shorts", contentType: "music_edit", language: "en", order: "date" },
-  // Phonk edits
-  { q: "anime phonk edit #shorts", contentType: "phonk_edit", language: "en", order: "relevance" },
-  { q: "anime brazilian phonk edit #shorts", contentType: "phonk_edit", language: "en", order: "date" },
-  // Donghua & Chinese anime edits
-  { q: "donghua cultivation edit #shorts", contentType: "donghua_edit", language: "zh", order: "relevance" },
-  { q: "donghua amv transition edit #shorts", contentType: "donghua_edit", language: "zh", order: "date" },
-  { q: "国漫 剪辑 踩点 #shorts", contentType: "donghua_edit", language: "zh", order: "relevance" },
-  // Fan compilations & multilingual MAD edits
-  { q: "anime edit compilation fanmade #shorts", contentType: "compilation_edit", language: "en", order: "relevance" },
+  { q: "anime phonk brazilian phonk edit #shorts", contentType: "phonk_edit", language: "en", order: "relevance" },
   { q: "アニメ MAD 手描き 編集 #shorts", contentType: "mad_edit", language: "ja", order: "relevance" },
-  { q: "애니 매드무비 편집 #shorts", contentType: "mad_edit", language: "ko", order: "relevance" },
-  { q: "anime edit español #shorts", contentType: "anime_edit", language: "es", order: "relevance" },
-  { q: "ايديت انمي #shorts", contentType: "anime_edit", language: "ar", order: "relevance" },
 ];
 
 // Hard exclusions for official studios, distributors, streaming platforms & music labels
@@ -112,16 +109,33 @@ const FAN_STYLE_SIGNALS: Array<{ re: RegExp; type: string }> = [
 ];
 
 const ANIME_CONTEXT_RE =
-  /(\b(anime|donghua|amv|otaku|manga|sakuga|isekai|shonen|seinen|cultivation|jujutsu|kaisen|demon\s*slayer|naruto|one\s*piece|bleach|attack\s*on\s*titan|solo\s*leveling|chainsaw\s*man|dragon\s*ball|blue\s*lock|vinland|gojo|sukuna|luffy|zoro|itachi|madara|tanjiro|goku|jinwoo|xiao\s*yan|btth|soul\s*land|tang\s*san)\b|アニメ|애니|国漫|國漫|انمي)/i;
+  /(\b(anime|donghua|amv|otaku|manga|sakuga|isekai|shonen|seinen|cultivation|jujutsu|kaisen|demon\s*slayer|naruto|one\s*piece|bleach|attack\s*on\s*titan|solo\s*leveling|chainsaw\s*man|dragon\s*ball|blue\s*lock|vinland|gojo|sukuna|luffy|zoro|itachi|madara|tanjiro|goku|jinwoo|xiao\s*yan|btth|soul\s*land|tang\s*san|martial\s*universe|renegade\s*immortal|perfect\s*world|swallowed\s*star|throne\s*of\s*seal|shi\s*hao|wang\s*lin|link\s*click|fog\s*hill)\b|アニメ|애니|国漫|國漫|انمي)/i;
 
 const CREATOR_CHANNEL_RE =
-  /(edit|edits|editz|amv|amvs|vfx|fx|motion|mad|studio|cuts|ae|phonk|otaku|senpai|kun|chan)/i;
+  /(edit|edits|editz|amv|amvs|vfx|fx|motion|mad|studio|cuts|ae|phonk|otaku|senpai|kun|chan|donghua|anime|3d)/i;
 
 interface FanClassification {
   status: "verified_fan" | "uncertain" | "rejected_official";
   score: number;
   contentType: string;
   reason: string;
+}
+
+const DONGHUA_3D_BUCKET_RE =
+  /(\bdonghua\b|国漫|國漫|cultivation\s*edit|battle\s*through\s*the\s*heavens|\bbtth\b|soul\s*land|douluo\s*dalu|perfect\s*world|wanmei\s*shijie|renegade\s*immortal|xian\s*ni|swallowed\s*star|throne\s*of\s*seal|jade\s*dynasty|mortal'?s?\s*journey|xiao\s*yan|tang\s*san|shi\s*hao|wang\s*lin|martial\s*universe|link\s*click|fog\s*hill|3d\s*(donghua|chinese\s*animation))/i;
+
+const AMV_MUSIC_BUCKET_RE =
+  /(\bamv\b|\bamvs\b|\bmad\b|マッド|매드무비|\bphonk\b|\btypography\s*edit\b|\bmusic\s*edit\b|\blyric\s*edit\b)/i;
+
+function resolveDistributionBucket(contentType: string, combinedText: string): "anime" | "donghua_3d" | "amv_music" {
+  const ct = String(contentType || "").toLowerCase();
+  if (ct === "donghua_3d" || ct === "donghua_edit" || DONGHUA_3D_BUCKET_RE.test(combinedText) || /\b3d\s*animation\b/i.test(combinedText)) {
+    return "donghua_3d";
+  }
+  if (ct === "amv" || ct === "phonk_edit" || ct === "music_edit" || ct === "mad_edit" || AMV_MUSIC_BUCKET_RE.test(combinedText)) {
+    return "amv_music";
+  }
+  return "anime";
 }
 
 function classifyFanMadeAnimeVideo(meta: {
@@ -703,6 +717,10 @@ serve(async (req: Request) => {
               channel_id: String(sn.channelId || "").trim().slice(0, 80),
               thumbnail_url: String(thumb).replace(/^http:\/\//i, "https://"),
               content_type: classification.contentType,
+              distribution_bucket: resolveDistributionBucket(
+                classification.contentType,
+                `${rawTitle} ${rawDesc} ${tags.join(" ")}`
+              ),
               category: ["anime_edit", "donghua_edit", "amv", "music_edit", "phonk_edit"].includes(classification.contentType)
                 ? classification.contentType
                 : "anime_edit",

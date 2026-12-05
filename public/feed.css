@@ -528,10 +528,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  min-height: 38px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.18);
@@ -574,22 +574,32 @@
   border-color: rgba(255, 255, 255, 0.34);
 }
 
-.au-reel-buffer-pill {
-  display: none;
+/* Clean Cinematic Pure-Black Buffering Curtain (only visible while buffering) */
+.au-reel-black-buffer-curtain {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: #000000;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(10, 12, 18, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
-  font-size: 11px;
-  font-weight: 600;
+  justify-content: center;
+  opacity: 0;
   pointer-events: none;
+  transition: opacity 0.16s ease;
 }
 
-.au-reel-buffer-pill.visible {
-  display: inline-flex;
+.au-reel-black-buffer-curtain.visible {
+  opacity: 1;
+}
+
+.au-reel-cinematic-spinner {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.14);
+  border-top-color: var(--accent-primary);
+  border-right-color: var(--accent-soft);
+  animation: auFeedSpin 0.72s linear infinite;
 }
 
 /* Immersive Overlaid Bottom HUD (Creator + Caption + Right Social Rail) */
@@ -840,9 +850,8 @@
 
 /* Minimal unified overlay with no modal comment drawer clutter */
 
-/* Empty & Loading States */
-.au-reel-empty-card,
-.au-reel-skeleton {
+/* Empty & Minimal Black Buffering States */
+.au-reel-empty-card {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -854,6 +863,21 @@
   border-radius: 20px;
   background: var(--card-bg);
   border: 1px solid var(--border-subtle);
+}
+
+.au-reel-black-loader-viewport {
+  height: 100%;
+  max-height: 820px;
+  aspect-ratio: 9 / 16;
+  width: auto;
+  max-width: 100%;
+  border-radius: 22px;
+  background: #000000;
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .au-reel-empty-icon {

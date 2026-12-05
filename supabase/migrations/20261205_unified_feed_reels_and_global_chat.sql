@@ -1673,5 +1673,145 @@ $$;
 REVOKE ALL ON FUNCTION public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]) TO anon, authenticated;
 
+-- ----------------------------------------------------------------------------
+-- 13. BALANCED 60% ANIME / 20% 3D DONGHUA / 20% AMV-MUSIC (3:1:1) DISTRIBUTION
+-- ----------------------------------------------------------------------------
+ALTER TABLE public.feed_reels
+    ADD COLUMN IF NOT EXISTS distribution_bucket TEXT NOT NULL DEFAULT 'anime';
+
+ALTER TABLE public.feed_reels DROP CONSTRAINT IF EXISTS feed_reels_distribution_bucket_check;
+ALTER TABLE public.feed_reels
+    ADD CONSTRAINT feed_reels_distribution_bucket_check
+    CHECK (distribution_bucket IN ('anime', 'donghua_3d', 'amv_music'));
+
+UPDATE public.feed_reels
+SET distribution_bucket = CASE
+    WHEN content_type IN ('donghua_edit', 'donghua_3d')
+      OR title ~* '\m(donghua|btth|soul\s*land|perfect\s*world|renegade\s*immortal|swallowed\s*star|throne\s*of\s*seal|3d\s*animation)\M'
+      OR title ~* '国漫|國漫'
+      THEN 'donghua_3d'
+    WHEN content_type IN ('amv', 'phonk_edit', 'music_edit', 'mad_edit')
+      OR title ~* '\m(amv|amvs|phonk|mad|typography\s*edit)\M'
+      THEN 'amv_music'
+    ELSE 'anime'
+END;
+
+CREATE OR REPLACE FUNCTION public.get_feed_reels_page(
+    p_limit INTEGER DEFAULT 15,
+    p_offset INTEGER DEFAULT 0,
+    p_category TEXT DEFAULT NULL,
+    p_seed TEXT DEFAULT NULL,
+    p_exclude_ids TEXT[] DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_limit INTEGER := LEAST(GREATEST(COALESCE(p_limit, 15), 1), 40);
+    v_offset INTEGER := GREATEST(COALESCE(p_offset, 0), 0);
+    v_seed TEXT := COALESCE(NULLIF(trim(COALESCE(p_seed, '')), ''), to_char(NOW(), 'YYYY-MM-DD-HH24'));
+    v_excl TEXT[] := COALESCE(p_exclude_ids, ARRAY[]::TEXT[]);
+    v_pool_total INTEGER := 0;
+    v_unseen_total INTEGER := 0;
+    v_use_exclusion BOOLEAN := FALSE;
+    v_effective_total INTEGER := 0;
+    v_items JSONB := '[]'::jsonb;
+BEGIN
+    SELECT COUNT(*)::INTEGER INTO v_pool_total
+    FROM public.feed_reels r
+    WHERE r.is_available = TRUE
+      AND r.verification_status = 'verified_fan';
+
+    SELECT COUNT(*)::INTEGER INTO v_unseen_total
+    FROM public.feed_reels r
+    WHERE r.is_available = TRUE
+      AND r.verification_status = 'verified_fan'
+      AND (cardinality(v_excl) = 0 OR NOT (r.youtube_id = ANY(v_excl)));
+
+    v_use_exclusion := (cardinality(v_excl) > 0 AND v_unseen_total > 0);
+    v_effective_total := CASE WHEN v_use_exclusion THEN v_unseen_total ELSE v_pool_total END;
+
+    WITH eligible AS (
+        SELECT
+            r.*,
+            COALESCE(NULLIF(r.channel_id, ''), lower(trim(r.channel_title)), 'unknown') AS creator_key,
+            COALESCE(NULLIF(r.content_type, ''), r.category, 'anime_edit') AS style_key,
+            COALESCE(NULLIF(r.distribution_bucket, ''), 'anime') AS bucket_key,
+            md5(r.youtube_id || ':' || v_seed) AS rand_hash
+        FROM public.feed_reels r
+        WHERE r.is_available = TRUE
+          AND r.verification_status = 'verified_fan'
+          AND (NOT v_use_exclusion OR NOT (r.youtube_id = ANY(v_excl)))
+    ),
+    diversified AS (
+        SELECT
+            e.*,
+            ROW_NUMBER() OVER (PARTITION BY e.bucket_key ORDER BY e.rand_hash) AS bucket_rank,
+            ROW_NUMBER() OVER (PARTITION BY e.creator_key ORDER BY e.rand_hash) AS creator_rank
+        FROM eligible e
+    ),
+    ordered AS (
+        SELECT
+            d.*,
+            ROW_NUMBER() OVER (
+                -- Approximate 3:1:1 ratio across anime (60%), donghua_3d (20%), and amv_music (20%)
+                ORDER BY
+                    CASE d.bucket_key
+                        WHEN 'anime' THEN ((d.bucket_rank - 1) / 3.0)
+                        ELSE (d.bucket_rank - 1)::NUMERIC
+                    END ASC,
+                    (d.creator_rank - 1) ASC,
+                    d.rand_hash ASC
+            ) AS ord_idx
+        FROM diversified d
+        LIMIT v_limit OFFSET v_offset
+    )
+    SELECT COALESCE(
+        jsonb_agg(
+            jsonb_build_object(
+                'id', o.id,
+                'youtube_id', o.youtube_id,
+                'embed_url', COALESCE(NULLIF(o.embed_url, ''), 'https://www.youtube.com/embed/' || o.youtube_id),
+                'title', o.title,
+                'channel_title', o.channel_title,
+                'channel_id', o.channel_id,
+                'thumbnail_url', o.thumbnail_url,
+                'content_type', o.style_key,
+                'distribution_bucket', o.bucket_key,
+                'category', o.category,
+                'source', COALESCE(NULLIF(o.source, ''), 'youtube'),
+                'language', o.language,
+                'duration_seconds', o.duration_seconds,
+                'is_vertical', COALESCE(o.is_vertical, TRUE),
+                'verification_status', o.verification_status,
+                'fan_confidence_score', COALESCE(o.fan_confidence_score, 0),
+                'anime_subject', COALESCE(o.anime_subject, ''),
+                'published_at', o.published_at,
+                'discovered_at', o.discovered_at,
+                'is_available', o.is_available
+            ) ORDER BY o.ord_idx
+        ),
+        '[]'::jsonb
+    )
+    INTO v_items
+    FROM ordered o;
+
+    RETURN jsonb_build_object(
+        'items', v_items,
+        'total', v_effective_total,
+        'pool_total', v_pool_total,
+        'unseen_total', v_unseen_total,
+        'has_more', (v_offset + v_limit) < v_effective_total,
+        'seed', v_seed
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]) TO anon, authenticated;
+
 NOTIFY pgrst, 'reload schema';
 

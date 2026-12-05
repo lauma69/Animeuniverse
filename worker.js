@@ -1,7 +1,9 @@
 /**
  * Cloudflare Worker Entry Point (wrangler deploy)
- * Serves static assets from ./public via env.ASSETS and handles /api/supabase & /api/gemini edge routes.
+ * Serves static assets from ./public via env.ASSETS and handles /api/supabase, /api/gemini, /api/image-proxy & /api/reels-discover edge routes.
  */
+
+import { onRequestGet as reelsDiscoverGet, onRequestPost as reelsDiscoverPost } from './functions/api/reels-discover.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -269,11 +271,10 @@ async function handleReelsDiscover(request) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
-  const mod = await import('./functions/api/reels-discover.js');
   if (request.method === 'GET') {
-    return mod.onRequestGet({ request });
+    return reelsDiscoverGet({ request });
   }
-  return mod.onRequestPost({ request });
+  return reelsDiscoverPost({ request });
 }
 
 export default {
