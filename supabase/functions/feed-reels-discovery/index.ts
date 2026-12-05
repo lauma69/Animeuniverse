@@ -245,20 +245,6 @@ serve(async (req: Request) => {
     }, 500);
   }
 
-  if (!ytKey) {
-    const msg = "YOUTUBE_API_KEY is not configured in Supabase Edge Function Secrets.";
-    return jsonResp(
-      {
-        ok: false,
-        code: "missing_api_key",
-        skipped: true,
-        reason: msg,
-        error: msg,
-      },
-      503
-    );
-  }
-
   let body: { force?: boolean; queriesPerRun?: number; category?: string } = {};
   try {
     body = await req.json();
@@ -443,53 +429,55 @@ serve(async (req: Request) => {
     let lastYtErrorReason = "";
     let lastYtErrorMessage = "";
 
-    for (const item of selectedQueries) {
-      if (quotaExhausted) break;
-      try {
-        const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
-        searchUrl.searchParams.set("part", "snippet");
-        searchUrl.searchParams.set("type", "video");
-        searchUrl.searchParams.set("videoEmbeddable", "true");
-        searchUrl.searchParams.set("videoDuration", "short");
-        searchUrl.searchParams.set("safeSearch", "moderate");
-        searchUrl.searchParams.set("maxResults", "15");
-        searchUrl.searchParams.set("order", item.order);
-        searchUrl.searchParams.set("q", item.q);
-        searchUrl.searchParams.set("key", ytKey);
+    if (ytKey) {
+      for (const item of selectedQueries) {
+        if (quotaExhausted) break;
+        try {
+          const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
+          searchUrl.searchParams.set("part", "snippet");
+          searchUrl.searchParams.set("type", "video");
+          searchUrl.searchParams.set("videoEmbeddable", "true");
+          searchUrl.searchParams.set("videoDuration", "short");
+          searchUrl.searchParams.set("safeSearch", "moderate");
+          searchUrl.searchParams.set("maxResults", "15");
+          searchUrl.searchParams.set("order", item.order);
+          searchUrl.searchParams.set("q", item.q);
+          searchUrl.searchParams.set("key", ytKey);
 
-        const resp = await fetchWithRetry(
-          searchUrl.toString(),
-          { headers: { Accept: "application/json" } },
-          1
-        );
-        if (!resp.ok) {
-          const errBody = await resp.text().catch(() => "");
-          const parsedErr = parseYouTubeError(resp.status, errBody);
-          lastYtErrorReason = parsedErr.reason;
-          lastYtErrorMessage = parsedErr.message;
-          if (parsedErr.isQuota) {
-            quotaExhausted = true;
-            break;
+          const resp = await fetchWithRetry(
+            searchUrl.toString(),
+            { headers: { Accept: "application/json" } },
+            1
+          );
+          if (!resp.ok) {
+            const errBody = await resp.text().catch(() => "");
+            const parsedErr = parseYouTubeError(resp.status, errBody);
+            lastYtErrorReason = parsedErr.reason;
+            lastYtErrorMessage = parsedErr.message;
+            if (parsedErr.isQuota) {
+              quotaExhausted = true;
+              break;
+            }
+            searchErrors++;
+            continue;
           }
+          const data = await resp.json();
+          const items = Array.isArray(data?.items) ? data.items : [];
+          for (const entry of items) {
+            const vid = String(entry?.id?.videoId || "").trim();
+            if (!YT_ID_RE.test(vid) || existingIds.has(vid) || candidateMap.has(vid)) continue;
+            candidateMap.set(vid, {
+              youtube_id: vid,
+              category: item.category,
+              language: item.language,
+              source_query: item.q,
+            });
+          }
+        } catch (err) {
           searchErrors++;
-          continue;
+          lastYtErrorReason = "network_error";
+          lastYtErrorMessage = err instanceof Error ? err.message : "Network request failed";
         }
-        const data = await resp.json();
-        const items = Array.isArray(data?.items) ? data.items : [];
-        for (const entry of items) {
-          const vid = String(entry?.id?.videoId || "").trim();
-          if (!YT_ID_RE.test(vid) || existingIds.has(vid) || candidateMap.has(vid)) continue;
-          candidateMap.set(vid, {
-            youtube_id: vid,
-            category: item.category,
-            language: item.language,
-            source_query: item.q,
-          });
-        }
-      } catch (err) {
-        searchErrors++;
-        lastYtErrorReason = "network_error";
-        lastYtErrorMessage = err instanceof Error ? err.message : "Network request failed";
       }
     }
 
@@ -499,97 +487,167 @@ serve(async (req: Request) => {
     const seenVerifiedIds = new Set<string>();
     const nowIso = new Date().toISOString();
 
-    for (let i = 0; i < candidateIds.length && !quotaExhausted; i += 50) {
-      const batch = candidateIds.slice(i, i + 50);
-      try {
-        const detailsUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
-        detailsUrl.searchParams.set("part", "snippet,contentDetails,status");
-        detailsUrl.searchParams.set("id", batch.join(","));
-        detailsUrl.searchParams.set("key", ytKey);
+    if (ytKey && candidateIds.length > 0) {
+      for (let i = 0; i < candidateIds.length && !quotaExhausted; i += 50) {
+        const batch = candidateIds.slice(i, i + 50);
+        try {
+          const detailsUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+          detailsUrl.searchParams.set("part", "snippet,contentDetails,status");
+          detailsUrl.searchParams.set("id", batch.join(","));
+          detailsUrl.searchParams.set("key", ytKey);
 
-        const resp = await fetchWithRetry(
-          detailsUrl.toString(),
-          { headers: { Accept: "application/json" } },
-          1
-        );
-        if (!resp.ok) {
-          const errBody = await resp.text().catch(() => "");
-          const parsedErr = parseYouTubeError(resp.status, errBody);
-          lastYtErrorReason = parsedErr.reason;
-          lastYtErrorMessage = parsedErr.message;
-          if (parsedErr.isQuota) {
-            quotaExhausted = true;
-            break;
+          const resp = await fetchWithRetry(
+            detailsUrl.toString(),
+            { headers: { Accept: "application/json" } },
+            1
+          );
+          if (!resp.ok) {
+            const errBody = await resp.text().catch(() => "");
+            const parsedErr = parseYouTubeError(resp.status, errBody);
+            lastYtErrorReason = parsedErr.reason;
+            lastYtErrorMessage = parsedErr.message;
+            if (parsedErr.isQuota) {
+              quotaExhausted = true;
+              break;
+            }
+            continue;
           }
-          continue;
+
+          const data = await resp.json();
+          const videos = Array.isArray(data?.items) ? data.items : [];
+          for (const v of videos) {
+            const vid = String(v?.id || "").trim();
+            if (!YT_ID_RE.test(vid) || seenVerifiedIds.has(vid) || existingIds.has(vid)) continue;
+
+            const st = v?.status ?? {};
+            const sn = v?.snippet ?? {};
+            const cd = v?.contentDetails ?? {};
+
+            if (
+              st.embeddable !== true ||
+              st.privacyStatus !== "public" ||
+              (st.uploadStatus && st.uploadStatus !== "processed")
+            ) {
+              continue;
+            }
+            if (sn.liveBroadcastContent && sn.liveBroadcastContent !== "none") continue;
+            if (cd?.contentRating?.ytRating) continue;
+
+            const blockedRegions = cd?.regionRestriction?.blocked;
+            if (Array.isArray(blockedRegions) && blockedRegions.length > 20) continue;
+            const allowedRegions = cd?.regionRestriction?.allowed;
+            if (Array.isArray(allowedRegions) && allowedRegions.length === 0) continue;
+
+            const durationSec = parseIsoDurationSeconds(cd.duration);
+            if (durationSec < 6 || durationSec > 180) continue;
+
+            const meta = candidateMap.get(vid) ?? {
+              category: targetCategory !== "all" ? targetCategory : "anime_edit",
+              language: "en",
+              source_query: "",
+            };
+
+            const rawTitle = String(sn.title || "Anime Edit").trim();
+            if (!rawTitle || !isLikelyRelevantAnimeReel(rawTitle, String(sn.description || ""), sn.categoryId, meta.category)) {
+              continue;
+            }
+
+            const thumb =
+              sn?.thumbnails?.high?.url ||
+              sn?.thumbnails?.medium?.url ||
+              sn?.thumbnails?.default?.url ||
+              `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+
+            seenVerifiedIds.add(vid);
+            verifiedRows.push({
+              youtube_id: vid,
+              title: rawTitle.slice(0, 240),
+              channel_title: String(sn.channelTitle || "YouTube").trim().slice(0, 140),
+              channel_id: String(sn.channelId || "").trim().slice(0, 80),
+              thumbnail_url: String(thumb).replace(/^http:\/\//i, "https://"),
+              category: meta.category,
+              language: meta.language,
+              duration_seconds: durationSec,
+              source_query: meta.source_query,
+              published_at: sn.publishedAt || null,
+              discovered_at: nowIso,
+              last_verified_at: nowIso,
+              is_available: true,
+              unavailable_reports: 0,
+            });
+          }
+        } catch (err) {
+          lastYtErrorReason = "network_error";
+          lastYtErrorMessage = err instanceof Error ? err.message : "Network error during video validation";
         }
+      }
+    }
 
-        const data = await resp.json();
-        const videos = Array.isArray(data?.items) ? data.items : [];
-        for (const v of videos) {
-          const vid = String(v?.id || "").trim();
-          if (!YT_ID_RE.test(vid) || seenVerifiedIds.has(vid) || existingIds.has(vid)) continue;
+    // Public zero-API-key fallback via AniList GraphQL + YouTube oEmbed
+    if (verifiedRows.length === 0) {
+      const publicQueries = [
+        { category: "anime_edit", sort: ["TRENDING_DESC"], genre: "Action", country: undefined, format: undefined },
+        { category: "donghua_edit", sort: ["POPULARITY_DESC"], genre: undefined, country: "CN", format: undefined },
+        { category: "amv", sort: ["POPULARITY_DESC"], genre: undefined, country: undefined, format: "MUSIC" },
+        { category: "popular", sort: ["POPULARITY_DESC"], genre: undefined, country: undefined, format: undefined },
+      ];
+      const chosenPub = targetCategory === "all"
+        ? publicQueries
+        : publicQueries.filter((p) => p.category === targetCategory).concat(publicQueries.slice(0, 1));
 
-          const st = v?.status ?? {};
-          const sn = v?.snippet ?? {};
-          const cd = v?.contentDetails ?? {};
-
-          if (
-            st.embeddable !== true ||
-            st.privacyStatus !== "public" ||
-            (st.uploadStatus && st.uploadStatus !== "processed")
-          ) {
-            continue;
-          }
-          if (sn.liveBroadcastContent && sn.liveBroadcastContent !== "none") continue;
-          if (cd?.contentRating?.ytRating) continue;
-
-          const blockedRegions = cd?.regionRestriction?.blocked;
-          if (Array.isArray(blockedRegions) && blockedRegions.length > 20) continue;
-          const allowedRegions = cd?.regionRestriction?.allowed;
-          if (Array.isArray(allowedRegions) && allowedRegions.length === 0) continue;
-
-          const durationSec = parseIsoDurationSeconds(cd.duration);
-          if (durationSec < 6 || durationSec > 180) continue;
-
-          const meta = candidateMap.get(vid) ?? {
-            category: targetCategory !== "all" ? targetCategory : "anime_edit",
-            language: "en",
-            source_query: "",
-          };
-
-          const rawTitle = String(sn.title || "Anime Edit").trim();
-          if (!rawTitle || !isLikelyRelevantAnimeReel(rawTitle, String(sn.description || ""), sn.categoryId, meta.category)) {
-            continue;
-          }
-
-          const thumb =
-            sn?.thumbnails?.high?.url ||
-            sn?.thumbnails?.medium?.url ||
-            sn?.thumbnails?.default?.url ||
-            `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
-
-          seenVerifiedIds.add(vid);
-          verifiedRows.push({
-            youtube_id: vid,
-            title: rawTitle.slice(0, 240),
-            channel_title: String(sn.channelTitle || "YouTube").trim().slice(0, 140),
-            channel_id: String(sn.channelId || "").trim().slice(0, 80),
-            thumbnail_url: String(thumb).replace(/^http:\/\//i, "https://"),
-            category: meta.category,
-            language: meta.language,
-            duration_seconds: durationSec,
-            source_query: meta.source_query,
-            published_at: sn.publishedAt || null,
-            discovered_at: nowIso,
-            last_verified_at: nowIso,
-            is_available: true,
-            unavailable_reports: 0,
+      for (const pq of chosenPub) {
+        try {
+          const gqlResp = await fetch("https://graphql.anilist.co", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+              query: `query ($sort: [MediaSort], $country: CountryCode, $format: MediaFormat, $genre: String) {
+                Page(page: 1, perPage: 15) {
+                  media(type: ANIME, isAdult: false, sort: $sort, countryOfOrigin: $country, format: $format, genre: $genre) {
+                    countryOfOrigin
+                    format
+                    title { romaji english }
+                    trailer { id site thumbnail }
+                  }
+                }
+              }`,
+              variables: { sort: pq.sort, country: pq.country, format: pq.format, genre: pq.genre },
+            }),
           });
+          if (!gqlResp.ok) continue;
+          const gqlData = await gqlResp.json();
+          const mediaList = Array.isArray(gqlData?.data?.Page?.media) ? gqlData.data.Page.media : [];
+          for (const m of mediaList) {
+            if (String(m?.trailer?.site || "").toLowerCase() !== "youtube") continue;
+            const vid = String(m?.trailer?.id || "").trim();
+            if (!YT_ID_RE.test(vid) || existingIds.has(vid) || seenVerifiedIds.has(vid)) continue;
+            const oeResp = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${vid}`)}&format=json`);
+            if (!oeResp.ok) continue;
+            const oe = await oeResp.json().catch(() => null);
+            const rawTitle = String(oe?.title || m?.title?.english || m?.title?.romaji || "Anime Reel").trim();
+            seenVerifiedIds.add(vid);
+            verifiedRows.push({
+              youtube_id: vid,
+              title: rawTitle.slice(0, 240),
+              channel_title: String(oe?.author_name || "YouTube").trim().slice(0, 140),
+              channel_id: "",
+              thumbnail_url: String(oe?.thumbnail_url || m?.trailer?.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`).replace(/^http:\/\//i, "https://"),
+              category: targetCategory !== "all" ? targetCategory : pq.category,
+              language: m?.countryOfOrigin === "CN" ? "zh" : "en",
+              duration_seconds: null,
+              source_query: "anilist_public_oembed",
+              published_at: null,
+              discovered_at: nowIso,
+              last_verified_at: nowIso,
+              is_available: true,
+              unavailable_reports: 0,
+            });
+            if (verifiedRows.length >= 20) break;
+          }
+        } catch {
+          // Continue to next public category batch
         }
-      } catch (err) {
-        lastYtErrorReason = "network_error";
-        lastYtErrorMessage = err instanceof Error ? err.message : "Network error during video validation";
+        if (verifiedRows.length >= 20) break;
       }
     }
 

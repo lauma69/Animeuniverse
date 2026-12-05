@@ -140,6 +140,119 @@ function classifyDiscoveryFailure(err) {
   };
 }
 
+const PUBLIC_REELS_ANILIST_VARS = {
+  all: { sort: ['TRENDING_DESC', 'POPULARITY_DESC'] },
+  anime_edit: { sort: ['TRENDING_DESC'], genre: 'Action' },
+  donghua_edit: { sort: ['POPULARITY_DESC', 'TRENDING_DESC'], country: 'CN' },
+  amv: { sort: ['POPULARITY_DESC'], format: 'MUSIC' },
+  music_edit: { sort: ['SCORE_DESC', 'TRENDING_DESC'], format: 'MUSIC' },
+  phonk_edit: { sort: ['FAVOURITES_DESC'], format: 'MUSIC' },
+  recent: { sort: ['START_DATE_DESC'], startAfter: 20240101 },
+  classic: { sort: ['SCORE_DESC'], startBefore: 20120101 },
+  popular: { sort: ['POPULARITY_DESC'] },
+  multilingual: { sort: ['TRENDING_DESC'], country: 'KR' }
+};
+
+async function discoverPublicAnimeReels(category = 'all', page = 1, seenIds = new Set(), unavailableMap = new Map()) {
+  if (typeof fetch !== 'function') return { ok: false, items: [], hasMore: false };
+  const vars = PUBLIC_REELS_ANILIST_VARS[category] || PUBLIC_REELS_ANILIST_VARS.all;
+  const query = `query ($page: Int, $sort: [MediaSort], $country: CountryCode, $format: MediaFormat, $genre: String, $startBefore: FuzzyDateInt, $startAfter: FuzzyDateInt) {
+    Page(page: $page, perPage: 12) {
+      pageInfo { hasNextPage }
+      media(type: ANIME, isAdult: false, sort: $sort, countryOfOrigin: $country, format: $format, genre: $genre, startDate_lesser: $startBefore, startDate_greater: $startAfter) {
+        id
+        countryOfOrigin
+        format
+        title { romaji english }
+        trailer { id site thumbnail }
+      }
+    }
+  }`;
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
+  let gqlJson = null;
+  try {
+    const resp = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables: { page, ...vars } }),
+      ...(controller ? { signal: controller.signal } : {})
+    });
+    if (!resp.ok) {
+      return { ok: false, items: [], hasMore: false, error: `Public catalog returned HTTP ${resp.status}` };
+    }
+    gqlJson = await resp.json();
+  } catch (err) {
+    return { ok: false, items: [], hasMore: false, error: err?.message || 'Unable to contact public anime catalog.' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  const pageObj = gqlJson?.data?.Page;
+  const hasMore = Boolean(pageObj?.pageInfo?.hasNextPage);
+  const rawMedia = Array.isArray(pageObj?.media) ? pageObj.media : [];
+  const candidates = [];
+  const localSeen = new Set(seenIds);
+
+  for (const m of rawMedia) {
+    if (String(m?.trailer?.site || '').toLowerCase() !== 'youtube') continue;
+    const ytId = String(m?.trailer?.id || '').trim();
+    if (!isValidYouTubeId(ytId) || localSeen.has(ytId) || unavailableMap.has(ytId)) continue;
+    localSeen.add(ytId);
+    const title = String(m?.title?.english || m?.title?.romaji || 'Anime Reel').trim();
+    candidates.push({
+      id: `pub-${ytId}`,
+      youtube_id: ytId,
+      title,
+      channel_title: 'YouTube',
+      thumbnail_url: sanitizeReelThumbUrl(m?.trailer?.thumbnail, ytId),
+      category: category === 'all' ? (m?.countryOfOrigin === 'CN' ? 'donghua_edit' : m?.format === 'MUSIC' ? 'amv' : 'anime_edit') : category,
+      language: m?.countryOfOrigin === 'CN' ? 'zh' : m?.countryOfOrigin === 'KR' ? 'ko' : 'en',
+      duration_seconds: null
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { ok: true, items: [], hasMore };
+  }
+
+  // Verify up to 8 candidates via official public YouTube oEmbed (CORS-enabled, no API key)
+  const toVerify = candidates.slice(0, 8);
+  const verified = [];
+  await Promise.all(
+    toVerify.map(async (item) => {
+      try {
+        const oUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${item.youtube_id}`)}&format=json`;
+        const r = await fetch(oUrl, { method: 'GET' });
+        if (r.status === 401 || r.status === 403 || r.status === 404) {
+          unavailableMap.set(item.youtube_id, 'This video cannot be embedded on YouTube.');
+          return;
+        }
+        if (r.ok) {
+          const meta = await r.json().catch(() => null);
+          verified.push({
+            ...item,
+            title: String(meta?.title || item.title).slice(0, 220),
+            channel_title: String(meta?.author_name || item.channel_title || 'YouTube').slice(0, 120),
+            thumbnail_url: sanitizeReelThumbUrl(meta?.thumbnail_url || item.thumbnail_url, item.youtube_id)
+          });
+          return;
+        }
+        verified.push(item);
+      } catch (_) {
+        // If oEmbed itself is rate-limited/blocked by network extension, still let YT IFrame player handle playback
+        verified.push(item);
+      }
+    })
+  );
+
+  // Preserve original AniList ordering for predictability
+  const verifiedById = new Map(verified.map((v) => [v.youtube_id, v]));
+  const ordered = toVerify.map((c) => verifiedById.get(c.youtube_id)).filter(Boolean);
+  return { ok: true, items: ordered, hasMore };
+}
+
 export function createFeedReelsController(bridge) {
   const state = {
     reels: [],
@@ -189,6 +302,8 @@ export function createFeedReelsController(bridge) {
   let longPressStartY = 0;
   const preloadedThumbs = new Set();
   const discoveryAttemptedByCat = new Set();
+  const sourceModeByCat = new Map(); // 'supabase' | 'public'
+  const publicPageByCat = new Map();
   let keydownBound = null;
   let onlineBound = null;
   let offlineBound = null;
@@ -217,11 +332,11 @@ export function createFeedReelsController(bridge) {
     }
   }
 
-  function writeCachedReels(category, items, hasMore) {
+  function writeCachedReels(category, items, hasMore, sourceMode = 'supabase') {
     try {
       sessionStorage.setItem(
         `${REELS_CACHE_KEY}:${category}`,
-        JSON.stringify({ items: items.slice(0, 60), hasMore: Boolean(hasMore), ts: Date.now() })
+        JSON.stringify({ items: items.slice(0, 60), hasMore: Boolean(hasMore), sourceMode, ts: Date.now() })
       );
     } catch (_) {}
   }
@@ -231,11 +346,10 @@ export function createFeedReelsController(bridge) {
   }
 
   function prewarmNearbyReels(allowLoadMore = true) {
-    const indices = [state.currentIndex + 1, state.currentIndex + 2, state.currentIndex - 1];
-    for (const idx of indices) {
-      const r = state.reels[idx];
-      if (!r?.youtube_id) continue;
-      const url = r.thumbnail_url || buildYouTubeThumbnailUrl(r.youtube_id);
+    // Low-bandwidth prewarm: only preload the immediate next reel thumbnail
+    const nextReel = state.reels[state.currentIndex + 1];
+    if (nextReel?.youtube_id) {
+      const url = nextReel.thumbnail_url || buildYouTubeThumbnailUrl(nextReel.youtube_id);
       if (url && !preloadedThumbs.has(url)) {
         preloadedThumbs.add(url);
         const img = new Image();
@@ -243,7 +357,7 @@ export function createFeedReelsController(bridge) {
         img.src = url;
       }
     }
-    if (allowLoadMore && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 4) {
+    if (allowLoadMore && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 3) {
       fetchReelsPage(false);
     }
   }
@@ -740,8 +854,22 @@ export function createFeedReelsController(bridge) {
     }
   }
 
+  async function tryPublicFallbackDiscovery(catKey, page = 1) {
+    if (bridge.disablePublicDiscovery === true) return { ok: false, items: [], hasMore: false };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { ok: false, items: [], hasMore: false };
+    }
+    const seen = new Set(state.reels.map((r) => r.youtube_id));
+    const pub = typeof bridge.discoverPublicReels === 'function'
+      ? await bridge.discoverPublicReels(catKey, page, seen, state.unavailableMap)
+      : await discoverPublicAnimeReels(catKey, page, seen, state.unavailableMap);
+    return pub || { ok: false, items: [], hasMore: false };
+  }
+
   async function fetchReelsPage(reset = false, opts = {}) {
     const manualRetry = Boolean(opts.manualRetry);
+    const catKey = state.category || 'all';
+
     if (reset) {
       state.loading = true;
       state.initStatus = state.offline ? 'offline' : 'loading';
@@ -749,10 +877,11 @@ export function createFeedReelsController(bridge) {
       state.hasMore = true;
 
       if (!manualRetry) {
-        const cached = readCachedReels(state.category);
+        const cached = readCachedReels(catKey);
         if (cached && cached.items.length > 0 && state.reels.length === 0) {
           state.reels = cached.items;
           state.hasMore = cached.hasMore;
+          if (cached.sourceMode) sourceModeByCat.set(catKey, cached.sourceMode);
           state.initStatus = 'ready';
           state.loading = false;
           render();
@@ -762,7 +891,9 @@ export function createFeedReelsController(bridge) {
           render();
         }
       } else {
-        discoveryAttemptedByCat.delete(state.category);
+        discoveryAttemptedByCat.delete(catKey);
+        sourceModeByCat.delete(catKey);
+        publicPageByCat.delete(catKey);
         render();
       }
     } else {
@@ -771,11 +902,30 @@ export function createFeedReelsController(bridge) {
     }
 
     try {
+      // Paginate directly via public zero-key discovery when this category fell back to public mode
+      if (!reset && sourceModeByCat.get(catKey) === 'public') {
+        const nextPage = (publicPageByCat.get(catKey) || 1) + 1;
+        const pub = await tryPublicFallbackDiscovery(catKey, nextPage);
+        publicPageByCat.set(catKey, nextPage);
+        const seen = new Set(state.reels.map((r) => r.youtube_id));
+        let added = 0;
+        for (const item of pub.items || []) {
+          if (isValidYouTubeId(item?.youtube_id) && !seen.has(item.youtube_id)) {
+            seen.add(item.youtube_id);
+            state.reels.push(item);
+            added += 1;
+          }
+        }
+        state.hasMore = Boolean(pub.hasMore) && added > 0;
+        writeCachedReels(catKey, state.reels, state.hasMore, 'public');
+        return;
+      }
+
       const offset = reset ? 0 : state.reels.length;
       const res = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_reels_page', 'POST', {
         p_limit: 15,
         p_offset: offset,
-        p_category: state.category === 'all' ? null : state.category
+        p_category: catKey === 'all' ? null : catKey
       });
 
       const incoming = Array.isArray(res?.items) ? res.items.filter((r) => isValidYouTubeId(r?.youtube_id)) : [];
@@ -808,39 +958,26 @@ export function createFeedReelsController(bridge) {
       state.error = '';
 
       if (state.reels.length > 0) {
+        sourceModeByCat.set(catKey, 'supabase');
         state.initStatus = 'ready';
-        writeCachedReels(state.category, state.reels, state.hasMore);
-        // Passive background freshness check on initial 'all' load (never clears reels on background error)
-        if (reset && !discoveryAttemptedByCat.has(`bg:${state.category}`)) {
-          discoveryAttemptedByCat.add(`bg:${state.category}`);
-          runDiscovery({ force: false, category: state.category }).then((disc) => {
-            if (disc.ok && disc.upserted > 0) {
-              if (state.reels.length === 0 && state.active) {
-                fetchReelsPage(true);
-              } else {
-                state.hasMore = true;
-              }
-            }
-          });
-        }
+        writeCachedReels(catKey, state.reels, state.hasMore, 'supabase');
       } else {
-        // Pool or active category has 0 items -> trigger active initialization synchronously!
-        const catKey = state.category || 'all';
+        // Pool or active category has 0 items -> try Supabase Edge discovery first, then zero-key public discovery
         const shouldDiscover = manualRetry || !discoveryAttemptedByCat.has(catKey);
+        let disc = { ok: false, initStatus: 'init_failed', error: '', upserted: 0 };
         if (shouldDiscover) {
           discoveryAttemptedByCat.add(catKey);
           state.loading = true;
           state.initStatus = 'loading';
           render();
 
-          const disc = await runDiscovery({
+          disc = await runDiscovery({
             force: manualRetry,
             category: catKey,
             queriesPerRun: catKey === 'all' ? 8 : 4
           });
 
           if (disc.ok && disc.upserted > 0) {
-            // Re-query DB immediately now that verified reels were inserted
             const refreshed = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_reels_page', 'POST', {
               p_limit: 15,
               p_offset: 0,
@@ -856,36 +993,54 @@ export function createFeedReelsController(bridge) {
             state.currentIndex = 0;
             state.hasMore = Boolean(refreshed?.has_more);
             if (freshItems.length > 0) {
+              sourceModeByCat.set(catKey, 'supabase');
               state.initStatus = 'ready';
-              writeCachedReels(catKey, freshItems, state.hasMore);
-            } else {
-              state.initStatus =
-                state.category !== 'all' && Number(state.poolTotal || 0) > 0
-                  ? 'empty_category'
-                  : 'empty_pool';
+              writeCachedReels(catKey, freshItems, state.hasMore, 'supabase');
             }
-          } else if (!disc.ok) {
+          }
+        }
+
+        // Seamless zero-API-key public discovery fallback whenever Edge Function isn't deployed or returned 0
+        if (state.reels.length === 0) {
+          const pub = await tryPublicFallbackDiscovery(catKey, 1);
+          if (pub.ok && Array.isArray(pub.items) && pub.items.length > 0) {
+            sourceModeByCat.set(catKey, 'public');
+            publicPageByCat.set(catKey, 1);
+            state.reels = pub.items;
+            state.currentIndex = 0;
+            state.hasMore = Boolean(pub.hasMore);
+            state.initStatus = 'ready';
+            state.error = '';
+            writeCachedReels(catKey, pub.items, state.hasMore, 'public');
+          } else if (shouldDiscover && !disc.ok) {
             state.initStatus = disc.initStatus || 'init_failed';
             state.error = disc.error || 'Reels discovery failed.';
           } else {
-            // Discovery ran cleanly with 0 new results
             state.initStatus =
               state.category !== 'all' && Number(state.poolTotal || 0) > 0
                 ? 'empty_category'
                 : 'empty_pool';
           }
-        } else {
-          state.initStatus =
-            state.category !== 'all' && Number(state.poolTotal || 0) > 0
-              ? 'empty_category'
-              : 'empty_pool';
         }
       }
     } catch (err) {
       if (reset && state.reels.length === 0) {
-        const cls = classifyDiscoveryFailure(err);
-        state.initStatus = cls.initStatus;
-        state.error = cls.error;
+        // Even if Supabase RPC itself failed while online, try zero-key public discovery before surfacing an error
+        const pub = await tryPublicFallbackDiscovery(catKey, 1);
+        if (pub.ok && Array.isArray(pub.items) && pub.items.length > 0) {
+          sourceModeByCat.set(catKey, 'public');
+          publicPageByCat.set(catKey, 1);
+          state.reels = pub.items;
+          state.currentIndex = 0;
+          state.hasMore = Boolean(pub.hasMore);
+          state.initStatus = 'ready';
+          state.error = '';
+          writeCachedReels(catKey, pub.items, state.hasMore, 'public');
+        } else {
+          const cls = classifyDiscoveryFailure(err);
+          state.initStatus = cls.initStatus;
+          state.error = cls.error;
+        }
       }
     } finally {
       state.loading = false;
