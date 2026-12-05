@@ -426,12 +426,17 @@ async function discoverViaLiveSearch(queries, excludeSet, seed) {
       const channelTitle = String(oe.author_name || c.channel_title || '').trim();
       if (!title || !channelTitle) return null;
 
+      const oeWidth = Number(oe.width || 0);
+      const oeHeight = Number(oe.height || 0);
+      const hasVerifiedDims = Number.isFinite(oeWidth) && Number.isFinite(oeHeight) && oeWidth > 0 && oeHeight > 0;
+      const detectedIsVertical = hasVerifiedDims ? oeHeight > oeWidth : Boolean(c.is_vertical);
+
       const cls = classifyFanMadeAnimeVideo({
         title,
         description: c.description,
         channelTitle,
         durationSeconds: c.duration_seconds,
-        isVertical: c.is_vertical,
+        isVertical: detectedIsVertical,
         defaultContentType: c.defaultContentType,
         sourceQuery: c.source_query
       });
@@ -452,7 +457,10 @@ async function discoverViaLiveSearch(queries, excludeSet, seed) {
         source_query: c.source_query,
         language: c.language,
         duration_seconds: c.duration_seconds,
-        is_vertical: c.is_vertical,
+        is_vertical: detectedIsVertical,
+        video_width: hasVerifiedDims ? oeWidth : detectedIsVertical ? 9 : 16,
+        video_height: hasVerifiedDims ? oeHeight : detectedIsVertical ? 16 : 9,
+        dimensions_verified: hasVerifiedDims,
         verification_status: 'verified_fan',
         fan_confidence_score: cls.score,
         is_available: true

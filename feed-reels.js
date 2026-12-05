@@ -14,7 +14,7 @@
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const REELS_CACHE_KEY = 'au_feed_reels_unified_cache_v4';
 const REELS_MUTE_KEY = 'au_feed_reels_muted';
-const REELS_FIT_MODE_KEY = 'au_feed_reels_fit_mode';
+const REELS_DIMS_CACHE_KEY = 'au_feed_reels_dims_v1';
 const REELS_SEED_KEY = 'au_feed_reels_seed_v1';
 const REELS_VIEWED_KEY = 'au_feed_reels_viewed_v1';
 const VIEWED_TTL_MS = 48 * 60 * 60 * 1000;
@@ -223,6 +223,91 @@ export function classifyFanMadeAnimeVideo(meta = {}) {
   };
 }
 
+/**
+ * Classifies a video's actual pixel dimensions into a proportional feed display mode:
+ * - 'portrait_full' (ratio <= 0.68): 9:16 and taller vertical reels keep full-screen vertical display.
+ * - 'landscape' (ratio >= 1.15): 16:9, 4:3, 21:9, etc. render centered with exact aspect ratio over ambient backdrop.
+ * - 'proportional' (0.68 < ratio < 1.15): 1:1, 4:5, 3:4 render centered proportionally without unwanted cropping.
+ */
+export function classifyVideoAspectRatio(rawWidth, rawHeight) {
+  let w = Number(rawWidth || 0);
+  let h = Number(rawHeight || 0);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    w = 9;
+    h = 16;
+  }
+
+  let ratio = w / h;
+  let cssAspectRatio = `${w} / ${h}`;
+
+  // Snap near-canonical ratios caused by YouTube oEmbed integer rounding (e.g., 200x113 -> 16/9)
+  // so YouTube's internal iframe never shows 1px letterbox slivers.
+  if (Math.abs(ratio - 16 / 9) <= 0.025) {
+    ratio = 16 / 9;
+    cssAspectRatio = '16 / 9';
+  } else if (Math.abs(ratio - 9 / 16) <= 0.025) {
+    ratio = 9 / 16;
+    cssAspectRatio = '9 / 16';
+  } else if (Math.abs(ratio - 4 / 3) <= 0.02) {
+    ratio = 4 / 3;
+    cssAspectRatio = '4 / 3';
+  } else if (Math.abs(ratio - 1) <= 0.02) {
+    ratio = 1;
+    cssAspectRatio = '1 / 1';
+  }
+
+  const mode = ratio <= 0.68 ? 'portrait_full' : ratio >= 1.15 ? 'landscape' : 'proportional';
+  return {
+    mode,
+    width: w,
+    height: h,
+    ratio,
+    cssAspectRatio,
+    isVerticalFull: mode === 'portrait_full'
+  };
+}
+
+/**
+ * Resolves the best-known initial aspect ratio for a reel prior to live oEmbed / metadata confirmation.
+ */
+export function resolveInitialReelAspect(reel, dimCache = null) {
+  if (!reel) return classifyVideoAspectRatio(9, 16);
+
+  const ytId = String(reel.youtube_id || '').trim();
+  const cached = ytId && dimCache && typeof dimCache.get === 'function' ? dimCache.get(ytId) : null;
+  if (cached && Number(cached.w) > 0 && Number(cached.h) > 0) {
+    return classifyVideoAspectRatio(cached.w, cached.h);
+  }
+
+  const w = Number(reel.video_width || 0);
+  const h = Number(reel.video_height || 0);
+  const hasRealDims = Boolean(
+    w > 0 && h > 0 && (reel.dimensions_verified === true || (w > 20 && h > 20))
+  );
+  if (hasRealDims) {
+    return classifyVideoAspectRatio(w, h);
+  }
+
+  if (reel.is_vertical === false) {
+    return classifyVideoAspectRatio(16, 9);
+  }
+
+  const hintText = `${reel.title || ''} ${reel.description || ''} ${reel.embed_url || ''} ${reel.source_query || ''}`;
+  const ct = String(reel.content_type || '').toLowerCase();
+  const dur = Number(reel.duration_seconds || 0);
+
+  if (/#shorts?\b|\/shorts\//i.test(hintText) || ct === 'shorts') {
+    return classifyVideoAspectRatio(9, 16);
+  }
+  if (ct === 'amv' || ct === 'compilation_edit' || dur > 65) {
+    return classifyVideoAspectRatio(16, 9);
+  }
+  if (w > 0 && h > 0) {
+    return classifyVideoAspectRatio(w, h);
+  }
+  return classifyVideoAspectRatio(9, 16);
+}
+
 function normalizeAndVerifyReel(item) {
   if (!item || !isValidYouTubeId(item.youtube_id)) return null;
   const cls = classifyFanMadeAnimeVideo(item);
@@ -233,14 +318,16 @@ function normalizeAndVerifyReel(item) {
   const channelTitle = String(item.channel_title || 'Creator').trim().slice(0, 120);
   const w = Number(item.video_width || 0);
   const h = Number(item.video_height || 0);
-  const explicitVertical =
-    item.is_vertical === true
-      ? true
-      : item.is_vertical === false
-        ? false
-        : w > 0 && h > 0
-          ? h >= w
-          : true;
+  const hasVerifiedDims = Boolean(
+    w > 0 && h > 0 && (item.dimensions_verified === true || (w > 20 && h > 20))
+  );
+  const explicitVertical = hasVerifiedDims
+    ? h > w
+    : item.is_vertical === false
+      ? false
+      : item.is_vertical === true
+        ? true
+        : true;
 
   const bucket = item.distribution_bucket || resolveDistributionBucket(cls.contentType, `${item.title || ''} ${item.description || ''}`);
   return {
@@ -256,8 +343,9 @@ function normalizeAndVerifyReel(item) {
     verification_status: 'verified_fan',
     fan_confidence_score: cls.score,
     is_vertical: explicitVertical,
-    video_width: w > 0 ? w : explicitVertical ? 9 : 16,
-    video_height: h > 0 ? h : explicitVertical ? 16 : 9
+    dimensions_verified: hasVerifiedDims,
+    video_width: hasVerifiedDims ? w : explicitVertical ? 9 : 16,
+    video_height: hasVerifiedDims ? h : explicitVertical ? 16 : 9
   };
 }
 
@@ -763,9 +851,6 @@ export function createFeedReelsController(bridge) {
     speedZone: '', // 'left' | 'right' | ''
     openedFromChat: false,
     isFullscreen: false,
-    fitMode: (() => {
-      try { return localStorage.getItem(REELS_FIT_MODE_KEY) === 'fill' ? 'fill' : 'fit'; } catch (_) { return 'fit'; }
-    })(),
     isMuted: (() => {
       try { return sessionStorage.getItem(REELS_MUTE_KEY) === '1'; } catch (_) { return false; }
     })(),
@@ -802,6 +887,24 @@ export function createFeedReelsController(bridge) {
   let preconnectInjected = false;
   const preloadedThumbs = new Set();
   const prewarmedMetaIds = new Set();
+  const inFlightDimProbes = new Map(); // youtubeId -> Promise<{w, h} | null>
+  const verifiedDimCache = (() => {
+    const map = new Map();
+    try {
+      const raw = sessionStorage.getItem(REELS_DIMS_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          for (const [k, v] of Object.entries(parsed)) {
+            const w = Number(v?.w || 0);
+            const h = Number(v?.h || 0);
+            if (w > 0 && h > 0) map.set(k, { w, h });
+          }
+        }
+      }
+    } catch (_) {}
+    return map;
+  })();
   const preloadedPlayers = new Map(); // slideIdx -> { ytId, player, ready, hostEl, shouldWarmBuffer, warming, warmBuffered, warmHoldTimer }
   const preloadAbortControllers = new Map(); // slideIdx -> AbortController
   const preloadTimers = new Set();
@@ -892,13 +995,144 @@ export function createFeedReelsController(bridge) {
     return state.reels[state.currentIndex] || null;
   }
 
-  function isSlideLandscape(reel) {
-    if (!reel) return false;
-    if (reel.is_vertical === true) return false;
-    if (reel.is_vertical === false) return true;
-    const w = Number(reel.video_width || 9);
-    const h = Number(reel.video_height || 16);
-    return w > h;
+  function persistVerifiedDimensions(youtubeId, w, h) {
+    if (!isValidYouTubeId(youtubeId)) return;
+    const nw = Number(w || 0);
+    const nh = Number(h || 0);
+    if (!Number.isFinite(nw) || !Number.isFinite(nh) || nw <= 0 || nh <= 0) return;
+    verifiedDimCache.set(youtubeId, { w: nw, h: nh });
+    if (verifiedDimCache.size > 240) {
+      const firstKey = verifiedDimCache.keys().next().value;
+      if (firstKey) verifiedDimCache.delete(firstKey);
+    }
+    try {
+      const obj = {};
+      verifiedDimCache.forEach((val, key) => { obj[key] = val; });
+      sessionStorage.setItem(REELS_DIMS_CACHE_KEY, JSON.stringify(obj));
+    } catch (_) {}
+  }
+
+  function resolveReelAspect(reel) {
+    return resolveInitialReelAspect(reel, verifiedDimCache);
+  }
+
+  function applySlideAspectLayoutInPlace(slideIdx, reel) {
+    if (!containerEl || !reel) return;
+    const slideEl = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${slideIdx}"]`);
+    if (!slideEl || slideEl.getAttribute('data-youtube-id') !== reel.youtube_id) return;
+
+    const aspect = resolveReelAspect(reel);
+    slideEl.setAttribute('data-aspect-mode', aspect.mode);
+
+    const cardEl = slideEl.querySelector('.au-reel-slide-card');
+    if (cardEl) cardEl.setAttribute('data-aspect-mode', aspect.mode);
+
+    const stageEl = slideEl.querySelector('.au-reel-media-stage');
+    if (stageEl) {
+      stageEl.classList.remove('is-vertical', 'is-portrait_full', 'is-landscape', 'is-proportional', 'is-fit-mode', 'is-fill-mode');
+      stageEl.classList.add(`is-${aspect.mode}`);
+      if (aspect.isVerticalFull) stageEl.classList.add('is-vertical');
+      stageEl.style.setProperty('--reel-aspect-ratio', aspect.cssAspectRatio);
+      stageEl.style.setProperty('--reel-ar-num', aspect.ratio.toFixed(6));
+    }
+  }
+
+  function bindDirectVideoDimensionDetector(slideEl, slideIdx, reel) {
+    const videoEl = slideEl?.querySelector('video');
+    if (!videoEl || !reel || videoEl.dataset.auDimBound === '1') return;
+    videoEl.dataset.auDimBound = '1';
+    const applyFromVideo = () => {
+      const vw = Number(videoEl.videoWidth || 0);
+      const vh = Number(videoEl.videoHeight || 0);
+      if (vw > 0 && vh > 0) {
+        reel.video_width = vw;
+        reel.video_height = vh;
+        reel.is_vertical = vh > vw;
+        reel.dimensions_verified = true;
+        persistVerifiedDimensions(reel.youtube_id, vw, vh);
+        applySlideAspectLayoutInPlace(slideIdx, reel);
+      }
+    };
+    if (videoEl.readyState >= 1 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      applyFromVideo();
+    } else {
+      videoEl.addEventListener('loadedmetadata', applyFromVideo, { once: true });
+    }
+  }
+
+  function detectAndApplyReelDimensions(reel, slideIdx, { signal = undefined } = {}) {
+    if (!reel || !isValidYouTubeId(reel.youtube_id)) return Promise.resolve(null);
+    const ytId = reel.youtube_id;
+
+    // 1. Instant hit from session dimension cache
+    const cached = verifiedDimCache.get(ytId);
+    if (cached && cached.w > 0 && cached.h > 0) {
+      const changed =
+        !reel.dimensions_verified ||
+        Number(reel.video_width) !== cached.w ||
+        Number(reel.video_height) !== cached.h;
+      reel.video_width = cached.w;
+      reel.video_height = cached.h;
+      reel.is_vertical = cached.h > cached.w;
+      reel.dimensions_verified = true;
+      if (changed) applySlideAspectLayoutInPlace(slideIdx, reel);
+      return Promise.resolve(cached);
+    }
+
+    // 2. Already verified (e.g. from /api/reels-discover oEmbed or direct video metadata)
+    if (reel.dimensions_verified && Number(reel.video_width) > 0 && Number(reel.video_height) > 0) {
+      persistVerifiedDimensions(ytId, reel.video_width, reel.video_height);
+      applySlideAspectLayoutInPlace(slideIdx, reel);
+      return Promise.resolve({ w: Number(reel.video_width), h: Number(reel.video_height) });
+    }
+
+    // 3. Probe official YouTube oEmbed for authoritative video aspect ratio + missing metadata
+    if (typeof fetch !== 'function') return Promise.resolve(null);
+    if (inFlightDimProbes.has(ytId)) {
+      return inFlightDimProbes.get(ytId).then((dims) => {
+        if (dims && dims.w > 0 && dims.h > 0) {
+          reel.video_width = dims.w;
+          reel.video_height = dims.h;
+          reel.is_vertical = dims.h > dims.w;
+          reel.dimensions_verified = true;
+          applySlideAspectLayoutInPlace(slideIdx, reel);
+        }
+        return dims;
+      });
+    }
+
+    prewarmedMetaIds.add(ytId);
+    const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}`;
+    const probePromise = fetch(oUrl, signal ? { signal } : undefined)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((oe) => {
+        if (!oe) return null;
+        if (oe.author_name && (!reel.channel_title || reel.channel_title === 'Creator')) {
+          reel.channel_title = String(oe.author_name).slice(0, 120);
+        }
+        if (oe.title && !reel.title) {
+          reel.title = String(oe.title).slice(0, 220);
+        }
+        const ow = Number(oe.width || 0);
+        const oh = Number(oe.height || 0);
+        if (Number.isFinite(ow) && Number.isFinite(oh) && ow > 0 && oh > 0) {
+          reel.video_width = ow;
+          reel.video_height = oh;
+          reel.is_vertical = oh > ow;
+          reel.dimensions_verified = true;
+          persistVerifiedDimensions(ytId, ow, oh);
+          applySlideAspectLayoutInPlace(slideIdx, reel);
+          return { w: ow, h: oh };
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inFlightDimProbes.delete(ytId);
+      });
+
+    inFlightDimProbes.set(ytId, probePromise);
+    return probePromise;
   }
 
   function injectYouTubePreconnects() {
@@ -1287,30 +1521,21 @@ export function createFeedReelsController(bridge) {
       }
     }
 
-    // 2. Metadata prefetch ONLY when title or creator is missing (avoids redundant HTTP calls)
+    // 2. Automatic dimension & metadata prefetch via official YouTube oEmbed
+    // Ensures 16:9 / 4:3 / 1:1 / 9:16 layout is already accurate BEFORE the user swipes to this reel.
+    const needsDims = !upcoming.dimensions_verified && !verifiedDimCache.has(upcoming.youtube_id);
     const needsMeta = !upcoming.title || !upcoming.channel_title || upcoming.channel_title === 'Creator';
-    if (needsMeta && !prewarmedMetaIds.has(upcoming.youtube_id) && typeof fetch === 'function') {
-      prewarmedMetaIds.add(upcoming.youtube_id);
+    if ((needsDims || (needsMeta && !prewarmedMetaIds.has(upcoming.youtube_id))) && typeof fetch === 'function') {
       abortPreloadRequest(targetIdx);
       const ac = typeof AbortController === 'function' ? new AbortController() : null;
       if (ac) preloadAbortControllers.set(targetIdx, ac);
-      const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${upcoming.youtube_id}`)}`;
-      fetch(oUrl, ac ? { signal: ac.signal } : undefined)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((oe) => {
-          if (oe?.author_name && (!upcoming.channel_title || upcoming.channel_title === 'Creator')) {
-            upcoming.channel_title = String(oe.author_name).slice(0, 120);
-          }
-          if (oe?.title && !upcoming.title) {
-            upcoming.title = String(oe.title).slice(0, 220);
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (ac && preloadAbortControllers.get(targetIdx) === ac) {
-            preloadAbortControllers.delete(targetIdx);
-          }
-        });
+      detectAndApplyReelDimensions(upcoming, targetIdx, { signal: ac?.signal }).finally(() => {
+        if (ac && preloadAbortControllers.get(targetIdx) === ac) {
+          preloadAbortControllers.delete(targetIdx);
+        }
+      });
+    } else if (verifiedDimCache.has(upcoming.youtube_id)) {
+      detectAndApplyReelDimensions(upcoming, targetIdx);
     }
 
     // 3. Adaptive YouTube player pre-initialization & opening-segment warm-buffering
@@ -1595,21 +1820,6 @@ export function createFeedReelsController(bridge) {
     syncControlsDom();
   }
 
-  function toggleFitMode() {
-    state.fitMode = state.fitMode === 'fit' ? 'fill' : 'fit';
-    try { localStorage.setItem(REELS_FIT_MODE_KEY, state.fitMode); } catch (_) {}
-    const activeSlide = containerEl?.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
-    if (activeSlide) {
-      const stage = activeSlide.querySelector('.au-reel-media-stage');
-      if (stage) stage.classList.toggle('is-fill-mode', state.fitMode === 'fill');
-      const btn = activeSlide.querySelector('[data-reel-action="toggle-fit"]');
-      if (btn) {
-        btn.textContent = state.fitMode === 'fill' ? '⤡ Fit' : '⤢ Fill';
-        btn.title = state.fitMode === 'fill' ? 'Switch to 16:9 Cinema Fit' : 'Fill 9:16 frame';
-      }
-    }
-  }
-
   async function toggleDesktopFullscreen() {
     if (typeof document === 'undefined' || !containerEl) return;
     const targetEl =
@@ -1733,6 +1943,10 @@ export function createFeedReelsController(bridge) {
     if (!activeSlide) return;
     const hostEl = activeSlide.querySelector('.au-reel-yt-host');
     if (!hostEl) return;
+
+    // Immediately verify real video dimensions & apply proportional layout in parallel with player init
+    bindDirectVideoDimensionDetector(activeSlide, targetSlideIdx, reel);
+    detectAndApplyReelDimensions(reel, targetSlideIdx);
 
     // Case 1: Active player already mounted cleanly on this exact slide (never restart playing video)
     if (
@@ -2473,7 +2687,9 @@ export function createFeedReelsController(bridge) {
     const unavailableReason = state.unavailableMap.get(ytId);
     const isActive = idx === state.currentIndex;
     const isNear = idx >= state.currentIndex && idx <= state.currentIndex + 4;
-    const landscape = isSlideLandscape(reel);
+    const aspect = resolveReelAspect(reel);
+    const stageClass = aspect.isVerticalFull ? 'is-portrait_full is-vertical' : `is-${aspect.mode}`;
+    const stageStyle = `--reel-aspect-ratio: ${aspect.cssAspectRatio}; --reel-ar-num: ${aspect.ratio.toFixed(6)};`;
     const pct = isActive && state.duration > 0 ? Math.min(100, Math.max(0, (state.currentTime / state.duration) * 100)) : 0;
     const showBlackBuffering = Boolean(
       isActive && state.playerBuffering && !state.isPlaying && !state.userPaused && !state.autoplayBlocked && !unavailableReason
@@ -2481,33 +2697,34 @@ export function createFeedReelsController(bridge) {
     const showSpeedPill = Boolean(isActive && state.playbackSpeed > 1 && !showBlackBuffering && !unavailableReason);
 
     return `
-      <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}">
-        <div class="au-reel-slide-card">
-          <!-- Ambient blurred artwork eliminates pillarbox/letterbox gaps -->
+      <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}" data-aspect-mode="${aspect.mode}">
+        <div class="au-reel-slide-card" data-aspect-mode="${aspect.mode}">
+          <!-- Ambient color-blended backdrop eliminates black bars around 16:9 and proportional videos -->
           <div class="au-reel-ambient-bg" style="background-image:url('${esc(thumbUrl)}');"></div>
+          <div class="au-reel-ambient-tint" aria-hidden="true"></div>
 
-          <!-- Preloaded crisp poster shown seamlessly until playback begins -->
-          <img
-            class="au-reel-poster-img ${landscape && state.fitMode === 'fit' ? 'is-fit' : 'is-cover'}"
-            src="${esc(thumbUrl)}"
-            alt="${esc(reel.title || 'Anime Fan Edit')}"
-            loading="${isNear ? 'eager' : 'lazy'}"
-          />
-
-          <!-- Proportion-preserving 9:16 video stage -->
-          <div class="au-reel-media-stage ${landscape ? 'is-landscape' : 'is-vertical'} ${state.fitMode === 'fill' ? 'is-fill-mode' : 'is-fit-mode'}">
-            ${
-              unavailableReason
-                ? `<div class="au-reel-unavail-overlay" data-init-status="video_unavailable">
-                     <div class="au-reel-empty-icon">🎬</div>
-                     <h4>Video Unavailable</h4>
-                     <p>${esc(unavailableReason)}</p>
-                     <div class="au-reel-empty-actions">
-                       <button type="button" class="au-feed-btn-secondary" data-reel-action="retry-slide">Retry</button>
-                     </div>
-                   </div>`
-                : `<div class="au-reel-yt-host"></div>`
-            }
+          <!-- Centered proportional video shell: full-screen for 9:16, exact centered aspect ratio for 16:9 / 4:3 / 1:1 / etc. -->
+          <div class="au-reel-stage-center-shell">
+            <div class="au-reel-media-stage ${stageClass}" style="${stageStyle}">
+              ${
+                unavailableReason
+                  ? `<div class="au-reel-unavail-overlay" data-init-status="video_unavailable">
+                       <div class="au-reel-empty-icon">🎬</div>
+                       <h4>Video Unavailable</h4>
+                       <p>${esc(unavailableReason)}</p>
+                       <div class="au-reel-empty-actions">
+                         <button type="button" class="au-feed-btn-secondary" data-reel-action="retry-slide">Retry</button>
+                       </div>
+                     </div>`
+                  : `<div class="au-reel-yt-host"></div>
+                     <img
+                       class="au-reel-poster-img"
+                       src="${esc(thumbUrl)}"
+                       alt="${esc(reel.title || 'Anime Fan Edit')}"
+                       loading="${isNear ? 'eager' : 'lazy'}"
+                     />`
+              }
+            </div>
           </div>
 
           <!-- Native Gesture Layer: Single-tap Play/Pause + Left/Right Long-Press 2x Speed -->
@@ -2517,7 +2734,7 @@ export function createFeedReelsController(bridge) {
               : ''
           }
 
-          <!-- Clean Pure-Black Cinematic Buffering Curtain (Zero Text, Only Centered Theme Spinner While Buffering) -->
+          <!-- Clean Cinematic Buffering Curtain (Zero Text, Only Centered Theme Spinner While Buffering) -->
           <div class="au-reel-black-buffer-curtain ${showBlackBuffering ? 'visible' : ''}" aria-hidden="true">
             <div class="au-reel-cinematic-spinner"></div>
           </div>
@@ -2531,7 +2748,7 @@ export function createFeedReelsController(bridge) {
           <!-- Transient Center Play/Pause Tap Feedback Animation (Non-interactive, auto-hides) -->
           <div class="au-reel-gesture-feedback" aria-hidden="true"></div>
 
-          <!-- Minimal Floating Top Utilities (Back to Chat when opened from chat + Share/Mute/Fit) -->
+          <!-- Minimal Floating Top Utilities (Back to Chat when opened from chat + Share/Mute/Fullscreen) -->
           <div class="au-reel-top-overlay">
             <div class="au-reel-top-left">
               ${
@@ -2544,13 +2761,6 @@ export function createFeedReelsController(bridge) {
               }
             </div>
             <div class="au-reel-top-right">
-              ${
-                landscape && !unavailableReason
-                  ? `<button type="button" class="au-reel-pill-btn" data-reel-action="toggle-fit" title="${state.fitMode === 'fill' ? 'Switch to 16:9 Cinema Fit' : 'Fill 9:16 frame'}">
-                       ${state.fitMode === 'fill' ? '⤡ Fit' : '⤢ Fill'}
-                     </button>`
-                  : ''
-              }
               <button type="button" class="au-reel-icon-pill" data-reel-action="share" aria-label="Share to Chat" title="Share to Chat">
                 <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
               </button>
@@ -2654,7 +2864,6 @@ export function createFeedReelsController(bridge) {
             onSwitchSubTabCallback('chat');
           }
         } else if (act === 'toggle-mute') toggleMute();
-        else if (act === 'toggle-fit') toggleFitMode();
         else if (act === 'toggle-fullscreen') toggleDesktopFullscreen();
         else if (act === 'share') {
           cancelActiveGesture('share');
@@ -3142,7 +3351,7 @@ export function createFeedReelsController(bridge) {
         openedFromChat: state.openedFromChat,
         isMuted: state.isMuted,
         isFullscreen: state.isFullscreen,
-        fitMode: state.fitMode,
+        currentAspectMode: resolveReelAspect(getCurrentReel()).mode,
         reelsCount: state.reels.length,
         preloadedCount: preloadedPlayers.size,
         preloadedIndices: Array.from(preloadedPlayers.keys()).sort((a, b) => a - b),

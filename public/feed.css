@@ -252,7 +252,7 @@
   padding: 4px 8px;
   overflow: hidden;
   position: relative;
-  background: #000000;
+  background: var(--bg-primary, #0f1320);
 }
 
 .au-reel-viewport-wrap {
@@ -273,7 +273,7 @@
   max-width: 100%;
   border-radius: 18px;
   overflow: hidden;
-  background: #000000;
+  background: radial-gradient(circle at 50% 42%, var(--surface-elevated, #1c2235) 0%, var(--bg-primary, #0f1320) 100%);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: var(--shadow-elevated);
 }
@@ -291,7 +291,7 @@
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
-  background: #000000;
+  background: transparent;
   outline: none;
 }
 
@@ -315,100 +315,128 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #06080e;
+  container-type: size;
+  background: radial-gradient(circle at 50% 42%, var(--surface-elevated, #1c2235) 0%, var(--bg-primary, #0f1320) 100%);
   user-select: none;
 }
 
-/* Blurred Ambient Artwork Backdrop eliminates harsh black gaps around 16:9 videos */
+/* Color-blended ambient artwork backdrop naturally fills space around 16:9 and proportional videos without black bars */
 .au-reel-ambient-bg {
   position: absolute;
-  inset: -14%;
+  inset: -18%;
   background-size: cover;
   background-position: center;
-  filter: blur(28px) saturate(1.35) brightness(0.42);
-  transform: scale(1.16);
+  filter: blur(44px) saturate(1.45) brightness(0.76);
+  transform: scale(1.24);
+  opacity: 0.94;
   z-index: 1;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* Soft edge veil keeps floating controls readable over bright ambient backdrops without introducing black bars */
+.au-reel-ambient-tint {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(16, 20, 34, 0.34) 0%,
+    rgba(16, 20, 34, 0.08) 28%,
+    rgba(16, 20, 34, 0.06) 72%,
+    rgba(14, 18, 30, 0.42) 100%
+  );
+}
+
+/* Flex centering shell keeps 16:9 and other non-9:16 videos centered horizontally and vertically */
+.au-reel-stage-center-shell {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   pointer-events: none;
 }
 
-/* Poster thumbnail sits ABOVE the YouTube iframe (z-index: 4 > 3) to shield
-   YouTube's built-in mobile pause/playlist HUD during scroll, pause, and startup */
+/* Adaptive Media Stage inside strict 9:16 frame */
+.au-reel-media-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+}
+
+/* Native Vertical 9:16 video -> unchanged full-screen vertical display */
+.au-reel-media-stage.is-portrait_full,
+.au-reel-media-stage.is-vertical {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* Landscape (16:9, 4:3, 21:9) & Proportional (1:1, 4:5, 3:4) videos -> centered exact aspect ratio, zero crop/stretch */
+.au-reel-media-stage.is-landscape,
+.au-reel-media-stage.is-proportional {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: var(--reel-aspect-ratio, 16 / 9);
+  box-shadow: 0 18px 48px rgba(8, 12, 26, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: width 0.2s ease, height 0.2s ease;
+}
+
+@supports (width: 1cqw) {
+  .au-reel-media-stage.is-landscape,
+  .au-reel-media-stage.is-proportional {
+    width: min(100cqw, calc(100cqh * var(--reel-ar-num, 1.777778)));
+    height: min(100cqh, calc(100cqw / var(--reel-ar-num, 1.777778)));
+  }
+}
+
+.au-reel-yt-host {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.au-reel-yt-host iframe,
+.au-reel-media-stage video {
+  width: 100% !important;
+  height: 100% !important;
+  border: 0;
+  display: block;
+  object-fit: contain;
+  pointer-events: none !important;
+}
+
+/* Poster thumbnail lives inside .au-reel-media-stage (z-index: 4 > 2):
+   - Covers ONLY the exact video frame so .au-reel-ambient-bg remains 100% visible around 16:9 videos
+   - object-fit: cover cleanly trims YouTube hqdefault 4:3 letterbox bars inside a 16:9 stage
+   - Shields YouTube's built-in mobile pause/playlist HUD during scroll, pause, and startup */
 .au-reel-poster-img {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  object-fit: cover;
   z-index: 4;
-  background: #06080e;
+  background: transparent;
   pointer-events: none;
   opacity: 1;
   transition: opacity 0.16s ease;
 }
 
-.au-reel-poster-img.is-cover {
-  object-fit: cover;
-}
-
-.au-reel-poster-img.is-fit {
-  object-fit: contain;
-}
-
 .au-reel-slide.is-playing-live .au-reel-poster-img {
   opacity: 0;
-}
-
-/* Adaptive Media Stage inside strict 9:16 frame */
-.au-reel-media-stage {
-  position: absolute;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-
-/* Native Vertical 9:16 video -> fills frame cleanly */
-.au-reel-media-stage.is-vertical {
-  inset: 0;
-  width: 100%;
-  height: 100%;
-}
-
-/* Landscape (16:9) video in Cinema Fit -> exact 16:9 iframe centered over ambient glow (no black bars, no stretch) */
-.au-reel-media-stage.is-landscape.is-fit-mode {
-  left: 0;
-  right: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  max-height: 100%;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
-}
-
-/* Landscape (16:9) video in Full-Bleed Fill -> uniform center crop filling 9:16 edge-to-edge without distortion */
-.au-reel-media-stage.is-landscape.is-fill-mode {
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  transform: translateX(-50%);
-  height: 100%;
-  aspect-ratio: 16 / 9;
-  min-width: 100%;
-}
-
-.au-reel-yt-host {
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-
-.au-reel-yt-host iframe {
-  width: 100% !important;
-  height: 100% !important;
-  border: 0;
-  display: block;
-  pointer-events: none !important;
 }
 
 /* Native Gesture Surface: Single-tap Play/Pause + Left/Right Long-Press 2x Speed */
@@ -564,7 +592,7 @@
 /* Desktop Fullscreen 9:16 Viewport Preservation */
 .au-reel-viewport-wrap:fullscreen,
 .au-reel-viewport-wrap.is-fullscreen {
-  background: #000000;
+  background: radial-gradient(circle at 50% 42%, var(--surface-elevated, #1c2235) 0%, var(--bg-primary, #0f1320) 100%);
   width: 100%;
   height: 100%;
   padding: 8px 12px;
