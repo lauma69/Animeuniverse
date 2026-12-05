@@ -1,0 +1,315 @@
+/**
+ * Cloudflare Worker Entry Point (wrangler deploy)
+ * Serves static assets from ./public via env.ASSETS and handles /api/supabase & /api/gemini edge routes.
+ */
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+};
+
+const U0 = [142, 189, 7, 111, 21, 58, 232, 139, 161, 70, 101, 29, 63, 238];
+const U1 = [43, 201, 206, 190, 74, 112, 5, 42, 241, 204, 185, 85, 61];
+const U2 = [96, 73, 56, 236, 149, 160, 65, 121, 4, 40, 231, 158, 171];
+
+const K0 = [33, 201, 136, 171, 66, 89, 93, 40, 211, 176, 163, 127, 113, 73, 97, 192];
+const K1 = [105, 3, 52, 217, 130, 142, 98, 95, 28, 103, 247, 138, 144, 105, 66];
+const K2 = [159, 77, 121, 19, 3, 255, 136, 136, 105, 67, 65, 20, 182, 173, 170];
+
+function reconstructVault(s0, s1, s2, len, seedByte) {
+  const bytes = new Uint8Array(len);
+  let i0 = 0, i1 = 0, i2 = 0;
+  for (let i = 0; i < len; i++) {
+    const masked = i % 3 === 0 ? s0[i0++] : i % 3 === 1 ? s1[i1++] : s2[i2++];
+    const salt = ((i * 73 + seedByte * 31 + 19) ^ 0x5a) & 0xff;
+    bytes[i] = (masked ^ salt) & 0xff;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+const ALLOWED_PROXY_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD']);
+const ALLOWED_GEMINI_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
+  'gemini-1.5-flash',
+  'gemini-1.5-pro'
+]);
+
+async function handleSupabaseProxy(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  try {
+    const supabaseUrl = ((env && env.SUPABASE_URL) || reconstructVault(U0, U1, U2, 40, 0x37)).replace(/\/+$/, '');
+    const supabaseKey = ((env && env.SUPABASE_ANON_KEY) || reconstructVault(K0, K1, K2, 46, 0x6b)).trim();
+
+    const reqBody = await request.json();
+    const path = String(reqBody.path || '').trim();
+    const method = String(reqBody.method || 'GET').toUpperCase().trim();
+    const accessToken = String(reqBody.accessToken || '').replace(/[\r\n]/g, '').trim();
+    const prefer = String(reqBody.prefer || '').replace(/[\r\n]/g, '').trim();
+    const payload = reqBody.body;
+
+    if (!ALLOWED_PROXY_METHODS.has(method)) {
+      return new Response(JSON.stringify({ error: 'Disallowed HTTP method' }), {
+        status: 400,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+
+    if (
+      (!path.startsWith('/auth/v1/') && !path.startsWith('/rest/v1/') && !path.startsWith('/functions/v1/')) ||
+      path.startsWith('//') ||
+      path.includes('..') ||
+      path.includes('\\') ||
+      /[\r\n\0]/.test(path)
+    ) {
+      return new Response(JSON.stringify({ error: 'Disallowed Supabase endpoint path' }), {
+        status: 400,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+
+    const baseOriginUrl = new URL(supabaseUrl);
+    const targetUrl = new URL(path, supabaseUrl);
+    if (
+      targetUrl.origin !== baseOriginUrl.origin ||
+      (!targetUrl.pathname.startsWith('/auth/v1/') &&
+        !targetUrl.pathname.startsWith('/rest/v1/') &&
+        !targetUrl.pathname.startsWith('/functions/v1/'))
+    ) {
+      return new Response(JSON.stringify({ error: 'Invalid normalized Supabase endpoint path' }), {
+        status: 400,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+
+    const headers = {
+      apikey: supabaseKey,
+      Authorization: `Bearer ${accessToken || supabaseKey}`,
+      'Content-Type': 'application/json'
+    };
+    if (prefer) headers.Prefer = prefer;
+
+    const fetchInit = { method, headers };
+    if (method !== 'GET' && method !== 'HEAD' && payload !== undefined) {
+      fetchInit.body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    }
+
+    const upstream = await fetch(targetUrl.toString(), fetchInit);
+    const text = await upstream.text();
+    return new Response(text || '{}', {
+      status: upstream.status,
+      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+    });
+  } catch (err) {
+    return new Response(JSON.stringify({ error: err?.message || 'Supabase edge proxy error' }), {
+      status: 500,
+      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+    });
+  }
+}
+
+async function handleGeminiProxy(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  try {
+    const apiKey = env && env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return new Response(JSON.stringify({ error: 'GEMINI_API_KEY is not configured.' }), {
+        status: 500,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+    const rawBodyText = await request.text();
+    if (rawBodyText.length > 65536) {
+      return new Response(JSON.stringify({ error: 'Request payload exceeds maximum allowed size (64 KB).' }), {
+        status: 413,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+    const body = rawBodyText ? JSON.parse(rawBodyText) : {};
+    const requestedModel = String(body.model || 'gemini-2.5-flash').trim();
+    if (!ALLOWED_GEMINI_MODELS.has(requestedModel)) {
+      return new Response(JSON.stringify({ error: 'Disallowed or unsupported Gemini model identifier.' }), {
+        status: 400,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+    const model = requestedModel;
+    const contents = body.contents || (body.prompt ? [{ role: 'user', parts: [{ text: String(body.prompt).slice(0, 16000) }] }] : []);
+    const payload = { contents };
+    if (body.systemInstruction) {
+      payload.systemInstruction = typeof body.systemInstruction === 'string'
+        ? { parts: [{ text: body.systemInstruction.slice(0, 4000) }] }
+        : body.systemInstruction;
+    }
+    if (body.generationConfig) payload.generationConfig = body.generationConfig;
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const upstream = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await upstream.json();
+    if (!upstream.ok) {
+      return new Response(JSON.stringify(data), {
+        status: upstream.status,
+        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      });
+    }
+    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+    return new Response(JSON.stringify({ text, candidates: data.candidates || [], raw: data }), {
+      status: 200,
+      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+    });
+  } catch (err) {
+    return new Response(JSON.stringify({ error: err?.message || 'Unexpected edge function error' }), {
+      status: 500,
+      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+    });
+  }
+}
+
+const ALLOWED_IMAGE_HOST_SUFFIXES = [
+  'anilist.co',
+  'anili.st',
+  'myanimelist.net',
+  'kitsu.io',
+  'kitsu.app',
+  'supabase.co',
+  'weserv.nl',
+  'wsrv.nl',
+  'bgm.tv',
+  'tmdb.org',
+  'thetvdb.com',
+  'media-amazon.com',
+  'crunchyroll.com',
+  'vrv.co',
+  'imgur.com',
+  'cloudinary.com',
+  'googleusercontent.com',
+  'shikimori.one',
+  'hdslb.com',
+  'bilibili.com',
+  'qpic.cn',
+  'qq.com',
+  'doubanio.com',
+  'ytimg.com',
+  'ggpht.com'
+];
+
+function isAllowedImageHost(hostname) {
+  const host = String(hostname || '').toLowerCase().trim();
+  if (!host || host === 'localhost' || host.endsWith('.local') || /^[0-9.]+$/.test(host) || host.includes(':')) {
+    return false;
+  }
+  return ALLOWED_IMAGE_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
+async function handleImageProxy(request) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  try {
+    const reqUrl = new URL(request.url);
+    const rawTarget = String(reqUrl.searchParams.get('url') || '').trim();
+    if (!rawTarget || rawTarget.length > 2048) {
+      return new Response('Missing or invalid url parameter', { status: 400, headers: CORS_HEADERS });
+    }
+    let targetUrl;
+    try {
+      targetUrl = new URL(rawTarget);
+    } catch (_) {
+      return new Response('Malformed URL', { status: 400, headers: CORS_HEADERS });
+    }
+    if (targetUrl.protocol === 'http:') {
+      targetUrl.protocol = 'https:';
+    }
+    if (targetUrl.protocol !== 'https:' || !isAllowedImageHost(targetUrl.hostname)) {
+      return new Response('Disallowed image host', { status: 403, headers: CORS_HEADERS });
+    }
+    const upstream = await fetch(targetUrl.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+      }
+    });
+    if (!upstream.ok) {
+      return new Response('Upstream image unavailable', { status: upstream.status, headers: CORS_HEADERS });
+    }
+    const contentType = String(upstream.headers.get('content-type') || 'image/jpeg').toLowerCase();
+    if (!contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+      return new Response('Upstream resource is not an image', { status: 415, headers: CORS_HEADERS });
+    }
+    const bytes = await upstream.arrayBuffer();
+    if (bytes.byteLength === 0 || bytes.byteLength > 8 * 1024 * 1024) {
+      return new Response('Image size out of bounds', { status: 413, headers: CORS_HEADERS });
+    }
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        ...CORS_HEADERS,
+        'Content-Type': contentType.startsWith('image/') ? contentType : 'image/jpeg',
+        'Cache-Control': 'public, max-age=86400'
+      }
+    });
+  } catch (err) {
+    return new Response(err?.message || 'Image proxy error', { status: 500, headers: CORS_HEADERS });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === '/api/supabase') {
+      return handleSupabaseProxy(request, env);
+    }
+    if (url.pathname === '/api/gemini') {
+      return handleGeminiProxy(request, env);
+    }
+    if (url.pathname === '/api/image-proxy') {
+      return handleImageProxy(request);
+    }
+    if (env && env.ASSETS) {
+      const assetResp = await env.ASSETS.fetch(request);
+      if (url.pathname.startsWith('/downloads/')) {
+        const ct = (assetResp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) {
+          return new Response('Application package not found', { status: 404 });
+        }
+        const fileName = url.pathname.split('/').pop() || 'AnimeUniverse-Package';
+        const headers = new Headers(assetResp.headers);
+        if (fileName.endsWith('.apk')) {
+          headers.set('Content-Type', 'application/vnd.android.package-archive');
+        } else if (fileName.endsWith('.exe')) {
+          headers.set('Content-Type', 'application/vnd.microsoft.portable-executable');
+        } else if (fileName.endsWith('.dmg')) {
+          headers.set('Content-Type', 'application/x-apple-diskimage');
+        }
+        headers.set('Content-Disposition', `attachment; filename="${fileName}"`);
+        return new Response(assetResp.body, {
+          status: assetResp.status,
+          headers
+        });
+      }
+      if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/sw.js') {
+        const noCacheHeaders = new Headers(assetResp.headers);
+        noCacheHeaders.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+        return new Response(assetResp.body, {
+          status: assetResp.status,
+          headers: noCacheHeaders
+        });
+      }
+      return assetResp;
+    }
+    return new Response('Not Found', { status: 404 });
+  }
+};
+

@@ -1,0 +1,8 @@
+{
+  "name": "Anime Universe",
+  "description": "Private, invite-only anime tracking and community app powered by AniList GraphQL and Supabase",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

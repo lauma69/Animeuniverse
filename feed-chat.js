@@ -1,0 +1,1576 @@
+// ============================================================================
+// ANIME UNIVERSE — Global Feed Chat Module (Real-Time Community Messenger)
+// Completely independent from anime-specific chats (anime_comments).
+// Features: Realtime WebSocket, cursor pagination w/ scroll preservation,
+// message grouping, replies, reactions, edit/delete, rich shared reel cards,
+// unread tracking, mobile visualViewport keyboard support, desktop Enter/Shift+Enter,
+// right-click context menu, spam reporting & user blocking.
+// ============================================================================
+
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.42.0';
+
+const QUICK_REACTIONS = ['❤️', '😂', '🔥', '😮', '👏', '🎬'];
+const STANDARD_EMOJIS = [
+  '😀', '😂', '🥹', '😍', '🤩', '😎', '😭', '😤', '🤯', '🤔',
+  '🔥', '✨', '⭐', '💫', '❤️', '🖤', '💜', '💯', '👏', '🙌',
+  '👀', '🎬', '🎵', '🎧', '⚔️', '🌸', '🌙', '⚡', '🍿', '🫡'
+];
+
+function makeNonce() {
+  try {
+    const arr = new Uint8Array(12);
+    crypto.getRandomValues(arr);
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch (_) {
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+  }
+}
+
+function formatClockTime(iso) {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  } catch (_) {
+    return '';
+  }
+}
+
+function formatDayLabel(iso) {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startToday - startTarget) / 86400000);
+    if (diffDays === 0) return 'Today';
+    if (diffDays === 1) return 'Yesterday';
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+  } catch (_) {
+    return '';
+  }
+}
+
+function dayKey(iso) {
+  try {
+    const d = new Date(iso);
+    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  } catch (_) {
+    return '';
+  }
+}
+
+export function createFeedChatController(bridge) {
+  const state = {
+    active: false,
+    messages: [], // chronological ASC: oldest -> newest
+    hasMore: true,
+    loadingInitial: false,
+    loadingOlder: false,
+    error: '',
+    offline: typeof navigator !== 'undefined' ? !navigator.onLine : false,
+    wsStatus: 'disconnected', // 'connected' | 'connecting' | 'disconnected'
+
+    // Composer & interactive states
+    draft: '',
+    replyTo: null, // { messageId, senderName, previewText, hasReel }
+    editingMessageId: null,
+    editingDraft: '',
+    emojiPickerOpen: false,
+    contextMenu: null, // { messageId, x, y }
+    reportTargetId: null,
+    reportReason: '',
+    reportSubmitting: false,
+    blockedPanelOpen: false,
+    blockedUsers: [], // [{ blocked_user_id, username }]
+    blockedSet: new Set(),
+
+    // Unread & scroll tracking
+    unreadCount: 0,
+    unseenWhileScrolledUp: 0,
+    isNearBottom: true,
+    firstUnreadMessageId: null
+  };
+
+  let containerEl = null;
+  let ws = null;
+  let wsHeartbeat = null;
+  let wsReconnectTimer = null;
+  let wsRefCounter = 1;
+  let profileCache = new Map();
+  let onOpenReel = null;
+  let onUnreadChange = null;
+  let viewportCleanup = null;
+  let globalClickCleanup = null;
+  let markReadTimer = null;
+  let onlineBound = null;
+  let offlineBound = null;
+
+  function esc(v) {
+    return bridge.escapeHtml(String(v ?? ''));
+  }
+
+  function currentUserId() {
+    return bridge.getSession()?.userId || null;
+  }
+
+  function isAdmin() {
+    const p = bridge.getProfile();
+    return Boolean(p?.isAdmin || p?.role === 'admin');
+  }
+
+  function notifyUnread() {
+    if (typeof onUnreadChange === 'function') {
+      onUnreadChange(state.unreadCount);
+    }
+  }
+
+  async function resolveProfile(uid) {
+    if (!uid) return { username: 'Member', avatar_key: 'avatar_1', avatar_url: null, avatar_frame: null };
+    const me = currentUserId();
+    if (me && uid === me) {
+      const p = bridge.getProfile();
+      const own = {
+        username: p?.username || bridge.getSession()?.username || 'You',
+        avatar_key: p?.avatarKey || 'avatar_1',
+        avatar_url: p?.avatarUrl || null,
+        avatar_frame: p?.avatarFrame || null
+      };
+      profileCache.set(uid, own);
+      return own;
+    }
+    if (profileCache.has(uid)) return profileCache.get(uid);
+    try {
+      const rows = await bridge.supabaseRequest(
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=id,username,avatar_key,avatar_url,avatar_frame&limit=1`,
+        'GET'
+      );
+      const p = Array.isArray(rows) ? rows[0] : null;
+      if (p) {
+        const resolved = {
+          username: p.username || 'Member',
+          avatar_key: p.avatar_key || 'avatar_1',
+          avatar_url: p.avatar_url || null,
+          avatar_frame: p.avatar_frame || null
+        };
+        profileCache.set(uid, resolved);
+        return resolved;
+      }
+    } catch (_) {}
+    return { username: 'Member', avatar_key: 'avatar_1', avatar_url: null, avatar_frame: null };
+  }
+
+  function cacheProfilesFromList(list) {
+    for (const m of list || []) {
+      if (m?.user_id && m?.username) {
+        profileCache.set(m.user_id, {
+          username: m.username,
+          avatar_key: m.avatar_key || 'avatar_1',
+          avatar_url: m.avatar_url || null,
+          avatar_frame: m.avatar_frame || null
+        });
+      }
+    }
+  }
+
+  async function loadBlockedUsers() {
+    if (!currentUserId()) return;
+    try {
+      const rows = await bridge.supabaseRequest('/rest/v1/feed_chat_blocks?select=blocked_user_id', 'GET');
+      if (Array.isArray(rows)) {
+        state.blockedSet = new Set(rows.map((r) => r.blocked_user_id).filter(Boolean));
+        const ids = Array.from(state.blockedSet);
+        if (ids.length > 0) {
+          const profs = await bridge.supabaseRequest(
+            `/rest/v1/profiles?id=in.(${ids.map((id) => encodeURIComponent(id)).join(',')})&select=id,username`,
+            'GET'
+          ).catch(() => []);
+          const nameMap = new Map((Array.isArray(profs) ? profs : []).map((p) => [p.id, p.username]));
+          state.blockedUsers = ids.map((id) => ({ blocked_user_id: id, username: nameMap.get(id) || 'Blocked Member' }));
+        } else {
+          state.blockedUsers = [];
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function refreshUnreadCount() {
+    if (!currentUserId()) {
+      state.unreadCount = 0;
+      notifyUnread();
+      return 0;
+    }
+    try {
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_chat_unread_count', 'POST', {});
+      const count = Number(res?.unread_count || 0);
+      state.unreadCount = state.active && state.isNearBottom ? 0 : count;
+      notifyUnread();
+      return state.unreadCount;
+    } catch (_) {
+      return state.unreadCount;
+    }
+  }
+
+  function scheduleMarkRead() {
+    if (!currentUserId() || !state.active) return;
+    if (markReadTimer) clearTimeout(markReadTimer);
+    markReadTimer = setTimeout(async () => {
+      markReadTimer = null;
+      const last = [...state.messages].reverse().find((m) => m && !m._pending && m.id && !String(m.id).startsWith('tmp-'));
+      state.unreadCount = 0;
+      state.unseenWhileScrolledUp = 0;
+      notifyUnread();
+      try {
+        await bridge.supabaseRequest('/rest/v1/rpc/mark_feed_chat_read', 'POST', {
+          p_last_message_id: last ? last.id : null
+        });
+      } catch (_) {}
+    }, 350);
+  }
+
+  async function fetchMessagesPage(initial = false) {
+    if (!currentUserId()) {
+      state.loadingInitial = false;
+      state.messages = [];
+      render();
+      return;
+    }
+    if (initial) {
+      state.loadingInitial = true;
+      state.error = '';
+      render();
+    } else {
+      if (state.loadingOlder || !state.hasMore || state.messages.length === 0) return;
+      state.loadingOlder = true;
+      renderMessagesListInPlace();
+    }
+
+    const scroller = containerEl?.querySelector('.au-chat-messages');
+    const prevScrollHeight = scroller ? scroller.scrollHeight : 0;
+    const prevScrollTop = scroller ? scroller.scrollTop : 0;
+
+    try {
+      const oldest = !initial && state.messages.length > 0 ? state.messages[0]?.created_at : null;
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_chat_messages', 'POST', {
+        p_limit: 30,
+        p_before_created_at: oldest
+      });
+      const incoming = Array.isArray(res?.messages) ? res.messages : [];
+      cacheProfilesFromList(incoming);
+
+      if (initial) {
+        state.messages = incoming;
+      } else {
+        const existingIds = new Set(state.messages.map((m) => m.id));
+        const prepended = incoming.filter((m) => m?.id && !existingIds.has(m.id));
+        state.messages = [...prepended, ...state.messages];
+      }
+      state.hasMore = Boolean(res?.has_more);
+      state.error = '';
+    } catch (err) {
+      if (initial) {
+        state.error = err?.message || 'Unable to load Feed Chat messages.';
+      } else {
+        bridge.showToast(err?.message || 'Could not load older messages.', true);
+      }
+    } finally {
+      state.loadingInitial = false;
+      state.loadingOlder = false;
+      if (initial) {
+        render();
+        scrollToBottom(false);
+        scheduleMarkRead();
+      } else {
+        renderMessagesListInPlace();
+        // Preserve exact scroll position after prepending older messages!
+        const nextScroller = containerEl?.querySelector('.au-chat-messages');
+        if (nextScroller && prevScrollHeight > 0) {
+          const delta = nextScroller.scrollHeight - prevScrollHeight;
+          nextScroller.scrollTop = prevScrollTop + delta;
+        }
+      }
+    }
+  }
+
+  function disconnectRealtime() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (wsHeartbeat) {
+      clearInterval(wsHeartbeat);
+      wsHeartbeat = null;
+    }
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.onmessage = null;
+        ws.close();
+      } catch (_) {}
+      ws = null;
+    }
+    state.wsStatus = 'disconnected';
+  }
+
+  function ensureRealtimeConnected() {
+    const token = bridge.getSession()?.accessToken;
+    const uid = currentUserId();
+    if (!token || !uid) {
+      disconnectRealtime();
+      return;
+    }
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    disconnectRealtime();
+
+    const baseUrl = bridge.getVaultBaseUrl();
+    const pubKey = bridge.getVaultPublicKey();
+    if (!baseUrl || !baseUrl.startsWith('http')) return;
+
+    state.wsStatus = 'connecting';
+    syncConnectionPill();
+
+    const wsUrl = `${baseUrl.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(pubKey)}&vsn=1.0.0`;
+    try {
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
+      const topic = 'realtime:public:feed_chat_global';
+
+      socket.onopen = () => {
+        state.wsStatus = 'connected';
+        syncConnectionPill();
+        socket.send(JSON.stringify({
+          topic,
+          event: 'phx_join',
+          payload: {
+            config: {
+              broadcast: { self: false },
+              presence: { key: '' },
+              postgres_changes: [
+                { event: '*', schema: 'public', table: 'feed_chat_messages' },
+                { event: '*', schema: 'public', table: 'feed_chat_reactions' },
+                { event: 'UPDATE', schema: 'public', table: 'profiles' }
+              ]
+            },
+            access_token: token
+          },
+          ref: String(wsRefCounter++)
+        }));
+        socket.send(JSON.stringify({
+          topic,
+          event: 'access_token',
+          payload: { access_token: token },
+          ref: String(wsRefCounter++)
+        }));
+
+        wsHeartbeat = setInterval(() => {
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(wsRefCounter++) }));
+          }
+        }, 25000);
+      };
+
+      socket.onmessage = async (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg?.event !== 'postgres_changes' || !msg?.payload?.data) return;
+          const data = msg.payload.data;
+          const evType = String(data.type || '').toUpperCase();
+          const table = String(data.table || '');
+          const rec = data.record || null;
+          const oldRec = data.old_record || null;
+
+          if (table === 'feed_chat_messages') {
+            await handleRealtimeMessageEvent(evType, rec, oldRec);
+          } else if (table === 'feed_chat_reactions') {
+            await handleRealtimeReactionEvent(evType, rec, oldRec);
+          } else if (table === 'profiles' && evType === 'UPDATE' && rec?.id) {
+            profileCache.set(rec.id, {
+              username: rec.username || profileCache.get(rec.id)?.username || 'Member',
+              avatar_key: rec.avatar_key || 'avatar_1',
+              avatar_url: rec.avatar_url || null,
+              avatar_frame: rec.avatar_frame || null
+            });
+            let touched = false;
+            state.messages = state.messages.map((m) => {
+              if (m.user_id !== rec.id) return m;
+              touched = true;
+              return {
+                ...m,
+                username: rec.username || m.username,
+                avatar_key: rec.avatar_key || m.avatar_key,
+                avatar_url: rec.avatar_url ?? m.avatar_url,
+                avatar_frame: rec.avatar_frame ?? m.avatar_frame
+              };
+            });
+            if (touched && state.active) renderMessagesListInPlace();
+          }
+        } catch (_) {}
+      };
+
+      socket.onerror = () => {
+        state.wsStatus = 'disconnected';
+        syncConnectionPill();
+      };
+
+      socket.onclose = () => {
+        if (ws !== socket) return;
+        ws = null;
+        if (wsHeartbeat) {
+          clearInterval(wsHeartbeat);
+          wsHeartbeat = null;
+        }
+        state.wsStatus = 'disconnected';
+        syncConnectionPill();
+        if (bridge.getSession()?.accessToken && !state.offline) {
+          wsReconnectTimer = setTimeout(() => {
+            ensureRealtimeConnected();
+            if (state.active) fetchMessagesPage(true);
+          }, 3500);
+        }
+      };
+    } catch (_) {
+      state.wsStatus = 'disconnected';
+      syncConnectionPill();
+    }
+  }
+
+  async function handleRealtimeMessageEvent(evType, rec, oldRec) {
+    const uid = currentUserId();
+    if (evType === 'INSERT' && rec?.id) {
+      if (state.blockedSet.has(rec.user_id)) return;
+      // Deduplicate against optimistic message or already-loaded message
+      const existingIdx = state.messages.findIndex(
+        (m) => m.id === rec.id || (rec.client_nonce && m.client_nonce === rec.client_nonce)
+      );
+      const prof = await resolveProfile(rec.user_id);
+      const hydrated = {
+        ...rec,
+        username: prof.username,
+        avatar_key: prof.avatar_key,
+        avatar_url: prof.avatar_url,
+        avatar_frame: prof.avatar_frame,
+        reactions: existingIdx >= 0 ? (state.messages[existingIdx].reactions || []) : [],
+        _pending: false,
+        _failed: false
+      };
+
+      if (existingIdx >= 0) {
+        state.messages[existingIdx] = hydrated;
+      } else {
+        state.messages.push(hydrated);
+        if (rec.user_id !== uid) {
+          if (!state.active) {
+            state.unreadCount = Math.min(99, state.unreadCount + 1);
+            notifyUnread();
+          } else if (!state.isNearBottom) {
+            state.unseenWhileScrolledUp += 1;
+            if (!state.firstUnreadMessageId) state.firstUnreadMessageId = rec.id;
+          } else {
+            scheduleMarkRead();
+          }
+        }
+      }
+
+      if (state.active) {
+        const shouldFollow = rec.user_id === uid || state.isNearBottom;
+        renderMessagesListInPlace();
+        if (shouldFollow) scrollToBottom(true);
+      }
+    } else if (evType === 'UPDATE' && rec?.id) {
+      const idx = state.messages.findIndex((m) => m.id === rec.id);
+      if (idx >= 0) {
+        state.messages[idx] = {
+          ...state.messages[idx],
+          content: rec.deleted_at ? '' : rec.content,
+          shared_reel: rec.deleted_at ? null : rec.shared_reel,
+          edited_at: rec.edited_at,
+          deleted_at: rec.deleted_at,
+          updated_at: rec.updated_at,
+          reactions: rec.deleted_at ? [] : state.messages[idx].reactions
+        };
+        if (state.active) renderMessagesListInPlace();
+      }
+    } else if (evType === 'DELETE') {
+      const delId = oldRec?.id || rec?.id;
+      if (!delId) return;
+      const before = state.messages.length;
+      state.messages = state.messages.filter((m) => m.id !== delId);
+      if (state.messages.length !== before && state.active) {
+        renderMessagesListInPlace();
+      }
+    }
+  }
+
+  async function handleRealtimeReactionEvent(evType, rec, oldRec) {
+    const msgId = rec?.message_id || oldRec?.message_id;
+    if (!msgId) return;
+    const idx = state.messages.findIndex((m) => m.id === msgId);
+    if (idx < 0) return;
+
+    try {
+      const rows = await bridge.supabaseRequest(
+        `/rest/v1/feed_chat_reactions?message_id=eq.${encodeURIComponent(msgId)}&select=emoji,user_id,created_at&order=created_at.asc`,
+        'GET'
+      );
+      if (!Array.isArray(rows)) return;
+      const uid = currentUserId();
+      const map = new Map();
+      for (const r of rows) {
+        if (!map.has(r.emoji)) map.set(r.emoji, { emoji: r.emoji, count: 0, reacted: false });
+        const entry = map.get(r.emoji);
+        entry.count += 1;
+        if (uid && r.user_id === uid) entry.reacted = true;
+      }
+      state.messages[idx] = { ...state.messages[idx], reactions: Array.from(map.values()) };
+      if (state.active) renderMessagesListInPlace();
+    } catch (_) {}
+  }
+
+  async function sendMessage({ text = '', sharedReel = null, replyTo = null, retryTempId = null } = {}) {
+    const uid = currentUserId();
+    if (!uid) {
+      bridge.showToast('Sign in to send messages in Feed Chat.', true);
+      return false;
+    }
+    const cleanText = String(text || '').trim();
+    if (!cleanText && !sharedReel) return false;
+    if (cleanText.length > 2000) {
+      bridge.showToast('Message cannot exceed 2000 characters.', true);
+      return false;
+    }
+
+    const nonce = makeNonce();
+    const tempId = retryTempId || `tmp-${nonce}`;
+    const prof = await resolveProfile(uid);
+
+    const optimisticMsg = {
+      id: tempId,
+      user_id: uid,
+      username: prof.username,
+      avatar_key: prof.avatar_key,
+      avatar_url: prof.avatar_url,
+      avatar_frame: prof.avatar_frame,
+      content: cleanText,
+      reply_to: replyTo || null,
+      shared_reel: sharedReel || null,
+      client_nonce: nonce,
+      edited_at: null,
+      deleted_at: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      reactions: [],
+      _pending: true,
+      _failed: false
+    };
+
+    const existingTmpIdx = state.messages.findIndex((m) => m.id === tempId);
+    if (existingTmpIdx >= 0) {
+      state.messages[existingTmpIdx] = optimisticMsg;
+    } else {
+      state.messages.push(optimisticMsg);
+    }
+
+    if (state.active) {
+      renderMessagesListInPlace();
+      scrollToBottom(true);
+    }
+
+    try {
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
+        p_content: cleanText,
+        p_reply_to: replyTo || null,
+        p_shared_reel: sharedReel || null,
+        p_client_nonce: nonce
+      });
+      const confirmed = res?.message;
+      if (confirmed?.id) {
+        const idx = state.messages.findIndex((m) => m.id === tempId || m.id === confirmed.id);
+        const normalized = { ...confirmed, client_nonce: nonce, _pending: false, _failed: false };
+        if (idx >= 0) state.messages[idx] = normalized;
+        else state.messages.push(normalized);
+        // Deduplicate if realtime beat the RPC response
+        const seen = new Set();
+        state.messages = state.messages.filter((m) => {
+          if (seen.has(m.id)) return false;
+          seen.add(m.id);
+          return true;
+        });
+      }
+      if (state.active) {
+        renderMessagesListInPlace();
+        scrollToBottom(true);
+      }
+      return true;
+    } catch (err) {
+      const idx = state.messages.findIndex((m) => m.id === tempId);
+      if (idx >= 0) {
+        state.messages[idx] = {
+          ...state.messages[idx],
+          _pending: false,
+          _failed: true,
+          _errorMsg: err?.message || 'Failed to send'
+        };
+      }
+      if (state.active) renderMessagesListInPlace();
+      bridge.showToast(err?.message || 'Unable to send message.', true);
+      return false;
+    }
+  }
+
+  async function saveEditedMessage(messageId, nextContent) {
+    const clean = String(nextContent || '').trim();
+    if (!clean || clean.length > 2000) {
+      bridge.showToast('Message must be 1–2000 characters.', true);
+      return;
+    }
+    try {
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/edit_feed_chat_message', 'POST', {
+        p_message_id: messageId,
+        p_content: clean
+      });
+      const idx = state.messages.findIndex((m) => m.id === messageId);
+      if (idx >= 0) {
+        state.messages[idx] = {
+          ...state.messages[idx],
+          content: res?.content || clean,
+          edited_at: res?.edited_at || new Date().toISOString()
+        };
+      }
+      state.editingMessageId = null;
+      state.editingDraft = '';
+      renderMessagesListInPlace();
+      bridge.showToast('Message updated.');
+    } catch (err) {
+      bridge.showToast(err?.message || 'Unable to edit message.', true);
+    }
+  }
+
+  async function deleteMessage(messageId) {
+    try {
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/delete_feed_chat_message', 'POST', {
+        p_message_id: messageId
+      });
+      const idx = state.messages.findIndex((m) => m.id === messageId);
+      if (idx >= 0) {
+        state.messages[idx] = {
+          ...state.messages[idx],
+          content: '',
+          shared_reel: null,
+          reactions: [],
+          deleted_at: res?.deleted_at || new Date().toISOString()
+        };
+      }
+      renderMessagesListInPlace();
+    } catch (err) {
+      bridge.showToast(err?.message || 'Unable to delete message.', true);
+    }
+  }
+
+  async function toggleReaction(messageId, emoji) {
+    if (!currentUserId()) {
+      bridge.showToast('Sign in to react.', true);
+      return;
+    }
+    try {
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/toggle_feed_chat_reaction', 'POST', {
+        p_message_id: messageId,
+        p_emoji: emoji
+      });
+      if (Array.isArray(res?.reactions)) {
+        const idx = state.messages.findIndex((m) => m.id === messageId);
+        if (idx >= 0) {
+          state.messages[idx] = { ...state.messages[idx], reactions: res.reactions };
+          renderMessagesListInPlace();
+        }
+      }
+    } catch (err) {
+      bridge.showToast(err?.message || 'Unable to update reaction.', true);
+    }
+  }
+
+  async function toggleBlockUser(targetUserId, username = 'this user') {
+    try {
+      const res = await bridge.supabaseRequest('/rest/v1/rpc/toggle_block_feed_user', 'POST', {
+        p_target_user_id: targetUserId
+      });
+      await loadBlockedUsers();
+      if (res?.blocked) {
+        state.messages = state.messages.filter((m) => m.user_id !== targetUserId);
+        bridge.showToast(`Blocked ${username}. Their messages are hidden.`);
+      } else {
+        bridge.showToast(`Unblocked ${username}.`);
+        fetchMessagesPage(true);
+      }
+      render();
+    } catch (err) {
+      bridge.showToast(err?.message || 'Unable to update block list.', true);
+    }
+  }
+
+  async function submitReport() {
+    if (!state.reportTargetId || state.reportSubmitting) return;
+    const reason = String(state.reportReason || '').trim();
+    if (reason.length < 2) {
+      bridge.showToast('Please enter a short reason for reporting.', true);
+      return;
+    }
+    state.reportSubmitting = true;
+    render();
+    try {
+      await bridge.supabaseRequest('/rest/v1/rpc/report_feed_chat_message', 'POST', {
+        p_message_id: state.reportTargetId,
+        p_reason: reason
+      });
+      state.reportTargetId = null;
+      state.reportReason = '';
+      bridge.showToast('Report submitted to community moderators.');
+    } catch (err) {
+      bridge.showToast(err?.message || 'Unable to submit report.', true);
+    } finally {
+      state.reportSubmitting = false;
+      render();
+    }
+  }
+
+  function scrollToBottom(smooth = true) {
+    const scroller = containerEl?.querySelector('.au-chat-messages');
+    if (!scroller) return;
+    state.isNearBottom = true;
+    state.unseenWhileScrolledUp = 0;
+    state.firstUnreadMessageId = null;
+    if (smooth) {
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+    } else {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+    updateJumpLatestPill();
+  }
+
+  function scrollToMessageById(messageId) {
+    const el = containerEl?.querySelector(`[data-msg-id="${CSS.escape(String(messageId))}"]`);
+    if (!el) {
+      bridge.showToast('Original message is further up in chat history.');
+      return;
+    }
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('au-chat-msg-highlight');
+    setTimeout(() => el.classList.remove('au-chat-msg-highlight'), 1400);
+  }
+
+  function updateJumpLatestPill() {
+    const btn = containerEl?.querySelector('.au-chat-jump-btn');
+    if (!btn) return;
+    const show = !state.isNearBottom || state.unseenWhileScrolledUp > 0;
+    btn.classList.toggle('visible', show);
+    const badge = btn.querySelector('.au-chat-jump-count');
+    if (badge) {
+      badge.textContent = state.unseenWhileScrolledUp > 0 ? String(state.unseenWhileScrolledUp) : '';
+      badge.style.display = state.unseenWhileScrolledUp > 0 ? 'inline-flex' : 'none';
+    }
+  }
+
+  function syncConnectionPill() {
+    const pill = containerEl?.querySelector('.au-chat-conn-pill');
+    if (!pill) return;
+    if (state.offline) {
+      pill.className = 'au-chat-conn-pill is-offline';
+      pill.textContent = 'Offline';
+    } else if (state.wsStatus === 'connected') {
+      pill.className = 'au-chat-conn-pill is-live';
+      pill.textContent = 'Live';
+    } else {
+      pill.className = 'au-chat-conn-pill is-syncing';
+      pill.textContent = 'Reconnecting...';
+    }
+  }
+
+  function renderSharedReelCardHtml(reel) {
+    if (!reel || typeof reel !== 'object') return '';
+    const ytId = String(reel.youtube_id || '').trim();
+    const valid = isValidYouTubeId(ytId);
+    if (!valid) {
+      return `
+        <div class="au-chat-reel-card is-unavailable">
+          <div class="au-chat-reel-unavail-icon">🎬</div>
+          <div class="au-chat-reel-meta">
+            <div class="au-chat-reel-title">Reel unavailable</div>
+            <div class="au-chat-reel-source">This shared video can no longer be played.</div>
+          </div>
+        </div>
+      `;
+    }
+    const thumb = sanitizeReelThumbUrl(reel.thumbnail_url, ytId);
+    return `
+      <button type="button" class="au-chat-reel-card" data-open-reel="${esc(ytId)}"
+        data-reel-title="${esc(reel.title || 'Anime Reel')}"
+        data-reel-channel="${esc(reel.channel_title || 'YouTube')}"
+        data-reel-thumb="${esc(thumb)}"
+        data-reel-cat="${esc(reel.category || 'anime_edit')}">
+        <div class="au-chat-reel-thumb-wrap">
+          <img class="au-chat-reel-thumb" src="${esc(thumb)}" alt="" loading="lazy"
+            onerror="this.closest('.au-chat-reel-card')?.classList.add('thumb-fallback'); this.style.display='none';" />
+          <span class="au-chat-reel-play-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+          </span>
+        </div>
+        <div class="au-chat-reel-meta">
+          <span class="au-chat-reel-pill">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>
+            YouTube Reel
+          </span>
+          <div class="au-chat-reel-title">${esc(reel.title || 'Anime Reel')}</div>
+          <div class="au-chat-reel-source">${esc(reel.channel_title || 'YouTube')} · Tap to watch</div>
+        </div>
+      </button>
+    `;
+  }
+
+  function renderMessagesInnerHtml() {
+    const uid = currentUserId();
+    if (!uid) {
+      return `
+        <div class="au-chat-empty-state">
+          <div class="au-chat-empty-icon">💬</div>
+          <h3>Join Feed Chat</h3>
+          <p>Sign in to chat in real time with the Anime Universe community and share reels.</p>
+        </div>
+      `;
+    }
+    if (state.loadingInitial && state.messages.length === 0) {
+      return `
+        <div class="au-chat-empty-state">
+          <div class="au-reel-spinner"></div>
+          <p>Connecting to Feed Chat...</p>
+        </div>
+      `;
+    }
+    if (state.error && state.messages.length === 0) {
+      return `
+        <div class="au-chat-empty-state">
+          <div class="au-chat-empty-icon">⚠️</div>
+          <h3>Unable to load chat</h3>
+          <p>${esc(state.error)}</p>
+          <button type="button" class="au-feed-btn-primary" data-chat-action="retry-load">Retry</button>
+        </div>
+      `;
+    }
+    if (state.messages.length === 0) {
+      return `
+        <div class="au-chat-empty-state">
+          <div class="au-chat-empty-icon">✨</div>
+          <h3>Welcome to Feed Chat</h3>
+          <p>Say hello to the Anime Universe community or share your favorite anime Reel!</p>
+        </div>
+      `;
+    }
+
+    let html = '';
+    if (state.loadingOlder) {
+      html += `<div class="au-chat-load-older"><span class="au-reel-mini-spin"></span> Loading earlier messages...</div>`;
+    } else if (state.hasMore) {
+      html += `<div class="au-chat-load-older"><button type="button" class="au-chat-older-btn" data-chat-action="load-older">Load older messages</button></div>`;
+    } else {
+      html += `<div class="au-chat-start-marker">Beginning of Feed Chat</div>`;
+    }
+
+    let prevDay = '';
+    let prevAuthor = '';
+    let prevTs = 0;
+
+    for (const m of state.messages) {
+      if (!m) continue;
+      const dKey = dayKey(m.created_at);
+      if (dKey && dKey !== prevDay) {
+        html += `<div class="au-chat-day-sep"><span>${esc(formatDayLabel(m.created_at))}</span></div>`;
+        prevDay = dKey;
+        prevAuthor = '';
+      }
+
+      if (state.firstUnreadMessageId && m.id === state.firstUnreadMessageId) {
+        html += `<div class="au-chat-unread-sep"><span>New messages</span></div>`;
+      }
+
+      const ts = new Date(m.created_at).getTime() || 0;
+      const isOwn = Boolean(uid && m.user_id === uid);
+      const isGrouped = prevAuthor === m.user_id && Math.abs(ts - prevTs) < 5 * 60 * 1000;
+      prevAuthor = m.user_id;
+      prevTs = ts;
+
+      const isDeleted = Boolean(m.deleted_at);
+      const isEditing = state.editingMessageId === m.id;
+      const reactions = Array.isArray(m.reactions) ? m.reactions : [];
+
+      const avatarHtml = !isOwn
+        ? (isGrouped
+            ? `<div class="au-chat-avatar-spacer"></div>`
+            : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(m.avatar_key || 'avatar_1', m.username || 'M', 32, m.avatar_url || '', m.avatar_frame)}</div>`)
+        : '';
+
+      const replyQuoteHtml = m.reply_to && !isDeleted
+        ? `
+          <button type="button" class="au-chat-reply-quote" data-jump-msg="${esc(m.reply_to.messageId || '')}">
+            <span class="au-chat-reply-author">${esc(m.reply_to.senderName || 'Member')}</span>
+            <span class="au-chat-reply-text">${esc(m.reply_to.previewText || (m.reply_to.hasReel ? 'Shared a reel' : 'Message'))}</span>
+          </button>
+        `
+        : '';
+
+      const bodyHtml = isDeleted
+        ? `<div class="au-chat-deleted-text">Message deleted</div>`
+        : isEditing
+          ? `
+            <div class="au-chat-edit-box">
+              <textarea class="au-chat-edit-input" data-edit-input="${esc(m.id)}" rows="2" maxlength="2000">${esc(state.editingDraft)}</textarea>
+              <div class="au-chat-edit-actions">
+                <button type="button" class="au-feed-btn-secondary au-btn-xs" data-chat-action="cancel-edit">Cancel</button>
+                <button type="button" class="au-feed-btn-primary au-btn-xs" data-chat-action="save-edit" data-msg-target="${esc(m.id)}">Save</button>
+              </div>
+            </div>
+          `
+          : `
+            ${m.shared_reel ? renderSharedReelCardHtml(m.shared_reel) : ''}
+            ${m.content ? `<div class="au-chat-text">${esc(m.content).replace(/\n/g, '<br />')}</div>` : ''}
+          `;
+
+      const statusMetaHtml = `
+        <div class="au-chat-meta-row">
+          ${m.edited_at && !isDeleted ? `<span class="au-chat-edited-tag">edited</span>` : ''}
+          <span class="au-chat-time">${esc(formatClockTime(m.created_at))}</span>
+          ${m._pending ? `<span class="au-chat-sending-tag">Sending…</span>` : ''}
+          ${m._failed ? `<button type="button" class="au-chat-retry-tag" data-retry-msg="${esc(m.id)}">Failed · Retry</button>` : ''}
+        </div>
+      `;
+
+      const reactionsHtml = !isDeleted && reactions.length > 0
+        ? `
+          <div class="au-chat-reactions-row">
+            ${reactions.map((rx) => `
+              <button type="button" class="au-chat-reaction-pill ${rx.reacted ? 'active' : ''}" data-react-msg="${esc(m.id)}" data-react-emoji="${esc(rx.emoji)}">
+                <span>${esc(rx.emoji)}</span>
+                <span class="tabular-num">${rx.count}</span>
+              </button>
+            `).join('')}
+          </div>
+        `
+        : '';
+
+      const quickHoverActions = !isDeleted && !m._pending && !m._failed && !isEditing
+        ? `
+          <div class="au-chat-msg-tools" aria-label="Message actions">
+            <button type="button" class="au-chat-tool-btn" data-quick-reply="${esc(m.id)}" title="Reply">↩</button>
+            <button type="button" class="au-chat-tool-btn" data-open-menu="${esc(m.id)}" title="More options">⋯</button>
+          </div>
+        `
+        : '';
+
+      html += `
+        <div class="au-chat-row ${isOwn ? 'is-own' : 'is-other'} ${isGrouped ? 'is-grouped' : ''}" data-msg-id="${esc(m.id)}">
+          ${avatarHtml}
+          <div class="au-chat-bubble-col">
+            ${!isOwn && !isGrouped ? `<div class="au-chat-sender-name">${esc(m.username || 'Member')}</div>` : ''}
+            <div class="au-chat-bubble-line">
+              <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${isDeleted ? 'is-deleted' : ''} ${m.shared_reel ? 'has-reel' : ''}" data-msg-bubble="${esc(m.id)}">
+                ${replyQuoteHtml}
+                ${bodyHtml}
+                ${statusMetaHtml}
+              </div>
+              ${quickHoverActions}
+            </div>
+            ${reactionsHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    return html;
+  }
+
+  function renderContextMenuHtml() {
+    if (!state.contextMenu) return '';
+    const msg = state.messages.find((m) => m.id === state.contextMenu.messageId);
+    if (!msg || msg.deleted_at) return '';
+    const uid = currentUserId();
+    const isOwn = Boolean(uid && msg.user_id === uid);
+    const canDelete = isOwn || isAdmin();
+    const menuWidth = 220;
+    const left = Math.min(Math.max(12, state.contextMenu.x), Math.max(12, window.innerWidth - menuWidth - 12));
+    const top = Math.min(Math.max(12, state.contextMenu.y), Math.max(12, window.innerHeight - 290));
+
+    return `
+      <div class="au-chat-ctx-menu" style="left:${left}px;top:${top}px;" role="menu">
+        <div class="au-chat-ctx-reacts">
+          ${QUICK_REACTIONS.map((em) => `
+            <button type="button" class="au-chat-ctx-react-btn" data-react-msg="${esc(msg.id)}" data-react-emoji="${esc(em)}">${em}</button>
+          `).join('')}
+        </div>
+        <button type="button" class="au-chat-ctx-item" data-ctx-action="reply" data-msg-target="${esc(msg.id)}">Reply</button>
+        ${msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="copy" data-msg-target="${esc(msg.id)}">Copy text</button>` : ''}
+        ${isOwn && msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="edit" data-msg-target="${esc(msg.id)}">Edit message</button>` : ''}
+        ${canDelete ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="delete" data-msg-target="${esc(msg.id)}">Delete message</button>` : ''}
+        ${!isOwn ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="report" data-msg-target="${esc(msg.id)}">Report spam</button>` : ''}
+        ${!isOwn ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="block" data-msg-target="${esc(msg.id)}">Block ${esc(msg.username || 'user')}</button>` : ''}
+      </div>
+    `;
+  }
+
+  function renderModalsHtml() {
+    let out = '';
+    if (state.reportTargetId) {
+      out += `
+        <div class="au-feed-modal-backdrop" data-chat-action="close-report">
+          <div class="au-feed-modal-card" onclick="event.stopPropagation()">
+            <h4>Report Message</h4>
+            <p class="au-feed-modal-sub">Help keep Feed Chat welcoming. Briefly describe why you're reporting this message.</p>
+            <textarea class="au-feed-modal-textarea" id="au-chat-report-input" rows="3" maxlength="300" placeholder="Spam, harassment, or off-topic abuse...">${esc(state.reportReason)}</textarea>
+            <div class="au-feed-modal-actions">
+              <button type="button" class="au-feed-btn-secondary" data-chat-action="close-report">Cancel</button>
+              <button type="button" class="au-feed-btn-primary" data-chat-action="submit-report" ${state.reportSubmitting ? 'disabled' : ''}>
+                ${state.reportSubmitting ? 'Sending...' : 'Submit Report'}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (state.blockedPanelOpen) {
+      out += `
+        <div class="au-feed-modal-backdrop" data-chat-action="close-blocked">
+          <div class="au-feed-modal-card" onclick="event.stopPropagation()">
+            <h4>Blocked Members</h4>
+            ${
+              state.blockedUsers.length === 0
+                ? `<p class="au-feed-modal-sub">You haven't blocked anyone in Feed Chat.</p>`
+                : `<div class="au-chat-blocked-list">
+                    ${state.blockedUsers.map((b) => `
+                      <div class="au-chat-blocked-row">
+                        <span>${esc(b.username)}</span>
+                        <button type="button" class="au-feed-btn-secondary au-btn-xs" data-unblock-uid="${esc(b.blocked_user_id)}" data-unblock-name="${esc(b.username)}">Unblock</button>
+                      </div>
+                    `).join('')}
+                  </div>`
+            }
+            <div class="au-feed-modal-actions">
+              <button type="button" class="au-feed-btn-primary" data-chat-action="close-blocked">Done</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    return out;
+  }
+
+  function renderMessagesListInPlace() {
+    const listEl = containerEl?.querySelector('.au-chat-messages');
+    if (!listEl) {
+      render();
+      return;
+    }
+    listEl.innerHTML = renderMessagesInnerHtml();
+    bindMessageListEvents();
+    updateJumpLatestPill();
+  }
+
+  function render() {
+    if (!containerEl) return;
+    const uid = currentUserId();
+    const connClass = state.offline ? 'is-offline' : state.wsStatus === 'connected' ? 'is-live' : 'is-syncing';
+    const connText = state.offline ? 'Offline' : state.wsStatus === 'connected' ? 'Live' : 'Reconnecting...';
+
+    containerEl.innerHTML = `
+      <div class="au-chat-shell">
+        <!-- Compact Native Chat Header -->
+        <div class="au-chat-header">
+          <div class="au-chat-header-left">
+            <h3 class="au-chat-room-title">Feed Chat</h3>
+            <span class="au-chat-conn-pill ${connClass}">${connText}</span>
+          </div>
+          <div class="au-chat-header-right">
+            ${
+              uid
+                ? `<button type="button" class="au-chat-icon-btn" data-chat-action="open-blocked" title="Blocked users" aria-label="Manage blocked users">
+                     <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
+                   </button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${state.offline ? `<div class="au-chat-offline-bar">You are offline. Messages will sync when connection returns.</div>` : ''}
+
+        <!-- Scrollable Message Feed -->
+        <div class="au-chat-messages-wrap">
+          <div class="au-chat-messages" role="log" aria-live="polite" aria-label="Feed Chat messages">
+            ${renderMessagesInnerHtml()}
+          </div>
+          <button type="button" class="au-chat-jump-btn ${!state.isNearBottom || state.unseenWhileScrolledUp > 0 ? 'visible' : ''}" data-chat-action="jump-latest" aria-label="Scroll to latest messages">
+            <span class="au-chat-jump-count" style="display:${state.unseenWhileScrolledUp > 0 ? 'inline-flex' : 'none'};">${state.unseenWhileScrolledUp || ''}</span>
+            <span>↓ Latest</span>
+          </button>
+        </div>
+
+        <!-- Bottom Composer Area (Keyboard-aware on mobile, Enter/Shift+Enter on desktop) -->
+        ${
+          uid
+            ? `
+              <div class="au-chat-composer-wrap">
+                ${
+                  state.replyTo
+                    ? `
+                      <div class="au-chat-reply-banner">
+                        <div class="au-chat-reply-banner-body">
+                          <span class="au-chat-reply-banner-label">Replying to ${esc(state.replyTo.senderName)}</span>
+                          <span class="au-chat-reply-banner-text">${esc(state.replyTo.previewText || 'Message')}</span>
+                        </div>
+                        <button type="button" class="au-chat-reply-cancel" data-chat-action="cancel-reply" aria-label="Cancel reply">✕</button>
+                      </div>
+                    `
+                    : ''
+                }
+                ${
+                  state.emojiPickerOpen
+                    ? `
+                      <div class="au-chat-emoji-tray" role="dialog" aria-label="Emoji picker">
+                        ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-emoji-btn" data-insert-emoji="${em}">${em}</button>`).join('')}
+                      </div>
+                    `
+                    : ''
+                }
+                <div class="au-chat-composer-row">
+                  <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Emojis">☺</button>
+                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="Message Feed Chat...">${esc(state.draft)}</textarea>
+                  <button type="button" class="au-chat-send-btn" id="au-feed-chat-send" aria-label="Send message" title="Send (Enter)">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                  </button>
+                </div>
+              </div>
+            `
+            : ''
+        }
+
+        ${renderContextMenuHtml()}
+        ${renderModalsHtml()}
+      </div>
+    `;
+
+    bindShellEvents();
+    bindMessageListEvents();
+  }
+
+  function autoResizeComposer(textarea) {
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 128)}px`;
+  }
+
+  function openContextMenuForMessage(messageId, x, y) {
+    state.contextMenu = { messageId, x, y };
+    render();
+  }
+
+  function closeContextMenu() {
+    if (!state.contextMenu) return;
+    state.contextMenu = null;
+    const el = containerEl?.querySelector('.au-chat-ctx-menu');
+    if (el) el.remove();
+  }
+
+  function bindMessageListEvents() {
+    if (!containerEl) return;
+
+    containerEl.querySelectorAll('[data-open-reel]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const ytId = btn.getAttribute('data-open-reel') || '';
+        const reelMeta = {
+          youtube_id: ytId,
+          title: btn.getAttribute('data-reel-title') || 'Shared Anime Reel',
+          channel_title: btn.getAttribute('data-reel-channel') || 'YouTube',
+          thumbnail_url: sanitizeReelThumbUrl(btn.getAttribute('data-reel-thumb'), ytId),
+          category: btn.getAttribute('data-reel-cat') || 'anime_edit'
+        };
+        if (typeof onOpenReel === 'function') onOpenReel(reelMeta);
+      };
+    });
+
+    containerEl.querySelectorAll('[data-jump-msg]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const mid = btn.getAttribute('data-jump-msg');
+        if (mid) scrollToMessageById(mid);
+      };
+    });
+
+    containerEl.querySelectorAll('[data-react-msg]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const mid = btn.getAttribute('data-react-msg');
+        const em = btn.getAttribute('data-react-emoji');
+        closeContextMenu();
+        if (mid && em) toggleReaction(mid, em);
+      };
+    });
+
+    containerEl.querySelectorAll('[data-quick-reply]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const mid = btn.getAttribute('data-quick-reply');
+        const msg = state.messages.find((m) => m.id === mid);
+        if (!msg) return;
+        state.replyTo = {
+          messageId: msg.id,
+          senderName: msg.username || 'Member',
+          previewText: msg.content ? msg.content.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message'),
+          hasReel: Boolean(msg.shared_reel)
+        };
+        render();
+        containerEl?.querySelector('#au-feed-chat-input')?.focus();
+      };
+    });
+
+    containerEl.querySelectorAll('[data-open-menu]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const mid = btn.getAttribute('data-open-menu');
+        const rect = btn.getBoundingClientRect();
+        openContextMenuForMessage(mid, rect.left - 170, rect.bottom + 6);
+      };
+    });
+
+    // Right-click desktop context menu on message bubbles
+    containerEl.querySelectorAll('[data-msg-bubble]').forEach((bubble) => {
+      bubble.oncontextmenu = (e) => {
+        const mid = bubble.getAttribute('data-msg-bubble');
+        const msg = state.messages.find((m) => m.id === mid);
+        if (!msg || msg.deleted_at || msg._pending) return;
+        e.preventDefault();
+        openContextMenuForMessage(mid, e.clientX, e.clientY);
+      };
+    });
+
+    containerEl.querySelectorAll('[data-retry-msg]').forEach((btn) => {
+      btn.onclick = () => {
+        const tmpId = btn.getAttribute('data-retry-msg');
+        const failed = state.messages.find((m) => m.id === tmpId);
+        if (!failed) return;
+        sendMessage({
+          text: failed.content,
+          sharedReel: failed.shared_reel,
+          replyTo: failed.reply_to,
+          retryTempId: tmpId
+        });
+      };
+    });
+
+    containerEl.querySelectorAll('[data-edit-input]').forEach((ta) => {
+      ta.oninput = () => {
+        state.editingDraft = ta.value;
+      };
+      ta.onkeydown = (e) => {
+        if (e.key === 'Escape') {
+          state.editingMessageId = null;
+          state.editingDraft = '';
+          renderMessagesListInPlace();
+        } else if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          const mid = ta.getAttribute('data-edit-input');
+          if (mid) saveEditedMessage(mid, ta.value);
+        }
+      };
+    });
+
+    containerEl.querySelectorAll('[data-chat-action="load-older"]').forEach((btn) => {
+      btn.onclick = () => fetchMessagesPage(false);
+    });
+    containerEl.querySelectorAll('[data-chat-action="retry-load"]').forEach((btn) => {
+      btn.onclick = () => fetchMessagesPage(true);
+    });
+    containerEl.querySelectorAll('[data-chat-action="cancel-edit"]').forEach((btn) => {
+      btn.onclick = () => {
+        state.editingMessageId = null;
+        state.editingDraft = '';
+        renderMessagesListInPlace();
+      };
+    });
+    containerEl.querySelectorAll('[data-chat-action="save-edit"]').forEach((btn) => {
+      btn.onclick = () => {
+        const mid = btn.getAttribute('data-msg-target');
+        if (mid) saveEditedMessage(mid, state.editingDraft);
+      };
+    });
+  }
+
+  function bindShellEvents() {
+    if (!containerEl) return;
+
+    const scroller = containerEl.querySelector('.au-chat-messages');
+    if (scroller) {
+      scroller.onscroll = () => {
+        const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        state.isNearBottom = distFromBottom < 90;
+        if (state.isNearBottom && state.unseenWhileScrolledUp > 0) {
+          state.unseenWhileScrolledUp = 0;
+          state.firstUnreadMessageId = null;
+          scheduleMarkRead();
+        }
+        updateJumpLatestPill();
+
+        // Infinite scroll upward to load older messages
+        if (scroller.scrollTop < 70 && state.hasMore && !state.loadingOlder && !state.loadingInitial) {
+          fetchMessagesPage(false);
+        }
+      };
+    }
+
+    const inputEl = containerEl.querySelector('#au-feed-chat-input');
+    const sendBtn = containerEl.querySelector('#au-feed-chat-send');
+
+    const doSend = async () => {
+      const text = String(inputEl?.value ?? state.draft ?? '').trim();
+      if (!text) return;
+      const replyPayload = state.replyTo ? { ...state.replyTo } : null;
+      state.draft = '';
+      state.replyTo = null;
+      state.emojiPickerOpen = false;
+      if (inputEl) {
+        inputEl.value = '';
+        autoResizeComposer(inputEl);
+      }
+      render();
+      containerEl?.querySelector('#au-feed-chat-input')?.focus();
+      await sendMessage({ text, replyTo: replyPayload });
+    };
+
+    if (inputEl) {
+      autoResizeComposer(inputEl);
+      inputEl.oninput = () => {
+        state.draft = inputEl.value;
+        autoResizeComposer(inputEl);
+      };
+      inputEl.onkeydown = (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          doSend();
+        }
+      };
+    }
+    if (sendBtn) {
+      sendBtn.onclick = () => doSend();
+    }
+
+    containerEl.querySelectorAll('[data-insert-emoji]').forEach((btn) => {
+      btn.onclick = () => {
+        const em = btn.getAttribute('data-insert-emoji') || '';
+        const inp = containerEl?.querySelector('#au-feed-chat-input');
+        state.draft = `${inp ? inp.value : state.draft}${em}`;
+        if (inp) {
+          inp.value = state.draft;
+          autoResizeComposer(inp);
+          inp.focus();
+        }
+      };
+    });
+
+    containerEl.querySelectorAll('[data-chat-action]').forEach((btn) => {
+      const act = btn.getAttribute('data-chat-action');
+      if (act === 'load-older' || act === 'retry-load' || act === 'cancel-edit' || act === 'save-edit') return;
+      btn.onclick = () => {
+        if (act === 'jump-latest') {
+          scrollToBottom(true);
+          scheduleMarkRead();
+        } else if (act === 'cancel-reply') {
+          state.replyTo = null;
+          render();
+        } else if (act === 'toggle-emoji') {
+          state.emojiPickerOpen = !state.emojiPickerOpen;
+          render();
+        } else if (act === 'open-blocked') {
+          state.blockedPanelOpen = true;
+          loadBlockedUsers().then(() => render());
+        } else if (act === 'close-blocked') {
+          state.blockedPanelOpen = false;
+          render();
+        } else if (act === 'close-report') {
+          state.reportTargetId = null;
+          state.reportReason = '';
+          render();
+        } else if (act === 'submit-report') {
+          submitReport();
+        }
+      };
+    });
+
+    containerEl.querySelectorAll('[data-ctx-action]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const act = btn.getAttribute('data-ctx-action');
+        const mid = btn.getAttribute('data-msg-target');
+        const msg = state.messages.find((m) => m.id === mid);
+        state.contextMenu = null;
+        if (!msg) {
+          render();
+          return;
+        }
+        if (act === 'reply') {
+          state.replyTo = {
+            messageId: msg.id,
+            senderName: msg.username || 'Member',
+            previewText: msg.content ? msg.content.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message'),
+            hasReel: Boolean(msg.shared_reel)
+          };
+          render();
+          containerEl?.querySelector('#au-feed-chat-input')?.focus();
+        } else if (act === 'copy') {
+          navigator.clipboard?.writeText?.(msg.content || '').then(() => bridge.showToast('Message copied.')).catch(() => {});
+          render();
+        } else if (act === 'edit') {
+          state.editingMessageId = msg.id;
+          state.editingDraft = msg.content || '';
+          render();
+          containerEl?.querySelector(`[data-edit-input="${CSS.escape(msg.id)}"]`)?.focus();
+        } else if (act === 'delete') {
+          render();
+          deleteMessage(msg.id);
+        } else if (act === 'report') {
+          state.reportTargetId = msg.id;
+          state.reportReason = '';
+          render();
+          containerEl?.querySelector('#au-chat-report-input')?.focus();
+        } else if (act === 'block') {
+          render();
+          toggleBlockUser(msg.user_id, msg.username || 'user');
+        }
+      };
+    });
+
+    const reportInput = containerEl.querySelector('#au-chat-report-input');
+    if (reportInput) {
+      reportInput.oninput = () => {
+        state.reportReason = reportInput.value;
+      };
+    }
+
+    containerEl.querySelectorAll('[data-unblock-uid]').forEach((btn) => {
+      btn.onclick = () => {
+        const uid = btn.getAttribute('data-unblock-uid');
+        const name = btn.getAttribute('data-unblock-name') || 'user';
+        if (uid) toggleBlockUser(uid, name);
+      };
+    });
+  }
+
+  function attachMobileKeyboardSupport() {
+    if (viewportCleanup) viewportCleanup();
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onResize = () => {
+      if (!containerEl || !state.active) return;
+      const keyboardOffset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      containerEl.style.setProperty('--au-keyboard-offset', `${Math.round(keyboardOffset)}px`);
+      if (keyboardOffset > 80 && state.isNearBottom) {
+        requestAnimationFrame(() => scrollToBottom(false));
+      }
+    };
+    vv.addEventListener('resize', onResize);
+    vv.addEventListener('scroll', onResize);
+    onResize();
+    viewportCleanup = () => {
+      vv.removeEventListener('resize', onResize);
+      vv.removeEventListener('scroll', onResize);
+      if (containerEl) containerEl.style.removeProperty('--au-keyboard-offset');
+    };
+  }
+
+  function attachGlobalListeners() {
+    if (!globalClickCleanup) {
+      const onDocClick = (e) => {
+        if (state.contextMenu && !e.target?.closest?.('.au-chat-ctx-menu, [data-open-menu]')) {
+          closeContextMenu();
+        }
+      };
+      document.addEventListener('click', onDocClick);
+      globalClickCleanup = () => document.removeEventListener('click', onDocClick);
+    }
+    if (!onlineBound) {
+      onlineBound = () => {
+        state.offline = false;
+        syncConnectionPill();
+        ensureRealtimeConnected();
+        if (state.active) fetchMessagesPage(true);
+      };
+      offlineBound = () => {
+        state.offline = true;
+        syncConnectionPill();
+        if (state.active) render();
+      };
+      window.addEventListener('online', onlineBound);
+      window.addEventListener('offline', offlineBound);
+    }
+  }
+
+  return {
+    mount(el, callbacks = {}) {
+      containerEl = el;
+      onOpenReel = callbacks.onOpenReel || null;
+      if (callbacks.onUnreadChange) onUnreadChange = callbacks.onUnreadChange;
+      state.active = true;
+      attachGlobalListeners();
+      attachMobileKeyboardSupport();
+      ensureRealtimeConnected();
+      loadBlockedUsers();
+      render();
+      if (state.messages.length === 0) {
+        fetchMessagesPage(true);
+      } else {
+        scrollToBottom(false);
+        scheduleMarkRead();
+      }
+    },
+    unmount() {
+      state.active = false;
+      state.contextMenu = null;
+      state.emojiPickerOpen = false;
+      if (viewportCleanup) {
+        viewportCleanup();
+        viewportCleanup = null;
+      }
+      containerEl = null;
+    },
+    async shareReelToChat(reel, caption = '') {
+      if (!reel || !isValidYouTubeId(reel.youtube_id)) {
+        bridge.showToast('Unable to share this reel.', true);
+        return false;
+      }
+      const sharedReel = {
+        youtube_id: reel.youtube_id,
+        title: String(reel.title || 'Anime Reel').slice(0, 200),
+        channel_title: String(reel.channel_title || 'YouTube').slice(0, 120),
+        thumbnail_url: sanitizeReelThumbUrl(reel.thumbnail_url, reel.youtube_id),
+        source: 'YouTube',
+        category: reel.category || 'anime_edit'
+      };
+      return sendMessage({ text: caption, sharedReel });
+    },
+    initBackgroundUnread(cb) {
+      if (cb) onUnreadChange = cb;
+      if (!currentUserId()) {
+        disconnectRealtime();
+        state.unreadCount = 0;
+        notifyUnread();
+        return;
+      }
+      refreshUnreadCount();
+      ensureRealtimeConnected();
+    },
+    disconnect() {
+      disconnectRealtime();
+      state.messages = [];
+      state.unreadCount = 0;
+      notifyUnread();
+    },
+    getUnreadCount() {
+      return state.unreadCount;
+    }
+  };
+}
