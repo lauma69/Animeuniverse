@@ -265,6 +265,17 @@ async function handleImageProxy(request) {
   }
 }
 
+async function handleReelsDiscover(request) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  const mod = await import('./functions/api/reels-discover.js');
+  if (request.method === 'GET') {
+    return mod.onRequestGet({ request });
+  }
+  return mod.onRequestPost({ request });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -276,6 +287,9 @@ export default {
     }
     if (url.pathname === '/api/image-proxy') {
       return handleImageProxy(request);
+    }
+    if (url.pathname === '/api/reels-discover') {
+      return handleReelsDiscover(request);
     }
     if (env && env.ASSETS) {
       const assetResp = await env.ASSETS.fetch(request);

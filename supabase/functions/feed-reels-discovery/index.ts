@@ -79,7 +79,7 @@ const OFFICIAL_CONTENT_RE =
   /(\b(official\s+(trailer|teaser|pv|preview|opening|ending|op|ed|music\s*video|mv|lyric\s*video|clip|announcement|cm|commercial|promo|dub)|promotional\s*video|teaser\s*trailer|main\s*trailer|final\s*trailer|character\s*pv|non-?credit\s*(op|ed|opening|ending)|creditless\s*(op|ed|opening|ending)|blu-?ray\s*(cm|pv|spot)|bd\s*&\s*dvd|full\s+(episode|movie|film)|episode\s+\d+\s+(preview|full|synopsis)|web\s*preview|raw\s+clip|unedited\s+(clip|scene|footage)|anime\s+news|press\s+conference|season\s+\d+\s+trailer|cour\s+\d+\s+pv)\b|公式(PV|予告|OP|ED|アニメ)|ノンクレジット|本予告|特報|予告編|官方(预告|PV)|定档预告)/i;
 
 const SPAM_NOISE_RE =
-  /\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux|ai\s*voice\s*cover\s*scam|reaction\s+to\s+episode)\b/i;
+  /\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux|ai\s*voice\s*cover\s*scam|reaction\s+to\s+episode|tutorial|how\s+to\s+(make|edit|twixtor)|step-by-step|project\s*file|preset\s*pack|ronaldo|messi|neymar|mbappe|football|soccer|cricket|roblox|minecraft|fortnite|valorant)\b/i;
 
 // High-confidence editing tools & fan-creation craft markers (+3 pts each signal matched)
 const FAN_CRAFT_SIGNALS: Array<{ re: RegExp; type: string }> = [

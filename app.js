@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.46.0';
+import { createUnifiedFeed } from './feed.js?v=2.47.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -2167,6 +2167,107 @@ function maskEmailAddress(email) {
   return `${maskedLocal}@${domain}`;
 }
 
+// Supabase Transport Helper: direct fetch with fast timeout + automatic /api/supabase edge proxy fallback
+let preferSupabaseProxy = false;
+function getSupabaseProxyEndpoints() {
+  const endpoints = [];
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      const origin = String(window.location.origin || '');
+      const proto = String(window.location.protocol || '');
+      if (origin && origin !== 'null' && (proto === 'http:' || proto === 'https:')) {
+        endpoints.push(`${origin}/api/supabase`);
+      }
+    }
+  } catch (_) {}
+  const prodProxy = 'https://animeuniverse.pages.dev/api/supabase';
+  if (!endpoints.includes(prodProxy)) {
+    endpoints.push(prodProxy);
+  }
+  return endpoints;
+}
+
+async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined, accessToken = '', prefer = '') {
+  const baseUrl = getVaultBaseUrl();
+  const anonKey = getVaultPublicKey();
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const payload = body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined;
+
+  const tryDirect = async () => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+    try {
+      const headers = {
+        apikey: anonKey,
+        Authorization: `Bearer ${accessToken || anonKey}`,
+        'Content-Type': 'application/json'
+      };
+      if (prefer) headers.Prefer = prefer;
+      return await fetch(`${baseUrl}${path}`, {
+        method: upperMethod,
+        headers,
+        body: payload,
+        ...(controller ? { signal: controller.signal } : {})
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const tryProxy = async () => {
+    const endpoints = getSupabaseProxyEndpoints();
+    let lastErr = null;
+    for (const proxyUrl of endpoints) {
+      try {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
+        try {
+          const resp = await fetch(proxyUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              path,
+              method: upperMethod,
+              accessToken: accessToken || '',
+              prefer: prefer || '',
+              body: body !== undefined ? body : undefined
+            }),
+            ...(controller ? { signal: controller.signal } : {})
+          });
+          // Skip origin if it has no Cloudflare /api/supabase handler (404 HTML/Not Found)
+          if (resp.status === 404 || resp.status === 405) {
+            const cloneText = await resp.clone().text().catch(() => '');
+            if (!cloneText.includes('"PGRST') && !cloneText.includes('"NOT_FOUND"')) {
+              continue;
+            }
+          }
+          return resp;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('Network request failed while reaching Supabase proxy.');
+  };
+
+  if (preferSupabaseProxy) {
+    return await tryProxy();
+  }
+
+  try {
+    return await tryDirect();
+  } catch (directErr) {
+    preferSupabaseProxy = true;
+    try {
+      return await tryProxy();
+    } catch (_) {
+      throw directErr;
+    }
+  }
+}
+
 // Refresh JWT Access Token if expired or on 401
 let isRefreshingToken = false;
 async function refreshSessionTokenIfNeeded(force = false) {
@@ -2177,16 +2278,13 @@ async function refreshSessionTokenIfNeeded(force = false) {
   }
   isRefreshingToken = true;
   try {
-    const baseUrl = getVaultBaseUrl();
-    const anonKey = getVaultPublicKey();
-    const resp = await fetch(`${baseUrl}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: {
-        apikey: anonKey,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ refresh_token: state.session.refreshToken })
-    });
+    const resp = await fetchViaSupabaseTransport(
+      '/auth/v1/token?grant_type=refresh_token',
+      'POST',
+      { refresh_token: state.session.refreshToken },
+      '',
+      ''
+    );
     if (!resp.ok) return false;
     const data = await resp.json();
     if (data.access_token) {
@@ -2206,23 +2304,11 @@ async function refreshSessionTokenIfNeeded(force = false) {
   }
 }
 
-// Supabase Request Helper (with automatic token refresh on 401)
+// Supabase Request Helper (with automatic token refresh on 401 & proxy fallback)
 async function supabaseRequest(path, method = 'GET', body = undefined, prefer = '', allowRetry = true) {
   await refreshSessionTokenIfNeeded(false);
   const accessToken = state.session?.accessToken || '';
-  const baseUrl = getVaultBaseUrl();
-  const anonKey = getVaultPublicKey();
-  const headers = {
-    apikey: anonKey,
-    Authorization: `Bearer ${accessToken || anonKey}`,
-    'Content-Type': 'application/json'
-  };
-  if (prefer) headers.Prefer = prefer;
-  const resp = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined
-  });
+  const resp = await fetchViaSupabaseTransport(path, method, body, accessToken, prefer);
   if (resp.status === 401 && allowRetry && state.session?.refreshToken) {
     const ok = await refreshSessionTokenIfNeeded(true);
     if (ok) {
@@ -2252,17 +2338,13 @@ async function resolveLoginIdentifier(identifier) {
   if (clean.includes('@') && clean.includes('.')) {
     return clean.toLowerCase();
   }
-  const baseUrl = getVaultBaseUrl();
-  const anonKey = getVaultPublicKey();
-  const resp = await fetch(`${baseUrl}/rest/v1/rpc/resolve_login_email`, {
-    method: 'POST',
-    headers: {
-      apikey: anonKey,
-      Authorization: `Bearer ${anonKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ p_identifier: clean })
-  });
+  const resp = await fetchViaSupabaseTransport(
+    '/rest/v1/rpc/resolve_login_email',
+    'POST',
+    { p_identifier: clean },
+    '',
+    ''
+  );
   const text = (await resp.text()).trim().replace(/^"|"$/g, '');
   if (!resp.ok || !text || text === 'null' || !text.includes('@')) {
     throw new Error(`No account found matching "${clean}". Try your email address or Sign Up.`);

@@ -30,7 +30,7 @@ const OFFICIAL_CONTENT_RE =
   /(\b(official\s+(trailer|teaser|pv|preview|opening|ending|op|ed|music\s*video|mv|lyric\s*video|clip|announcement|cm|commercial|promo|dub)|promotional\s*video|teaser\s*trailer|main\s*trailer|final\s*trailer|character\s*pv|non-?credit\s*(op|ed|opening|ending)|creditless\s*(op|ed|opening|ending)|blu-?ray\s*(cm|pv|spot)|bd\s*&\s*dvd|full\s+(episode|movie|film)|episode\s+\d+\s+(preview|full|synopsis)|web\s*preview|raw\s+clip|unedited\s+(clip|scene|footage)|anime\s+news|press\s+conference|season\s+\d+\s+trailer|cour\s+\d+\s+pv)\b|公式(PV|予告|OP|ED|アニメ)|ノンクレジット|本予告|特報|予告編|官方(预告|PV)|定档预告)/i;
 
 const SPAM_NOISE_RE =
-  /\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux|ai\s*voice\s*cover\s*scam|reaction\s+to\s+episode)\b/i;
+  /\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux|ai\s*voice\s*cover\s*scam|reaction\s+to\s+episode|tutorial|how\s+to\s+(make|edit|twixtor)|step-by-step|project\s*file|preset\s*pack|ronaldo|messi|neymar|mbappe|football|soccer|cricket|roblox|minecraft|fortnite|valorant)\b/i;
 
 const FAN_CRAFT_SIGNALS = [
   { re: /\btwixtor\b/i, type: 'velocity_edit' },
@@ -61,10 +61,10 @@ const FAN_STYLE_SIGNALS = [
 ];
 
 const ANIME_CONTEXT_RE =
-  /(\b(anime|donghua|amv|otaku|manga|sakuga|isekai|shonen|seinen|cultivation|jujutsu|kaisen|demon\s*slayer|naruto|one\s*piece|bleach|attack\s*on\s*titan|solo\s*leveling|chainsaw\s*man|dragon\s*ball|blue\s*lock|vinland|gojo|sukuna|luffy|zoro|itachi|madara|tanjiro|goku|jinwoo|xiao\s*yan|btth|soul\s*land|tang\s*san)\b|アニメ|애니|国漫|國漫|انمي)/i;
+  /(\b(anime|donghua|amv|otaku|manga|sakuga|isekai|shonen|seinen|cultivation|jujutsu|kaisen|demon\s*slayer|naruto|one\s*piece|bleach|attack\s*on\s*titan|solo\s*leveling|chainsaw\s*man|dragon\s*ball|blue\s*lock|vinland|gojo|sukuna|luffy|zoro|itachi|madara|tanjiro|goku|jinwoo|xiao\s*yan|btth|soul\s*land|tang\s*san|martial\s*universe|renegade\s*immortal|perfect\s*world|aizen|ichigo|kashimo|levi|mikasa|sung\s*jinwoo|frieren|saitama)\b|アニメ|애니|国漫|國漫|انمي)/i;
 
 const CREATOR_CHANNEL_RE =
-  /(edit|edits|editz|amv|amvs|vfx|fx|motion|mad|studio|cuts|ae|phonk|otaku|senpai|kun|chan)/i;
+  /(edit|edits|editz|amv|amvs|vfx|fx|motion|mad|studio|cuts|ae|phonk|otaku|senpai|kun|chan|donghua|anime)/i;
 
 let ytApiPromise = null;
 
@@ -545,6 +545,8 @@ export function createFeedReelsController(bridge) {
   let programmaticScrollLockUntil = 0;
   let discoveryAttempted = false;
   let supportsExtendedRpc = true;
+  let liveDiscoveryMode = false;
+  let liveDiscoveryPage = 0;
   const preloadedThumbs = new Set();
   let keydownBound = null;
   let onlineBound = null;
@@ -585,7 +587,7 @@ export function createFeedReelsController(bridge) {
       .map((e) => e[0]);
   }
 
-  function boundedSupabaseRequest(path, method = 'GET', body = undefined, timeoutMs = 10000) {
+  function boundedSupabaseRequest(path, method = 'GET', body = undefined, timeoutMs = 13000) {
     let timer = null;
     const reqPromise = bridge.supabaseRequest(path, method, body);
     const timeoutPromise = new Promise((_, reject) => {
@@ -1051,6 +1053,77 @@ export function createFeedReelsController(bridge) {
     }
   }
 
+  function getEdgeDiscoveryEndpoints() {
+    const endpoints = [];
+    try {
+      if (typeof window !== 'undefined' && window.location) {
+        const origin = String(window.location.origin || '');
+        const proto = String(window.location.protocol || '');
+        if (origin && origin !== 'null' && (proto === 'http:' || proto === 'https:')) {
+          endpoints.push(`${origin}/api/reels-discover`);
+        }
+      }
+    } catch (_) {}
+    const prodEndpoint = 'https://animeuniverse.pages.dev/api/reels-discover';
+    if (!endpoints.includes(prodEndpoint)) {
+      endpoints.push(prodEndpoint);
+    }
+    return endpoints;
+  }
+
+  async function runEdgeLiveDiscovery({ page = 0, queriesPerRun = 5 } = {}) {
+    if (typeof fetch !== 'function') {
+      return { ok: false, initStatus: 'network_error', error: 'Fetch API unavailable.', items: [], upserted: 0 };
+    }
+    const excludeSet = new Set(getRecentlyViewedList());
+    for (const r of state.reels) {
+      if (r?.youtube_id) excludeSet.add(r.youtube_id);
+    }
+    const endpoints = getEdgeDiscoveryEndpoints();
+    let lastErr = null;
+
+    for (const endpoint of endpoints) {
+      try {
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 14000) : null;
+        try {
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              seed: state.feedSeed,
+              page,
+              queriesPerRun,
+              excludeIds: Array.from(excludeSet).slice(0, 120)
+            }),
+            ...(controller ? { signal: controller.signal } : {})
+          });
+          if (resp.status === 404 || resp.status === 405) continue;
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok || !data?.ok || !Array.isArray(data.items)) {
+            lastErr = new Error(data?.error || `Live discovery failed (${resp.status})`);
+            continue;
+          }
+          const verified = data.items.map(normalizeAndVerifyReel).filter(Boolean);
+          logDebug('edge_live_discovery_response', `items=${verified.length} page=${page}`);
+          return {
+            ok: true,
+            items: verified,
+            upserted: verified.length,
+            hasMore: data.has_more !== false,
+            source: 'edge_live_discovery'
+          };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    const cls = classifyDiscoveryFailure(lastErr || new Error('Network request failed while discovering fan-made Reels.'));
+    return { ok: false, initStatus: cls.initStatus, error: cls.error, items: [], upserted: 0 };
+  }
+
   async function queryUnifiedReelsRpc(offset = 0) {
     if (supportsExtendedRpc) {
       try {
@@ -1064,7 +1137,7 @@ export function createFeedReelsController(bridge) {
             p_seed: state.feedSeed,
             p_exclude_ids: getRecentlyViewedList()
           },
-          10000
+          13000
         );
       } catch (err) {
         const msg = String(err?.message || '').toLowerCase();
@@ -1084,22 +1157,23 @@ export function createFeedReelsController(bridge) {
         p_offset: offset,
         p_category: null
       },
-      10000
+      13000
     );
   }
 
-  async function runDiscovery({ force = false, queriesPerRun = 8 } = {}) {
+  async function runDiscovery({ force = false, queriesPerRun = 8, page = 0 } = {}) {
     if (state.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
       state.offline = true;
       state.initStatus = 'offline';
       state.error = 'Network unavailable. Reconnect to discover fan-made anime Reels.';
-      return { ok: false, initStatus: 'offline', upserted: 0 };
+      return { ok: false, initStatus: 'offline', upserted: 0, items: [] };
     }
 
     if (typeof bridge.discoverFanReels === 'function') {
-      return bridge.discoverFanReels({ force, queriesPerRun, seed: state.feedSeed });
+      return bridge.discoverFanReels({ force, queriesPerRun, seed: state.feedSeed, page });
     }
 
+    let edgeFnFailure = null;
     try {
       const payload = {
         force: Boolean(force),
@@ -1109,18 +1183,26 @@ export function createFeedReelsController(bridge) {
       const data = await boundedSupabaseRequest('/functions/v1/feed-reels-discovery', 'POST', payload, 12000);
       logDebug('edge_discovery_response', `ok=${Boolean(data?.ok)} upserted=${data?.verified_upserted || 0}`);
 
-      if (data?.quota_exhausted && Number(data?.verified_upserted || 0) === 0) {
+      if (data?.ok && Number(data?.verified_upserted || 0) > 0) {
         return {
+          ok: true,
+          upserted: Number(data.verified_upserted || 0),
+          code: data?.code || data?.status || 'synced',
+          items: Array.isArray(data?.items) ? data.items : [],
+          data
+        };
+      }
+      if (data?.quota_exhausted && Number(data?.verified_upserted || 0) === 0) {
+        edgeFnFailure = {
           ok: false,
           initStatus: 'quota_exceeded',
           error: data.error || 'YouTube Data API daily quota exceeded. Please try again later.',
           upserted: 0,
           data
         };
-      }
-      if (data?.skipped || data?.ok === false) {
+      } else if (data?.skipped || data?.ok === false) {
         const cls = classifyDiscoveryFailure(new Error(data.reason || data.error || 'Discovery unavailable.'));
-        return {
+        edgeFnFailure = {
           ok: false,
           initStatus: cls.initStatus,
           error: data.reason || data.error || cls.error,
@@ -1128,22 +1210,24 @@ export function createFeedReelsController(bridge) {
           data
         };
       }
-      return {
-        ok: true,
-        upserted: Number(data?.verified_upserted || 0),
-        code: data?.code || data?.status || 'synced',
-        data
-      };
     } catch (err) {
       const cls = classifyDiscoveryFailure(err);
       logDebug('edge_discovery_error', cls.error);
-      return {
+      edgeFnFailure = {
         ok: false,
         initStatus: cls.initStatus,
         error: cls.error,
         upserted: 0
       };
     }
+
+    // Fallback cleanly to Cloudflare Edge /api/reels-discover when Supabase Edge Function is undeployed/empty/blocked
+    const liveDisc = await runEdgeLiveDiscovery({ page, queriesPerRun: Math.min(6, queriesPerRun) });
+    if (liveDisc.ok && liveDisc.items.length > 0) {
+      return liveDisc;
+    }
+
+    return edgeFnFailure && edgeFnFailure.initStatus !== 'empty_pool' ? edgeFnFailure : liveDisc;
   }
 
   async function fetchReelsPage(reset = false, opts = {}) {
@@ -1158,6 +1242,8 @@ export function createFeedReelsController(bridge) {
       if (manualRetry) {
         rotateFeedSeed();
         discoveryAttempted = false;
+        liveDiscoveryMode = false;
+        liveDiscoveryPage = 0;
       }
 
       if (!manualRetry) {
@@ -1196,8 +1282,34 @@ export function createFeedReelsController(bridge) {
         state.initStatus = state.offline ? 'offline' : 'loading_videos';
       }
 
+      if (!reset && liveDiscoveryMode) {
+        const batch = await runEdgeLiveDiscovery({ page: liveDiscoveryPage, queriesPerRun: 5 });
+        liveDiscoveryPage += 1;
+        if (batch.ok && batch.items.length > 0) {
+          const seen = new Set(state.reels.map((r) => r.youtube_id));
+          const freshOnly = batch.items.filter((it) => !seen.has(it.youtube_id));
+          const diversifiedBatch = diversifyAndShuffleReels(freshOnly, viewedMap, state.feedSeed);
+          if (diversifiedBatch.length > 0) {
+            state.reels.push(...diversifiedBatch);
+            appendedNewSlides = true;
+            writeCachedReels(state.reels, true, state.reels.length);
+          }
+          state.hasMore = state.reels.length < 180;
+        } else {
+          state.hasMore = false;
+        }
+        return;
+      }
+
       const offset = reset ? 0 : state.nextOffset;
-      const res = await queryUnifiedReelsRpc(offset);
+      let res = null;
+      let rpcErr = null;
+      try {
+        res = await queryUnifiedReelsRpc(offset);
+      } catch (err) {
+        rpcErr = err;
+        logWarn('rpc_fetch_reels_error', err?.message || err);
+      }
 
       const rawIncoming = Array.isArray(res?.items) ? res.items : [];
       const verifiedIncoming = rawIncoming.map(normalizeAndVerifyReel).filter(Boolean);
@@ -1218,7 +1330,8 @@ export function createFeedReelsController(bridge) {
         state.reels = diversifyAndShuffleReels(deduped, viewedMap, state.feedSeed);
         state.currentIndex = 0;
         state.nextOffset = rawIncoming.length;
-      } else {
+        state.hasMore = res ? Boolean(res.has_more) : false;
+      } else if (res) {
         const seen = new Set(state.reels.map((r) => r.youtube_id));
         const newBatch = [];
         for (const item of verifiedIncoming) {
@@ -1233,17 +1346,17 @@ export function createFeedReelsController(bridge) {
           appendedNewSlides = true;
         }
         state.nextOffset = offset + rawIncoming.length;
+        state.hasMore = Boolean(res.has_more);
       }
 
-      state.hasMore = Boolean(res?.has_more);
       state.error = '';
 
       if (state.reels.length > 0) {
         state.initStatus = 'ready';
         writeCachedReels(state.reels, state.hasMore, state.nextOffset);
-      } else {
+      } else if (reset) {
         const shouldDiscover = manualRetry || !discoveryAttempted;
-        let disc = { ok: false, initStatus: 'empty_pool', error: '', upserted: 0 };
+        let disc = { ok: false, initStatus: 'empty_pool', error: '', upserted: 0, items: [] };
 
         if (shouldDiscover) {
           discoveryAttempted = true;
@@ -1253,10 +1366,23 @@ export function createFeedReelsController(bridge) {
 
           disc = await runDiscovery({
             force: manualRetry,
-            queriesPerRun: 8
+            queriesPerRun: 8,
+            page: 0
           });
 
-          if (disc.ok && disc.upserted > 0) {
+          if (disc.ok && Array.isArray(disc.items) && disc.items.length > 0) {
+            const verifiedDirect = disc.items.map(normalizeAndVerifyReel).filter(Boolean);
+            if (verifiedDirect.length > 0) {
+              state.reels = diversifyAndShuffleReels(verifiedDirect, viewedMap, state.feedSeed);
+              state.currentIndex = 0;
+              state.nextOffset = verifiedDirect.length;
+              liveDiscoveryMode = true;
+              liveDiscoveryPage = 1;
+              state.hasMore = true;
+              state.initStatus = 'ready';
+              writeCachedReels(state.reels, state.hasMore, state.nextOffset);
+            }
+          } else if (disc.ok && disc.upserted > 0 && !rpcErr) {
             const refreshed = await queryUnifiedReelsRpc(0);
             const rawFresh = Array.isArray(refreshed?.items) ? refreshed.items : [];
             const verifiedFresh = rawFresh.map(normalizeAndVerifyReel).filter(Boolean);
@@ -1278,6 +1404,10 @@ export function createFeedReelsController(bridge) {
           if (!disc.ok && disc.initStatus && disc.initStatus !== 'empty_pool') {
             state.initStatus = disc.initStatus;
             state.error = disc.error || 'Unable to load verified fan-made Reels right now.';
+          } else if (rpcErr) {
+            const cls = classifyDiscoveryFailure(rpcErr);
+            state.initStatus = cls.initStatus;
+            state.error = cls.error;
           } else {
             state.initStatus = 'empty_pool';
             state.error = '';
