@@ -1,13 +1,19 @@
 // ============================================================================
-// ANIME UNIVERSE — Global Feed Chat Module (Real-Time Community Messenger)
-// Completely independent from anime-specific chats (anime_comments).
-// Features: Realtime WebSocket, cursor pagination w/ scroll preservation,
-// message grouping, replies, reactions, edit/delete, rich shared reel cards,
-// unread tracking, mobile visualViewport keyboard support, desktop Enter/Shift+Enter,
-// right-click context menu, spam reporting & user blocking.
+// ANIME UNIVERSE — Universal Feed Chat Module (Full Live Chat Feature Parity)
+// Independent global realtime room (feed_chat_messages / feed_chat_reactions)
+// sharing the exact Anime Universe Live Chat customization & social ecosystem:
+// - Community custom emojis (animated GIF/WebP/PNG + Top strip + usage sync)
+//   & Standard Unicode emojis + live composer preview + solo sticker sizing
+// - @User tagging & mentions (local + search_mentionable_users, 5-tag cap,
+//   keyboard-navigable dropdown, clickable @mention badges)
+// - Avatar frames (composite avatar_X|frame_Y resolution + live sync)
+// - Comment decorations (FULL / MINIMAL / CLASSIC modes, viewer-relative
+//   artwork mirroring, auto WCAG cloud color palettes)
+// - Decorated reply quotes, reply banners, reactions, edit/delete, context menus
+//   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.42.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.43.0';
 
 const QUICK_REACTIONS = ['❤️', '😂', '🔥', '😮', '👏', '🎬'];
 const STANDARD_EMOJIS = [
@@ -46,7 +52,11 @@ function formatDayLabel(iso) {
     const diffDays = Math.round((startToday - startTarget) / 86400000);
     if (diffDays === 0) return 'Today';
     if (diffDays === 1) return 'Yesterday';
-    return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined });
+    return d.toLocaleDateString([], {
+      month: 'short',
+      day: 'numeric',
+      year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined
+    });
   } catch (_) {
     return '';
   }
@@ -74,10 +84,20 @@ export function createFeedChatController(bridge) {
 
     // Composer & interactive states
     draft: '',
-    replyTo: null, // { messageId, senderName, previewText, hasReel }
+    taggedUsers: [], // [{ id, username, avatar_key }]
+    mentionState: {
+      active: false,
+      query: '',
+      start: -1,
+      end: -1,
+      users: [],
+      selectedIdx: 0
+    },
+    replyTo: null, // { messageId, authorUserId, senderName, previewText, stickerCode, decorationId, hasReel }
     editingMessageId: null,
     editingDraft: '',
     emojiPickerOpen: false,
+    emojiMode: 'community', // 'community' | 'standard'
     contextMenu: null, // { messageId, x, y }
     reportTargetId: null,
     reportReason: '',
@@ -90,7 +110,10 @@ export function createFeedChatController(bridge) {
     unreadCount: 0,
     unseenWhileScrolledUp: 0,
     isNearBottom: true,
-    firstUnreadMessageId: null
+    firstUnreadMessageId: null,
+    pendingJumpMessageId: null,
+    highlightMessageId: null,
+    suppressNextClick: false
   };
 
   let containerEl = null;
@@ -104,6 +127,8 @@ export function createFeedChatController(bridge) {
   let viewportCleanup = null;
   let globalClickCleanup = null;
   let markReadTimer = null;
+  let mentionSearchTimer = null;
+  let mentionSearchSeq = 0;
   let onlineBound = null;
   let offlineBound = null;
 
@@ -120,22 +145,70 @@ export function createFeedChatController(bridge) {
     return Boolean(p?.isAdmin || p?.role === 'admin');
   }
 
+  function normalizeAvatarKey(rawKey, rawUrl = '', rawFrame = '') {
+    if (typeof bridge.normalizeAvatarCompositeKey === 'function') {
+      return bridge.normalizeAvatarCompositeKey(rawKey, rawUrl, rawFrame);
+    }
+    const base = String(rawKey || 'avatar_1').trim() || 'avatar_1';
+    const frame = String(rawFrame || '').trim();
+    return frame && !base.includes('|') ? `${base}|${frame}` : base;
+  }
+
+  function normDecId(rawId) {
+    if (typeof bridge.normalizeCommentDecorationId === 'function') {
+      return bridge.normalizeCommentDecorationId(rawId);
+    }
+    const s = String(rawId || '').trim();
+    return s || null;
+  }
+
+  function resolveEffectiveDecorationId(userId, fallbackId = null) {
+    const uid = String(userId || '').trim();
+    const me = currentUserId();
+    if (uid && me && uid === me) {
+      const p = bridge.getProfile();
+      return normDecId(p?.commentDecorationId ?? fallbackId);
+    }
+    if (uid && profileCache.has(uid)) {
+      const cached = profileCache.get(uid);
+      if (cached && cached.comment_decoration_id !== undefined) {
+        return normDecId(cached.comment_decoration_id);
+      }
+    }
+    return normDecId(fallbackId);
+  }
+
   function notifyUnread() {
     if (typeof onUnreadChange === 'function') {
       onUnreadChange(state.unreadCount);
     }
   }
 
+  function hydrateEmojis() {
+    if (typeof bridge.hydrateVisibleEmojiNodes === 'function') {
+      bridge.hydrateVisibleEmojiNodes();
+    }
+  }
+
   async function resolveProfile(uid) {
-    if (!uid) return { username: 'Member', avatar_key: 'avatar_1', avatar_url: null, avatar_frame: null };
+    if (!uid) {
+      return {
+        username: 'Member',
+        avatar_key: 'avatar_1',
+        avatar_url: null,
+        avatar_frame: null,
+        comment_decoration_id: null
+      };
+    }
     const me = currentUserId();
     if (me && uid === me) {
       const p = bridge.getProfile();
       const own = {
         username: p?.username || bridge.getSession()?.username || 'You',
-        avatar_key: p?.avatarKey || 'avatar_1',
+        avatar_key: normalizeAvatarKey(p?.avatarKey || 'avatar_1', p?.avatarUrl || '', p?.avatarFrame || ''),
         avatar_url: p?.avatarUrl || null,
-        avatar_frame: p?.avatarFrame || null
+        avatar_frame: p?.avatarFrame || null,
+        comment_decoration_id: normDecId(p?.commentDecorationId)
       };
       profileCache.set(uid, own);
       return own;
@@ -143,35 +216,81 @@ export function createFeedChatController(bridge) {
     if (profileCache.has(uid)) return profileCache.get(uid);
     try {
       const rows = await bridge.supabaseRequest(
-        `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=id,username,avatar_key,avatar_url,avatar_frame&limit=1`,
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id&limit=1`,
         'GET'
       );
       const p = Array.isArray(rows) ? rows[0] : null;
       if (p) {
         const resolved = {
           username: p.username || 'Member',
-          avatar_key: p.avatar_key || 'avatar_1',
+          avatar_key: normalizeAvatarKey(p.avatar_key, p.avatar_url, p.avatar_frame),
           avatar_url: p.avatar_url || null,
-          avatar_frame: p.avatar_frame || null
+          avatar_frame: p.avatar_frame || null,
+          comment_decoration_id: normDecId(p.comment_decoration_id)
         };
         profileCache.set(uid, resolved);
         return resolved;
       }
     } catch (_) {}
-    return { username: 'Member', avatar_key: 'avatar_1', avatar_url: null, avatar_frame: null };
+    return {
+      username: 'Member',
+      avatar_key: 'avatar_1',
+      avatar_url: null,
+      avatar_frame: null,
+      comment_decoration_id: null
+    };
   }
 
   function cacheProfilesFromList(list) {
     for (const m of list || []) {
       if (m?.user_id && m?.username) {
+        const existing = profileCache.get(m.user_id);
+        const normKey = normalizeAvatarKey(m.avatar_key, m.avatar_url, m.avatar_frame);
+        const incomingDec = m.comment_decoration_id !== undefined ? normDecId(m.comment_decoration_id) : undefined;
         profileCache.set(m.user_id, {
           username: m.username,
-          avatar_key: m.avatar_key || 'avatar_1',
-          avatar_url: m.avatar_url || null,
-          avatar_frame: m.avatar_frame || null
+          avatar_key: normKey.includes('|') || !existing?.avatar_key?.includes('|') ? normKey : existing.avatar_key,
+          avatar_url: m.avatar_url ?? existing?.avatar_url ?? null,
+          avatar_frame: m.avatar_frame ?? existing?.avatar_frame ?? null,
+          comment_decoration_id:
+            incomingDec !== undefined ? incomingDec : (existing?.comment_decoration_id ?? null)
         });
       }
     }
+  }
+
+  async function hydrateReferencedProfiles(list) {
+    const missingIds = new Set();
+    const me = currentUserId();
+    for (const m of list || []) {
+      const replyUid = m?.reply_to?.authorUserId || m?.reply_to?.author_user_id;
+      if (replyUid && replyUid !== me && !profileCache.has(replyUid)) {
+        missingIds.add(replyUid);
+      }
+      if (m?.user_id && m.user_id !== me && m.comment_decoration_id === undefined && !profileCache.has(m.user_id)) {
+        missingIds.add(m.user_id);
+      }
+    }
+    if (missingIds.size === 0) return;
+    try {
+      const ids = Array.from(missingIds).slice(0, 30);
+      const rows = await bridge.supabaseRequest(
+        `/rest/v1/profiles?id=in.(${ids.map((id) => encodeURIComponent(id)).join(',')})&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id`,
+        'GET'
+      );
+      if (Array.isArray(rows)) {
+        for (const p of rows) {
+          if (!p?.id) continue;
+          profileCache.set(p.id, {
+            username: p.username || 'Member',
+            avatar_key: normalizeAvatarKey(p.avatar_key, p.avatar_url, p.avatar_frame),
+            avatar_url: p.avatar_url || null,
+            avatar_frame: p.avatar_frame || null,
+            comment_decoration_id: normDecId(p.comment_decoration_id)
+          });
+        }
+      }
+    } catch (_) {}
   }
 
   async function loadBlockedUsers() {
@@ -258,6 +377,7 @@ export function createFeedChatController(bridge) {
       });
       const incoming = Array.isArray(res?.messages) ? res.messages : [];
       cacheProfilesFromList(incoming);
+      await hydrateReferencedProfiles(incoming);
 
       if (initial) {
         state.messages = incoming;
@@ -279,11 +399,16 @@ export function createFeedChatController(bridge) {
       state.loadingOlder = false;
       if (initial) {
         render();
-        scrollToBottom(false);
+        if (state.pendingJumpMessageId) {
+          const jumpId = state.pendingJumpMessageId;
+          state.pendingJumpMessageId = null;
+          setTimeout(() => scrollToMessageById(jumpId), 80);
+        } else {
+          scrollToBottom(false);
+        }
         scheduleMarkRead();
       } else {
         renderMessagesListInPlace();
-        // Preserve exact scroll position after prepending older messages!
         const nextScroller = containerEl?.querySelector('.au-chat-messages');
         if (nextScroller && prevScrollHeight > 0) {
           const delta = nextScroller.scrollHeight - prevScrollHeight;
@@ -386,23 +511,44 @@ export function createFeedChatController(bridge) {
           } else if (table === 'feed_chat_reactions') {
             await handleRealtimeReactionEvent(evType, rec, oldRec);
           } else if (table === 'profiles' && evType === 'UPDATE' && rec?.id) {
+            const nextComposite = normalizeAvatarKey(rec.avatar_key, rec.avatar_url, rec.avatar_frame);
+            const nextDecId = normDecId(rec.comment_decoration_id);
+            const nextName = rec.username || profileCache.get(rec.id)?.username || 'Member';
             profileCache.set(rec.id, {
-              username: rec.username || profileCache.get(rec.id)?.username || 'Member',
-              avatar_key: rec.avatar_key || 'avatar_1',
+              username: nextName,
+              avatar_key: nextComposite,
               avatar_url: rec.avatar_url || null,
-              avatar_frame: rec.avatar_frame || null
+              avatar_frame: rec.avatar_frame || null,
+              comment_decoration_id: nextDecId
             });
             let touched = false;
             state.messages = state.messages.map((m) => {
-              if (m.user_id !== rec.id) return m;
-              touched = true;
-              return {
-                ...m,
-                username: rec.username || m.username,
-                avatar_key: rec.avatar_key || m.avatar_key,
-                avatar_url: rec.avatar_url ?? m.avatar_url,
-                avatar_frame: rec.avatar_frame ?? m.avatar_frame
-              };
+              let changed = false;
+              let nextMsg = m;
+              if (m.user_id === rec.id) {
+                changed = true;
+                nextMsg = {
+                  ...nextMsg,
+                  username: nextName,
+                  avatar_key: nextComposite,
+                  avatar_url: rec.avatar_url ?? m.avatar_url,
+                  avatar_frame: rec.avatar_frame ?? m.avatar_frame,
+                  comment_decoration_id: nextDecId
+                };
+              }
+              if (nextMsg.reply_to && (nextMsg.reply_to.authorUserId === rec.id || nextMsg.reply_to.author_user_id === rec.id)) {
+                changed = true;
+                nextMsg = {
+                  ...nextMsg,
+                  reply_to: {
+                    ...nextMsg.reply_to,
+                    senderName: nextName,
+                    decorationId: nextDecId
+                  }
+                };
+              }
+              if (changed) touched = true;
+              return nextMsg;
             });
             if (touched && state.active) renderMessagesListInPlace();
           }
@@ -440,7 +586,6 @@ export function createFeedChatController(bridge) {
     const uid = currentUserId();
     if (evType === 'INSERT' && rec?.id) {
       if (state.blockedSet.has(rec.user_id)) return;
-      // Deduplicate against optimistic message or already-loaded message
       const existingIdx = state.messages.findIndex(
         (m) => m.id === rec.id || (rec.client_nonce && m.client_nonce === rec.client_nonce)
       );
@@ -451,6 +596,8 @@ export function createFeedChatController(bridge) {
         avatar_key: prof.avatar_key,
         avatar_url: prof.avatar_url,
         avatar_frame: prof.avatar_frame,
+        comment_decoration_id: prof.comment_decoration_id,
+        mentions: Array.isArray(rec.mentions) ? rec.mentions : [],
         reactions: existingIdx >= 0 ? (state.messages[existingIdx].reactions || []) : [],
         _pending: false,
         _failed: false
@@ -485,6 +632,7 @@ export function createFeedChatController(bridge) {
           ...state.messages[idx],
           content: rec.deleted_at ? '' : rec.content,
           shared_reel: rec.deleted_at ? null : rec.shared_reel,
+          mentions: rec.deleted_at ? [] : (Array.isArray(rec.mentions) ? rec.mentions : state.messages[idx].mentions),
           edited_at: rec.edited_at,
           deleted_at: rec.deleted_at,
           updated_at: rec.updated_at,
@@ -528,7 +676,7 @@ export function createFeedChatController(bridge) {
     } catch (_) {}
   }
 
-  async function sendMessage({ text = '', sharedReel = null, replyTo = null, retryTempId = null } = {}) {
+  async function sendMessage({ text = '', sharedReel = null, replyTo = null, taggedUsers = [], retryTempId = null } = {}) {
     const uid = currentUserId();
     if (!uid) {
       bridge.showToast('Sign in to send messages in Feed Chat.', true);
@@ -541,9 +689,31 @@ export function createFeedChatController(bridge) {
       return false;
     }
 
+    const validTags = Array.isArray(taggedUsers) ? taggedUsers.filter((u) => u && u.id) : [];
+    if (typeof bridge.validateContentMentions === 'function') {
+      const check = bridge.validateContentMentions(cleanText, validTags.length);
+      if (!check.ok) {
+        bridge.showToast(check.error || `Maximum ${bridge.MAX_MENTIONS_PER_CONTENT || 5} tags allowed.`, true);
+        return false;
+      }
+    }
+
+    // Track custom emoji usage just like Live Chat
+    if (cleanText && typeof bridge.extractEmojiIdsFromText === 'function') {
+      const usedEmojiIds = bridge.extractEmojiIdsFromText(cleanText);
+      if (usedEmojiIds.length > 0 && bridge.EmojiCacheManager?.recordUsage) {
+        bridge.EmojiCacheManager.recordUsage(usedEmojiIds);
+      }
+    }
+
     const nonce = makeNonce();
     const tempId = retryTempId || `tmp-${nonce}`;
     const prof = await resolveProfile(uid);
+
+    const optimisticMentions = validTags.map((u) => ({
+      mentioned_user_id: u.id,
+      mentioned_username: u.username
+    }));
 
     const optimisticMsg = {
       id: tempId,
@@ -552,9 +722,12 @@ export function createFeedChatController(bridge) {
       avatar_key: prof.avatar_key,
       avatar_url: prof.avatar_url,
       avatar_frame: prof.avatar_frame,
+      comment_decoration_id: prof.comment_decoration_id,
       content: cleanText,
       reply_to: replyTo || null,
       shared_reel: sharedReel || null,
+      mentions: optimisticMentions,
+      tagged_users_retry: validTags,
       client_nonce: nonce,
       edited_at: null,
       deleted_at: null,
@@ -578,19 +751,44 @@ export function createFeedChatController(bridge) {
     }
 
     try {
-      const res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
+      const basePayload = {
         p_content: cleanText,
         p_reply_to: replyTo || null,
         p_shared_reel: sharedReel || null,
         p_client_nonce: nonce
-      });
+      };
+      const payload = validTags.length > 0
+        ? { ...basePayload, p_tagged_user_ids: validTags.map((u) => u.id) }
+        : basePayload;
+      let res;
+      try {
+        res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', payload);
+      } catch (rpcErr) {
+        const msgLower = String(rpcErr?.message || '').toLowerCase();
+        if (validTags.length > 0 && (rpcErr?.code === 'PGRST202' || msgLower.includes('p_tagged_user_ids'))) {
+          const fallbackPrefix = validTags.map((u) => `@${u.username}`).join(' ');
+          res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
+            ...basePayload,
+            p_content: [fallbackPrefix, cleanText].filter(Boolean).join(' ').slice(0, 2000)
+          });
+        } else {
+          throw rpcErr;
+        }
+      }
       const confirmed = res?.message;
       if (confirmed?.id) {
         const idx = state.messages.findIndex((m) => m.id === tempId || m.id === confirmed.id);
-        const normalized = { ...confirmed, client_nonce: nonce, _pending: false, _failed: false };
+        const normalized = {
+          ...confirmed,
+          avatar_key: normalizeAvatarKey(confirmed.avatar_key, confirmed.avatar_url, confirmed.avatar_frame),
+          comment_decoration_id: normDecId(confirmed.comment_decoration_id ?? prof.comment_decoration_id),
+          mentions: Array.isArray(confirmed.mentions) ? confirmed.mentions : optimisticMentions,
+          client_nonce: nonce,
+          _pending: false,
+          _failed: false
+        };
         if (idx >= 0) state.messages[idx] = normalized;
         else state.messages.push(normalized);
-        // Deduplicate if realtime beat the RPC response
         const seen = new Set();
         state.messages = state.messages.filter((m) => {
           if (seen.has(m.id)) return false;
@@ -625,6 +823,12 @@ export function createFeedChatController(bridge) {
       bridge.showToast('Message must be 1–2000 characters.', true);
       return;
     }
+    if (typeof bridge.extractEmojiIdsFromText === 'function') {
+      const usedEmojiIds = bridge.extractEmojiIdsFromText(clean);
+      if (usedEmojiIds.length > 0 && bridge.EmojiCacheManager?.recordUsage) {
+        bridge.EmojiCacheManager.recordUsage(usedEmojiIds);
+      }
+    }
     try {
       const res = await bridge.supabaseRequest('/rest/v1/rpc/edit_feed_chat_message', 'POST', {
         p_message_id: messageId,
@@ -658,6 +862,7 @@ export function createFeedChatController(bridge) {
           ...state.messages[idx],
           content: '',
           shared_reel: null,
+          mentions: [],
           reactions: [],
           deleted_at: res?.deleted_at || new Date().toISOString()
         };
@@ -749,14 +954,19 @@ export function createFeedChatController(bridge) {
   }
 
   function scrollToMessageById(messageId) {
+    if (!messageId) return;
     const el = containerEl?.querySelector(`[data-msg-id="${CSS.escape(String(messageId))}"]`);
     if (!el) {
       bridge.showToast('Original message is further up in chat history.');
       return;
     }
+    state.highlightMessageId = String(messageId);
     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     el.classList.add('au-chat-msg-highlight');
-    setTimeout(() => el.classList.remove('au-chat-msg-highlight'), 1400);
+    setTimeout(() => {
+      el.classList.remove('au-chat-msg-highlight');
+      if (state.highlightMessageId === String(messageId)) state.highlightMessageId = null;
+    }, 1600);
   }
 
   function updateJumpLatestPill() {
@@ -784,6 +994,280 @@ export function createFeedChatController(bridge) {
       pill.className = 'au-chat-conn-pill is-syncing';
       pill.textContent = 'Reconnecting...';
     }
+  }
+
+  // ---- @Mention Autocomplete Helpers ----
+  function getLocalMentionMatches(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const selfId = currentUserId() || '';
+    const map = new Map();
+    for (const m of state.messages || []) {
+      if (m?.user_id && m.user_id !== selfId && m.username && !state.blockedSet.has(m.user_id)) {
+        map.set(m.user_id, {
+          id: m.user_id,
+          username: m.username,
+          avatar_key: normalizeAvatarKey(m.avatar_key, m.avatar_url, m.avatar_frame)
+        });
+      }
+    }
+    profileCache.forEach((p, uid) => {
+      if (uid && uid !== selfId && p?.username && !state.blockedSet.has(uid) && !map.has(uid)) {
+        map.set(uid, {
+          id: uid,
+          username: p.username,
+          avatar_key: p.avatar_key || 'avatar_1'
+        });
+      }
+    });
+    return Array.from(map.values())
+      .filter((u) => !q || u.username.toLowerCase().includes(q))
+      .sort((a, b) => {
+        const aStarts = q && a.username.toLowerCase().startsWith(q) ? 0 : 1;
+        const bStarts = q && b.username.toLowerCase().startsWith(q) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+        return a.username.localeCompare(b.username);
+      })
+      .slice(0, 8);
+  }
+
+  function renderMentionDropdownInPlace() {
+    const box = containerEl?.querySelector('#au-feed-mention-dropdown');
+    if (!box) return;
+    const users = state.mentionState.users || [];
+    if (!state.mentionState.active || users.length === 0) {
+      box.classList.remove('open');
+      box.style.display = 'none';
+      box.innerHTML = '';
+      return;
+    }
+    const selIdx = Math.max(0, Math.min(users.length - 1, state.mentionState.selectedIdx));
+    state.mentionState.selectedIdx = selIdx;
+    box.classList.add('open');
+    box.style.display = 'flex';
+    box.innerHTML = users
+      .map(
+        (u, idx) => `
+          <button
+            type="button"
+            class="m-opt ${idx === selIdx ? 'is-selected' : ''}"
+            data-feed-pick-mention-id="${esc(u.id)}"
+            data-feed-pick-mention-name="${esc(u.username)}"
+            data-feed-pick-mention-avatar="${esc(u.avatar_key || 'avatar_1')}"
+          >
+            ${bridge.renderAvatarCircle(normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame), u.username, 28)}
+            <span class="m-name">${esc(u.username)}</span>
+            <span class="m-tag-hint">@Tag</span>
+          </button>
+        `
+      )
+      .join('');
+    box.querySelectorAll('[data-feed-pick-mention-id]').forEach((btn) => {
+      btn.onmousedown = (e) => {
+        e.preventDefault();
+        applySelectedMention({
+          id: btn.getAttribute('data-feed-pick-mention-id'),
+          username: btn.getAttribute('data-feed-pick-mention-name'),
+          avatar_key: btn.getAttribute('data-feed-pick-mention-avatar') || 'avatar_1'
+        });
+      };
+    });
+  }
+
+  function renderComposerMetaStripsInPlace() {
+    const counterEl = containerEl?.querySelector('#au-feed-mention-counter');
+    const maxTags = bridge.MAX_MENTIONS_PER_CONTENT || 5;
+    if (counterEl && typeof bridge.validateContentMentions === 'function') {
+      const v = bridge.validateContentMentions(state.draft, state.taggedUsers.length);
+      counterEl.textContent = `${v.totalMentions}/${maxTags} tagged`;
+      counterEl.classList.toggle('over-limit', !v.ok);
+    }
+
+    const tagsSlot = containerEl?.querySelector('#au-feed-tag-chips-slot');
+    if (tagsSlot) {
+      tagsSlot.innerHTML = renderTagChipsHtml();
+      bindTagChipRemoveButtons();
+    }
+
+    const emojiPrevSlot = containerEl?.querySelector('#au-feed-composer-emoji-preview-slot');
+    if (emojiPrevSlot && typeof bridge.renderComposerEmojiPreviewHtml === 'function') {
+      emojiPrevSlot.innerHTML = bridge.renderComposerEmojiPreviewHtml(state.draft);
+      hydrateEmojis();
+    }
+  }
+
+  function applySelectedMention(userObj) {
+    if (!userObj?.id || !userObj?.username) return;
+    const inp = containerEl?.querySelector('#au-feed-chat-input');
+    const raw = inp ? inp.value : state.draft;
+    const start = state.mentionState.start;
+    const end = state.mentionState.end;
+    let nextText = raw;
+    let nextCursor = raw.length;
+    if (start >= 0 && end >= start && typeof bridge.stripMentionTrigger === 'function') {
+      const stripped = bridge.stripMentionTrigger(raw, start, end);
+      nextText = stripped.text;
+      nextCursor = stripped.cursor;
+    }
+    state.draft = nextText;
+    if (inp) inp.value = nextText;
+
+    const maxTags = bridge.MAX_MENTIONS_PER_CONTENT || 5;
+    const check = typeof bridge.validateContentMentions === 'function'
+      ? bridge.validateContentMentions(nextText, state.taggedUsers.length)
+      : { totalMentions: state.taggedUsers.length };
+    if (check.totalMentions < maxTags && !state.taggedUsers.some((t) => t.id === userObj.id)) {
+      state.taggedUsers = [...state.taggedUsers, userObj];
+    } else if (check.totalMentions >= maxTags) {
+      bridge.showToast(`Maximum ${maxTags} tagged users per message.`, true);
+    }
+
+    state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
+    renderMentionDropdownInPlace();
+    renderComposerMetaStripsInPlace();
+    if (inp) {
+      autoResizeComposer(inp);
+      inp.focus();
+      try { inp.setSelectionRange(nextCursor, nextCursor); } catch (_) {}
+    }
+  }
+
+  function checkComposerMentionQuery(inputEl) {
+    if (!inputEl || !currentUserId() || typeof bridge.detectActiveMentionQuery !== 'function') return;
+    const active = bridge.detectActiveMentionQuery(inputEl.value, inputEl.selectionStart ?? inputEl.value.length);
+    if (!active) {
+      state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
+      renderMentionDropdownInPlace();
+      return;
+    }
+    const localMatches = getLocalMentionMatches(active.query);
+    state.mentionState = {
+      active: true,
+      query: active.query,
+      start: active.start,
+      end: active.end,
+      users: localMatches,
+      selectedIdx: 0
+    };
+    renderMentionDropdownInPlace();
+
+    if (typeof bridge.searchMentionableUsers === 'function') {
+      clearTimeout(mentionSearchTimer);
+      const seq = ++mentionSearchSeq;
+      mentionSearchTimer = setTimeout(async () => {
+        try {
+          const remoteRows = await bridge.searchMentionableUsers(active.query, 10);
+          if (seq !== mentionSearchSeq || !state.mentionState.active) return;
+          const selfId = currentUserId();
+          const merged = new Map();
+          for (const u of [...(remoteRows || []), ...localMatches]) {
+            const uid = u.id || u.user_id;
+            if (uid && uid !== selfId && !state.blockedSet.has(uid) && !merged.has(uid)) {
+              merged.set(uid, {
+                id: uid,
+                username: u.username,
+                avatar_key: normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame)
+              });
+            }
+          }
+          state.mentionState.users = Array.from(merged.values()).slice(0, 10);
+          renderMentionDropdownInPlace();
+        } catch (_) {}
+      }, 90);
+    }
+  }
+
+  function insertTextAtCursor(insertion) {
+    const inp = containerEl?.querySelector('#au-feed-chat-input');
+    const cur = inp ? inp.value : state.draft;
+    const start = inp && typeof inp.selectionStart === 'number' ? inp.selectionStart : cur.length;
+    const end = inp && typeof inp.selectionEnd === 'number' ? inp.selectionEnd : start;
+    const next = `${cur.slice(0, start)}${insertion}${cur.slice(end)}`;
+    state.draft = next;
+    if (inp) {
+      inp.value = next;
+      const pos = start + insertion.length;
+      autoResizeComposer(inp);
+      inp.focus();
+      try { inp.setSelectionRange(pos, pos); } catch (_) {}
+    }
+    renderComposerMetaStripsInPlace();
+  }
+
+  function renderTagChipsHtml() {
+    if (!state.taggedUsers.length) return '';
+    return `
+      <div class="tag-chips-row au-chat-tag-chips">
+        ${state.taggedUsers
+          .map(
+            (u, idx) => `
+              <span class="tag-chip">
+                <span>Tagged: ${esc(u.username)}</span>
+                <button type="button" class="tag-chip-remove" data-feed-remove-tag="${idx}" aria-label="Remove tag">×</button>
+              </span>
+            `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  function renderEmojiTrayHtml() {
+    if (!state.emojiPickerOpen) return '';
+    const mgr = bridge.EmojiCacheManager;
+    const allCustom = mgr && typeof mgr.getAllEmojis === 'function' ? mgr.getAllEmojis() : [];
+    const topCustom = mgr && typeof mgr.getTopEmojis === 'function' ? mgr.getTopEmojis(8) : [];
+
+    return `
+      <div class="au-chat-emoji-tray" role="dialog" aria-label="Emoji picker">
+        <div class="au-chat-emoji-tray-head">
+          <div class="au-chat-emoji-mode-tabs">
+            <button type="button" class="au-chat-emoji-mode-btn ${state.emojiMode === 'community' ? 'active' : ''}" data-emoji-mode="community">
+              Community (${allCustom.length})
+            </button>
+            <button type="button" class="au-chat-emoji-mode-btn ${state.emojiMode === 'standard' ? 'active' : ''}" data-emoji-mode="standard">
+              Standard
+            </button>
+          </div>
+          <span class="au-chat-emoji-hint">Tap to insert</span>
+        </div>
+        ${
+          state.emojiMode === 'community'
+            ? (allCustom.length === 0
+                ? `<div class="au-chat-emoji-empty">Loading community emojis…</div>`
+                : `
+                  ${topCustom.length > 0 ? `
+                    <div class="emoji-top-bar au-chat-emoji-topbar">
+                      ${topCustom
+                        .map(
+                          (em) => `
+                            <button type="button" class="emoji-btn" data-insert-custom-emoji="${esc(em.id)}" title=":${esc(em.id)}:">
+                              ${bridge.renderCustomEmojiSlotHtml(em.id, { lazy: false, sizeClass: 'size-lg' })}
+                            </button>
+                          `
+                        )
+                        .join('')}
+                    </div>
+                  ` : ''}
+                  <div class="emoji-grid au-chat-custom-emoji-grid">
+                    ${allCustom
+                      .map(
+                        (em) => `
+                          <button type="button" class="emoji-btn" data-insert-custom-emoji="${esc(em.id)}" title=":${esc(em.id)}:">
+                            ${bridge.renderCustomEmojiSlotHtml(em.id, { lazy: true, sizeClass: 'size-lg' })}
+                          </button>
+                        `
+                      )
+                      .join('')}
+                  </div>
+                `)
+            : `
+              <div class="au-chat-standard-emoji-grid">
+                ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-emoji-btn" data-insert-emoji="${em}">${em}</button>`).join('')}
+              </div>
+            `
+        }
+      </div>
+    `;
   }
 
   function renderSharedReelCardHtml(reel) {
@@ -823,6 +1307,31 @@ export function createFeedChatController(bridge) {
           <div class="au-chat-reel-title">${esc(reel.title || 'Anime Reel')}</div>
           <div class="au-chat-reel-source">${esc(reel.channel_title || 'YouTube')} · Tap to watch</div>
         </div>
+      </button>
+    `;
+  }
+
+  function renderReplyQuoteForMessage(m, viewerId, standalone = false) {
+    if (!m?.reply_to || m.deleted_at) return '';
+    const rt = m.reply_to;
+    const normalizedReply = {
+      messageId: rt.messageId || rt.message_id || '',
+      authorUserId: rt.authorUserId || rt.author_user_id || null,
+      senderName: rt.senderName || rt.sender_name || 'Member',
+      previewText: rt.previewText || rt.preview_text || (rt.hasReel ? 'Shared a reel' : 'Message'),
+      stickerCode:
+        rt.stickerCode ||
+        rt.sticker_code ||
+        (typeof bridge.extractFirstStickerCode === 'function' ? bridge.extractFirstStickerCode(rt.previewText || '') : null),
+      decorationId: resolveEffectiveDecorationId(rt.authorUserId || rt.author_user_id, rt.decorationId || rt.decoration_id)
+    };
+    if (typeof bridge.renderCompactReplyQuoteHtml === 'function') {
+      return bridge.renderCompactReplyQuoteHtml(normalizedReply, viewerId, standalone);
+    }
+    return `
+      <button type="button" class="au-chat-reply-quote" data-jump-msg="${esc(normalizedReply.messageId)}">
+        <span class="au-chat-reply-author">@${esc(normalizedReply.senderName)}</span>
+        <span class="au-chat-reply-text">${esc(normalizedReply.previewText)}</span>
       </button>
     `;
   }
@@ -878,6 +1387,9 @@ export function createFeedChatController(bridge) {
     let prevDay = '';
     let prevAuthor = '';
     let prevTs = 0;
+    const displayMode = typeof bridge.getCommentDecorationDisplayMode === 'function'
+      ? bridge.getCommentDecorationDisplayMode()
+      : 'FULL';
 
     for (const m of state.messages) {
       if (!m) continue;
@@ -900,39 +1412,38 @@ export function createFeedChatController(bridge) {
 
       const isDeleted = Boolean(m.deleted_at);
       const isEditing = state.editingMessageId === m.id;
+      const isHighlighted = state.highlightMessageId && String(m.id) === String(state.highlightMessageId);
       const reactions = Array.isArray(m.reactions) ? m.reactions : [];
 
-      const avatarHtml = !isOwn
-        ? (isGrouped
-            ? `<div class="au-chat-avatar-spacer"></div>`
-            : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(m.avatar_key || 'avatar_1', m.username || 'M', 32, m.avatar_url || '', m.avatar_frame)}</div>`)
-        : '';
+      const cached = profileCache.get(m.user_id);
+      const ownProf = isOwn ? bridge.getProfile() : null;
+      const effectiveAvatarKey = isOwn
+        ? normalizeAvatarKey(cached?.avatar_key || ownProf?.avatarKey || m.avatar_key, m.avatar_url, m.avatar_frame)
+        : normalizeAvatarKey(cached?.avatar_key || m.avatar_key, m.avatar_url, m.avatar_frame);
+      const effectiveUsername = isOwn
+        ? (cached?.username || ownProf?.username || m.username || 'You')
+        : (cached?.username || m.username || 'Member');
 
-      const replyQuoteHtml = m.reply_to && !isDeleted
-        ? `
-          <button type="button" class="au-chat-reply-quote" data-jump-msg="${esc(m.reply_to.messageId || '')}">
-            <span class="au-chat-reply-author">${esc(m.reply_to.senderName || 'Member')}</span>
-            <span class="au-chat-reply-text">${esc(m.reply_to.previewText || (m.reply_to.hasReel ? 'Shared a reel' : 'Message'))}</span>
-          </button>
-        `
-        : '';
+      const decId = resolveEffectiveDecorationId(m.user_id, m.comment_decoration_id);
+      const activePalette =
+        !isDeleted && displayMode !== 'CLASSIC' && decId && typeof bridge.deriveCommentDecorationCloudPalette === 'function'
+          ? bridge.deriveCommentDecorationCloudPalette(decId)
+          : null;
 
-      const bodyHtml = isDeleted
-        ? `<div class="au-chat-deleted-text">Message deleted</div>`
-        : isEditing
-          ? `
-            <div class="au-chat-edit-box">
-              <textarea class="au-chat-edit-input" data-edit-input="${esc(m.id)}" rows="2" maxlength="2000">${esc(state.editingDraft)}</textarea>
-              <div class="au-chat-edit-actions">
-                <button type="button" class="au-feed-btn-secondary au-btn-xs" data-chat-action="cancel-edit">Cancel</button>
-                <button type="button" class="au-feed-btn-primary au-btn-xs" data-chat-action="save-edit" data-msg-target="${esc(m.id)}">Save</button>
-              </div>
-            </div>
-          `
-          : `
-            ${m.shared_reel ? renderSharedReelCardHtml(m.shared_reel) : ''}
-            ${m.content ? `<div class="au-chat-text">${esc(m.content).replace(/\n/g, '<br />')}</div>` : ''}
-          `;
+      // Render framed avatar on BOTH own & other ungrouped messages (Live Chat parity)
+      const avatarHtml = isGrouped
+        ? `<div class="au-chat-avatar-spacer"></div>`
+        : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, m.avatar_url || '')}</div>`;
+
+      const soloEid =
+        !isDeleted && !isEditing && !m.shared_reel && typeof bridge.extractSoloEmojiId === 'function'
+          ? bridge.extractSoloEmojiId(m.content)
+          : null;
+      const isUnicodeSolo =
+        !isDeleted && !isEditing && !m.shared_reel && !soloEid && typeof bridge.isSoloUnicodeEmoji === 'function'
+          ? bridge.isSoloUnicodeEmoji(m.content)
+          : false;
+      const isSoloSticker = Boolean(soloEid || isUnicodeSolo);
 
       const statusMetaHtml = `
         <div class="au-chat-meta-row">
@@ -942,6 +1453,20 @@ export function createFeedChatController(bridge) {
           ${m._failed ? `<button type="button" class="au-chat-retry-tag" data-retry-msg="${esc(m.id)}">Failed · Retry</button>` : ''}
         </div>
       `;
+
+      const mentionsRowHtml =
+        !isDeleted && Array.isArray(m.mentions) && m.mentions.length > 0 && typeof bridge.renderMentionsDisplayHtml === 'function'
+          ? bridge.renderMentionsDisplayHtml(m.mentions)
+          : '';
+
+      const quickHoverActions = !isDeleted && !m._pending && !m._failed && !isEditing
+        ? `
+          <div class="au-chat-msg-tools" aria-label="Message actions">
+            <button type="button" class="au-chat-tool-btn" data-quick-reply="${esc(m.id)}" title="Reply">↩</button>
+            <button type="button" class="au-chat-tool-btn" data-open-menu="${esc(m.id)}" title="More options">⋯</button>
+          </div>
+        `
+        : '';
 
       const reactionsHtml = !isDeleted && reactions.length > 0
         ? `
@@ -956,28 +1481,88 @@ export function createFeedChatController(bridge) {
         `
         : '';
 
-      const quickHoverActions = !isDeleted && !m._pending && !m._failed && !isEditing
-        ? `
-          <div class="au-chat-msg-tools" aria-label="Message actions">
-            <button type="button" class="au-chat-tool-btn" data-quick-reply="${esc(m.id)}" title="Reply">↩</button>
-            <button type="button" class="au-chat-tool-btn" data-open-menu="${esc(m.id)}" title="More options">⋯</button>
+      let bubbleBlockHtml = '';
+      if (isDeleted) {
+        bubbleBlockHtml = `
+          <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} is-deleted" data-msg-bubble="${esc(m.id)}">
+            <div class="au-chat-deleted-text">Message deleted</div>
+            ${statusMetaHtml}
           </div>
-        `
-        : '';
+        `;
+      } else if (isEditing) {
+        bubbleBlockHtml = `
+          <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'}" data-msg-bubble="${esc(m.id)}">
+            <div class="au-chat-edit-box">
+              <textarea class="au-chat-edit-input" data-edit-input="${esc(m.id)}" rows="2" maxlength="2000">${esc(state.editingDraft)}</textarea>
+              <div class="au-chat-edit-actions">
+                <button type="button" class="au-feed-btn-secondary au-btn-xs" data-chat-action="cancel-edit">Cancel</button>
+                <button type="button" class="au-feed-btn-primary au-btn-xs" data-chat-action="save-edit" data-msg-target="${esc(m.id)}">Save</button>
+              </div>
+            </div>
+          </div>
+        `;
+      } else if (soloEid) {
+        bubbleBlockHtml = `
+          <div class="au-chat-solo-wrap ${isOwn ? 'is-own' : ''}" data-msg-bubble="${esc(m.id)}">
+            ${renderReplyQuoteForMessage(m, uid, true)}
+            <div class="c-solo-emoji">${bridge.renderCustomEmojiSlotHtml(soloEid, { lazy: false, sizeClass: 'size-solo' })}</div>
+            ${statusMetaHtml}
+          </div>
+        `;
+      } else if (isUnicodeSolo) {
+        bubbleBlockHtml = `
+          <div class="au-chat-solo-wrap ${isOwn ? 'is-own' : ''}" data-msg-bubble="${esc(m.id)}">
+            ${renderReplyQuoteForMessage(m, uid, true)}
+            <div class="c-solo-unicode-emoji">${esc(String(m.content || '').trim())}</div>
+            ${statusMetaHtml}
+          </div>
+        `;
+      } else {
+        const renderedContent = m.content
+          ? (typeof bridge.renderMentionHighlightedHtml === 'function'
+              ? bridge.renderMentionHighlightedHtml(m.content)
+              : esc(m.content))
+          : '';
+        const innerHtml = `
+          ${renderReplyQuoteForMessage(m, uid, false)}
+          ${m.shared_reel ? renderSharedReelCardHtml(m.shared_reel) : ''}
+          ${m.content ? `<div class="au-chat-text c-bubble-body-text">${renderedContent}</div>` : ''}
+          ${statusMetaHtml}
+        `;
+        if (typeof bridge.renderCommentDecorationBubbleHtml === 'function' && decId && displayMode !== 'CLASSIC') {
+          bubbleBlockHtml = `
+            <div class="au-chat-dec-wrap" data-msg-bubble="${esc(m.id)}">
+              ${bridge.renderCommentDecorationBubbleHtml({
+                authorUserId: m.user_id,
+                viewerUserId: uid,
+                decorationId: decId,
+                bubbleClasses: `au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${m.shared_reel ? 'has-reel' : ''}`,
+                innerHtml
+              })}
+            </div>
+          `;
+        } else {
+          bubbleBlockHtml = `
+            <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${m.shared_reel ? 'has-reel' : ''}" data-msg-bubble="${esc(m.id)}">
+              ${innerHtml}
+            </div>
+          `;
+        }
+      }
+
+      const rowPaletteClass = activePalette && !isSoloSticker ? 'has-dec-msg' : '';
+      const rowPaletteStyle = activePalette && !isSoloSticker ? `style="${activePalette.cssVars}"` : '';
 
       html += `
-        <div class="au-chat-row ${isOwn ? 'is-own' : 'is-other'} ${isGrouped ? 'is-grouped' : ''}" data-msg-id="${esc(m.id)}">
+        <div class="au-chat-row ${isOwn ? 'is-own' : 'is-other'} ${isGrouped ? 'is-grouped' : ''} ${rowPaletteClass} ${isHighlighted ? 'au-chat-msg-highlight' : ''}" ${rowPaletteStyle} data-msg-id="${esc(m.id)}">
           ${avatarHtml}
           <div class="au-chat-bubble-col">
-            ${!isOwn && !isGrouped ? `<div class="au-chat-sender-name">${esc(m.username || 'Member')}</div>` : ''}
+            ${!isGrouped ? `<div class="au-chat-sender-name c-user">${esc(effectiveUsername)}</div>` : ''}
             <div class="au-chat-bubble-line">
-              <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${isDeleted ? 'is-deleted' : ''} ${m.shared_reel ? 'has-reel' : ''}" data-msg-bubble="${esc(m.id)}">
-                ${replyQuoteHtml}
-                ${bodyHtml}
-                ${statusMetaHtml}
-              </div>
+              ${bubbleBlockHtml}
               ${quickHoverActions}
             </div>
+            ${mentionsRowHtml}
             ${reactionsHtml}
           </div>
         </div>
@@ -1006,6 +1591,7 @@ export function createFeedChatController(bridge) {
           `).join('')}
         </div>
         <button type="button" class="au-chat-ctx-item" data-ctx-action="reply" data-msg-target="${esc(msg.id)}">Reply</button>
+        ${!isOwn && msg.user_id ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="tag" data-msg-target="${esc(msg.id)}">@ Tag ${esc(msg.username || 'user')}</button>` : ''}
         ${msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="copy" data-msg-target="${esc(msg.id)}">Copy text</button>` : ''}
         ${isOwn && msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="edit" data-msg-target="${esc(msg.id)}">Edit message</button>` : ''}
         ${canDelete ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="delete" data-msg-target="${esc(msg.id)}">Delete message</button>` : ''}
@@ -1070,6 +1656,36 @@ export function createFeedChatController(bridge) {
     listEl.innerHTML = renderMessagesInnerHtml();
     bindMessageListEvents();
     updateJumpLatestPill();
+    hydrateEmojis();
+  }
+
+  function renderReplyBannerHtml() {
+    if (!state.replyTo) return '';
+    const displayMode = typeof bridge.getCommentDecorationDisplayMode === 'function'
+      ? bridge.getCommentDecorationDisplayMode()
+      : 'FULL';
+    const replyDecId = resolveEffectiveDecorationId(state.replyTo.authorUserId, state.replyTo.decorationId);
+    const palette =
+      displayMode !== 'CLASSIC' && replyDecId && typeof bridge.deriveCommentDecorationCloudPalette === 'function'
+        ? bridge.deriveCommentDecorationCloudPalette(replyDecId)
+        : null;
+    const previewHtml =
+      typeof bridge.renderQuotedPreviewContentHtml === 'function'
+        ? bridge.renderQuotedPreviewContentHtml(
+            state.replyTo.previewText || (state.replyTo.hasReel ? 'Shared a reel' : 'Message'),
+            state.replyTo.stickerCode
+          )
+        : esc(state.replyTo.previewText || 'Message');
+
+    return `
+      <div class="au-chat-reply-banner ${palette ? 'has-reply-dec' : ''}" ${palette ? `style="${palette.cssVars}"` : ''}>
+        <div class="au-chat-reply-banner-body">
+          <span class="au-chat-reply-banner-label">Replying to @${esc(state.replyTo.senderName)}</span>
+          <span class="au-chat-reply-banner-text">${previewHtml}</span>
+        </div>
+        <button type="button" class="au-chat-reply-cancel" data-chat-action="cancel-reply" aria-label="Cancel reply">✕</button>
+      </div>
+    `;
   }
 
   function render() {
@@ -1077,10 +1693,17 @@ export function createFeedChatController(bridge) {
     const uid = currentUserId();
     const connClass = state.offline ? 'is-offline' : state.wsStatus === 'connected' ? 'is-live' : 'is-syncing';
     const connText = state.offline ? 'Offline' : state.wsStatus === 'connected' ? 'Live' : 'Reconnecting...';
+    const maxTags = bridge.MAX_MENTIONS_PER_CONTENT || 5;
+    const mentionCheck = typeof bridge.validateContentMentions === 'function'
+      ? bridge.validateContentMentions(state.draft, state.taggedUsers.length)
+      : { ok: true, totalMentions: state.taggedUsers.length };
+    const composerPreviewHtml =
+      typeof bridge.renderComposerEmojiPreviewHtml === 'function'
+        ? bridge.renderComposerEmojiPreviewHtml(state.draft)
+        : '';
 
     containerEl.innerHTML = `
       <div class="au-chat-shell">
-        <!-- Compact Native Chat Header -->
         <div class="au-chat-header">
           <div class="au-chat-header-left">
             <h3 class="au-chat-room-title">Feed Chat</h3>
@@ -1099,7 +1722,6 @@ export function createFeedChatController(bridge) {
 
         ${state.offline ? `<div class="au-chat-offline-bar">You are offline. Messages will sync when connection returns.</div>` : ''}
 
-        <!-- Scrollable Message Feed -->
         <div class="au-chat-messages-wrap">
           <div class="au-chat-messages" role="log" aria-live="polite" aria-label="Feed Chat messages">
             ${renderMessagesInnerHtml()}
@@ -1110,36 +1732,22 @@ export function createFeedChatController(bridge) {
           </button>
         </div>
 
-        <!-- Bottom Composer Area (Keyboard-aware on mobile, Enter/Shift+Enter on desktop) -->
         ${
           uid
             ? `
               <div class="au-chat-composer-wrap">
-                ${
-                  state.replyTo
-                    ? `
-                      <div class="au-chat-reply-banner">
-                        <div class="au-chat-reply-banner-body">
-                          <span class="au-chat-reply-banner-label">Replying to ${esc(state.replyTo.senderName)}</span>
-                          <span class="au-chat-reply-banner-text">${esc(state.replyTo.previewText || 'Message')}</span>
-                        </div>
-                        <button type="button" class="au-chat-reply-cancel" data-chat-action="cancel-reply" aria-label="Cancel reply">✕</button>
-                      </div>
-                    `
-                    : ''
-                }
-                ${
-                  state.emojiPickerOpen
-                    ? `
-                      <div class="au-chat-emoji-tray" role="dialog" aria-label="Emoji picker">
-                        ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-emoji-btn" data-insert-emoji="${em}">${em}</button>`).join('')}
-                      </div>
-                    `
-                    : ''
-                }
+                <div id="au-feed-mention-dropdown" class="mention-dropdown au-chat-mention-dropdown"></div>
+                ${renderReplyBannerHtml()}
+                <div id="au-feed-tag-chips-slot">${renderTagChipsHtml()}</div>
+                <div id="au-feed-composer-emoji-preview-slot">${composerPreviewHtml}</div>
+                ${renderEmojiTrayHtml()}
+                <div class="au-chat-composer-meta">
+                  <span class="au-chat-mention-hint">Type @ to tag members</span>
+                  <span id="au-feed-mention-counter" class="tag-count-pill ${mentionCheck.ok ? '' : 'over-limit'}">${mentionCheck.totalMentions}/${maxTags} tagged</span>
+                </div>
                 <div class="au-chat-composer-row">
-                  <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Emojis">☺</button>
-                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="Message Feed Chat...">${esc(state.draft)}</textarea>
+                  <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Custom & standard emojis">☺</button>
+                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to @${esc(state.replyTo.senderName)}...` : 'Message Feed Chat... (use @ to tag)'}">${esc(state.draft)}</textarea>
                   <button type="button" class="au-chat-send-btn" id="au-feed-chat-send" aria-label="Send message" title="Send (Enter)">
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                   </button>
@@ -1156,6 +1764,8 @@ export function createFeedChatController(bridge) {
 
     bindShellEvents();
     bindMessageListEvents();
+    renderMentionDropdownInPlace();
+    hydrateEmojis();
   }
 
   function autoResizeComposer(textarea) {
@@ -1176,12 +1786,81 @@ export function createFeedChatController(bridge) {
     if (el) el.remove();
   }
 
+  function setReplyTargetFromMsg(msg) {
+    if (!msg) return;
+    const rawBody = String(msg.content || '');
+    const sCode = typeof bridge.extractFirstStickerCode === 'function'
+      ? bridge.extractFirstStickerCode(rawBody)
+      : null;
+    state.replyTo = {
+      messageId: msg.id,
+      authorUserId: msg.user_id || null,
+      senderName: msg.username || 'Member',
+      previewText: rawBody ? rawBody.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message'),
+      stickerCode: sCode,
+      decorationId: resolveEffectiveDecorationId(msg.user_id, msg.comment_decoration_id),
+      hasReel: Boolean(msg.shared_reel)
+    };
+    render();
+    containerEl?.querySelector('#au-feed-chat-input')?.focus();
+  }
+
+  async function addMentionTagToComposer(uid, uname, avatarKey = 'avatar_1') {
+    const cleanName = String(uname || '').trim();
+    if (!cleanName) return;
+    if (!currentUserId()) {
+      bridge.showToast('Sign in to tag or reply to members.', true);
+      return;
+    }
+    let resolvedUser = uid ? { id: uid, username: cleanName, avatar_key: avatarKey || 'avatar_1' } : null;
+    if (!resolvedUser && typeof bridge.searchMentionableUsers === 'function') {
+      try {
+        const found = await bridge.searchMentionableUsers(cleanName, 10);
+        resolvedUser = (found || []).find((u) => String(u.username || '').toLowerCase() === cleanName.toLowerCase()) || null;
+      } catch (_) {}
+    }
+    if (resolvedUser?.id) {
+      if (resolvedUser.id === currentUserId()) {
+        bridge.showToast('You cannot tag yourself.');
+        return;
+      }
+      const maxTags = bridge.MAX_MENTIONS_PER_CONTENT || 5;
+      const check = typeof bridge.validateContentMentions === 'function'
+        ? bridge.validateContentMentions(state.draft, state.taggedUsers.length)
+        : { totalMentions: state.taggedUsers.length };
+      if (check.totalMentions < maxTags && !state.taggedUsers.some((t) => t.id === resolvedUser.id)) {
+        state.taggedUsers = [...state.taggedUsers, resolvedUser];
+        renderComposerMetaStripsInPlace();
+        bridge.showToast(`Tagged @${resolvedUser.username}`);
+      } else if (check.totalMentions >= maxTags) {
+        bridge.showToast(`Maximum ${maxTags} tagged users per message.`, true);
+      }
+    } else {
+      insertTextAtCursor(state.draft && !/\s$/.test(state.draft) ? ` @${cleanName} ` : `@${cleanName} `);
+    }
+  }
+
+  function bindTagChipRemoveButtons() {
+    containerEl?.querySelectorAll('[data-feed-remove-tag]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.getAttribute('data-feed-remove-tag'));
+        state.taggedUsers = state.taggedUsers.filter((_, i) => i !== idx);
+        renderComposerMetaStripsInPlace();
+      };
+    });
+  }
+
   function bindMessageListEvents() {
     if (!containerEl) return;
 
     containerEl.querySelectorAll('[data-open-reel]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
+        if (state.suppressNextClick) {
+          state.suppressNextClick = false;
+          return;
+        }
         const ytId = btn.getAttribute('data-open-reel') || '';
         const reelMeta = {
           youtube_id: ytId,
@@ -1194,11 +1873,20 @@ export function createFeedChatController(bridge) {
       };
     });
 
-    containerEl.querySelectorAll('[data-jump-msg]').forEach((btn) => {
+    containerEl.querySelectorAll('[data-jump-msg], [data-jump-comment]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        const mid = btn.getAttribute('data-jump-msg');
+        const mid = btn.getAttribute('data-jump-msg') || btn.getAttribute('data-jump-comment');
         if (mid) scrollToMessageById(mid);
+      };
+    });
+
+    containerEl.querySelectorAll('[data-mention-click-name]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const uname = btn.getAttribute('data-mention-click-name') || '';
+        const uid = btn.getAttribute('data-mention-click-uid') || '';
+        addMentionTagToComposer(uid, uname);
       };
     });
 
@@ -1217,15 +1905,7 @@ export function createFeedChatController(bridge) {
         e.stopPropagation();
         const mid = btn.getAttribute('data-quick-reply');
         const msg = state.messages.find((m) => m.id === mid);
-        if (!msg) return;
-        state.replyTo = {
-          messageId: msg.id,
-          senderName: msg.username || 'Member',
-          previewText: msg.content ? msg.content.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message'),
-          hasReel: Boolean(msg.shared_reel)
-        };
-        render();
-        containerEl?.querySelector('#au-feed-chat-input')?.focus();
+        if (msg) setReplyTargetFromMsg(msg);
       };
     });
 
@@ -1238,15 +1918,62 @@ export function createFeedChatController(bridge) {
       };
     });
 
-    // Right-click desktop context menu on message bubbles
+    // Desktop right-click + Mobile 450ms long-press context menu on message bubbles
     containerEl.querySelectorAll('[data-msg-bubble]').forEach((bubble) => {
+      const mid = bubble.getAttribute('data-msg-bubble');
       bubble.oncontextmenu = (e) => {
-        const mid = bubble.getAttribute('data-msg-bubble');
+        if (e.target.closest('textarea, input')) return;
         const msg = state.messages.find((m) => m.id === mid);
         if (!msg || msg.deleted_at || msg._pending) return;
         e.preventDefault();
+        bubble.classList.remove('is-pressing');
         openContextMenuForMessage(mid, e.clientX, e.clientY);
       };
+
+      let lpTimer = null;
+      let startX = 0;
+      let startY = 0;
+      const clearLp = () => {
+        if (lpTimer) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+        bubble.classList.remove('is-pressing');
+      };
+      bubble.addEventListener(
+        'touchstart',
+        (e) => {
+          if (e.target.closest('textarea, input, button')) return;
+          const msg = state.messages.find((m) => m.id === mid);
+          if (!msg || msg.deleted_at || msg._pending) return;
+          const touch = e.touches && e.touches[0];
+          if (!touch) return;
+          startX = touch.clientX;
+          startY = touch.clientY;
+          bubble.classList.add('is-pressing');
+          lpTimer = setTimeout(() => {
+            lpTimer = null;
+            bubble.classList.remove('is-pressing');
+            state.suppressNextClick = true;
+            try { window.getSelection()?.removeAllRanges(); } catch (_) {}
+            try { navigator.vibrate?.(12); } catch (_) {}
+            openContextMenuForMessage(mid, startX, startY);
+          }, 450);
+        },
+        { passive: true }
+      );
+      bubble.addEventListener(
+        'touchmove',
+        (e) => {
+          const touch = e.touches && e.touches[0];
+          if (!touch || Math.hypot(touch.clientX - startX, touch.clientY - startY) > 8) {
+            clearLp();
+          }
+        },
+        { passive: true }
+      );
+      bubble.addEventListener('touchend', clearLp, { passive: true });
+      bubble.addEventListener('touchcancel', clearLp, { passive: true });
     });
 
     containerEl.querySelectorAll('[data-retry-msg]').forEach((btn) => {
@@ -1258,6 +1985,7 @@ export function createFeedChatController(bridge) {
           text: failed.content,
           sharedReel: failed.shared_reel,
           replyTo: failed.reply_to,
+          taggedUsers: failed.tagged_users_retry || [],
           retryTempId: tmpId
         });
       };
@@ -1316,7 +2044,6 @@ export function createFeedChatController(bridge) {
         }
         updateJumpLatestPill();
 
-        // Infinite scroll upward to load older messages
         if (scroller.scrollTop < 70 && state.hasMore && !state.loadingOlder && !state.loadingInitial) {
           fetchMessagesPage(false);
         }
@@ -1330,16 +2057,19 @@ export function createFeedChatController(bridge) {
       const text = String(inputEl?.value ?? state.draft ?? '').trim();
       if (!text) return;
       const replyPayload = state.replyTo ? { ...state.replyTo } : null;
+      const tagsPayload = [...state.taggedUsers];
       state.draft = '';
+      state.taggedUsers = [];
       state.replyTo = null;
       state.emojiPickerOpen = false;
+      state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
       if (inputEl) {
         inputEl.value = '';
         autoResizeComposer(inputEl);
       }
       render();
       containerEl?.querySelector('#au-feed-chat-input')?.focus();
-      await sendMessage({ text, replyTo: replyPayload });
+      await sendMessage({ text, replyTo: replyPayload, taggedUsers: tagsPayload });
     };
 
     if (inputEl) {
@@ -1347,8 +2077,37 @@ export function createFeedChatController(bridge) {
       inputEl.oninput = () => {
         state.draft = inputEl.value;
         autoResizeComposer(inputEl);
+        renderComposerMetaStripsInPlace();
+        checkComposerMentionQuery(inputEl);
       };
       inputEl.onkeydown = (e) => {
+        if (state.mentionState.active && state.mentionState.users.length > 0) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            state.mentionState.selectedIdx = (state.mentionState.selectedIdx + 1) % state.mentionState.users.length;
+            renderMentionDropdownInPlace();
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            state.mentionState.selectedIdx =
+              (state.mentionState.selectedIdx - 1 + state.mentionState.users.length) % state.mentionState.users.length;
+            renderMentionDropdownInPlace();
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
+            renderMentionDropdownInPlace();
+            return;
+          }
+          if (e.key === 'Enter' || e.key === 'Tab') {
+            e.preventDefault();
+            const picked = state.mentionState.users[state.mentionState.selectedIdx] || state.mentionState.users[0];
+            if (picked) applySelectedMention(picked);
+            return;
+          }
+        }
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
           doSend();
@@ -1359,16 +2118,28 @@ export function createFeedChatController(bridge) {
       sendBtn.onclick = () => doSend();
     }
 
+    bindTagChipRemoveButtons();
+
+    containerEl.querySelectorAll('[data-emoji-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        const mode = btn.getAttribute('data-emoji-mode') === 'standard' ? 'standard' : 'community';
+        if (state.emojiMode === mode) return;
+        state.emojiMode = mode;
+        render();
+      };
+    });
+
+    containerEl.querySelectorAll('[data-insert-custom-emoji]').forEach((btn) => {
+      btn.onclick = () => {
+        const eid = btn.getAttribute('data-insert-custom-emoji') || '';
+        if (eid) insertTextAtCursor(`[emoji:${eid}]`);
+      };
+    });
+
     containerEl.querySelectorAll('[data-insert-emoji]').forEach((btn) => {
       btn.onclick = () => {
         const em = btn.getAttribute('data-insert-emoji') || '';
-        const inp = containerEl?.querySelector('#au-feed-chat-input');
-        state.draft = `${inp ? inp.value : state.draft}${em}`;
-        if (inp) {
-          inp.value = state.draft;
-          autoResizeComposer(inp);
-          inp.focus();
-        }
+        if (em) insertTextAtCursor(em);
       };
     });
 
@@ -1384,6 +2155,11 @@ export function createFeedChatController(bridge) {
           render();
         } else if (act === 'toggle-emoji') {
           state.emojiPickerOpen = !state.emojiPickerOpen;
+          if (state.emojiPickerOpen && bridge.EmojiCacheManager?.ensureMetadata) {
+            bridge.EmojiCacheManager.ensureMetadata(false).then(() => {
+              if (state.active && state.emojiPickerOpen) render();
+            });
+          }
           render();
         } else if (act === 'open-blocked') {
           state.blockedPanelOpen = true;
@@ -1413,16 +2189,15 @@ export function createFeedChatController(bridge) {
           return;
         }
         if (act === 'reply') {
-          state.replyTo = {
-            messageId: msg.id,
-            senderName: msg.username || 'Member',
-            previewText: msg.content ? msg.content.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message'),
-            hasReel: Boolean(msg.shared_reel)
-          };
+          setReplyTargetFromMsg(msg);
+        } else if (act === 'tag') {
           render();
-          containerEl?.querySelector('#au-feed-chat-input')?.focus();
+          addMentionTagToComposer(msg.user_id, msg.username || 'Member', msg.avatar_key || 'avatar_1');
         } else if (act === 'copy') {
-          navigator.clipboard?.writeText?.(msg.content || '').then(() => bridge.showToast('Message copied.')).catch(() => {});
+          const plain = typeof bridge.formatPlainPreviewWithEmojis === 'function'
+            ? bridge.formatPlainPreviewWithEmojis(msg.content || '')
+            : (msg.content || '');
+          navigator.clipboard?.writeText?.(plain).then(() => bridge.showToast('Message copied.')).catch(() => {});
           render();
         } else if (act === 'edit') {
           state.editingMessageId = msg.id;
@@ -1488,6 +2263,10 @@ export function createFeedChatController(bridge) {
         if (state.contextMenu && !e.target?.closest?.('.au-chat-ctx-menu, [data-open-menu]')) {
           closeContextMenu();
         }
+        if (state.mentionState.active && !e.target?.closest?.('#au-feed-mention-dropdown, #au-feed-chat-input')) {
+          state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
+          renderMentionDropdownInPlace();
+        }
       };
       document.addEventListener('click', onDocClick);
       globalClickCleanup = () => document.removeEventListener('click', onDocClick);
@@ -1514,14 +2293,27 @@ export function createFeedChatController(bridge) {
       containerEl = el;
       onOpenReel = callbacks.onOpenReel || null;
       if (callbacks.onUnreadChange) onUnreadChange = callbacks.onUnreadChange;
+      if (callbacks.targetMessageId) {
+        state.pendingJumpMessageId = String(callbacks.targetMessageId);
+      }
       state.active = true;
       attachGlobalListeners();
       attachMobileKeyboardSupport();
       ensureRealtimeConnected();
       loadBlockedUsers();
+      if (bridge.EmojiCacheManager?.ensureMetadata) {
+        bridge.EmojiCacheManager.ensureMetadata(false).then(() => {
+          if (state.active) hydrateEmojis();
+        });
+      }
       render();
       if (state.messages.length === 0) {
         fetchMessagesPage(true);
+      } else if (state.pendingJumpMessageId) {
+        const jumpId = state.pendingJumpMessageId;
+        state.pendingJumpMessageId = null;
+        setTimeout(() => scrollToMessageById(jumpId), 80);
+        scheduleMarkRead();
       } else {
         scrollToBottom(false);
         scheduleMarkRead();
@@ -1531,11 +2323,60 @@ export function createFeedChatController(bridge) {
       state.active = false;
       state.contextMenu = null;
       state.emojiPickerOpen = false;
+      state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
       if (viewportCleanup) {
         viewportCleanup();
         viewportCleanup = null;
       }
       containerEl = null;
+    },
+    openMessageById(messageId) {
+      if (!messageId) return;
+      state.pendingJumpMessageId = String(messageId);
+      if (state.active && state.messages.length > 0 && !state.loadingInitial) {
+        const jumpId = state.pendingJumpMessageId;
+        state.pendingJumpMessageId = null;
+        scrollToMessageById(jumpId);
+      }
+    },
+    syncOwnCustomization(patch = {}) {
+      const uid = patch.userId || currentUserId();
+      if (!uid) return;
+      const existing = profileCache.get(uid) || {};
+      const nextKey = patch.avatarKey
+        ? normalizeAvatarKey(patch.avatarKey)
+        : (existing.avatar_key || bridge.getProfile()?.avatarKey || 'avatar_1');
+      const nextDec =
+        patch.commentDecorationId !== undefined
+          ? normDecId(patch.commentDecorationId)
+          : (existing.comment_decoration_id ?? normDecId(bridge.getProfile()?.commentDecorationId));
+      const nextName = patch.username || existing.username || bridge.getProfile()?.username || 'You';
+      profileCache.set(uid, {
+        ...existing,
+        username: nextName,
+        avatar_key: nextKey,
+        comment_decoration_id: nextDec
+      });
+      state.messages = state.messages.map((m) => {
+        let next = m;
+        if (m.user_id === uid) {
+          next = { ...next, username: nextName, avatar_key: nextKey, comment_decoration_id: nextDec };
+        }
+        if (next.reply_to && (next.reply_to.authorUserId === uid || next.reply_to.author_user_id === uid)) {
+          next = {
+            ...next,
+            reply_to: { ...next.reply_to, senderName: nextName, decorationId: nextDec }
+          };
+        }
+        return next;
+      });
+      if (state.active) {
+        renderMessagesListInPlace();
+        const replyBannerWrap = containerEl?.querySelector('.au-chat-reply-banner');
+        if (replyBannerWrap && state.replyTo?.authorUserId === uid) {
+          render();
+        }
+      }
     },
     async shareReelToChat(reel, caption = '') {
       if (!reel || !isValidYouTubeId(reel.youtube_id)) {

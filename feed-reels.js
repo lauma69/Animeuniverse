@@ -1,11 +1,13 @@
 // ============================================================================
 // ANIME UNIVERSE — Feed Reels Module (Vertical 9:16 Official YouTube Player)
-// Strict YouTube IFrame API compliance, lazy player pool, honest speed controls,
-// long-press 2x acceleration, draggable progress seek, and direct Feed Chat share.
+// Strict YouTube IFrame API compliance, explicit initialization & recovery states,
+// category-targeted discovery, preserved player across tab switches, honest
+// speed controls, long-press 2x acceleration, draggable progress seek, and
+// direct Feed Chat sharing.
 // ============================================================================
 
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-const REELS_CACHE_KEY = 'au_feed_reels_cache_v1';
+const REELS_CACHE_KEY = 'au_feed_reels_cache_v2';
 const REELS_MUTE_KEY = 'au_feed_reels_muted';
 
 const REEL_CATEGORIES = [
@@ -91,15 +93,65 @@ export function sanitizeReelThumbUrl(rawUrl, youtubeId) {
   return fallback;
 }
 
+function classifyDiscoveryFailure(err) {
+  const msg = String(err?.message || err || '').trim();
+  const status = Number(err?.status || 0);
+  const lower = msg.toLowerCase();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      initStatus: 'offline',
+      error: 'You are offline. Reconnect to discover and stream anime Reels.'
+    };
+  }
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('network request failed')) {
+    return {
+      initStatus: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'init_failed',
+      error: 'Network request failed while contacting the Reels discovery service.'
+    };
+  }
+  if (status === 429 || lower.includes('quota_exceeded') || lower.includes('quotaexceeded') || lower.includes('daily quota')) {
+    return {
+      initStatus: 'quota_exceeded',
+      error: msg || 'YouTube Data API daily quota exceeded. Please try again later.'
+    };
+  }
+  if (status === 404 || lower.includes('requested function was not found') || lower.includes('"not_found"')) {
+    return {
+      initStatus: 'init_failed',
+      error: 'The Supabase Edge Function "feed-reels-discovery" is not deployed yet. Deploy it and configure YOUTUBE_API_KEY in Edge Function Secrets.'
+    };
+  }
+  if (status === 503 || lower.includes('youtube_api_key')) {
+    return {
+      initStatus: 'init_failed',
+      error: 'Server secret YOUTUBE_API_KEY is missing in Supabase Edge Function Secrets.'
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      initStatus: 'init_failed',
+      error: msg || 'Reels discovery authorization failed.'
+    };
+  }
+  return {
+    initStatus: 'init_failed',
+    error: msg || 'Unable to initialize Reels Pool right now.'
+  };
+}
+
 export function createFeedReelsController(bridge) {
   const state = {
     reels: [],
     currentIndex: 0,
     category: 'all',
+    poolTotal: null, // Authoritative total count across all categories returned by get_feed_reels_page
+    initStatus: 'loading', // 'loading' | 'ready' | 'empty_pool' | 'empty_category' | 'init_failed' | 'quota_exceeded' | 'offline'
     loading: false,
     loadingMore: false,
     hasMore: true,
     error: '',
+    errorDetail: '',
     offline: typeof navigator !== 'undefined' ? !navigator.onLine : false,
     syncingAdmin: false,
     active: false,
@@ -135,13 +187,13 @@ export function createFeedReelsController(bridge) {
   let longPressTimer = null;
   let longPressStartX = 0;
   let longPressStartY = 0;
-  let preloadedThumbs = new Set();
+  const preloadedThumbs = new Set();
+  const discoveryAttemptedByCat = new Set();
   let keydownBound = null;
   let onlineBound = null;
   let offlineBound = null;
   let onShareRequest = null;
   let onReturnToChat = null;
-  let autoDiscoveryAttempted = false;
 
   function esc(v) {
     return bridge.escapeHtml(String(v ?? ''));
@@ -178,7 +230,7 @@ export function createFeedReelsController(bridge) {
     return state.reels[state.currentIndex] || null;
   }
 
-  function prewarmNearbyReels() {
+  function prewarmNearbyReels(allowLoadMore = true) {
     const indices = [state.currentIndex + 1, state.currentIndex + 2, state.currentIndex - 1];
     for (const idx of indices) {
       const r = state.reels[idx];
@@ -191,7 +243,7 @@ export function createFeedReelsController(bridge) {
         img.src = url;
       }
     }
-    if (state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 4) {
+    if (allowLoadMore && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 4) {
       fetchReelsPage(false);
     }
   }
@@ -359,6 +411,126 @@ export function createFeedReelsController(bridge) {
     syncControlsDom();
   }
 
+  function renderSpeedPopoverHtml() {
+    if (!state.speedMenuOpen) return '';
+    const rates = state.availableRates.length > 0 ? state.availableRates : [1];
+    const hasChoices = rates.length > 1;
+    return `
+      <div class="au-reel-speed-popover" role="menu" aria-label="Playback speed">
+        <div class="au-reel-speed-head">Playback Speed</div>
+        ${
+          hasChoices
+            ? `<div class="au-reel-speed-list">
+                ${rates.map((r) => `
+                  <button type="button" class="au-reel-speed-opt ${state.playbackRate === r ? 'active' : ''}" data-reel-rate="${r}">
+                    <span>${r === 1 ? '1× Normal' : `${r}×`}</span>
+                    ${state.playbackRate === r ? '<span>✓</span>' : ''}
+                  </button>
+                `).join('')}
+              </div>`
+            : `<div class="au-reel-speed-unavail">Speed control isn't available for this YouTube video.</div>`
+        }
+      </div>
+    `;
+  }
+
+  function syncSpeedPopoverDom() {
+    const wrap = containerEl?.querySelector('.au-reel-speed-wrap');
+    if (!wrap) return;
+    const oldPop = wrap.querySelector('.au-reel-speed-popover');
+    if (oldPop) oldPop.remove();
+    if (state.speedMenuOpen) {
+      wrap.insertAdjacentHTML('beforeend', renderSpeedPopoverHtml());
+      wrap.querySelectorAll('[data-reel-rate]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const r = Number(btn.getAttribute('data-reel-rate') || 1);
+          state.speedMenuOpen = false;
+          applyPlaybackRate(r);
+          syncSpeedPopoverDom();
+        };
+      });
+    }
+  }
+
+  function syncReelStageMetadataInPlace() {
+    if (!containerEl) return false;
+    const reel = getCurrentReel();
+    const card = containerEl.querySelector('.au-reel-stage-card');
+    if (!reel || !card) return false;
+    if (state.unavailableMap.has(reel.youtube_id)) return false;
+    if (!card.querySelector('#au-reel-yt-host')) return false;
+
+    const ytWatchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(reel.youtube_id)}`;
+    const catLabel = CATEGORY_LABELS[reel.category] || 'Anime Edit';
+
+    card.setAttribute('data-youtube-id', reel.youtube_id);
+    card.classList.remove('slide-up', 'slide-down');
+    if (state.transitionDir === 'up') card.classList.add('slide-up');
+    else if (state.transitionDir === 'down') card.classList.add('slide-down');
+
+    const catBadge = card.querySelector('.au-reel-cat-badge');
+    if (catBadge) catBadge.textContent = catLabel;
+
+    const srcLink = card.querySelector('.au-reel-source-link');
+    if (srcLink) srcLink.setAttribute('href', ytWatchUrl);
+
+    const titleEl = card.querySelector('.au-reel-title');
+    if (titleEl) {
+      titleEl.textContent = reel.title || 'Anime Edit';
+      titleEl.setAttribute('title', reel.title || '');
+    }
+
+    const chEl = card.querySelector('.au-reel-channel');
+    if (chEl) chEl.textContent = reel.channel_title || 'YouTube';
+
+    const counterEl = containerEl.querySelector('.au-reel-counter');
+    if (counterEl) counterEl.textContent = `${state.currentIndex + 1} / ${state.reels.length}${state.hasMore ? '+' : ''}`;
+
+    const prevBtn = containerEl.querySelector('[data-reel-action="prev"]');
+    if (prevBtn) prevBtn.disabled = state.currentIndex <= 0;
+    const nextBtn = containerEl.querySelector('[data-reel-action="next"]');
+    if (nextBtn) nextBtn.disabled = state.currentIndex >= state.reels.length - 1 && !state.hasMore;
+
+    syncSpeedPopoverDom();
+    syncControlsDom();
+    return true;
+  }
+
+  function syncControlsDom() {
+    if (!containerEl) return;
+    const playBtn = containerEl.querySelector('[data-reel-action="toggle-play"]');
+    if (playBtn) {
+      playBtn.setAttribute('aria-label', state.isPlaying ? 'Pause' : 'Play');
+      playBtn.innerHTML = state.isPlaying
+        ? `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`
+        : `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
+    }
+    const muteBtn = containerEl.querySelector('[data-reel-action="toggle-mute"]');
+    if (muteBtn) {
+      muteBtn.setAttribute('aria-label', state.isMuted ? 'Unmute' : 'Mute');
+      muteBtn.classList.toggle('is-muted', state.isMuted);
+      muteBtn.innerHTML = state.isMuted
+        ? `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
+        : `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+    }
+    const speedBtn = containerEl.querySelector('[data-reel-action="toggle-speed"]');
+    if (speedBtn) {
+      speedBtn.textContent = `${state.playbackRate}×`;
+      speedBtn.classList.toggle('is-boosted', state.playbackRate !== 1);
+    }
+    const boostBadge = containerEl.querySelector('.au-reel-boost-badge');
+    if (boostBadge) {
+      boostBadge.classList.toggle('visible', state.longPressActive);
+      boostBadge.textContent = `${state.playbackRate}× Speed`;
+    }
+    const loader = containerEl.querySelector('.au-reel-buffer-pill');
+    if (loader) {
+      loader.classList.toggle('visible', state.playerBuffering && !state.unavailableMap.has(getCurrentReel()?.youtube_id));
+    }
+    updateProgressDomInPlace();
+  }
+
   async function mountActivePlayer() {
     if (!state.active || !containerEl) return;
     const reel = getCurrentReel();
@@ -374,14 +546,17 @@ export function createFeedReelsController(bridge) {
     const hostEl = containerEl.querySelector('#au-reel-yt-host');
     if (!hostEl) return;
 
-    // Fast path: reuse existing YT.Player with loadVideoById for instant switching!
+    // Fast path: reuse existing YT.Player with loadVideoById (or resume same video without reload!)
     if (state.player && state.playerReady && typeof state.player.loadVideoById === 'function' && hostEl.querySelector('iframe')) {
       if (state.playerMountedVideoId === reel.youtube_id) {
         try {
           if (state.isMuted) state.player.mute();
           else state.player.unMute();
-          state.player.playVideo();
+          const ps = state.player.getPlayerState?.();
+          if (ps !== 1 && ps !== 3) state.player.playVideo();
         } catch (_) {}
+        startProgressLoop();
+        syncControlsDom();
         return;
       }
       state.playerMountedVideoId = reel.youtube_id;
@@ -466,7 +641,6 @@ export function createFeedReelsController(bridge) {
             } else if (code === 3) {
               state.playerBuffering = true;
             } else if (code === 0) {
-              // Loop current short cleanly
               try {
                 ev.target.seekTo(0, true);
                 ev.target.playVideo();
@@ -485,13 +659,14 @@ export function createFeedReelsController(bridge) {
             const failedReel = getCurrentReel();
             const reason =
               errCode === 101 || errCode === 150
-                ? 'Embedding was disabled by the video owner.'
+                ? 'Embedding was disabled by the video owner (YouTube restriction).'
                 : errCode === 100
                   ? 'This video was removed or set to private on YouTube.'
-                  : 'This video is temporarily unavailable to play.';
+                  : errCode === 2
+                    ? 'Invalid YouTube video ID.'
+                    : 'This video cannot be played in the embedded player right now.';
             if (failedReel?.youtube_id) {
               state.unavailableMap.set(failedReel.youtube_id, reason);
-              // Notify backend to auto-retire broken reels cleanly
               if (bridge.getSession()?.accessToken) {
                 bridge.supabaseRequest('/rest/v1/rpc/mark_feed_reel_unavailable', 'POST', {
                   p_youtube_id: failedReel.youtube_id
@@ -505,25 +680,89 @@ export function createFeedReelsController(bridge) {
       });
     } catch (err) {
       state.playerBuffering = false;
+      state.initStatus = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'init_failed';
       state.error = err?.message || 'Unable to initialize YouTube player.';
-      render();
+      if (state.reels.length === 0) render();
+      else bridge.showToast(state.error, true);
     }
   }
 
-  async function fetchReelsPage(reset = false) {
+  async function runDiscovery({ force = false, category = state.category, queriesPerRun = null } = {}) {
+    if (state.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      state.offline = true;
+      state.initStatus = 'offline';
+      state.error = 'Network unavailable. Reconnect to discover anime Reels.';
+      return { ok: false, initStatus: 'offline', upserted: 0 };
+    }
+
+    try {
+      const payload = {
+        force: Boolean(force),
+        category: category || 'all'
+      };
+      if (queriesPerRun) payload.queriesPerRun = queriesPerRun;
+
+      const data = await bridge.supabaseRequest('/functions/v1/feed-reels-discovery', 'POST', payload);
+
+      if (data?.quota_exhausted && Number(data?.verified_upserted || 0) === 0) {
+        return {
+          ok: false,
+          initStatus: 'quota_exceeded',
+          error: data.error || 'YouTube Data API quota exceeded. Please try again later.',
+          upserted: 0,
+          data
+        };
+      }
+      if (data?.skipped || data?.ok === false) {
+        const cls = classifyDiscoveryFailure(new Error(data.reason || data.error || 'Discovery unavailable.'));
+        return {
+          ok: false,
+          initStatus: cls.initStatus,
+          error: data.reason || data.error || cls.error,
+          upserted: Number(data?.verified_upserted || 0),
+          data
+        };
+      }
+      return {
+        ok: true,
+        upserted: Number(data?.verified_upserted || 0),
+        code: data?.code || data?.status || 'synced',
+        data
+      };
+    } catch (err) {
+      const cls = classifyDiscoveryFailure(err);
+      return {
+        ok: false,
+        initStatus: cls.initStatus,
+        error: cls.error,
+        upserted: 0
+      };
+    }
+  }
+
+  async function fetchReelsPage(reset = false, opts = {}) {
+    const manualRetry = Boolean(opts.manualRetry);
     if (reset) {
       state.loading = true;
+      state.initStatus = state.offline ? 'offline' : 'loading';
       state.error = '';
       state.hasMore = true;
-      const cached = readCachedReels(state.category);
-      if (cached && cached.items.length > 0 && state.reels.length === 0) {
-        state.reels = cached.items;
-        state.hasMore = cached.hasMore;
-        state.loading = false;
-        render();
-        mountActivePlayer();
-        prewarmNearbyReels();
+
+      if (!manualRetry) {
+        const cached = readCachedReels(state.category);
+        if (cached && cached.items.length > 0 && state.reels.length === 0) {
+          state.reels = cached.items;
+          state.hasMore = cached.hasMore;
+          state.initStatus = 'ready';
+          state.loading = false;
+          render();
+          mountActivePlayer();
+          prewarmNearbyReels();
+        } else {
+          render();
+        }
       } else {
+        discoveryAttemptedByCat.delete(state.category);
         render();
       }
     } else {
@@ -538,62 +777,131 @@ export function createFeedReelsController(bridge) {
         p_offset: offset,
         p_category: state.category === 'all' ? null : state.category
       });
+
       const incoming = Array.isArray(res?.items) ? res.items.filter((r) => isValidYouTubeId(r?.youtube_id)) : [];
+      if (typeof res?.pool_total === 'number') {
+        state.poolTotal = Math.max(0, Number(res.pool_total));
+      }
+
+      let addedCount = incoming.length;
       if (reset) {
-        state.reels = incoming;
+        const seen = new Set();
+        state.reels = incoming.filter((item) => {
+          if (seen.has(item.youtube_id)) return false;
+          seen.add(item.youtube_id);
+          return true;
+        });
         state.currentIndex = 0;
+        addedCount = state.reels.length;
       } else {
+        addedCount = 0;
         const seen = new Set(state.reels.map((r) => r.youtube_id));
         for (const item of incoming) {
           if (!seen.has(item.youtube_id)) {
             seen.add(item.youtube_id);
             state.reels.push(item);
+            addedCount += 1;
           }
         }
       }
-      state.hasMore = Boolean(res?.has_more);
+      state.hasMore = reset ? Boolean(res?.has_more) : (Boolean(res?.has_more) && addedCount > 0);
       state.error = '';
-      writeCachedReels(state.category, state.reels, state.hasMore);
 
-      // Automatically initialize empty pool or trigger background 12h freshness sync via Supabase Edge Function
-      if (reset && !autoDiscoveryAttempted && bridge.getSession()?.accessToken) {
-        autoDiscoveryAttempted = true;
-        const poolWasEmpty = state.reels.length === 0;
-        ensureDiscoveryFreshness(poolWasEmpty);
+      if (state.reels.length > 0) {
+        state.initStatus = 'ready';
+        writeCachedReels(state.category, state.reels, state.hasMore);
+        // Passive background freshness check on initial 'all' load (never clears reels on background error)
+        if (reset && !discoveryAttemptedByCat.has(`bg:${state.category}`)) {
+          discoveryAttemptedByCat.add(`bg:${state.category}`);
+          runDiscovery({ force: false, category: state.category }).then((disc) => {
+            if (disc.ok && disc.upserted > 0) {
+              if (state.reels.length === 0 && state.active) {
+                fetchReelsPage(true);
+              } else {
+                state.hasMore = true;
+              }
+            }
+          });
+        }
+      } else {
+        // Pool or active category has 0 items -> trigger active initialization synchronously!
+        const catKey = state.category || 'all';
+        const shouldDiscover = manualRetry || !discoveryAttemptedByCat.has(catKey);
+        if (shouldDiscover) {
+          discoveryAttemptedByCat.add(catKey);
+          state.loading = true;
+          state.initStatus = 'loading';
+          render();
+
+          const disc = await runDiscovery({
+            force: manualRetry,
+            category: catKey,
+            queriesPerRun: catKey === 'all' ? 8 : 4
+          });
+
+          if (disc.ok && disc.upserted > 0) {
+            // Re-query DB immediately now that verified reels were inserted
+            const refreshed = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_reels_page', 'POST', {
+              p_limit: 15,
+              p_offset: 0,
+              p_category: catKey === 'all' ? null : catKey
+            });
+            const freshItems = Array.isArray(refreshed?.items)
+              ? refreshed.items.filter((r) => isValidYouTubeId(r?.youtube_id))
+              : [];
+            if (typeof refreshed?.pool_total === 'number') {
+              state.poolTotal = Math.max(0, Number(refreshed.pool_total));
+            }
+            state.reels = freshItems;
+            state.currentIndex = 0;
+            state.hasMore = Boolean(refreshed?.has_more);
+            if (freshItems.length > 0) {
+              state.initStatus = 'ready';
+              writeCachedReels(catKey, freshItems, state.hasMore);
+            } else {
+              state.initStatus =
+                state.category !== 'all' && Number(state.poolTotal || 0) > 0
+                  ? 'empty_category'
+                  : 'empty_pool';
+            }
+          } else if (!disc.ok) {
+            state.initStatus = disc.initStatus || 'init_failed';
+            state.error = disc.error || 'Reels discovery failed.';
+          } else {
+            // Discovery ran cleanly with 0 new results
+            state.initStatus =
+              state.category !== 'all' && Number(state.poolTotal || 0) > 0
+                ? 'empty_category'
+                : 'empty_pool';
+          }
+        } else {
+          state.initStatus =
+            state.category !== 'all' && Number(state.poolTotal || 0) > 0
+              ? 'empty_category'
+              : 'empty_pool';
+        }
       }
     } catch (err) {
       if (reset && state.reels.length === 0) {
-        state.error = err?.message || 'Unable to load Reels feed right now.';
+        const cls = classifyDiscoveryFailure(err);
+        state.initStatus = cls.initStatus;
+        state.error = cls.error;
       }
     } finally {
       state.loading = false;
       state.loadingMore = false;
-      render();
-      if (state.active && state.reels.length > 0) {
-        mountActivePlayer();
-        prewarmNearbyReels();
-      }
-    }
-  }
-
-  async function ensureDiscoveryFreshness(reloadIfEmpty = false) {
-    try {
-      if (reloadIfEmpty) {
-        state.syncingAdmin = true;
+      if (reset || state.reels.length === 0) {
         render();
-      }
-      const data = await bridge.supabaseRequest('/functions/v1/feed-reels-discovery', 'POST', {
-        force: false
-      });
-      if (Number(data?.verified_upserted || 0) > 0 && state.active) {
-        await fetchReelsPage(true);
-      }
-    } catch (_) {
-      // Silently ignore background auto-sync errors (e.g., function not yet deployed)
-    } finally {
-      if (reloadIfEmpty) {
-        state.syncingAdmin = false;
-        render();
+        if (state.active && state.reels.length > 0) {
+          mountActivePlayer();
+          prewarmNearbyReels(false);
+        }
+      } else {
+        if (!syncReelStageMetadataInPlace()) {
+          render();
+          if (state.active && state.reels.length > 0) mountActivePlayer();
+        }
+        prewarmNearbyReels(false);
       }
     }
   }
@@ -608,24 +916,22 @@ export function createFeedReelsController(bridge) {
     state.syncingAdmin = true;
     render();
     try {
-      const data = await bridge.supabaseRequest('/functions/v1/feed-reels-discovery', 'POST', {
+      const disc = await runDiscovery({
         force: true,
+        category: state.category || 'all',
         queriesPerRun: 8
       });
-      if (data?.skipped) {
-        bridge.showToast(
-          data.reason || 'Discovery sync unavailable — add YOUTUBE_API_KEY in Supabase Edge Function Secrets.',
-          true
-        );
+      if (!disc.ok) {
+        if (state.reels.length === 0) {
+          state.initStatus = disc.initStatus || 'init_failed';
+          state.error = disc.error || 'Discovery sync failed.';
+        }
+        bridge.showToast(disc.error || 'Discovery sync failed.', true);
       } else {
-        bridge.showToast(`Synced ${data?.verified_upserted || 0} fresh anime reels.`);
+        bridge.showToast(`Synced ${disc.upserted} fresh verified reels.`);
+        discoveryAttemptedByCat.delete(state.category || 'all');
         await fetchReelsPage(true);
       }
-    } catch (err) {
-      bridge.showToast(
-        err?.message || 'Unable to reach feed-reels-discovery Edge Function. Deploy it in Supabase and set YOUTUBE_API_KEY.',
-        true
-      );
     } finally {
       state.syncingAdmin = false;
       render();
@@ -647,7 +953,11 @@ export function createFeedReelsController(bridge) {
     state.speedMenuOpen = false;
     state.transitionDir = delta > 0 ? 'up' : 'down';
     state.currentIndex = nextIdx;
-    render();
+
+    // Fast path: preserve active player iframe & update stage chrome in-place when possible
+    if (!syncReelStageMetadataInPlace()) {
+      render();
+    }
     mountActivePlayer();
     prewarmNearbyReels();
     setTimeout(() => {
@@ -682,69 +992,13 @@ export function createFeedReelsController(bridge) {
       state.reels.unshift(normalized);
       state.currentIndex = 0;
     }
+    state.initStatus = 'ready';
     state.speedMenuOpen = false;
     if (state.active) {
-      render();
+      if (!syncReelStageMetadataInPlace()) render();
       mountActivePlayer();
       prewarmNearbyReels();
     }
-  }
-
-  function syncControlsDom() {
-    if (!containerEl) return;
-    const playBtn = containerEl.querySelector('[data-reel-action="toggle-play"]');
-    if (playBtn) {
-      playBtn.setAttribute('aria-label', state.isPlaying ? 'Pause' : 'Play');
-      playBtn.innerHTML = state.isPlaying
-        ? `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`
-        : `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
-    }
-    const muteBtn = containerEl.querySelector('[data-reel-action="toggle-mute"]');
-    if (muteBtn) {
-      muteBtn.setAttribute('aria-label', state.isMuted ? 'Unmute' : 'Mute');
-      muteBtn.classList.toggle('is-muted', state.isMuted);
-      muteBtn.innerHTML = state.isMuted
-        ? `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
-        : `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
-    }
-    const speedBtn = containerEl.querySelector('[data-reel-action="toggle-speed"]');
-    if (speedBtn) {
-      speedBtn.textContent = `${state.playbackRate}×`;
-      speedBtn.classList.toggle('is-boosted', state.playbackRate !== 1);
-    }
-    const boostBadge = containerEl.querySelector('.au-reel-boost-badge');
-    if (boostBadge) {
-      boostBadge.classList.toggle('visible', state.longPressActive);
-      boostBadge.textContent = `${state.playbackRate}× Speed`;
-    }
-    const loader = containerEl.querySelector('.au-reel-buffer-pill');
-    if (loader) {
-      loader.classList.toggle('visible', state.playerBuffering && !state.unavailableMap.has(getCurrentReel()?.youtube_id));
-    }
-    updateProgressDomInPlace();
-  }
-
-  function renderSpeedPopoverHtml() {
-    if (!state.speedMenuOpen) return '';
-    const rates = state.availableRates.length > 0 ? state.availableRates : [1];
-    const hasChoices = rates.length > 1;
-    return `
-      <div class="au-reel-speed-popover" role="menu" aria-label="Playback speed">
-        <div class="au-reel-speed-head">Playback Speed</div>
-        ${
-          hasChoices
-            ? `<div class="au-reel-speed-list">
-                ${rates.map((r) => `
-                  <button type="button" class="au-reel-speed-opt ${state.playbackRate === r ? 'active' : ''}" data-reel-rate="${r}">
-                    <span>${r === 1 ? '1× Normal' : `${r}×`}</span>
-                    ${state.playbackRate === r ? '<span>✓</span>' : ''}
-                  </button>
-                `).join('')}
-              </div>`
-            : `<div class="au-reel-speed-unavail">Speed control isn't available for this YouTube video.</div>`
-        }
-      </div>
-    `;
   }
 
   function render() {
@@ -753,6 +1007,8 @@ export function createFeedReelsController(bridge) {
     const prof = bridge.getProfile();
     const isAdmin = Boolean(prof?.isAdmin || prof?.role === 'admin');
     const unavailableReason = reel ? state.unavailableMap.get(reel.youtube_id) : null;
+    const catLabel = CATEGORY_LABELS[state.category] || 'Selected';
+
     const catBarHtml = `
       <div class="au-reels-cat-strip" role="tablist" aria-label="Reel categories">
         ${REEL_CATEGORIES.map((c) => `
@@ -764,42 +1020,81 @@ export function createFeedReelsController(bridge) {
     `;
 
     let stageHtml = '';
-    if (state.offline && !reel) {
+    if ((state.offline && !reel) || state.initStatus === 'offline') {
       stageHtml = `
-        <div class="au-reel-empty-card">
+        <div class="au-reel-empty-card" data-init-status="offline">
           <div class="au-reel-empty-icon">📡</div>
-          <h3>You're offline</h3>
-          <p>Reconnect to the internet to stream anime Reels from YouTube.</p>
-          <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry</button>
+          <h3>Network Unavailable</h3>
+          <p>${esc(state.error || 'Reconnect to the internet to stream anime Reels from YouTube.')}</p>
+          <div class="au-reel-empty-actions">
+            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry</button>
+          </div>
         </div>
       `;
     } else if (state.loading && !reel) {
       stageHtml = `
-        <div class="au-reel-skeleton">
+        <div class="au-reel-skeleton" data-init-status="loading">
           <div class="au-reel-spinner"></div>
-          <span>Loading anime Reels...</span>
+          <span>Discovering & verifying anime Reels...</span>
         </div>
       `;
-    } else if (state.error && !reel) {
+    } else if (!reel && state.initStatus === 'quota_exceeded') {
       stageHtml = `
-        <div class="au-reel-empty-card">
+        <div class="au-reel-empty-card" data-init-status="quota_exceeded">
+          <div class="au-reel-empty-icon">⏳</div>
+          <h3>API Quota Exceeded</h3>
+          <p>${esc(state.error || 'The YouTube Data API daily quota has been reached. Fresh video discovery will resume once quota resets.')}</p>
+          <div class="au-reel-empty-actions">
+            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Try Again</button>
+            ${
+              state.category !== 'all'
+                ? `<button type="button" class="au-feed-btn-secondary" data-reel-action="reset-cat">View All Reels</button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    } else if (!reel && (state.initStatus === 'init_failed' || state.error)) {
+      stageHtml = `
+        <div class="au-reel-empty-card" data-init-status="init_failed">
           <div class="au-reel-empty-icon">⚠️</div>
-          <h3>Couldn't load Reels</h3>
-          <p>${esc(state.error)}</p>
-          <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Try Again</button>
+          <h3>Reels Initialization Failed</h3>
+          <p>${esc(state.error || 'Unable to load or discover Reels right now.')}</p>
+          <div class="au-reel-empty-actions">
+            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry Initialization</button>
+            ${
+              isAdmin
+                ? `<button type="button" class="au-feed-btn-secondary" data-reel-action="admin-sync" ${state.syncingAdmin ? 'disabled' : ''}>
+                    ${state.syncingAdmin ? 'Syncing Reels...' : 'Force Sync'}
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    } else if (!reel && state.initStatus === 'empty_category') {
+      stageHtml = `
+        <div class="au-reel-empty-card" data-init-status="empty_category">
+          <div class="au-reel-empty-icon">🎞️</div>
+          <h3>No ${esc(catLabel)} Reels Yet</h3>
+          <p>No verified playable reels are currently indexed in the ${esc(catLabel)} category.</p>
+          <div class="au-reel-empty-actions">
+            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Discover ${esc(catLabel)} Reels</button>
+            <button type="button" class="au-feed-btn-secondary" data-reel-action="reset-cat">View All Reels</button>
+          </div>
         </div>
       `;
     } else if (!reel) {
       stageHtml = `
-        <div class="au-reel-empty-card">
+        <div class="au-reel-empty-card" data-init-status="empty_pool">
           <div class="au-reel-empty-icon">🎬</div>
-          <h3>Reels Pool Initializing</h3>
-          <p>Anime Universe discovers verified anime, donghua, AMV, and phonk edits automatically via Supabase Edge Functions and YouTube Data API v3.</p>
+          <h3>No Playable Reels Available</h3>
+          <p>Discovery completed, but no verified embeddable anime videos are currently available in the pool.</p>
           <div class="au-reel-empty-actions">
-            <button type="button" class="au-feed-btn-secondary" data-reel-action="retry">Refresh Feed</button>
+            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry Discovery</button>
             ${
               isAdmin
-                ? `<button type="button" class="au-feed-btn-primary" data-reel-action="admin-sync" ${state.syncingAdmin ? 'disabled' : ''}>
+                ? `<button type="button" class="au-feed-btn-secondary" data-reel-action="admin-sync" ${state.syncingAdmin ? 'disabled' : ''}>
                     ${state.syncingAdmin ? 'Syncing Reels...' : 'Sync Reels Now'}
                   </button>`
                 : ''
@@ -809,12 +1104,12 @@ export function createFeedReelsController(bridge) {
       `;
     } else {
       const ytWatchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(reel.youtube_id)}`;
-      const catLabel = CATEGORY_LABELS[reel.category] || 'Anime Edit';
+      const activeCatLabel = CATEGORY_LABELS[reel.category] || 'Anime Edit';
       const slideCls = state.transitionDir === 'up' ? 'slide-up' : state.transitionDir === 'down' ? 'slide-down' : '';
       const pct = state.duration > 0 ? Math.min(100, Math.max(0, (state.currentTime / state.duration) * 100)) : 0;
 
       stageHtml = `
-        <div class="au-reel-viewport-wrap">
+        <div class="au-reel-viewport-wrap" data-init-status="ready">
           <div class="au-reel-stage-card ${slideCls}" data-youtube-id="${esc(reel.youtube_id)}">
             ${
               state.returnToChatOnBack
@@ -828,7 +1123,7 @@ export function createFeedReelsController(bridge) {
               <span class="au-reel-mini-spin"></span> Loading...
             </div>
 
-            <!-- Official YouTube IFrame Player Container (Unobstructed for full policy compliance) -->
+            <!-- Official YouTube IFrame Player Container -->
             <div class="au-reel-video-box">
               ${
                 unavailableReason
@@ -853,11 +1148,11 @@ export function createFeedReelsController(bridge) {
               </div>
             </div>
 
-            <!-- Compact Native Footer Chrome (Title, Source Attribution, Minimal Controls + Single SHARE Action) -->
+            <!-- Compact Native Footer Chrome -->
             <div class="au-reel-footer-chrome">
               <div class="au-reel-meta-col">
                 <div class="au-reel-badges-row">
-                  <span class="au-reel-cat-badge">${esc(catLabel)}</span>
+                  <span class="au-reel-cat-badge">${esc(activeCatLabel)}</span>
                   <a class="au-reel-source-link" href="${ytWatchUrl}" target="_blank" rel="noopener noreferrer" title="Watch on YouTube">
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>
                     <span>YouTube</span>
@@ -895,7 +1190,7 @@ export function createFeedReelsController(bridge) {
                   </button>
                 </div>
 
-                <!-- Single Social Action: SHARE into Feed Chat -->
+                <!-- Share into Feed Chat -->
                 <button type="button" class="au-reel-share-btn" data-reel-action="share" aria-label="Share reel to Feed Chat">
                   <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
                   <span>Share</span>
@@ -904,7 +1199,7 @@ export function createFeedReelsController(bridge) {
             </div>
           </div>
 
-          <!-- Side Vertical Navigation Controls (Desktop & Quick Touch Tap) -->
+          <!-- Side Vertical Navigation Controls -->
           <div class="au-reel-nav-rail">
             <button type="button" class="au-reel-nav-btn" data-reel-action="prev" ${state.currentIndex <= 0 ? 'disabled' : ''} aria-label="Previous reel" title="Previous (↑)">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
@@ -951,12 +1246,17 @@ export function createFeedReelsController(bridge) {
         else if (act === 'toggle-speed') {
           refreshAvailableRates();
           state.speedMenuOpen = !state.speedMenuOpen;
-          render();
-          if (state.playerMountedVideoId !== getCurrentReel()?.youtube_id) mountActivePlayer();
+          syncSpeedPopoverDom();
         } else if (act === 'prev') navigateReel(-1);
         else if (act === 'next') navigateReel(1);
-        else if (act === 'retry') fetchReelsPage(true);
-        else if (act === 'admin-sync') triggerAdminDiscoverySync();
+        else if (act === 'retry') fetchReelsPage(true, { manualRetry: true });
+        else if (act === 'reset-cat') {
+          state.category = 'all';
+          state.reels = [];
+          state.currentIndex = 0;
+          destroyPlayer();
+          fetchReelsPage(true);
+        } else if (act === 'admin-sync') triggerAdminDiscoverySync();
         else if (act === 'back-to-chat') {
           state.returnToChatOnBack = false;
           if (typeof onReturnToChat === 'function') onReturnToChat();
@@ -976,12 +1276,10 @@ export function createFeedReelsController(bridge) {
         const r = Number(btn.getAttribute('data-reel-rate') || 1);
         state.speedMenuOpen = false;
         applyPlaybackRate(r);
-        const pop = containerEl?.querySelector('.au-reel-speed-popover');
-        if (pop) pop.remove();
+        syncSpeedPopoverDom();
       };
     });
 
-    // Long-press 2× acceleration on dedicated Hold button (works cleanly on mobile & desktop without interfering with swipe or YouTube iframe)
     const holdBtn = containerEl.querySelector('[data-reel-hold="2x"]');
     if (holdBtn) {
       const startHold = (e) => {
@@ -1010,7 +1308,6 @@ export function createFeedReelsController(bridge) {
       holdBtn.addEventListener('contextmenu', (e) => e.preventDefault());
     }
 
-    // Draggable progress seek bar
     const seekEl = containerEl.querySelector('[data-reel-seekbar="1"]');
     if (seekEl) {
       const seekAtClientX = (clientX, commit) => {
@@ -1042,7 +1339,6 @@ export function createFeedReelsController(bridge) {
       seekEl.addEventListener('pointercancel', finishSeek);
     }
 
-    // Touch vertical swipe up/down & mouse wheel on outer Reels body (never blocks YouTube iframe taps)
     const bodyEl = containerEl.querySelector('.au-reels-body');
     if (bodyEl) {
       bodyEl.addEventListener('wheel', (e) => {
@@ -1107,10 +1403,11 @@ export function createFeedReelsController(bridge) {
     if (!onlineBound) {
       onlineBound = () => {
         state.offline = false;
-        if (state.active && state.reels.length === 0) fetchReelsPage(true);
+        if (state.active && state.reels.length === 0) fetchReelsPage(true, { manualRetry: true });
       };
       offlineBound = () => {
         state.offline = true;
+        if (state.reels.length === 0) state.initStatus = 'offline';
         if (state.active) render();
       };
       window.addEventListener('online', onlineBound);
@@ -1120,11 +1417,55 @@ export function createFeedReelsController(bridge) {
 
   return {
     mount(el, callbacks = {}) {
+      const sameContainer = containerEl === el;
+      const curReel = getCurrentReel();
+      const preservedIframe = Boolean(
+        sameContainer &&
+        el?.querySelector('#au-reel-yt-host iframe') &&
+        state.player &&
+        state.playerReady &&
+        curReel &&
+        state.playerMountedVideoId === curReel.youtube_id
+      );
+
       containerEl = el;
       onShareRequest = callbacks.onShare || null;
       onReturnToChat = callbacks.onReturnToChat || null;
       state.active = true;
       attachGlobalListeners();
+
+      if (preservedIframe) {
+        // Keep playing/paused iframe intact when switching Feed Chat <-> Reels!
+        const backPill = el.querySelector('[data-reel-action="back-to-chat"]');
+        if (Boolean(backPill) !== Boolean(state.returnToChatOnBack)) {
+          if (state.returnToChatOnBack) {
+            el.querySelector('.au-reel-stage-card')?.insertAdjacentHTML(
+              'afterbegin',
+              `<button type="button" class="au-reel-back-chat-pill" data-reel-action="back-to-chat">← Back to Chat</button>`
+            );
+            const added = el.querySelector('[data-reel-action="back-to-chat"]');
+            if (added) {
+              added.onclick = (e) => {
+                e.stopPropagation();
+                state.returnToChatOnBack = false;
+                if (typeof onReturnToChat === 'function') onReturnToChat();
+              };
+            }
+          } else {
+            backPill?.remove();
+          }
+        }
+        mountActivePlayer();
+        prewarmNearbyReels();
+        return;
+      }
+
+      if (sameContainer && el?.querySelector('#au-reel-yt-host iframe') && state.player && state.playerReady && syncReelStageMetadataInPlace()) {
+        mountActivePlayer();
+        prewarmNearbyReels();
+        return;
+      }
+
       render();
       if (state.reels.length === 0) {
         fetchReelsPage(true);
@@ -1143,6 +1484,16 @@ export function createFeedReelsController(bridge) {
       pausePlayback();
     },
     openSpecificReel,
-    getCurrentReel
+    setCategory(nextCat = 'all') {
+      const catId = String(nextCat || 'all');
+      if (catId === state.category && state.reels.length > 0) return;
+      state.category = catId;
+      state.reels = [];
+      state.currentIndex = 0;
+      destroyPlayer();
+      fetchReelsPage(true);
+    },
+    getCurrentReel,
+    getInitStatus: () => state.initStatus
   };
 }

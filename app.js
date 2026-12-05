@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.42.0';
+import { createUnifiedFeed } from './feed.js?v=2.43.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -917,11 +917,13 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
       xp: 0,
       bio: '',
       memberStatus: isGuest ? 'guest' : 'active',
+      role: isGuest ? 'guest' : 'member',
       isAdmin: false
     };
   }
   try {
     const parsed = JSON.parse(localStorage.getItem(key) || '{}') || {};
+    const roleVal = String(parsed.role || (parsed.isAdmin ? 'admin' : (isGuest ? 'guest' : 'member'))).toLowerCase();
     return {
       userId: sessionObj ? sessionObj.userId : guestId,
       username: parsed.username || defaultUsername,
@@ -930,7 +932,8 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
       xp: Number(parsed.xp || 0),
       bio: parsed.bio || '',
       memberStatus: parsed.memberStatus || (isGuest ? 'guest' : 'active'),
-      isAdmin: Boolean(parsed.isAdmin)
+      role: roleVal,
+      isAdmin: Boolean(parsed.isAdmin || roleVal === 'admin')
     };
   } catch (_) {
     return {
@@ -941,6 +944,7 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
       xp: 0,
       bio: '',
       memberStatus: isGuest ? 'guest' : 'active',
+      role: isGuest ? 'guest' : 'member',
       isAdmin: false
     };
   }
@@ -1454,6 +1458,20 @@ let toastTimer = null;
 function showToast(message, isError = false) {
   state.toastMessage = String(message || '');
   state.toastError = Boolean(isError);
+  if (typeof document !== 'undefined' && document.body) {
+    let el = document.getElementById('au-toast-banner');
+    if (state.toastMessage) {
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'au-toast-banner';
+        document.body.appendChild(el);
+      }
+      el.className = `au-toast ${state.toastError ? 'error' : ''}`;
+      el.textContent = state.toastMessage;
+    } else if (el) {
+      el.remove();
+    }
+  }
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     state.toastMessage = '';
@@ -2215,7 +2233,14 @@ async function supabaseRequest(path, method = 'GET', body = undefined, prefer = 
   let data = {};
   try { data = JSON.parse(text); } catch (_) { data = text; }
   if (!resp.ok) {
-    throw new Error((data && (data.msg || data.error_description || data.message || data.error)) || 'Cloud request failed');
+    const errMsg =
+      (data && (data.msg || data.error_description || data.message || data.error)) ||
+      `Cloud request failed (${resp.status})`;
+    const err = new Error(errMsg);
+    err.status = resp.status;
+    err.code = data && typeof data === 'object' ? (data.code || '') : '';
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -2898,7 +2923,7 @@ async function loadCloudData(silent = false) {
       supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id,airing_day_of_week`).catch(() => null),
       supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=*,collection_anime(anime_id)&order=updated_at.desc`).catch(() => null),
       supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=*`).catch(() => []),
-      supabaseRequest(`/rest/v1/community_members?user_id=eq.${uid}&select=status`).catch(() => [])
+      supabaseRequest(`/rest/v1/community_members?user_id=eq.${uid}&select=status,role`).catch(() => [])
     ]);
 
     // Guard against session switching while request was in flight
@@ -3003,9 +3028,11 @@ async function loadCloudData(silent = false) {
     }
 
     const cmStatus = Array.isArray(cmRows) && cmRows.length > 0 ? cmRows[0].status : '';
+    const cmRole = Array.isArray(cmRows) && cmRows.length > 0 ? String(cmRows[0].role || '').trim().toLowerCase() : '';
     if (Array.isArray(prof) && prof.length > 0) {
       const p = prof.find((row) => !row.id || row.id === activeUserId) || prof[0];
       const loadedName = String(p.username || '').trim();
+      const effectiveRole = String(p.role || cmRole || 'member').trim().toLowerCase();
       const needsProfileSetup =
         state.session?.onboardingCompleted === false || isPlaceholderOrEmailName(loadedName);
       state.profile = {
@@ -3016,7 +3043,8 @@ async function loadCloudData(silent = false) {
         xp: Math.max(0, Number(p.xp || 0)),
         bio: p.bio || '',
         memberStatus: cmStatus || p.member_status || 'active',
-        isAdmin: Boolean(p.is_admin)
+        role: effectiveRole,
+        isAdmin: Boolean(p.is_admin) || effectiveRole === 'admin' || cmRole === 'admin'
       };
       saveProfileCache();
       checkAndNotifyCustomizationUnlock(getUserXp());
@@ -10310,6 +10338,15 @@ function renderMentionsDisplayHtml(mentions) {
   `;
 }
 
+async function searchMentionableUsers(query, limit = 10) {
+  if (!state.session) return [];
+  const rows = await supabaseRequest('/rest/v1/rpc/search_mentionable_users', 'POST', {
+    p_query: String(query || '').trim(),
+    p_limit: Math.max(1, Math.min(20, Number(limit) || 10))
+  });
+  return Array.isArray(rows) ? rows : [];
+}
+
 // ============================================================================
 // CUSTOM EMOJI MULTI-LAYER CACHE ENGINE (SUPABASE STORAGE + CACHE API + LAZY)
 // - Stores ONLY emoji IDs ([emoji:<id>]) in DB/messages; never duplicates images
@@ -10487,7 +10524,7 @@ const EmojiCacheManager = {
           const prevCount = this.items.length;
           this.applyItems(fetched, true);
           this.preloadTopEmojis();
-          if (prevCount === 0 && (state.discussion.emojiTrayOpen || state.communityCommentsAnimeId !== null || state.tab === 'detail')) {
+          if (prevCount === 0 && (state.discussion.emojiTrayOpen || state.communityCommentsAnimeId !== null || state.tab === 'detail' || state.tab === 'feed')) {
             hydrateVisibleEmojiNodes();
           }
         }
@@ -12317,6 +12354,9 @@ function normalizeModernNotificationRow(row) {
     anime_title: meta.anime_title || '',
     anime_cover_image: meta.anime_cover_image || '',
     comment_id: meta.comment_id || meta.message_id || null,
+    message_id: meta.message_id || null,
+    target_screen: String(meta.screen || meta.target_screen || '').trim().toLowerCase(),
+    target_subtab: String(meta.subtab || '').trim().toLowerCase(),
     thread_id: meta.thread_id || meta.parent_id || null,
     reply_id: meta.reply_id || null,
     metadata: meta
@@ -13845,19 +13885,24 @@ function renderCommunityScreen() {
                   ${nState.items
                     .map((n) => {
                       const nType = n.notification_type || n.type || 'mention_comment';
+                      const isFeedNotif = n.target_screen === 'feed' || n.metadata?.screen === 'feed';
                       const actionLabel =
-                        nType === 'thread_reply'
-                          ? 'replied to you'
+                        nType === 'thread_reply' || nType === 'reply'
+                          ? (isFeedNotif ? 'replied to you in Feed Chat' : 'replied to you')
                           : nType === 'mention_reply'
                           ? 'tagged you in a reply'
+                          : isFeedNotif
+                          ? 'tagged you in Feed Chat'
                           : 'tagged you';
                       const snippet = formatPlainPreviewWithEmojis(n.preview_text || n.content_preview || '');
-                      const commName = (n.community_name && !/livtrak/i.test(n.community_name)) ? n.community_name : 'Community';
+                      const commName = isFeedNotif ? 'Feed Chat' : ((n.community_name && !/livtrak/i.test(n.community_name)) ? n.community_name : 'Community');
                       return `
                         <button
                           type="button"
                           class="tagged-you-card ${n.is_read ? '' : 'unread'}"
                           data-open-tagged-notif="${escapeHtml(n.id)}"
+                          data-notif-screen="${escapeHtml(isFeedNotif ? 'feed' : (n.target_screen || ''))}"
+                          data-notif-message="${escapeHtml(n.message_id || n.comment_id || '')}"
                           data-notif-anime="${Number(n.anime_id || 0)}"
                           data-notif-title="${escapeHtml(n.anime_title || '')}"
                           data-notif-cover="${escapeHtml(n.anime_cover_image || '')}"
@@ -13868,14 +13913,14 @@ function renderCommunityScreen() {
                           ${
                             n.anime_cover_image
                               ? `<img class="tagged-you-thumb" src="${escapeHtml(n.anime_cover_image)}" alt="" loading="lazy" />`
-                              : `<div class="tagged-you-thumb" style="display:grid;place-items:center;color:var(--accent-primary);font-weight:700;">★</div>`
+                              : `<div class="tagged-you-thumb" style="display:grid;place-items:center;color:var(--accent-primary);font-weight:700;">${isFeedNotif ? '💬' : '★'}</div>`
                           }
                           <div class="tagged-you-body">
                             <div class="tagged-you-meta-top">
                               <span class="tagged-you-community-pill">${escapeHtml(commName)}</span>
                               <span class="tagged-you-time">${escapeHtml(formatDiscussionTimestamp(n.created_at))}</span>
                             </div>
-                            <div class="tagged-you-anime-title">${escapeHtml(n.anime_title || `Anime #${n.anime_id}`)}</div>
+                            <div class="tagged-you-anime-title">${escapeHtml(isFeedNotif ? 'Anime Universe • Feed Chat' : (n.anime_title || `Anime #${n.anime_id}`))}</div>
                             <div class="tagged-you-who">
                               ${renderAvatarCircle(n.sender_avatar_key || 'avatar_1', n.sender_username || 'Member', 20)}
                               <span><strong style="color:var(--highlight);">@${escapeHtml(n.sender_username || 'Member')}</strong> ${actionLabel}</span>
@@ -15516,12 +15561,13 @@ function renderNotificationsScreen() {
                       : nType === 'reminder'
                       ? 'REMINDER'
                       : 'MESSAGE';
+                  const isFeedNotif = n.target_screen === 'feed' || n.metadata?.screen === 'feed';
                   const computedTitle =
                     n.title ||
                     (nType === 'thread_reply' || nType === 'reply'
-                      ? `@${n.sender_username || 'Member'} replied to your thread${n.anime_title ? ` on ${n.anime_title}` : ''}`
+                      ? `@${n.sender_username || 'Member'} replied to you${isFeedNotif ? ' in Feed Chat' : n.anime_title ? ` on ${n.anime_title}` : ''}`
                       : nType === 'mention_reply' || nType === 'mention_comment' || nType === 'mention'
-                      ? `@${n.sender_username || 'Member'} mentioned you${n.anime_title ? ` on ${n.anime_title}` : ''}`
+                      ? `@${n.sender_username || 'Member'} mentioned you${isFeedNotif ? ' in Feed Chat' : n.anime_title ? ` on ${n.anime_title}` : ''}`
                       : 'Anime Universe Notification');
                   return `
                     <div
@@ -15531,6 +15577,8 @@ function renderNotificationsScreen() {
                       <button
                         type="button"
                         data-open-notification="${escapeHtml(n.id)}"
+                        data-notif-screen="${escapeHtml(isFeedNotif ? 'feed' : (n.target_screen || ''))}"
+                        data-notif-message="${escapeHtml(n.message_id || n.comment_id || '')}"
                         data-notif-anime="${Number(n.anime_id || 0)}"
                         data-notif-comment="${escapeHtml(n.comment_id || '')}"
                         data-notif-thread="${escapeHtml(n.thread_id || '')}"
@@ -16208,8 +16256,7 @@ function renderInAppNotifBannerOverlay() {
 }
 
 function renderToastOverlay() {
-  if (!state.toastMessage) return '';
-  return `<div id="au-toast-banner" class="au-toast ${state.toastError ? 'error' : ''}">${escapeHtml(state.toastMessage)}</div>`;
+  return '';
 }
 
 function getFirstTimeNotifPopupFooterHtml() {
@@ -17181,10 +17228,45 @@ function getUnifiedFeedInstance() {
       getProfile: () => state.profile,
       renderAvatarCircle,
       escapeHtml,
-      showToast
+      showToast,
+      // Live Chat Feature Parity Ecosystem (Shared Single-Source-of-Truth)
+      EmojiCacheManager,
+      extractEmojiIdsFromText,
+      renderCustomEmojiSlotHtml,
+      extractSoloEmojiId,
+      isSoloUnicodeEmoji,
+      extractFirstStickerCode,
+      renderQuotedPreviewContentHtml,
+      renderComposerEmojiPreviewHtml,
+      hydrateVisibleEmojiNodes,
+      formatPlainPreviewWithEmojis,
+      MAX_MENTIONS_PER_CONTENT,
+      extractMentionTokens,
+      validateContentMentions,
+      detectActiveMentionQuery,
+      stripMentionTrigger,
+      renderMentionHighlightedHtml,
+      renderMentionsDisplayHtml,
+      renderSelectedTagChipsHtml,
+      searchMentionableUsers,
+      normalizeAvatarCompositeKey,
+      normalizeCommentDecorationId,
+      getCommentDecorationPreset,
+      getCommentDecorationDisplayMode,
+      deriveCommentDecorationCloudPalette,
+      renderCommentDecorationBubbleHtml,
+      renderCompactReplyQuoteHtml,
+      resolveAuthorEffectiveDecorationId
     });
   }
   return unifiedFeedInstance;
+}
+
+function openFeedChatNotification(messageId = null) {
+  state.inAppNotifBanner = null;
+  state.tab = 'feed';
+  renderApp();
+  getUnifiedFeedInstance().openChat({ targetMessageId: messageId ? String(messageId) : null });
 }
 
 function renderApp() {
@@ -17242,6 +17324,48 @@ function renderApp() {
   // Preserve live mounted Feed DOM (active YouTube player & chat composer) during background sync renders
   if (state.tab === 'feed' && sameTab && document.getElementById('au-unified-feed-root')) {
     updateCommunityRedDotsInPlace();
+    if (state.inAppNotifBanner && !document.getElementById('in-app-notif-banner') && typeof document !== 'undefined' && document.body) {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = renderInAppNotifBannerOverlay();
+      const bannerNode = wrap.firstElementChild;
+      if (bannerNode) {
+        document.body.appendChild(bannerNode);
+        const dismissBtn = bannerNode.querySelector('#btn-dismiss-in-app-notif');
+        if (dismissBtn) {
+          dismissBtn.onclick = (e) => {
+            e.stopPropagation();
+            state.inAppNotifBanner = null;
+            bannerNode.remove();
+          };
+        }
+        bannerNode.onclick = () => {
+          const b = state.inAppNotifBanner;
+          state.inAppNotifBanner = null;
+          bannerNode.remove();
+          if (b?.animeId) {
+            openCommunityHubForAnime(b.animeId, {
+              tab: 'discussion',
+              fallbackTitle: b.animeTitle || '',
+              fallbackCover: b.animeCover || '',
+              notificationId: b.id || null,
+              jumpTarget: b.commentId || b.threadId || b.replyId ? {
+                commentId: b.commentId || null,
+                threadId: b.threadId || null,
+                replyId: b.replyId || null
+              } : null
+            });
+          } else if (b?.targetScreen === 'feed') {
+            if (b.id) markNotificationRead(b.id).catch(() => {});
+            openFeedChatNotification(b.messageId || b.commentId || null);
+          } else {
+            state.tab = 'community';
+            state.communityViewTab = 'tagged';
+            loadUserNotifications(true);
+            renderApp();
+          }
+        };
+      }
+    }
     return;
   }
 
@@ -19089,6 +19213,13 @@ function bindAppEvents() {
   document.querySelectorAll('[data-open-tagged-notif]').forEach((btn) => {
     btn.onclick = () => {
       const notifId = btn.getAttribute('data-open-tagged-notif');
+      const targetScreen = btn.getAttribute('data-notif-screen') || '';
+      const targetMsg = btn.getAttribute('data-notif-message') || '';
+      if (targetScreen === 'feed') {
+        if (notifId) markNotificationRead(notifId).catch(() => {});
+        openFeedChatNotification(targetMsg || null);
+        return;
+      }
       const aid = Number(btn.getAttribute('data-notif-anime') || 0);
       if (!aid) return;
       openCommunityHubForAnime(aid, {
@@ -19381,6 +19512,9 @@ function bindAppEvents() {
             replyId: b.replyId || null
           } : null
         });
+      } else if (b?.targetScreen === 'feed') {
+        if (b.id) markNotificationRead(b.id).catch(() => {});
+        openFeedChatNotification(b.messageId || b.commentId || null);
       } else {
         state.tab = 'community';
         state.communityViewTab = 'tagged';
@@ -20515,6 +20649,8 @@ function bindAppEvents() {
   document.querySelectorAll('[data-open-notification]').forEach((btn) => {
     btn.onclick = async () => {
       const notifId = btn.getAttribute('data-open-notification');
+      const targetScreen = btn.getAttribute('data-notif-screen') || '';
+      const targetMsg = btn.getAttribute('data-notif-message') || '';
       const animeId = Number(btn.getAttribute('data-notif-anime'));
       const commentId = btn.getAttribute('data-notif-comment') || null;
       const threadId = btn.getAttribute('data-notif-thread') || null;
@@ -20523,6 +20659,8 @@ function bindAppEvents() {
       if (animeId > 0) {
         state.pendingNotificationJump = { animeId, commentId, threadId, replyId };
         await openAnimeDetail(animeId);
+      } else if (targetScreen === 'feed') {
+        openFeedChatNotification(targetMsg || commentId || null);
       } else {
         renderApp();
       }
@@ -20638,6 +20776,14 @@ function bindAppEvents() {
         comment_decoration_id: normalizeCommentDecorationId(state.profile?.commentDecorationId ?? existing.comment_decoration_id)
       });
     }
+    if (unifiedFeedInstance?.syncOwnCustomization) {
+      unifiedFeedInstance.syncOwnCustomization({
+        userId: myId,
+        username: state.profile?.username || state.session?.username || 'Member',
+        avatarKey: compositeKey,
+        commentDecorationId: state.profile?.commentDecorationId ?? null
+      });
+    }
   };
 
   const syncOwnCommentDecorationAcrossViews = (decorationId) => {
@@ -20667,6 +20813,14 @@ function bindAppEvents() {
         comment_decoration_id: normDec
       });
     }
+    if (unifiedFeedInstance?.syncOwnCustomization) {
+      unifiedFeedInstance.syncOwnCustomization({
+        userId: myId,
+        username: state.profile?.username || state.session?.username || 'Member',
+        avatarKey: state.profile?.avatarKey || 'avatar_1',
+        commentDecorationId: normDec
+      });
+    }
   };
 
   document.querySelectorAll('[data-set-comment-dec-mode]').forEach((el) => {
@@ -20676,6 +20830,9 @@ function bindAppEvents() {
       if (state.prefs.commentDecorationDisplayMode === nextMode) return;
       state.prefs.commentDecorationDisplayMode = nextMode;
       savePrefs();
+      if (unifiedFeedInstance?.syncOwnCustomization) {
+        unifiedFeedInstance.syncOwnCustomization({ displayMode: nextMode });
+      }
       renderApp();
       if (savedScrollTop !== null) {
         const grid = document.querySelector('.comment-dec-gallery-grid');
@@ -21748,6 +21905,8 @@ const NativeNotificationBridge = {
       const aid = Number(clickData.anime_id || 0);
       if (aid > 0) {
         await openAnimeDetail(aid);
+      } else if (clickData.target_screen === 'feed') {
+        openFeedChatNotification(clickData.message_id || clickData.comment_id || null);
       } else if (clickData.target_screen === 'community') {
         state.tab = 'community';
         state.communityViewTab = 'tagged';
@@ -21942,6 +22101,8 @@ const NativeNotificationBridge = {
     const delivered = await this.sendOsNotificationBar(payload.title, payload.body, {
       notificationId: nid,
       type: payload.type || 'message',
+      targetScreen: payload.targetScreen || '',
+      messageId: payload.messageId || null,
       animeId: payload.animeId || null,
       animeTitle: payload.animeTitle || '',
       animeCover: payload.animeCover || '',
@@ -21977,6 +22138,8 @@ const NativeNotificationBridge = {
       title,
       body,
       type: ntype,
+      targetScreen: rowMeta?.targetScreen || '',
+      messageId: rowMeta?.messageId || null,
       senderName: sender,
       senderAvatar: rowMeta?.senderAvatar || top?.latest_sender_avatar_key || 'avatar_1',
       animeId: rowMeta?.animeId || top?.anime_id || null,
@@ -22005,6 +22168,9 @@ if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
             replyId: d.replyId || null
           } : null
         });
+      } else if (d.targetScreen === 'feed') {
+        if (d.notificationId) markNotificationRead(d.notificationId).catch(() => {});
+        openFeedChatNotification(d.messageId || d.commentId || null);
       } else {
         state.tab = 'notifications';
         loadUserNotifications(true);
@@ -22133,6 +22299,8 @@ const NotificationRealtimeManager = {
                 title: normalized.title,
                 body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
                 type: normalized.type,
+                targetScreen: normalized.target_screen || '',
+                messageId: normalized.message_id || normalized.comment_id || null,
                 senderName: normalized.sender_username,
                 senderAvatar: normalized.sender_avatar_key,
                 animeId: normalized.anime_id,

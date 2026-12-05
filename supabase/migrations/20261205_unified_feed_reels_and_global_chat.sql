@@ -40,6 +40,24 @@ CREATE INDEX IF NOT EXISTS idx_feed_reels_category_discovered
     ON public.feed_reels (category, discovered_at DESC)
     WHERE is_available = TRUE;
 
+-- 1b. Discovery execution & quota audit log (strictly service_role managed)
+CREATE TABLE IF NOT EXISTS public.feed_discovery_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    trigger_source TEXT NOT NULL DEFAULT 'auto',
+    triggered_by UUID DEFAULT NULL,
+    category TEXT NOT NULL DEFAULT 'all',
+    status TEXT NOT NULL DEFAULT 'ok',
+    queries_run INTEGER NOT NULL DEFAULT 0,
+    candidates_found INTEGER NOT NULL DEFAULT 0,
+    verified_upserted INTEGER NOT NULL DEFAULT 0,
+    quota_exhausted BOOLEAN NOT NULL DEFAULT FALSE,
+    error_detail TEXT DEFAULT NULL,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_discovery_logs_started
+    ON public.feed_discovery_logs (started_at DESC);
+
 -- ----------------------------------------------------------------------------
 -- 2. GLOBAL FEED CHAT MESSAGES (Completely independent from anime_comments)
 -- ----------------------------------------------------------------------------
@@ -49,6 +67,7 @@ CREATE TABLE IF NOT EXISTS public.feed_chat_messages (
     content TEXT NOT NULL DEFAULT '' CHECK (char_length(content) <= 2000),
     reply_to JSONB DEFAULT NULL,
     shared_reel JSONB DEFAULT NULL,
+    mentions JSONB NOT NULL DEFAULT '[]'::jsonb,
     client_nonce TEXT DEFAULT NULL CHECK (client_nonce IS NULL OR char_length(client_nonce) BETWEEN 8 AND 80),
     edited_at TIMESTAMPTZ DEFAULT NULL,
     deleted_at TIMESTAMPTZ DEFAULT NULL,
@@ -60,6 +79,9 @@ CREATE TABLE IF NOT EXISTS public.feed_chat_messages (
         OR shared_reel IS NOT NULL
     )
 );
+
+ALTER TABLE public.feed_chat_messages
+    ADD COLUMN IF NOT EXISTS mentions JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_feed_chat_messages_created_desc
     ON public.feed_chat_messages (created_at DESC, id DESC);
@@ -152,6 +174,7 @@ END $$;
 -- 7. ROW-LEVEL SECURITY (RLS) POLICIES
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.feed_reels ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.feed_discovery_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.feed_chat_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.feed_chat_reactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.feed_chat_read_state ENABLE ROW LEVEL SECURITY;
@@ -162,6 +185,10 @@ ALTER TABLE public.feed_chat_reports ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS feed_reels_select_all ON public.feed_reels;
 CREATE POLICY feed_reels_select_all ON public.feed_reels
     FOR SELECT USING (is_available = TRUE);
+
+DROP POLICY IF EXISTS feed_discovery_logs_service_only ON public.feed_discovery_logs;
+CREATE POLICY feed_discovery_logs_service_only ON public.feed_discovery_logs
+    FOR ALL USING (FALSE) WITH CHECK (FALSE);
 
 -- 7.2 feed_chat_messages: signed-in users can read non-blocked messages; write via RPC or own-row checks
 DROP POLICY IF EXISTS feed_chat_messages_select_auth ON public.feed_chat_messages;
@@ -257,8 +284,13 @@ DECLARE
     v_offset INTEGER := GREATEST(COALESCE(p_offset, 0), 0);
     v_cat TEXT := NULLIF(lower(trim(COALESCE(p_category, ''))), '');
     v_total INTEGER;
+    v_pool_total INTEGER;
     v_items JSONB;
 BEGIN
+    SELECT COUNT(*)::INTEGER INTO v_pool_total
+    FROM public.feed_reels r
+    WHERE r.is_available = TRUE;
+
     SELECT COUNT(*)::INTEGER INTO v_total
     FROM public.feed_reels r
     WHERE r.is_available = TRUE
@@ -293,6 +325,7 @@ BEGIN
     RETURN jsonb_build_object(
         'items', v_items,
         'total', v_total,
+        'pool_total', v_pool_total,
         'has_more', (v_offset + v_limit) < v_total
     );
 END;
@@ -309,6 +342,7 @@ DECLARE
     v_uid UUID := auth.uid();
     v_yt TEXT := trim(COALESCE(p_youtube_id, ''));
     v_reports INTEGER := 0;
+    v_avail BOOLEAN := TRUE;
 BEGIN
     IF v_uid IS NULL THEN
         RETURN jsonb_build_object('ok', FALSE, 'reason', 'auth_required');
@@ -319,11 +353,12 @@ BEGIN
 
     UPDATE public.feed_reels
     SET unavailable_reports = unavailable_reports + 1,
-        is_available = CASE WHEN unavailable_reports + 1 >= 2 THEN FALSE ELSE is_available END
+        is_available = CASE WHEN unavailable_reports + 1 >= 2 THEN FALSE ELSE is_available END,
+        last_verified_at = NOW()
     WHERE youtube_id = v_yt
-    RETURNING unavailable_reports INTO v_reports;
+    RETURNING unavailable_reports, is_available INTO v_reports, v_avail;
 
-    RETURN jsonb_build_object('ok', TRUE, 'reports', COALESCE(v_reports, 0));
+    RETURN jsonb_build_object('ok', TRUE, 'reports', COALESCE(v_reports, 0), 'is_available', COALESCE(v_avail, FALSE));
 END;
 $$;
 
@@ -359,12 +394,16 @@ BEGIN
 END;
 $$;
 
--- 8.4 Send Global Feed Chat Message (rate-limited, deduplicated, server-validated)
+-- 8.4 Send Global Feed Chat Message (rate-limited, deduplicated, server-validated, mentions & notifications)
+DROP FUNCTION IF EXISTS public.send_feed_chat_message(TEXT, JSONB, JSONB, TEXT);
+DROP FUNCTION IF EXISTS public.send_feed_chat_message(TEXT, JSONB, JSONB, TEXT, UUID[]);
+
 CREATE OR REPLACE FUNCTION public.send_feed_chat_message(
     p_content TEXT DEFAULT '',
     p_reply_to JSONB DEFAULT NULL,
     p_shared_reel JSONB DEFAULT NULL,
-    p_client_nonce TEXT DEFAULT NULL
+    p_client_nonce TEXT DEFAULT NULL,
+    p_tagged_user_ids UUID[] DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -381,17 +420,26 @@ DECLARE
     v_avatar_url TEXT;
     v_avatar_frame TEXT;
     v_comment_dec TEXT;
+    v_author_xp INTEGER := 0;
     v_reply_clean JSONB := NULL;
     v_ref_id UUID := NULL;
+    v_ref_author_id UUID := NULL;
     v_ref_sender TEXT := NULL;
     v_ref_preview TEXT := NULL;
+    v_ref_dec TEXT := NULL;
+    v_ref_sticker TEXT := NULL;
     v_ref_has_reel BOOLEAN := FALSE;
+    v_sticker_match TEXT[];
     v_reel_clean JSONB := NULL;
     v_yt_id TEXT := NULL;
     v_reel_title TEXT := NULL;
     v_reel_channel TEXT := NULL;
     v_reel_thumb TEXT := NULL;
     v_reel_category TEXT := NULL;
+    v_mentions_json JSONB := '[]'::jsonb;
+    v_mention_ids UUID[] := ARRAY[]::UUID[];
+    v_mention_rec RECORD;
+    v_preview_text TEXT := '';
     v_existing public.feed_chat_messages%ROWTYPE;
     v_row public.feed_chat_messages%ROWTYPE;
 BEGIN
@@ -424,6 +472,7 @@ BEGIN
                     'content', v_existing.content,
                     'reply_to', v_existing.reply_to,
                     'shared_reel', v_existing.shared_reel,
+                    'mentions', COALESCE(v_existing.mentions, '[]'::jsonb),
                     'edited_at', v_existing.edited_at,
                     'deleted_at', v_existing.deleted_at,
                     'created_at', v_existing.created_at,
@@ -453,7 +502,6 @@ BEGIN
             RAISE EXCEPTION 'Invalid YouTube reel reference.';
         END IF;
 
-        -- Prefer authoritative metadata from feed_reels if available
         SELECT r.title, r.channel_title, r.thumbnail_url, r.category
         INTO v_reel_title, v_reel_channel, v_reel_thumb, v_reel_category
         FROM public.feed_reels r
@@ -493,8 +541,14 @@ BEGIN
         RAISE EXCEPTION 'Message cannot exceed 2000 characters.';
     END IF;
 
-    SELECT p.username, COALESCE(NULLIF(p.avatar_key, ''), 'avatar_1'), p.avatar_url, p.avatar_frame, p.comment_decoration_id
-    INTO v_username, v_avatar_key, v_avatar_url, v_avatar_frame, v_comment_dec
+    SELECT
+        p.username,
+        COALESCE(NULLIF(p.avatar_key, ''), 'avatar_1'),
+        p.avatar_url,
+        p.avatar_frame,
+        NULLIF(lower(trim(COALESCE(p.comment_decoration_id, ''))), ''),
+        COALESCE(p.xp, 0)
+    INTO v_username, v_avatar_key, v_avatar_url, v_avatar_frame, v_comment_dec, v_author_xp
     FROM public.profiles p
     WHERE p.id = v_uid;
 
@@ -502,7 +556,11 @@ BEGIN
         RAISE EXCEPTION 'Complete your profile before chatting.';
     END IF;
 
-    -- Resolve optional reply_to reference server-side
+    IF v_author_xp < 50 OR (v_comment_dec IS NOT NULL AND v_comment_dec !~ '^(comment_dec|dec)_[0-9]{1,3}$') THEN
+        v_comment_dec := NULL;
+    END IF;
+
+    -- Resolve optional reply_to reference server-side (preserving authorUserId, stickerCode, decorationId, hasReel)
     IF p_reply_to IS NOT NULL AND jsonb_typeof(p_reply_to) = 'object' THEN
         BEGIN
             v_ref_id := NULLIF(trim(COALESCE(p_reply_to->>'messageId', p_reply_to->>'id', '')), '')::UUID;
@@ -512,33 +570,100 @@ BEGIN
 
         IF v_ref_id IS NOT NULL THEN
             SELECT
+                rm.user_id,
                 COALESCE(rp.username, 'Member'),
                 CASE
                     WHEN rm.deleted_at IS NOT NULL THEN 'Message deleted'
-                    WHEN char_length(trim(rm.content)) > 0 THEN left(trim(rm.content), 140)
-                    WHEN rm.shared_reel IS NOT NULL THEN 'Shared reel: ' || left(COALESCE(rm.shared_reel->>'title', 'Anime Reel'), 110)
+                    WHEN char_length(trim(rm.content)) > 0 THEN left(trim(rm.content), 160)
+                    WHEN rm.shared_reel IS NOT NULL THEN 'Shared reel: ' || left(COALESCE(rm.shared_reel->>'title', 'Anime Reel'), 120)
                     ELSE ''
                 END,
+                COALESCE(rp.comment_decoration_id, NULL),
                 (rm.shared_reel IS NOT NULL)
-            INTO v_ref_sender, v_ref_preview, v_ref_has_reel
+            INTO v_ref_author_id, v_ref_sender, v_ref_preview, v_ref_dec, v_ref_has_reel
             FROM public.feed_chat_messages rm
             LEFT JOIN public.profiles rp ON rp.id = rm.user_id
             WHERE rm.id = v_ref_id
             LIMIT 1;
 
             IF v_ref_sender IS NOT NULL THEN
+                v_ref_sticker := lower(NULLIF(trim(COALESCE(p_reply_to->>'stickerCode', '')), ''));
+                IF v_ref_sticker IS NULL AND v_ref_preview <> '' THEN
+                    v_sticker_match := regexp_match(v_ref_preview, '\[emoji:([a-z0-9][a-z0-9_-]{0,63})\]', 'i');
+                    IF v_sticker_match IS NULL THEN
+                        v_sticker_match := regexp_match(v_ref_preview, ':([a-z0-9][a-z0-9_-]{0,63}):', 'i');
+                    END IF;
+                    IF v_sticker_match IS NOT NULL THEN
+                        v_ref_sticker := lower(v_sticker_match[1]);
+                    END IF;
+                END IF;
+
                 v_reply_clean := jsonb_build_object(
                     'messageId', v_ref_id::TEXT,
+                    'authorUserId', v_ref_author_id::TEXT,
                     'senderName', v_ref_sender,
                     'previewText', COALESCE(v_ref_preview, ''),
+                    'stickerCode', v_ref_sticker,
+                    'decorationId', v_ref_dec,
                     'hasReel', v_ref_has_reel
                 );
             END IF;
         END IF;
     END IF;
 
-    INSERT INTO public.feed_chat_messages (user_id, content, reply_to, shared_reel, client_nonce)
-    VALUES (v_uid, v_clean, v_reply_clean, v_reel_clean, v_nonce)
+    -- Resolve explicit tagged user IDs + inline @username tokens (up to 5 unique non-self recipients)
+    WITH raw_tokens AS (
+        SELECT lower(m[1]) AS uname, min(ord) AS first_pos
+        FROM regexp_matches(v_clean, '(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]{2,32})\b', 'g') WITH ORDINALITY AS t(m, ord)
+        GROUP BY lower(m[1])
+    ),
+    explicit_ids AS (
+        SELECT DISTINCT u_id, min(ord) AS first_pos
+        FROM unnest(COALESCE(p_tagged_user_ids, ARRAY[]::UUID[])) WITH ORDINALITY AS u(u_id, ord)
+        WHERE u_id IS NOT NULL AND u_id <> v_uid
+        GROUP BY u_id
+    ),
+    combined AS (
+        SELECT p.id AS mentioned_user_id, p.username AS mentioned_username, e.first_pos AS pos
+        FROM explicit_ids e
+        JOIN public.profiles p ON p.id = e.u_id
+        UNION ALL
+        SELECT p.id AS mentioned_user_id, p.username AS mentioned_username, (1000 + rt.first_pos)::INTEGER AS pos
+        FROM raw_tokens rt
+        JOIN public.profiles p ON lower(p.username) = rt.uname
+        WHERE p.id <> v_uid
+    ),
+    deduped AS (
+        SELECT DISTINCT ON (c.mentioned_user_id)
+            c.mentioned_user_id,
+            c.mentioned_username,
+            c.pos
+        FROM combined c
+        ORDER BY c.mentioned_user_id, c.pos ASC
+    ),
+    limited AS (
+        SELECT mentioned_user_id, mentioned_username, pos
+        FROM deduped
+        ORDER BY pos ASC
+        LIMIT 5
+    )
+    SELECT
+        COALESCE(
+            jsonb_agg(
+                jsonb_build_object(
+                    'mentioned_user_id', l.mentioned_user_id,
+                    'mentioned_username', l.mentioned_username,
+                    'occurrence_position', l.pos
+                ) ORDER BY l.pos ASC
+            ),
+            '[]'::jsonb
+        ),
+        COALESCE(array_agg(l.mentioned_user_id), ARRAY[]::UUID[])
+    INTO v_mentions_json, v_mention_ids
+    FROM limited l;
+
+    INSERT INTO public.feed_chat_messages (user_id, content, reply_to, shared_reel, mentions, client_nonce)
+    VALUES (v_uid, v_clean, v_reply_clean, v_reel_clean, v_mentions_json, v_nonce)
     RETURNING * INTO v_row;
 
     -- Automatically advance sender's own read pointer
@@ -548,6 +673,91 @@ BEGIN
         SET last_read_message_id = EXCLUDED.last_read_message_id,
             last_read_at = GREATEST(public.feed_chat_read_state.last_read_at, EXCLUDED.last_read_at),
             updated_at = NOW();
+
+    -- Dispatch notifications to public.notifications respecting user_notification_settings & blocks
+    IF to_regclass('public.notifications') IS NOT NULL THEN
+        v_preview_text := left(
+            COALESCE(
+                NULLIF(v_clean, ''),
+                CASE WHEN v_reel_clean IS NOT NULL THEN 'Shared a reel: ' || COALESCE(v_reel_clean->>'title', 'Anime Reel') ELSE 'Sent a message in Feed Chat' END
+            ),
+            240
+        );
+
+        -- Reply notification
+        IF v_ref_author_id IS NOT NULL AND v_ref_author_id <> v_uid THEN
+            IF NOT EXISTS (
+                SELECT 1 FROM public.feed_chat_blocks b
+                WHERE b.blocker_id = v_ref_author_id AND b.blocked_user_id = v_uid
+            ) AND COALESCE((
+                SELECT COALESCE(s.master_enabled, TRUE) AND COALESCE(s.notifications_enabled, TRUE)
+                       AND COALESCE(s.messages_enabled, TRUE) AND COALESCE(s.replies_enabled, TRUE)
+                FROM public.user_notification_settings s
+                WHERE s.user_id = v_ref_author_id
+            ), TRUE) THEN
+                INSERT INTO public.notifications (
+                    user_id, sender_user_id, title, message, type, metadata, dedupe_key
+                ) VALUES (
+                    v_ref_author_id,
+                    v_uid,
+                    left('@' || v_username || ' replied to you in Feed Chat', 200),
+                    v_preview_text,
+                    'reply',
+                    jsonb_build_object(
+                        'screen', 'feed',
+                        'subtab', 'chat',
+                        'message_id', v_row.id,
+                        'parent_message_id', v_ref_id,
+                        'sender_user_id', v_uid,
+                        'sender_name', v_username,
+                        'sender_avatar', v_avatar_key
+                    ),
+                    'feed_reply_' || v_row.id::TEXT || '_' || v_ref_author_id::TEXT
+                )
+                ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING;
+            END IF;
+        END IF;
+
+        -- Mention notifications
+        FOR v_mention_rec IN
+            SELECT (elem->>'mentioned_user_id')::UUID AS target_uid
+            FROM jsonb_array_elements(v_mentions_json) elem
+        LOOP
+            IF v_mention_rec.target_uid IS NOT NULL
+               AND v_mention_rec.target_uid <> v_uid
+               AND v_mention_rec.target_uid IS DISTINCT FROM v_ref_author_id THEN
+                IF NOT EXISTS (
+                    SELECT 1 FROM public.feed_chat_blocks b
+                    WHERE b.blocker_id = v_mention_rec.target_uid AND b.blocked_user_id = v_uid
+                ) AND COALESCE((
+                    SELECT COALESCE(s.master_enabled, TRUE) AND COALESCE(s.notifications_enabled, TRUE)
+                           AND COALESCE(s.messages_enabled, TRUE) AND COALESCE(s.mentions_enabled, TRUE)
+                    FROM public.user_notification_settings s
+                    WHERE s.user_id = v_mention_rec.target_uid
+                ), TRUE) THEN
+                    INSERT INTO public.notifications (
+                        user_id, sender_user_id, title, message, type, metadata, dedupe_key
+                    ) VALUES (
+                        v_mention_rec.target_uid,
+                        v_uid,
+                        left('@' || v_username || ' mentioned you in Feed Chat', 200),
+                        v_preview_text,
+                        'mention',
+                        jsonb_build_object(
+                            'screen', 'feed',
+                            'subtab', 'chat',
+                            'message_id', v_row.id,
+                            'sender_user_id', v_uid,
+                            'sender_name', v_username,
+                            'sender_avatar', v_avatar_key
+                        ),
+                        'feed_mention_' || v_row.id::TEXT || '_' || v_mention_rec.target_uid::TEXT
+                    )
+                    ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING;
+                END IF;
+            END IF;
+        END LOOP;
+    END IF;
 
     RETURN jsonb_build_object(
         'deduped', FALSE,
@@ -562,6 +772,7 @@ BEGIN
             'content', v_row.content,
             'reply_to', v_row.reply_to,
             'shared_reel', v_row.shared_reel,
+            'mentions', COALESCE(v_row.mentions, '[]'::jsonb),
             'edited_at', v_row.edited_at,
             'deleted_at', v_row.deleted_at,
             'created_at', v_row.created_at,
@@ -626,6 +837,7 @@ BEGIN
                     'content', CASE WHEN t.deleted_at IS NOT NULL THEN '' ELSE t.content END,
                     'reply_to', t.reply_to,
                     'shared_reel', CASE WHEN t.deleted_at IS NOT NULL THEN NULL ELSE t.shared_reel END,
+                    'mentions', CASE WHEN t.deleted_at IS NOT NULL THEN '[]'::jsonb ELSE COALESCE(t.mentions, '[]'::jsonb) END,
                     'edited_at', t.edited_at,
                     'deleted_at', t.deleted_at,
                     'created_at', t.created_at,
@@ -961,8 +1173,8 @@ GRANT EXECUTE ON FUNCTION public.mark_feed_reel_unavailable(TEXT) TO authenticat
 REVOKE ALL ON FUNCTION public.prune_feed_reels_pool(INTEGER) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.prune_feed_reels_pool(INTEGER) TO service_role;
 
-REVOKE ALL ON FUNCTION public.send_feed_chat_message(TEXT, JSONB, JSONB, TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.send_feed_chat_message(TEXT, JSONB, JSONB, TEXT) TO authenticated;
+REVOKE ALL ON FUNCTION public.send_feed_chat_message(TEXT, JSONB, JSONB, TEXT, UUID[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.send_feed_chat_message(TEXT, JSONB, JSONB, TEXT, UUID[]) TO authenticated;
 
 REVOKE ALL ON FUNCTION public.get_feed_chat_messages(INTEGER, TIMESTAMPTZ) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_feed_chat_messages(INTEGER, TIMESTAMPTZ) TO authenticated;
@@ -995,6 +1207,7 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 
 GRANT SELECT ON public.feed_reels TO anon, authenticated;
 GRANT ALL ON public.feed_reels TO service_role;
+GRANT ALL ON public.feed_discovery_logs TO service_role;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.feed_chat_messages TO authenticated;
 GRANT ALL ON public.feed_chat_messages TO service_role;

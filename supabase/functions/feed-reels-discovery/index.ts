@@ -9,7 +9,7 @@
 //   - SUPABASE_ANON_KEY
 //   - SUPABASE_SERVICE_ROLE_KEY
 //
-// Only 1 secret to set in Supabase Dashboard → Edge Functions → Secrets:
+// Only 1 secret to set in Supabase Dashboard -> Edge Functions -> Secrets:
 //   - YOUTUBE_API_KEY (free Google Cloud YouTube Data API v3 key)
 // ============================================================================
 
@@ -26,6 +26,21 @@ const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const REELS_POOL_LIMIT = 500;
 const AUTO_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // Twice daily (12 hours)
 const MIN_HEALTHY_POOL = 30;
+const GUEST_OR_USER_COOLDOWN_MS = 180 * 1000; // 3 minutes protection against quota spam
+const ADMIN_COOLDOWN_MS = 15 * 1000;
+
+const ALLOWED_CATEGORIES = new Set([
+  "all",
+  "anime_edit",
+  "donghua_edit",
+  "amv",
+  "music_edit",
+  "phonk_edit",
+  "recent",
+  "classic",
+  "popular",
+  "multilingual",
+]);
 
 interface DiscoveryQuery {
   q: string;
@@ -39,12 +54,15 @@ const REELS_DISCOVERY_QUERIES: DiscoveryQuery[] = [
   { q: "anime edit #shorts", category: "anime_edit", language: "en", order: "relevance" },
   { q: "anime twixtor edit #shorts", category: "anime_edit", language: "en", order: "date" },
   { q: "anime badass edit 4k #shorts", category: "anime_edit", language: "en", order: "viewCount" },
+  { q: "anime cinema edit transition #shorts", category: "anime_edit", language: "en", order: "relevance" },
   // Donghua edits
   { q: "donghua edit #shorts", category: "donghua_edit", language: "zh", order: "relevance" },
   { q: "chinese anime donghua cultivation edit #shorts", category: "donghua_edit", language: "zh", order: "date" },
   { q: "国漫 剪辑 #shorts", category: "donghua_edit", language: "zh", order: "relevance" },
+  { q: "battle through the heavens soul land donghua edit #shorts", category: "donghua_edit", language: "zh", order: "viewCount" },
   // AMVs & Anime Music Edits
   { q: "anime amv short edit #shorts", category: "amv", language: "en", order: "relevance" },
+  { q: "best anime amv flow edit #shorts", category: "amv", language: "en", order: "viewCount" },
   { q: "anime music edit aesthetic #shorts", category: "music_edit", language: "en", order: "relevance" },
   { q: "anime typography music edit #shorts", category: "music_edit", language: "en", order: "date" },
   // Phonk edits
@@ -66,7 +84,6 @@ const REELS_DISCOVERY_QUERIES: DiscoveryQuery[] = [
   { q: "best anime fight edit #shorts", category: "popular", language: "en", order: "viewCount" },
   { q: "viral anime edit emotional #shorts", category: "popular", language: "en", order: "viewCount" },
   { q: "anime sakuga animation edit #shorts", category: "popular", language: "ja", order: "relevance" },
-  { q: "anime cinema edit transition #shorts", category: "anime_edit", language: "en", order: "relevance" },
 ];
 
 function jsonResp(payload: Record<string, unknown>, status = 200) {
@@ -91,6 +108,49 @@ function parseIsoDurationSeconds(iso: string | null | undefined): number {
   return Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
 }
 
+function parseYouTubeError(statusCode: number, rawBody: string): {
+  reason: string;
+  message: string;
+  isQuota: boolean;
+} {
+  let reason = "";
+  let message = "";
+  try {
+    const parsed = JSON.parse(rawBody);
+    reason = String(parsed?.error?.errors?.[0]?.reason || parsed?.error?.status || "").trim();
+    message = String(parsed?.error?.message || "").trim();
+  } catch {
+    message = rawBody.slice(0, 220);
+  }
+  const combined = `${reason} ${message}`;
+  const isQuota =
+    statusCode === 429 ||
+    /quotaExceeded|dailyLimitExceeded|rateLimitExceeded|userRateLimitExceeded/i.test(combined);
+  return {
+    reason: reason || `http_${statusCode}`,
+    message: message || `YouTube Data API returned HTTP ${statusCode}`,
+    isQuota,
+  };
+}
+
+function isLikelyRelevantAnimeReel(
+  title: string,
+  description: string,
+  categoryId: string | undefined,
+  queryCategory: string
+): boolean {
+  // Reject obvious News & Politics broadcasts
+  if (categoryId === "25") return false;
+  const hay = `${title} ${description}`.toLowerCase();
+  // Reject clickbait gambling/casino/crypto spam
+  if (/\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux)\b/i.test(hay)) {
+    return false;
+  }
+  // All discovery queries are anime/donghua/AMV/phonk scoped; avoid over-filtering valid short titles
+  if (queryCategory === "multilingual") return true;
+  return true;
+}
+
 async function fetchWithRetry(url: string, init: RequestInit = {}, retries = 1): Promise<Response> {
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -111,13 +171,64 @@ async function fetchWithRetry(url: string, init: RequestInit = {}, retries = 1):
   throw lastErr instanceof Error ? lastErr : new Error("Network request failed");
 }
 
+function selectQueriesForRun(
+  targetCategory: string,
+  availableCount: number,
+  queriesPerRun: number
+): DiscoveryQuery[] {
+  const chosen: DiscoveryQuery[] = [];
+  const usedQ = new Set<string>();
+
+  const pushUnique = (q: DiscoveryQuery) => {
+    if (!q || usedQ.has(q.q)) return;
+    usedQ.add(q.q);
+    chosen.push(q);
+  };
+
+  if (targetCategory !== "all") {
+    const matching = REELS_DISCOVERY_QUERIES.filter((q) => q.category === targetCategory);
+    for (const q of matching) {
+      if (chosen.length >= queriesPerRun) break;
+      pushUnique(q);
+    }
+  }
+
+  // On initial empty/low pool, guarantee at least 1 query from each major category
+  if (availableCount < MIN_HEALTHY_POOL) {
+    const coreCats = [
+      "anime_edit",
+      "donghua_edit",
+      "amv",
+      "music_edit",
+      "phonk_edit",
+      "recent",
+      "classic",
+      "multilingual",
+      "popular",
+    ];
+    for (const cat of coreCats) {
+      if (chosen.length >= queriesPerRun) break;
+      const candidate = REELS_DISCOVERY_QUERIES.find((q) => q.category === cat && !usedQ.has(q.q));
+      if (candidate) pushUnique(candidate);
+    }
+  }
+
+  const slotIndex = Math.floor(Date.now() / AUTO_REFRESH_INTERVAL_MS);
+  for (let i = 0; i < REELS_DISCOVERY_QUERIES.length && chosen.length < queriesPerRun; i++) {
+    const idx = (slotIndex * queriesPerRun + i) % REELS_DISCOVERY_QUERIES.length;
+    pushUnique(REELS_DISCOVERY_QUERIES[idx]);
+  }
+
+  return chosen.slice(0, queriesPerRun);
+}
+
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
 
   if (req.method !== "POST") {
-    return jsonResp({ error: "Method not allowed. Use POST." }, 405);
+    return jsonResp({ ok: false, code: "method_not_allowed", error: "Method not allowed. Use POST." }, 405);
   }
 
   const supabaseUrl = (Deno.env.get("SUPABASE_URL") ?? "").trim();
@@ -127,7 +238,11 @@ serve(async (req: Request) => {
   const ytKey = (Deno.env.get("YOUTUBE_API_KEY") ?? "").trim();
 
   if (!supabaseUrl || !supabaseServiceKey) {
-    return jsonResp({ error: "Supabase Edge Function environment is incomplete." }, 500);
+    return jsonResp({
+      ok: false,
+      code: "server_misconfigured",
+      error: "Supabase Edge Function environment is incomplete.",
+    }, 500);
   }
 
   if (!ytKey) {
@@ -135,6 +250,7 @@ serve(async (req: Request) => {
     return jsonResp(
       {
         ok: false,
+        code: "missing_api_key",
         skipped: true,
         reason: msg,
         error: msg,
@@ -143,12 +259,15 @@ serve(async (req: Request) => {
     );
   }
 
-  let body: { force?: boolean; queriesPerRun?: number } = {};
+  let body: { force?: boolean; queriesPerRun?: number; category?: string } = {};
   try {
     body = await req.json();
   } catch {
     body = {};
   }
+
+  const rawCategory = String(body?.category || "all").trim().toLowerCase();
+  const targetCategory = ALLOWED_CATEGORIES.has(rawCategory) ? rawCategory : "all";
 
   const authHeader = (req.headers.get("Authorization") ?? "").trim();
   const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
@@ -176,12 +295,13 @@ serve(async (req: Request) => {
       const { data: userData, error: userErr } = await userClient.auth.getUser();
       if (!userErr && userData?.user?.id) {
         userId = userData.user.id;
-        const { data: prof } = await adminClient
-          .from("profiles")
-          .select("role")
-          .eq("id", userId)
-          .maybeSingle();
-        isAdmin = prof?.role === "admin";
+        const [{ data: prof }, { data: cm }] = await Promise.all([
+          adminClient.from("profiles").select("role").eq("id", userId).maybeSingle(),
+          adminClient.from("community_members").select("role").eq("user_id", userId).maybeSingle(),
+        ]);
+        isAdmin =
+          String(prof?.role || "").toLowerCase() === "admin" ||
+          String(cm?.role || "").toLowerCase() === "admin";
       }
     } catch {
       userId = null;
@@ -190,17 +310,12 @@ serve(async (req: Request) => {
   }
 
   const isPrivileged = authorizedByServiceRole || authorizedByCronSecret || isAdmin;
-  if (!isPrivileged && !userId) {
-    return jsonResp({ error: "Unauthorized" }, 401);
-  }
-
-  const forceRun = Boolean(body?.force) && isPrivileged;
 
   try {
-    // 1. Check pool freshness & load existing youtube_ids to prevent duplicates and protect quota
+    // 1. Check pool & category state + existing youtube_ids to prevent duplicates and protect quota
     const { data: existingRows, error: existErr } = await adminClient
       .from("feed_reels")
-      .select("youtube_id, discovered_at, is_available")
+      .select("youtube_id, category, discovered_at, is_available")
       .order("discovered_at", { ascending: false })
       .limit(1000);
 
@@ -210,12 +325,16 @@ serve(async (req: Request) => {
 
     const existingIds = new Set<string>();
     let availableCount = 0;
+    let categoryAvailableCount = 0;
     let latestDiscoveredMs = 0;
 
     for (const row of existingRows ?? []) {
       if (row?.youtube_id) existingIds.add(String(row.youtube_id));
       if (row?.is_available) {
         availableCount++;
+        if (targetCategory === "all" || row.category === targetCategory) {
+          categoryAvailableCount++;
+        }
         const ts = row.discovered_at ? Date.parse(String(row.discovered_at)) : 0;
         if (Number.isFinite(ts) && ts > latestDiscoveredMs) {
           latestDiscoveredMs = ts;
@@ -223,12 +342,37 @@ serve(async (req: Request) => {
       }
     }
 
-    const poolAgeMs = latestDiscoveredMs > 0 ? Date.now() - latestDiscoveredMs : Infinity;
-    if (!forceRun && availableCount >= MIN_HEALTHY_POOL && poolAgeMs < AUTO_REFRESH_INTERVAL_MS) {
+    const needsBootstrap =
+      availableCount === 0 || (targetCategory !== "all" && categoryAvailableCount === 0);
+
+    // Guests can only trigger cold-start bootstrap (empty pool / empty category), never arbitrary syncs
+    if (!isPrivileged && !userId && !needsBootstrap) {
       return jsonResp({
         ok: true,
+        code: "fresh",
         status: "fresh",
         total_available: availableCount,
+        category_available: categoryAvailableCount,
+        verified_upserted: 0,
+      });
+    }
+
+    const poolAgeMs = latestDiscoveredMs > 0 ? Date.now() - latestDiscoveredMs : Infinity;
+    const allowCategoryFetch = targetCategory !== "all" && categoryAvailableCount < 6;
+    const wantsForce = Boolean(body?.force) && (isPrivileged || needsBootstrap || allowCategoryFetch);
+
+    if (
+      !wantsForce &&
+      availableCount >= MIN_HEALTHY_POOL &&
+      !allowCategoryFetch &&
+      poolAgeMs < AUTO_REFRESH_INTERVAL_MS
+    ) {
+      return jsonResp({
+        ok: true,
+        code: "fresh",
+        status: "fresh",
+        total_available: availableCount,
+        category_available: categoryAvailableCount,
         next_refresh_in_minutes: Math.max(
           1,
           Math.ceil((AUTO_REFRESH_INTERVAL_MS - poolAgeMs) / 60000)
@@ -237,25 +381,67 @@ serve(async (req: Request) => {
       });
     }
 
-    // 2. Select diverse rotating queries (wider batch on initial empty pool, 6 queries twice daily)
-    const defaultQueries = availableCount < MIN_HEALTHY_POOL ? 8 : 6;
-    const requestedQueries = Number(body?.queriesPerRun) || defaultQueries;
-    const queriesPerRun = Math.min(Math.max(requestedQueries, 1), isPrivileged ? 12 : 8);
-    const slotIndex = Math.floor(Date.now() / AUTO_REFRESH_INTERVAL_MS);
-
-    const selectedQueries: DiscoveryQuery[] = [];
-    for (let i = 0; i < queriesPerRun; i++) {
-      const idx = (slotIndex * queriesPerRun + i) % REELS_DISCOVERY_QUERIES.length;
-      selectedQueries.push(REELS_DISCOVERY_QUERIES[idx]);
+    // Check DB-backed cooldown via feed_discovery_logs so repeated retries cannot exhaust YT quota
+    let recentLogTs = 0;
+    let recentLogQuota = false;
+    try {
+      const { data: lastLog } = await adminClient
+        .from("feed_discovery_logs")
+        .select("started_at, status, quota_exhausted")
+        .order("started_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (lastLog?.started_at) {
+        recentLogTs = Date.parse(String(lastLog.started_at)) || 0;
+        recentLogQuota = Boolean(lastLog.quota_exhausted);
+      }
+    } catch {
+      // Ignore if table not migrated yet; function still operates safely
     }
 
-    // 3. Query YouTube Data API v3 (public API key, embeddable short videos only)
+    const cooldownWindowMs = isPrivileged ? ADMIN_COOLDOWN_MS : GUEST_OR_USER_COOLDOWN_MS;
+    if (!authorizedByServiceRole && !authorizedByCronSecret && recentLogTs > 0) {
+      const elapsed = Date.now() - recentLogTs;
+      if (recentLogQuota && elapsed < 15 * 60 * 1000 && !isAdmin) {
+        return jsonResp(
+          {
+            ok: false,
+            code: "quota_exceeded",
+            quota_exhausted: true,
+            total_available: availableCount,
+            error: "YouTube Data API daily quota was reached recently. Please try again later.",
+          },
+          429
+        );
+      }
+      if (elapsed < cooldownWindowMs) {
+        return jsonResp({
+          ok: true,
+          code: "cooldown_fresh",
+          status: "fresh",
+          total_available: availableCount,
+          category_available: categoryAvailableCount,
+          retry_after_seconds: Math.ceil((cooldownWindowMs - elapsed) / 1000),
+          verified_upserted: 0,
+        });
+      }
+    }
+
+    // 2. Select diverse / category-targeted queries
+    const defaultQueries = availableCount < MIN_HEALTHY_POOL ? 8 : targetCategory !== "all" ? 4 : 6;
+    const requestedQueries = Number(body?.queriesPerRun) || defaultQueries;
+    const queriesPerRun = Math.min(Math.max(requestedQueries, 1), isPrivileged ? 12 : 8);
+    const selectedQueries = selectQueriesForRun(targetCategory, availableCount, queriesPerRun);
+
+    // 3. Query YouTube Data API v3 (embeddable short videos only)
     const candidateMap = new Map<
       string,
       { youtube_id: string; category: string; language: string; source_query: string }
     >();
     let quotaExhausted = false;
     let searchErrors = 0;
+    let lastYtErrorReason = "";
+    let lastYtErrorMessage = "";
 
     for (const item of selectedQueries) {
       if (quotaExhausted) break;
@@ -266,7 +452,7 @@ serve(async (req: Request) => {
         searchUrl.searchParams.set("videoEmbeddable", "true");
         searchUrl.searchParams.set("videoDuration", "short");
         searchUrl.searchParams.set("safeSearch", "moderate");
-        searchUrl.searchParams.set("maxResults", "12");
+        searchUrl.searchParams.set("maxResults", "15");
         searchUrl.searchParams.set("order", item.order);
         searchUrl.searchParams.set("q", item.q);
         searchUrl.searchParams.set("key", ytKey);
@@ -276,16 +462,15 @@ serve(async (req: Request) => {
           { headers: { Accept: "application/json" } },
           1
         );
-        if (resp.status === 403 || resp.status === 429) {
+        if (!resp.ok) {
           const errBody = await resp.text().catch(() => "");
-          if (/quotaExceeded|dailyLimitExceeded|rateLimitExceeded/i.test(errBody)) {
+          const parsedErr = parseYouTubeError(resp.status, errBody);
+          lastYtErrorReason = parsedErr.reason;
+          lastYtErrorMessage = parsedErr.message;
+          if (parsedErr.isQuota) {
             quotaExhausted = true;
             break;
           }
-          searchErrors++;
-          continue;
-        }
-        if (!resp.ok) {
           searchErrors++;
           continue;
         }
@@ -301,14 +486,17 @@ serve(async (req: Request) => {
             source_query: item.q,
           });
         }
-      } catch {
+      } catch (err) {
         searchErrors++;
+        lastYtErrorReason = "network_error";
+        lastYtErrorMessage = err instanceof Error ? err.message : "Network request failed";
       }
     }
 
     // 4. Batch validate embeddability, public status, age-rating, region blocks & duration (6s..180s)
     const candidateIds = Array.from(candidateMap.keys());
     const verifiedRows: Array<Record<string, unknown>> = [];
+    const seenVerifiedIds = new Set<string>();
     const nowIso = new Date().toISOString();
 
     for (let i = 0; i < candidateIds.length && !quotaExhausted; i += 50) {
@@ -324,17 +512,23 @@ serve(async (req: Request) => {
           { headers: { Accept: "application/json" } },
           1
         );
-        if (resp.status === 403 || resp.status === 429) {
-          quotaExhausted = true;
-          break;
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => "");
+          const parsedErr = parseYouTubeError(resp.status, errBody);
+          lastYtErrorReason = parsedErr.reason;
+          lastYtErrorMessage = parsedErr.message;
+          if (parsedErr.isQuota) {
+            quotaExhausted = true;
+            break;
+          }
+          continue;
         }
-        if (!resp.ok) continue;
 
         const data = await resp.json();
         const videos = Array.isArray(data?.items) ? data.items : [];
         for (const v of videos) {
           const vid = String(v?.id || "").trim();
-          if (!YT_ID_RE.test(vid)) continue;
+          if (!YT_ID_RE.test(vid) || seenVerifiedIds.has(vid) || existingIds.has(vid)) continue;
 
           const st = v?.status ?? {};
           const sn = v?.snippet ?? {};
@@ -351,25 +545,34 @@ serve(async (req: Request) => {
           if (cd?.contentRating?.ytRating) continue;
 
           const blockedRegions = cd?.regionRestriction?.blocked;
-          if (Array.isArray(blockedRegions) && blockedRegions.length > 25) continue;
+          if (Array.isArray(blockedRegions) && blockedRegions.length > 20) continue;
+          const allowedRegions = cd?.regionRestriction?.allowed;
+          if (Array.isArray(allowedRegions) && allowedRegions.length === 0) continue;
 
           const durationSec = parseIsoDurationSeconds(cd.duration);
           if (durationSec < 6 || durationSec > 180) continue;
 
           const meta = candidateMap.get(vid) ?? {
-            category: "anime_edit",
+            category: targetCategory !== "all" ? targetCategory : "anime_edit",
             language: "en",
             source_query: "",
           };
+
+          const rawTitle = String(sn.title || "Anime Edit").trim();
+          if (!rawTitle || !isLikelyRelevantAnimeReel(rawTitle, String(sn.description || ""), sn.categoryId, meta.category)) {
+            continue;
+          }
+
           const thumb =
             sn?.thumbnails?.high?.url ||
             sn?.thumbnails?.medium?.url ||
             sn?.thumbnails?.default?.url ||
             `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
 
+          seenVerifiedIds.add(vid);
           verifiedRows.push({
             youtube_id: vid,
-            title: String(sn.title || "Anime Edit").trim().slice(0, 240),
+            title: rawTitle.slice(0, 240),
             channel_title: String(sn.channelTitle || "YouTube").trim().slice(0, 140),
             channel_id: String(sn.channelId || "").trim().slice(0, 80),
             thumbnail_url: String(thumb).replace(/^http:\/\//i, "https://"),
@@ -384,8 +587,9 @@ serve(async (req: Request) => {
             unavailable_reports: 0,
           });
         }
-      } catch {
-        // Continue with remaining batches
+      } catch (err) {
+        lastYtErrorReason = "network_error";
+        lastYtErrorMessage = err instanceof Error ? err.message : "Network error during video validation";
       }
     }
 
@@ -411,21 +615,99 @@ serve(async (req: Request) => {
       pruned = 0;
     }
 
+    const resultCode =
+      quotaExhausted && upserted === 0
+        ? "quota_exceeded"
+        : searchErrors > 0 && upserted === 0
+          ? "youtube_api_error"
+          : availableCount === 0 && upserted > 0
+            ? "initialized"
+            : upserted > 0
+              ? "synced"
+              : "empty_results";
+
+    // Audit log (best-effort)
+    try {
+      await adminClient.from("feed_discovery_logs").insert({
+        trigger_source: isCronSecret(authorizedByCronSecret, authorizedByServiceRole)
+          ? "cron"
+          : wantsForce
+            ? "manual"
+            : "auto",
+        triggered_by: userId,
+        category: targetCategory,
+        status: resultCode,
+        queries_run: selectedQueries.length,
+        candidates_found: candidateIds.length,
+        verified_upserted: upserted,
+        quota_exhausted: quotaExhausted,
+        error_detail: lastYtErrorMessage ? `${lastYtErrorReason}: ${lastYtErrorMessage}`.slice(0, 300) : null,
+      });
+    } catch {
+      // Ignore logging errors if table not yet present
+    }
+
+    if (resultCode === "quota_exceeded") {
+      return jsonResp(
+        {
+          ok: false,
+          code: "quota_exceeded",
+          status: "quota_exceeded",
+          quota_exhausted: true,
+          yt_reason: lastYtErrorReason || "quotaExceeded",
+          error: lastYtErrorMessage || "YouTube Data API daily quota exceeded. Try again later.",
+          queries_run: selectedQueries.length,
+          candidates_found: candidateIds.length,
+          verified_upserted: upserted,
+          total_available: availableCount + upserted,
+        },
+        429
+      );
+    }
+
+    if (resultCode === "youtube_api_error") {
+      return jsonResp(
+        {
+          ok: false,
+          code: "youtube_api_error",
+          status: "youtube_api_error",
+          yt_reason: lastYtErrorReason,
+          error: lastYtErrorMessage || "YouTube Data API rejected the discovery request.",
+          queries_run: selectedQueries.length,
+          candidates_found: candidateIds.length,
+          verified_upserted: 0,
+          total_available: availableCount,
+        },
+        502
+      );
+    }
+
     return jsonResp({
       ok: true,
-      status: "synced",
+      code: resultCode,
+      status: resultCode,
+      category: targetCategory,
       queries_run: selectedQueries.length,
       candidates_found: candidateIds.length,
       verified_upserted: upserted,
       pruned,
+      total_available: availableCount + upserted,
       quota_exhausted: quotaExhausted,
       search_errors: searchErrors,
     });
   } catch (err) {
     console.error("[feed-reels-discovery] Error:", err instanceof Error ? err.message : String(err));
     return jsonResp(
-      { ok: false, error: err instanceof Error ? err.message : "Reels discovery failed." },
+      {
+        ok: false,
+        code: "discovery_failed",
+        error: err instanceof Error ? err.message : "Reels discovery failed.",
+      },
       500
     );
   }
 });
+
+function isCronSecret(byCron: boolean, byService: boolean): boolean {
+  return byCron || byService;
+}
