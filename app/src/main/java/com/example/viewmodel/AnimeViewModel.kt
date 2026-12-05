@@ -2,13 +2,16 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.content.ContentResolver
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.auth.AuthCallbackOutcome
 import com.example.auth.SignUpOutcome
 import com.example.auth.SupabaseAuthService
 import com.example.config.AppConfig
+import com.example.push.PushTokenSyncManager
 import com.example.data.local.AnimeEntity
 import com.example.data.local.AppDatabase
 import com.example.data.repository.AnimeRepository
@@ -270,6 +273,60 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consumePendingNotificationJump() {
         _pendingNotificationJump.value = null
+    }
+
+    /**
+     * Extracts deep-link routing fields from an Android push/local notification tap Intent
+     * (works for foreground, background, and cold-start FCM taps) and schedules navigation
+     * to the exact Anime Live Chat conversation and message.
+     */
+    fun handleNotificationTapIntent(intent: Intent?) {
+        val extras = intent?.extras ?: return
+        val animeIdStr = extras.getString("anime_id")?.trim().orEmpty()
+        val animeId = animeIdStr.toIntOrNull()
+            ?: extras.getInt("anime_id", 0).takeIf { it > 0 }
+            ?: 0
+        val notificationId = extras.getString("notification_id")?.trim().orEmpty()
+        val commentId = extras.getString("comment_id")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: extras.getString("message_id")?.trim()?.takeIf { it.isNotEmpty() }
+        val threadId = extras.getString("thread_id")?.trim()?.takeIf { it.isNotEmpty() }
+        val replyId = extras.getString("reply_id")?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (notificationId.isNotEmpty()) {
+            markNotificationRead(notificationId)
+        }
+
+        if (animeId > 0) {
+            _pendingNotificationJump.value = NotificationJumpTarget(
+                animeId = animeId,
+                commentId = commentId.orEmpty(),
+                threadId = threadId,
+                replyId = replyId
+            )
+        }
+    }
+
+    fun syncPushDeviceRegistration(explicitSession: AuthSession? = null) {
+        val session = explicitSession ?: _authSession.value ?: return
+        if (!AppConfig.isSupabaseConfigured || session.userId.isBlank() || session.accessToken.isBlank()) {
+            return
+        }
+        val appCtx = getApplication<Application>().applicationContext
+        val deviceId = PushTokenSyncManager.getOrCreateDeviceId(appCtx)
+        val permStatus = PushTokenSyncManager.resolvePermissionStatus(appCtx)
+        val deviceName = PushTokenSyncManager.buildDeviceDisplayName()
+        PushTokenSyncManager.fetchCurrentFcmToken(appCtx) { token ->
+            viewModelScope.launch {
+                supabaseDb.registerDeviceToken(
+                    session = session,
+                    deviceId = deviceId,
+                    pushToken = token,
+                    permissionStatus = permStatus,
+                    deviceName = deviceName,
+                    appVersion = BuildConfig.VERSION_NAME
+                )
+            }
+        }
     }
 
     fun clearDiscussionFeedback() {
@@ -769,6 +826,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         if (current != null && AppConfig.isSupabaseConfigured) {
             ensureNotificationRealtimeConnected(current)
             reconcileUnreadNotificationCount(current)
+            syncPushDeviceRegistration(current)
         }
         triggerSilentCloudSync()
     }
@@ -788,6 +846,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     ensureNotificationRealtimeConnected(session)
                     reconcileUnreadNotificationCount(session)
+                    syncPushDeviceRegistration(session)
                 }
             }
         }
@@ -1709,6 +1768,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         val current = _authSession.value
         viewModelScope.launch {
             persistCurrentOwnerVaultSnapshot()
+            if (current != null) {
+                val deviceId = PushTokenSyncManager.getOrCreateDeviceId(
+                    getApplication<Application>().applicationContext
+                )
+                runCatching { supabaseDb.unregisterDeviceToken(current, deviceId) }
+            }
             supabaseAuth.signOut(current)
             repository.clearUserTrackingStateOnly()
             dirtyPendingSyncIds.clear()

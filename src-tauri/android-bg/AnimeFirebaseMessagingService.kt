@@ -2,6 +2,7 @@ package com.animeuniverse.app
 
 import android.Manifest
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -10,16 +11,20 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Production Firebase Cloud Messaging (FCM) service for Anime Universe Android APK.
- * - Persists new/refreshed FCM tokens to `filesDir/device_push_token.json` so Tauri's
- *   `get_device_notification_status` and Supabase `register-device` Edge Function sync them.
- * - Displays high-priority native system notifications when data/notification payloads arrive,
- *   while strictly respecting OS permission (`POST_NOTIFICATIONS`) and the user's local
- *   `notif_prefs.json` master/category toggles.
+ * - Persists new/refreshed FCM tokens to `filesDir/device_push_token.json` AND immediately
+ *   syncs them to Supabase (`register-device`) using the persisted session even if the app
+ *   is closed or backgrounded.
+ * - Deduplicates against `seen_notifs.json` so background workers never double-notify.
+ * - Preserves full deep-link routing extras (`anime_id`, `comment_id`, `thread_id`,
+ *   `reply_id`, `screen`, `target_screen`, `subtab`, `message_id`) on tap.
  */
 class AnimeFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -27,14 +32,8 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
         super.onNewToken(token)
         val cleanToken = token.trim()
         if (cleanToken.isEmpty()) return
-        runCatching {
-            val payload = JSONObject().apply {
-                put("token", cleanToken)
-                put("provider", "fcm")
-                put("updated_at", System.currentTimeMillis())
-            }
-            File(applicationContext.filesDir, "device_push_token.json").writeText(payload.toString())
-        }
+        persistPushToken(applicationContext, cleanToken)
+        syncTokenToSupabaseInBackground(applicationContext, cleanToken)
     }
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -53,43 +52,76 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
         }.getOrDefault(false)
         if (!areEnabled) return
 
-        // Check local notification preferences synced from user_notification_settings
+        val data = remoteMessage.data
+        val type = (data["type"] ?: "message").trim().lowercase()
+
+        // Respect local notification preferences synced from user_notification_settings
         val prefsFile = File(applicationContext.filesDir, "notif_prefs.json")
         if (prefsFile.exists()) {
             val prefs = runCatching { JSONObject(prefsFile.readText()) }.getOrNull()
             if (prefs != null) {
                 if (!prefs.optBoolean("master_enabled", true)) return
-                val msgType = remoteMessage.data["type"] ?: "message"
-                when (msgType) {
-                    "message", "reply", "mention" -> if (!prefs.optBoolean("messages_enabled", true)) return
+                when (type) {
+                    "reply", "thread_reply" -> {
+                        if (!prefs.optBoolean("messages_enabled", true)) return
+                        if (!prefs.optBoolean("replies_enabled", true)) return
+                    }
+                    "mention", "mention_comment", "mention_reply" -> {
+                        if (!prefs.optBoolean("messages_enabled", true)) return
+                        if (!prefs.optBoolean("mentions_enabled", true)) return
+                    }
+                    "message" -> if (!prefs.optBoolean("messages_enabled", true)) return
                     "update" -> if (!prefs.optBoolean("updates_enabled", true)) return
                     "reminder" -> if (!prefs.optBoolean("reminders_enabled", true)) return
                 }
             }
         }
 
-        val title = remoteMessage.notification?.title
-            ?: remoteMessage.data["title"]
-            ?: "Anime Universe"
-        val body = remoteMessage.notification?.body
-            ?: remoteMessage.data["message"]
-            ?: "You have a new notification in Anime Universe."
-        val notificationId = remoteMessage.data["notification_id"]
+        val notificationId = (data["notification_id"]
             ?: remoteMessage.messageId
-            ?: System.currentTimeMillis().toString()
-        val targetScreen = remoteMessage.data["target_screen"] ?: "notifications"
-        val topic = remoteMessage.data["topic"] ?: "general"
-        val messageId = remoteMessage.data["message_id"] ?: ""
-        val type = remoteMessage.data["type"] ?: "message"
+            ?: System.currentTimeMillis().toString()).trim()
+
+        // Deduplicate so FCM and WorkManager polling never show the same alert twice
+        if (!markSeenIfNew(applicationContext, notificationId)) {
+            return
+        }
+
+        val title = (remoteMessage.notification?.title
+            ?: data["title"]
+            ?: "Anime Universe").trim().ifEmpty { "Anime Universe" }
+        val body = (remoteMessage.notification?.body
+            ?: data["message"]
+            ?: "You have a new notification in Anime Universe.").trim()
+            .ifEmpty { "You have a new notification in Anime Universe." }
+
+        val screen = (data["screen"] ?: data["target_screen"] ?: "notifications").trim()
+        val targetScreen = (data["target_screen"] ?: screen).trim()
+        val subtab = (data["subtab"] ?: "").trim()
+        val topic = (data["topic"] ?: "general").trim()
+        val animeId = (data["anime_id"] ?: "").trim()
+        val animeTitle = (data["anime_title"] ?: "").trim()
+        val commentId = (data["comment_id"] ?: "").trim()
+        val threadId = (data["thread_id"] ?: "").trim()
+        val replyId = (data["reply_id"] ?: "").trim()
+        val messageId = (data["message_id"] ?: "").trim()
+        val parentMessageId = (data["parent_message_id"] ?: "").trim()
 
         val launchIntent = (applicationContext.packageManager.getLaunchIntentForPackage(applicationContext.packageName)
             ?: Intent(applicationContext, MainActivity::class.java)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra("notification_id", notificationId)
-            putExtra("target_screen", targetScreen)
-            putExtra("topic", topic)
-            putExtra("message_id", messageId)
             putExtra("type", type)
+            putExtra("screen", screen)
+            putExtra("target_screen", targetScreen)
+            putExtra("subtab", subtab)
+            putExtra("topic", topic)
+            putExtra("anime_id", animeId)
+            putExtra("anime_title", animeTitle)
+            putExtra("comment_id", commentId)
+            putExtra("thread_id", threadId)
+            putExtra("reply_id", replyId)
+            putExtra("message_id", messageId)
+            putExtra("parent_message_id", parentMessageId)
         }
 
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -109,6 +141,7 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
@@ -116,6 +149,159 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
 
         runCatching {
             NotificationManagerCompat.from(applicationContext).notify(notificationId.hashCode(), notification)
+        }
+    }
+
+    companion object {
+        fun persistPushToken(context: Context, cleanToken: String) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("token", cleanToken)
+                    put("provider", "fcm")
+                    put("updated_at", System.currentTimeMillis())
+                }
+                File(context.filesDir, "device_push_token.json").writeText(payload.toString())
+            }
+        }
+
+        fun markSeenIfNew(context: Context, notificationId: String): Boolean {
+            if (notificationId.isBlank()) return true
+            return runCatching {
+                val seenFile = File(context.filesDir, "seen_notifs.json")
+                val seen = LinkedHashSet<String>()
+                if (seenFile.exists()) {
+                    runCatching {
+                        val arr = JSONArray(seenFile.readText())
+                        for (i in 0 until arr.length()) {
+                            val s = arr.optString(i).trim()
+                            if (s.isNotEmpty()) seen.add(s)
+                        }
+                    }
+                }
+                if (seen.contains(notificationId)) {
+                    return@runCatching false
+                }
+                seen.add(notificationId)
+                val out = JSONArray()
+                seen.toList().takeLast(400).forEach { out.put(it) }
+                seenFile.writeText(out.toString())
+                true
+            }.getOrDefault(true)
+        }
+
+        /**
+         * Syncs a refreshed FCM token straight to Supabase `register-device` in the background
+         * using the persisted session file (`notif_session.json`), with automatic JWT refresh on 401.
+         */
+        fun syncTokenToSupabaseInBackground(context: Context, cleanToken: String) {
+            Thread {
+                runCatching {
+                    val sessionFile = File(context.filesDir, "notif_session.json")
+                    if (!sessionFile.exists()) return@runCatching
+                    val session = JSONObject(sessionFile.readText())
+                    val supabaseUrl = session.optString("supabase_url").trim().trimEnd('/')
+                    val anonKey = session.optString("anon_key").trim()
+                    var accessToken = session.optString("access_token").trim()
+                    val refreshToken = session.optString("refresh_token").trim()
+                    if (supabaseUrl.isEmpty() || anonKey.isEmpty() || accessToken.isEmpty()) {
+                        return@runCatching
+                    }
+
+                    val deviceIdFile = File(context.filesDir, "device_id.txt")
+                    val deviceId = if (deviceIdFile.exists()) {
+                        deviceIdFile.readText().trim().ifEmpty { "au-android-fcm" }
+                    } else {
+                        "au-android-${Build.MODEL.replace(Regex("[^A-Za-z0-9_-]"), "").take(24)}-${System.currentTimeMillis()}"
+                            .also { runCatching { deviceIdFile.writeText(it) } }
+                    }
+
+                    val permGranted = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+                        (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED)
+
+                    val body = JSONObject().apply {
+                        put("device_id", deviceId)
+                        put("platform", "android")
+                        put("push_token", cleanToken)
+                        put("push_provider", "fcm")
+                        put("permission_status", if (permGranted) "granted" else "denied")
+                        put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(80))
+                        put("app_version", "2.50.0")
+                    }.toString()
+
+                    var statusCode = postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
+                    if (statusCode == 401 && refreshToken.isNotEmpty()) {
+                        val refreshed = refreshSupabaseAccessToken(supabaseUrl, anonKey, refreshToken, session, sessionFile)
+                        if (!refreshed.isNullOrBlank()) {
+                            accessToken = refreshed
+                            postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
+                        }
+                    }
+                }
+            }.start()
+        }
+
+        private fun postRegisterDevice(
+            supabaseUrl: String,
+            anonKey: String,
+            accessToken: String,
+            bodyJson: String
+        ): Int {
+            val conn = (URL("$supabaseUrl/functions/v1/register-device").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", anonKey)
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            return try {
+                conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        private fun refreshSupabaseAccessToken(
+            supabaseUrl: String,
+            anonKey: String,
+            refreshToken: String,
+            sessionJson: JSONObject,
+            sessionFile: File
+        ): String? {
+            val conn = (URL("$supabaseUrl/auth/v1/token?grant_type=refresh_token").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", anonKey)
+            }
+            return try {
+                val reqBody = JSONObject().put("refresh_token", refreshToken).toString()
+                conn.outputStream.use { it.write(reqBody.toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode in 200..299) {
+                    val respText = conn.inputStream.bufferedReader().use { it.readText() }
+                    val parsed = JSONObject(respText)
+                    val nextAccess = parsed.optString("access_token").trim()
+                    val nextRefresh = parsed.optString("refresh_token").trim()
+                    if (nextAccess.isNotEmpty()) {
+                        sessionJson.put("access_token", nextAccess)
+                        if (nextRefresh.isNotEmpty()) sessionJson.put("refresh_token", nextRefresh)
+                        runCatching { sessionFile.writeText(sessionJson.toString()) }
+                        nextAccess
+                    } else null
+                } else null
+            } catch (_: Throwable) {
+                null
+            } finally {
+                conn.disconnect()
+            }
         }
     }
 }

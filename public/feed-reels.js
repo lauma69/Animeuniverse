@@ -510,6 +510,179 @@ function createFreshSeed() {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
+export const REEL_LONG_PRESS_DELAY_MS = 280;
+export const REEL_SWIPE_CANCEL_PX = 10;
+export const REEL_SPEED_SCROLL_CANCEL_PX = 18;
+export const REEL_LEFT_ZONE_MAX = 0.35;
+export const REEL_RIGHT_ZONE_MIN = 0.65;
+
+/**
+ * Classifies horizontal tap/press position into 'left', 'center', or 'right' zone.
+ */
+export function classifyReelGestureZone(clientX, rect) {
+  if (!rect || !rect.width || rect.width <= 0) return 'center';
+  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  if (ratio < REEL_LEFT_ZONE_MAX) return 'left';
+  if (ratio > REEL_RIGHT_ZONE_MIN) return 'right';
+  return 'center';
+}
+
+/**
+ * Applies playback rate safely using the official YouTube IFrame Player API
+ * (or native HTML5 <video>.playbackRate if present). Gracefully handles sources
+ * that do not support 2x speed without breaking playback.
+ */
+export function applyPlayerPlaybackRate(player, targetRate = 1, directVideoEl = null) {
+  const desired = Number(targetRate) > 1 ? Number(targetRate) : 1;
+
+  if (directVideoEl && typeof directVideoEl.playbackRate === 'number') {
+    try {
+      directVideoEl.playbackRate = desired;
+      return { applied: true, rate: desired, supported: true };
+    } catch (_) {
+      return { applied: false, rate: 1, supported: false };
+    }
+  }
+
+  if (!player || typeof player.setPlaybackRate !== 'function') {
+    return { applied: false, rate: 1, supported: false };
+  }
+
+  try {
+    if (desired <= 1) {
+      player.setPlaybackRate(1);
+      return { applied: true, rate: 1, supported: true };
+    }
+    const available =
+      typeof player.getAvailablePlaybackRates === 'function'
+        ? player.getAvailablePlaybackRates()
+        : null;
+    if (Array.isArray(available) && available.length > 0) {
+      if (available.includes(desired)) {
+        player.setPlaybackRate(desired);
+        return { applied: true, rate: desired, supported: true };
+      }
+      const faster = available.filter((r) => Number(r) > 1).sort((a, b) => b - a);
+      if (faster.length > 0) {
+        const chosen = Number(faster[0]);
+        player.setPlaybackRate(chosen);
+        return { applied: true, rate: chosen, supported: true };
+      }
+      return { applied: false, rate: 1, supported: false };
+    }
+    player.setPlaybackRate(desired);
+    return { applied: true, rate: desired, supported: true };
+  } catch (_) {
+    return { applied: false, rate: 1, supported: false };
+  }
+}
+
+/**
+ * Pure, touch + mouse pointer gesture recognizer for vertical Reels:
+ * - Single tap -> toggles Play/Pause with temporary center animation
+ * - Long-press on Left or Right side (~280ms) -> temporary 2x playback speed
+ * - Immediate 1x restoration on release, cancel, or vertical swipe drag
+ * - Never conflicts with vertical swipe scrolling
+ */
+export function createReelGestureRecognizer({
+  longPressDelayMs = REEL_LONG_PRESS_DELAY_MS,
+  moveCancelPx = REEL_SWIPE_CANCEL_PX,
+  speedScrollCancelPx = REEL_SPEED_SCROLL_CANCEL_PX,
+  onSingleTap = () => {},
+  onSpeedStart = () => {},
+  onSpeedEnd = () => {},
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id)
+} = {}) {
+  let active = null;
+
+  function clearActiveTimer() {
+    if (active && active.timer != null) {
+      clearTimer(active.timer);
+      active.timer = null;
+    }
+  }
+
+  function finishPointer(pointerId, isCancel, reason) {
+    if (!active) return;
+    if (pointerId != null && active.pointerId !== pointerId) return;
+    clearActiveTimer();
+    const snap = active;
+    active = null;
+
+    if (snap.speedActive) {
+      onSpeedEnd(reason || (isCancel ? 'cancel' : 'release'));
+      return;
+    }
+    if (!isCancel && !snap.moved) {
+      onSingleTap(snap.zone);
+    }
+  }
+
+  return {
+    onPointerDown({ pointerId = 0, button = 0, pointerType = 'touch', clientX = 0, clientY = 0, rect = null } = {}) {
+      // Ignore secondary/right mouse clicks
+      if (pointerType === 'mouse' && typeof button === 'number' && button !== 0) return;
+      if (active) {
+        finishPointer(active.pointerId, true, 'replaced');
+      }
+      const zone = classifyReelGestureZone(clientX, rect);
+      active = {
+        pointerId,
+        startX: clientX,
+        startY: clientY,
+        zone,
+        moved: false,
+        speedActive: false,
+        timer: null
+      };
+
+      if (zone === 'left' || zone === 'right') {
+        const expectedId = pointerId;
+        active.timer = setTimer(() => {
+          if (!active || active.pointerId !== expectedId || active.moved) return;
+          active.timer = null;
+          active.speedActive = true;
+          onSpeedStart(active.zone);
+        }, longPressDelayMs);
+      }
+    },
+
+    onPointerMove({ pointerId = 0, clientX = 0, clientY = 0 } = {}) {
+      if (!active || active.pointerId !== pointerId) return;
+      const dx = clientX - active.startX;
+      const dy = clientY - active.startY;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist > moveCancelPx || Math.abs(dy) > moveCancelPx) {
+        active.moved = true;
+        clearActiveTimer();
+        if (active.speedActive && Math.abs(dy) > speedScrollCancelPx) {
+          active.speedActive = false;
+          onSpeedEnd('scroll');
+        }
+      }
+    },
+
+    onPointerUp({ pointerId = 0 } = {}) {
+      finishPointer(pointerId, false, 'release');
+    },
+
+    onPointerCancel({ pointerId = 0 } = {}) {
+      finishPointer(pointerId, true, 'cancel');
+    },
+
+    cancel(reason = 'cancel') {
+      if (!active) return;
+      finishPointer(active.pointerId, true, reason);
+    },
+
+    isSpeedActive() {
+      return Boolean(active && active.speedActive);
+    }
+  };
+}
+
 export function createFeedReelsController(bridge) {
   const initSeed = (() => {
     try {
@@ -567,6 +740,9 @@ export function createFeedReelsController(bridge) {
     userPaused: false,
     autoplayBlocked: false,
     centerFlashIcon: '', // 'play' | 'pause' | ''
+    playbackSpeed: 1,
+    speedZone: '', // 'left' | 'right' | ''
+    openedFromChat: false,
     isFullscreen: false,
     fitMode: (() => {
       try { return localStorage.getItem(REELS_FIT_MODE_KEY) === 'fill' ? 'fill' : 'fit'; } catch (_) { return 'fit'; }
@@ -596,8 +772,10 @@ export function createFeedReelsController(bridge) {
   let liveDiscoveryMode = false;
   let liveDiscoveryPage = 0;
   let onShareCallback = null;
+  let onReturnToChatCallback = null;
   let onSwitchSubTabCallback = null;
   let getUnreadCountCallback = null;
+  let activeGestureCanceler = null;
   let preconnectInjected = false;
   const preloadedThumbs = new Set();
   const prewarmedMetaIds = new Set();
@@ -608,6 +786,7 @@ export function createFeedReelsController(bridge) {
   let onlineBound = null;
   let offlineBound = null;
   let visibilityBound = null;
+  let windowBlurBound = null;
   let fullscreenBound = null;
 
   function esc(v) {
@@ -1186,11 +1365,60 @@ export function createFeedReelsController(bridge) {
     }, 520);
   }
 
+  function getActiveDirectVideoEl() {
+    if (!containerEl) return null;
+    const activeSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
+    return activeSlide?.querySelector('video') || null;
+  }
+
+  function activateSpeedBoost(zone = 'right') {
+    if (!state.active || !state.player || !state.playerReady) return false;
+    let isCurrentlyPlaying = state.isPlaying;
+    try {
+      const ps = state.player.getPlayerState?.();
+      if (ps === 1) isCurrentlyPlaying = true;
+      else if (ps === 2 || ps === 0) isCurrentlyPlaying = false;
+    } catch (_) {}
+    if (!isCurrentlyPlaying || state.userPaused) return false;
+
+    const result = applyPlayerPlaybackRate(state.player, 2, getActiveDirectVideoEl());
+    if (!result.applied || result.rate <= 1) return false;
+
+    state.playbackSpeed = result.rate;
+    state.speedZone = zone === 'left' ? 'left' : 'right';
+    syncControlsDom();
+    return true;
+  }
+
+  function restoreNormalSpeed() {
+    const wasFast = state.playbackSpeed !== 1 || Boolean(state.speedZone);
+    state.playbackSpeed = 1;
+    state.speedZone = '';
+    if (state.player && state.playerReady) {
+      applyPlayerPlaybackRate(state.player, 1, getActiveDirectVideoEl());
+    } else if (getActiveDirectVideoEl()) {
+      applyPlayerPlaybackRate(null, 1, getActiveDirectVideoEl());
+    }
+    if (wasFast) {
+      syncControlsDom();
+    }
+  }
+
+  function cancelActiveGesture(reason = 'reset') {
+    if (typeof activeGestureCanceler === 'function') {
+      try { activeGestureCanceler(reason); } catch (_) {}
+      activeGestureCanceler = null;
+    }
+    restoreNormalSpeed();
+  }
+
   function destroyPlayer({ preserveHostIdx = -1 } = {}) {
+    cancelActiveGesture('destroy');
     stopProgressLoop();
     clearAutoplayWatch();
     clearBufferingWatch();
     if (state.player) {
+      try { state.player.setPlaybackRate?.(1); } catch (_) {}
       try { state.player.stopVideo?.(); } catch (_) {}
       try { state.player.destroy?.(); } catch (_) {}
     }
@@ -1202,6 +1430,8 @@ export function createFeedReelsController(bridge) {
     state.isPlaying = false;
     state.userPaused = false;
     state.autoplayBlocked = false;
+    state.playbackSpeed = 1;
+    state.speedZone = '';
     state.currentTime = 0;
     state.duration = 0;
 
@@ -1221,9 +1451,11 @@ export function createFeedReelsController(bridge) {
   }
 
   function pausePlayback() {
+    cancelActiveGesture('pause');
     clearAutoplayWatch();
     clearBufferingWatch();
     if (state.player && state.playerReady) {
+      try { state.player.setPlaybackRate?.(1); } catch (_) {}
       try { state.player.pauseVideo?.(); } catch (_) {}
     }
     state.isPlaying = false;
@@ -1232,6 +1464,7 @@ export function createFeedReelsController(bridge) {
 
   function togglePlayPause() {
     if (!state.player || !state.playerReady) return;
+    restoreNormalSpeed();
     state.autoplayBlocked = false;
     try {
       const ps = state.player.getPlayerState?.();
@@ -1322,31 +1555,32 @@ export function createFeedReelsController(bridge) {
       activeSlide.classList.toggle('is-playing-live', state.isPlaying && state.playerReady);
       activeSlide.classList.toggle('is-buffering-live', showBlackBuffering);
 
-      // Single unified Play/Pause control (zero duplicate YouTube/custom buttons)
-      const playCtrl = activeSlide.querySelector('.au-reel-play-control');
-      if (playCtrl) {
-        const showPausedPersistent = Boolean(
-          !showBlackBuffering &&
-          !isUnavailable &&
-          (state.autoplayBlocked || (state.userPaused && !state.isPlaying))
-        );
+      // Transient-only center tap Play/Pause animation (auto-hides; zero permanent play buttons)
+      const gestureFeedback = activeSlide.querySelector('.au-reel-gesture-feedback');
+      if (gestureFeedback) {
         const showTransientPulse = Boolean(!showBlackBuffering && !isUnavailable && state.centerFlashIcon);
-        const isVisible = showPausedPersistent || showTransientPulse;
+        gestureFeedback.classList.toggle('is-visible', showTransientPulse);
+        if (showTransientPulse) {
+          gestureFeedback.innerHTML =
+            state.centerFlashIcon === 'pause'
+              ? `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`
+              : `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
+        }
+      }
 
-        playCtrl.classList.toggle('is-visible', isVisible);
-        playCtrl.classList.toggle('is-interactive', showPausedPersistent);
-
-        const iconMode = showPausedPersistent
-          ? 'play'
-          : state.centerFlashIcon === 'pause'
-            ? 'pause'
-            : 'play';
-
-        playCtrl.setAttribute('aria-label', iconMode === 'play' ? 'Play reel' : 'Pause reel');
-        playCtrl.innerHTML =
-          iconMode === 'pause'
-            ? `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`
-            : `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
+      // Subtle 2x Speed Indicator Pill (visible ONLY while left/right long-press is active)
+      const speedBadge = activeSlide.querySelector('.au-reel-speed-badge');
+      if (speedBadge) {
+        const isFast = state.playbackSpeed > 1 && !isUnavailable && !showBlackBuffering;
+        speedBadge.classList.toggle('is-visible', isFast);
+        speedBadge.setAttribute('aria-hidden', isFast ? 'false' : 'true');
+        if (isFast) {
+          const rateLabel = Number.isInteger(state.playbackSpeed)
+            ? `${state.playbackSpeed}x Speed`
+            : `${state.playbackSpeed.toFixed(2).replace(/0$/, '')}x Speed`;
+          const textNode = speedBadge.querySelector('.au-reel-speed-label');
+          if (textNode) textNode.textContent = rateLabel;
+        }
       }
 
       const muteBtn = activeSlide.querySelector('[data-reel-action="toggle-mute"]');
@@ -1372,15 +1606,6 @@ export function createFeedReelsController(bridge) {
         loader.classList.toggle('visible', showBlackBuffering);
       }
     }
-
-    const counterEl = containerEl.querySelector('.au-reel-counter');
-    if (counterEl) {
-      counterEl.textContent = `${state.currentIndex + 1} / ${state.reels.length}${state.hasMore ? '+' : ''}`;
-    }
-    const prevBtn = containerEl.querySelector('[data-reel-action="prev"]');
-    if (prevBtn) prevBtn.disabled = state.currentIndex <= 0;
-    const nextBtn = containerEl.querySelector('[data-reel-action="next"]');
-    if (nextBtn) nextBtn.disabled = state.currentIndex >= state.reels.length - 1 && !state.hasMore;
 
     updateProgressDomInPlace();
   }
@@ -1943,8 +2168,10 @@ export function createFeedReelsController(bridge) {
     const changed = bounded !== state.currentIndex;
 
     if (changed) {
-      // Immediately pause the previously active player synchronously before swapping
+      // Immediately reset 2x speed and pause the previously active player synchronously before swapping
+      cancelActiveGesture('slide-change');
       if (state.player) {
+        try { state.player.setPlaybackRate?.(1); } catch (_) {}
         try { state.player.pauseVideo?.(); } catch (_) {}
       }
       clearAutoplayWatch();
@@ -1952,6 +2179,7 @@ export function createFeedReelsController(bridge) {
       state.isPlaying = false;
       state.userPaused = false;
       state.autoplayBlocked = false;
+      state.centerFlashIcon = '';
       state.currentIndex = bounded;
     }
 
@@ -2004,13 +2232,14 @@ export function createFeedReelsController(bridge) {
     syncControlsDom();
   }
 
-  function openSpecificReel(reelMeta) {
+  function openSpecificReel(reelMeta, fromChat = false) {
     if (!reelMeta || !isValidYouTubeId(reelMeta.youtube_id)) {
       bridge.showToast('This video cannot be played right now.', true);
       return;
     }
+    const openedViaChat = Boolean(fromChat || reelMeta.from_shared_chat);
     const checkMeta =
-      reelMeta.from_shared_chat &&
+      openedViaChat &&
       classifyFanMadeAnimeVideo(reelMeta).status !== 'rejected_official'
         ? { ...reelMeta, verification_status: 'verified_fan' }
         : reelMeta;
@@ -2020,11 +2249,16 @@ export function createFeedReelsController(bridge) {
       bridge.showToast('This video could not be verified for playback.', true);
       return;
     }
+    cancelActiveGesture('open-specific');
     state.unavailableMap.delete(verified.youtube_id);
     releaseAllPreloadedPlayers();
+    state.openedFromChat = openedViaChat;
 
     const existingIdx = state.reels.findIndex((r) => r.youtube_id === verified.youtube_id);
     if (existingIdx >= 0) {
+      if (verified.id && !state.reels[existingIdx].id) {
+        state.reels[existingIdx] = { ...state.reels[existingIdx], id: verified.id };
+      }
       state.currentIndex = existingIdx;
     } else {
       state.reels.unshift(verified);
@@ -2067,9 +2301,7 @@ export function createFeedReelsController(bridge) {
     const showBlackBuffering = Boolean(
       isActive && state.playerBuffering && !state.isPlaying && !state.userPaused && !state.autoplayBlocked && !unavailableReason
     );
-    const showPausedControl = Boolean(
-      isActive && !showBlackBuffering && !unavailableReason && (state.autoplayBlocked || (state.userPaused && !state.isPlaying))
-    );
+    const showSpeedPill = Boolean(isActive && state.playbackSpeed > 1 && !showBlackBuffering && !unavailableReason);
 
     return `
       <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}">
@@ -2094,7 +2326,6 @@ export function createFeedReelsController(bridge) {
                      <h4>Video Unavailable</h4>
                      <p>${esc(unavailableReason)}</p>
                      <div class="au-reel-empty-actions">
-                       <button type="button" class="au-feed-btn-primary" data-reel-action="next">Next Reel ↓</button>
                        <button type="button" class="au-feed-btn-secondary" data-reel-action="retry-slide">Retry</button>
                      </div>
                    </div>`
@@ -2102,10 +2333,10 @@ export function createFeedReelsController(bridge) {
             }
           </div>
 
-          <!-- Single-tap Play/Pause Gesture Surface -->
+          <!-- Native Gesture Layer: Single-tap Play/Pause + Left/Right Long-Press 2x Speed -->
           ${
             !unavailableReason
-              ? `<div class="au-reel-gesture-layer" data-reel-gesture="1" role="button" tabindex="0" aria-label="Tap to play or pause"></div>`
+              ? `<div class="au-reel-gesture-layer" data-reel-gesture="1" role="presentation" aria-label="Tap to play or pause, hold left or right edge for 2x speed"></div>`
               : ''
           }
 
@@ -2114,18 +2345,27 @@ export function createFeedReelsController(bridge) {
             <div class="au-reel-cinematic-spinner"></div>
           </div>
 
-          <!-- Strictly Single Native Play/Pause Control -->
-          <button
-            type="button"
-            class="au-reel-play-control ${showPausedControl ? 'is-visible is-interactive' : ''}"
-            data-reel-action="toggle-play"
-            aria-label="Play reel"
-          >
-            <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
-          </button>
+          <!-- Subtle 2x Playback Speed Indicator Pill (Visible only while long-pressing left/right side) -->
+          <div class="au-reel-speed-badge ${showSpeedPill ? 'is-visible' : ''}" role="status" aria-live="polite" aria-hidden="${showSpeedPill ? 'false' : 'true'}">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>
+            <span class="au-reel-speed-label">2x Speed</span>
+          </div>
 
-          <!-- Minimal Floating Top-Right Utilities (No title/channel/YouTube clutter) -->
+          <!-- Transient Center Play/Pause Tap Feedback Animation (Non-interactive, auto-hides) -->
+          <div class="au-reel-gesture-feedback" aria-hidden="true"></div>
+
+          <!-- Minimal Floating Top Utilities (Back to Chat when opened from chat + Share/Mute/Fit) -->
           <div class="au-reel-top-overlay">
+            <div class="au-reel-top-left">
+              ${
+                state.openedFromChat
+                  ? `<button type="button" class="au-reel-back-chat-btn" data-reel-action="back-to-chat" aria-label="Back to Chat">
+                       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                       <span>Back to Chat</span>
+                     </button>`
+                  : ''
+              }
+            </div>
             <div class="au-reel-top-right">
               ${
                 landscape && !unavailableReason
@@ -2134,7 +2374,7 @@ export function createFeedReelsController(bridge) {
                      </button>`
                   : ''
               }
-              <button type="button" class="au-reel-icon-pill" data-reel-action="share" aria-label="Share to Feed Chat" title="Share to Feed Chat">
+              <button type="button" class="au-reel-icon-pill" data-reel-action="share" aria-label="Share to Chat" title="Share to Chat">
                 <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
               </button>
               <button type="button" class="au-reel-icon-pill ${!state.isMuted ? 'is-active' : ''}" data-reel-action="toggle-mute" aria-label="${state.isMuted ? 'Unmute' : 'Mute'}" title="Mute / Unmute (M)">
@@ -2228,11 +2468,19 @@ export function createFeedReelsController(bridge) {
         const idx = slide ? Number(slide.getAttribute('data-slide-idx')) : state.currentIndex;
         const targetReel = state.reels[idx] || getCurrentReel();
         const act = btn.getAttribute('data-reel-action');
-        if (act === 'toggle-play') togglePlayPause();
-        else if (act === 'toggle-mute') toggleMute();
+        if (act === 'back-to-chat') {
+          cancelActiveGesture('back-to-chat');
+          state.openedFromChat = false;
+          if (typeof onReturnToChatCallback === 'function') {
+            onReturnToChatCallback();
+          } else if (typeof onSwitchSubTabCallback === 'function') {
+            onSwitchSubTabCallback('chat');
+          }
+        } else if (act === 'toggle-mute') toggleMute();
         else if (act === 'toggle-fit') toggleFitMode();
         else if (act === 'toggle-fullscreen') toggleDesktopFullscreen();
         else if (act === 'share') {
+          cancelActiveGesture('share');
           if (typeof onShareCallback === 'function' && targetReel) {
             onShareCallback(targetReel);
           } else if (typeof bridge.openShareSheet === 'function' && targetReel) {
@@ -2247,9 +2495,7 @@ export function createFeedReelsController(bridge) {
               prewarmNearbyReels(false);
             }
           }
-        } else if (act === 'prev') navigateReel(-1);
-        else if (act === 'next') navigateReel(1);
-        else if (act === 'retry') fetchReelsPage(true, { manualRetry: true });
+        } else if (act === 'retry') fetchReelsPage(true, { manualRetry: true });
         else if (act === 'admin-sync') triggerAdminDiscoverySync();
       };
     });
@@ -2258,23 +2504,52 @@ export function createFeedReelsController(bridge) {
       if (layer.dataset.bound === '1') return;
       layer.dataset.bound = '1';
 
-      let startX = 0;
-      let startY = 0;
-      let moved = false;
-
-      layer.addEventListener('pointerdown', (e) => {
-        startX = e.clientX || 0;
-        startY = e.clientY || 0;
-        moved = false;
-      });
-      layer.addEventListener('pointermove', (e) => {
-        if (Math.abs((e.clientX || 0) - startX) > 10 || Math.abs((e.clientY || 0) - startY) > 10) {
-          moved = true;
+      const recognizer = createReelGestureRecognizer({
+        onSingleTap: () => {
+          togglePlayPause();
+        },
+        onSpeedStart: (zone) => {
+          activateSpeedBoost(zone);
+        },
+        onSpeedEnd: () => {
+          restoreNormalSpeed();
         }
       });
-      layer.addEventListener('pointerup', () => {
-        if (moved) return;
-        togglePlayPause();
+
+      layer.addEventListener('pointerdown', (e) => {
+        activeGestureCanceler = (reason) => recognizer.cancel(reason);
+        recognizer.onPointerDown({
+          pointerId: e.pointerId ?? 0,
+          button: e.button ?? 0,
+          pointerType: e.pointerType || 'touch',
+          clientX: e.clientX || 0,
+          clientY: e.clientY || 0,
+          rect: layer.getBoundingClientRect()
+        });
+      });
+
+      layer.addEventListener('pointermove', (e) => {
+        recognizer.onPointerMove({
+          pointerId: e.pointerId ?? 0,
+          clientX: e.clientX || 0,
+          clientY: e.clientY || 0
+        });
+      });
+
+      const handleRelease = (e) => {
+        recognizer.onPointerUp({ pointerId: e.pointerId ?? 0 });
+      };
+      const handleCancel = (e) => {
+        recognizer.onPointerCancel({ pointerId: e.pointerId ?? 0 });
+      };
+
+      layer.addEventListener('pointerup', handleRelease);
+      layer.addEventListener('pointercancel', handleCancel);
+      layer.addEventListener('lostpointercapture', handleCancel);
+      layer.addEventListener('pointerleave', (e) => {
+        if (e.pointerType === 'mouse' && recognizer.isSpeedActive()) {
+          recognizer.onPointerCancel({ pointerId: e.pointerId ?? 0 });
+        }
       });
       layer.addEventListener('contextmenu', (e) => e.preventDefault());
     });
@@ -2413,17 +2688,6 @@ export function createFeedReelsController(bridge) {
             </div>
             ${bottomNavHtml}
           </div>
-
-          <!-- Desktop / Tablet Side Vertical Nav Rail -->
-          <div class="au-reel-nav-rail">
-            <button type="button" class="au-reel-nav-btn" data-reel-action="prev" ${state.currentIndex <= 0 ? 'disabled' : ''} aria-label="Previous reel" title="Previous (↑)">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>
-            </button>
-            <span class="au-reel-counter tabular-num">${state.currentIndex + 1} / ${state.reels.length}${state.hasMore ? '+' : ''}</span>
-            <button type="button" class="au-reel-nav-btn" data-reel-action="next" ${state.currentIndex >= state.reels.length - 1 && !state.hasMore ? 'disabled' : ''} aria-label="Next reel" title="Next (↓)">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-            </button>
-          </div>
         </div>
       `;
     }
@@ -2549,12 +2813,21 @@ export function createFeedReelsController(bridge) {
       };
       document.addEventListener('visibilitychange', visibilityBound);
     }
+    if (!windowBlurBound && typeof window !== 'undefined') {
+      windowBlurBound = () => {
+        cancelActiveGesture('blur');
+      };
+      window.addEventListener('blur', windowBlurBound);
+    }
   }
 
   return {
     mount(el, callbacks = {}) {
       if (callbacks && typeof callbacks.onShare === 'function') {
         onShareCallback = callbacks.onShare;
+      }
+      if (callbacks && typeof callbacks.onReturnToChat === 'function') {
+        onReturnToChatCallback = callbacks.onReturnToChat;
       }
       if (callbacks && typeof callbacks.onSwitchSubTab === 'function') {
         onSwitchSubTabCallback = callbacks.onSwitchSubTab;
@@ -2604,7 +2877,9 @@ export function createFeedReelsController(bridge) {
       }
     },
     unmount() {
+      cancelActiveGesture('unmount');
       state.active = false;
+      state.openedFromChat = false;
       if (slideObserver) {
         try { slideObserver.disconnect(); } catch (_) {}
         slideObserver = null;
@@ -2623,9 +2898,21 @@ export function createFeedReelsController(bridge) {
       containerEl = null;
     },
     pause() {
+      cancelActiveGesture('pause-controller');
       state.active = false;
       releaseAllPreloadedPlayers();
       pausePlayback();
+    },
+    setOpenedFromChat(flag) {
+      const next = Boolean(flag);
+      if (state.openedFromChat !== next) {
+        state.openedFromChat = next;
+        if (state.active && containerEl) {
+          render();
+          mountActivePlayer();
+          prewarmNearbyReels();
+        }
+      }
     },
     openSpecificReel,
     activateSlide,
@@ -2640,6 +2927,9 @@ export function createFeedReelsController(bridge) {
         initStatus: state.initStatus,
         isPlaying: state.isPlaying,
         userPaused: state.userPaused,
+        playbackSpeed: state.playbackSpeed,
+        speedZone: state.speedZone,
+        openedFromChat: state.openedFromChat,
         isMuted: state.isMuted,
         isFullscreen: state.isFullscreen,
         fitMode: state.fitMode,

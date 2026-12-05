@@ -214,20 +214,30 @@ serve(async (req: Request) => {
       );
     }
 
-    // Trigger remote push delivery via deliver-push Edge Function if enabled
+    // Trigger remote push delivery via send-push-notification Edge Function if enabled
     let pushDeliveryResult: unknown = null;
     if (deliverRemotePush) {
       try {
-        const deliverUrl = `${supabaseUrl}/functions/v1/deliver-push`;
+        const deliverUrl = `${supabaseUrl}/functions/v1/send-push-notification`;
+        const internalWebhookSecret = (
+          Deno.env.get("INTERNAL_PUSH_WEBHOOK_SECRET") ??
+          Deno.env.get("PUSH_WEBHOOK_SECRET") ??
+          ""
+        ).trim();
+        const pushHeaders: Record<string, string> = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${supabaseServiceKey}`,
+        };
+        if (internalWebhookSecret) {
+          pushHeaders["x-internal-webhook-secret"] = internalWebhookSecret;
+        }
         const deliverResp = await fetch(deliverUrl, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${supabaseServiceKey}`,
-          },
+          headers: pushHeaders,
           body: JSON.stringify({
             notification_id: notification.id,
             user_id: recipientUserId,
+            sender_user_id: callerUserId,
             title,
             message,
             type,
@@ -238,7 +248,10 @@ serve(async (req: Request) => {
       } catch (pushErr) {
         pushDeliveryResult = {
           delivered: false,
-          error: pushErr instanceof Error ? pushErr.message : "deliver-push invocation failed",
+          error:
+            pushErr instanceof Error
+              ? pushErr.message
+              : "send-push-notification invocation failed",
         };
       }
     }

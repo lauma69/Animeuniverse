@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.49.0';
+import { createUnifiedFeed } from './feed.js?v=2.51.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -21803,12 +21803,28 @@ const NativeNotificationBridge = {
     const deviceId = this.getOrCreateDeviceId();
     const platform = state.deviceRegistration.platform || this.detectClientPlatform();
     const perm = String(permissionOverride || state.osNotifPermission || 'prompt').toLowerCase();
+
+    // Pull latest FCM push token directly from Android Kotlin bridge if available
+    if (typeof window !== 'undefined' && window.AnimeNativeBridge) {
+      try {
+        if (typeof window.AnimeNativeBridge.getPushToken === 'function') {
+          const bridgeToken = String(window.AnimeNativeBridge.getPushToken() || '').trim();
+          if (bridgeToken) {
+            state.deviceRegistration.push_token = bridgeToken;
+            state.deviceRegistration.push_provider = 'fcm';
+          } else if (typeof window.AnimeNativeBridge.refreshPushToken === 'function') {
+            window.AnimeNativeBridge.refreshPushToken();
+          }
+        }
+      } catch (_) {}
+    }
+
     const pushToken = state.deviceRegistration.push_token || null;
     const defaultProvider =
       pushToken
         ? (platform === 'android' ? 'fcm' : platform === 'macos' ? 'apns' : platform === 'windows' ? 'wns' : 'webpush')
         : 'tauri_local';
-    const pushProvider = state.deviceRegistration.push_provider || defaultProvider;
+    const pushProvider = pushToken ? defaultProvider : (state.deviceRegistration.push_provider || defaultProvider);
 
     state.deviceRegistration.permission_status = perm;
     state.deviceRegistration.is_active = perm === 'granted' && state.notificationSettings.master_enabled !== false;
@@ -21823,7 +21839,7 @@ const NativeNotificationBridge = {
         push_provider: pushProvider,
         permission_status: perm,
         device_name: `${platform.toUpperCase()} Client`,
-        app_version: '2.1.0'
+        app_version: '2.50.0'
       });
       if (resp?.device) {
         state.deviceRegistration.is_active = Boolean(resp.device.is_active);
@@ -21975,30 +21991,65 @@ const NativeNotificationBridge = {
     showToast('Notification preferences saved');
   },
 
+  async routeNotificationClickPayload(clickData) {
+    if (!clickData || typeof clickData !== 'object') return;
+    if (clickData.notification_id) {
+      await markNotificationRead(String(clickData.notification_id)).catch(() => {});
+    }
+    const aid = Number(clickData.anime_id || clickData.animeId || 0);
+    const screen = String(clickData.screen || clickData.target_screen || clickData.targetScreen || '').trim().toLowerCase();
+    const subtab = String(clickData.subtab || '').trim().toLowerCase();
+    const commentId = clickData.comment_id || clickData.commentId || null;
+    const threadId = clickData.thread_id || clickData.threadId || null;
+    const replyId = clickData.reply_id || clickData.replyId || null;
+    const messageId = clickData.message_id || clickData.messageId || null;
+
+    if (aid > 0) {
+      await openCommunityHubForAnime(aid, {
+        tab: 'discussion',
+        fallbackTitle: String(clickData.anime_title || clickData.animeTitle || ''),
+        fallbackCover: String(clickData.anime_cover || clickData.animeCover || ''),
+        notificationId: clickData.notification_id || null,
+        jumpTarget: (commentId || threadId || replyId || messageId) ? {
+          commentId: commentId || messageId || null,
+          threadId: threadId || null,
+          replyId: replyId || null
+        } : null
+      });
+    } else if (screen === 'feed' || subtab === 'chat') {
+      openFeedChatNotification(messageId || commentId || null);
+    } else if (screen === 'community') {
+      state.tab = 'community';
+      state.communityViewTab = 'tagged';
+      loadUserNotifications(true);
+      renderApp();
+    } else {
+      state.tab = 'notifications';
+      loadUserNotifications(true);
+      renderApp();
+    }
+  },
+
   async consumePendingNotificationClick() {
+    // 1. Check direct Android Kotlin bridge first
+    if (typeof window !== 'undefined' && window.AnimeNativeBridge && typeof window.AnimeNativeBridge.consumePendingNotificationClick === 'function') {
+      try {
+        const raw = String(window.AnimeNativeBridge.consumePendingNotificationClick() || '').trim();
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          await this.routeNotificationClickPayload(parsed);
+          return;
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback to Tauri Rust IPC command
     const invoke = this.getTauriInvoke();
     if (!invoke) return;
     try {
       const clickData = await invoke('consume_pending_notification_click');
       if (!clickData || typeof clickData !== 'object') return;
-      if (clickData.notification_id) {
-        await markNotificationRead(String(clickData.notification_id)).catch(() => {});
-      }
-      const aid = Number(clickData.anime_id || 0);
-      if (aid > 0) {
-        await openAnimeDetail(aid);
-      } else if (clickData.target_screen === 'feed') {
-        openFeedChatNotification(clickData.message_id || clickData.comment_id || null);
-      } else if (clickData.target_screen === 'community') {
-        state.tab = 'community';
-        state.communityViewTab = 'tagged';
-        loadUserNotifications(true);
-        renderApp();
-      } else {
-        state.tab = 'notifications';
-        loadUserNotifications(true);
-        renderApp();
-      }
+      await this.routeNotificationClickPayload(clickData);
     } catch (_) {}
   },
 
@@ -22234,30 +22285,27 @@ const NativeNotificationBridge = {
   }
 };
 
+if (typeof window !== 'undefined') {
+  window.__onAnimeNativePushToken = (token, provider = 'fcm') => {
+    const clean = String(token || '').trim();
+    if (!clean) return;
+    state.deviceRegistration.push_token = clean;
+    state.deviceRegistration.push_provider = String(provider || 'fcm');
+    if (state.session?.userId) {
+      NotificationPlatformBridge.registerDeviceWithBackend().catch(() => {});
+    }
+  };
+  window.__onAnimeNativeNotifClick = (clickPayload) => {
+    if (!clickPayload || typeof clickPayload !== 'object') return;
+    NotificationPlatformBridge.routeNotificationClickPayload(clickPayload).catch(() => {});
+  };
+}
+
 if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
   navigator.serviceWorker.addEventListener('message', (event) => {
     if (event?.data?.type === 'AU_NOTIFICATION_CLICK') {
       const d = event.data.data || {};
-      if (d.animeId) {
-        openCommunityHubForAnime(d.animeId, {
-          tab: 'discussion',
-          fallbackTitle: d.animeTitle || '',
-          fallbackCover: d.animeCover || '',
-          notificationId: d.notificationId || null,
-          jumpTarget: d.commentId || d.threadId || d.replyId ? {
-            commentId: d.commentId || null,
-            threadId: d.threadId || null,
-            replyId: d.replyId || null
-          } : null
-        });
-      } else if (d.targetScreen === 'feed') {
-        if (d.notificationId) markNotificationRead(d.notificationId).catch(() => {});
-        openFeedChatNotification(d.messageId || d.commentId || null);
-      } else {
-        state.tab = 'notifications';
-        loadUserNotifications(true);
-        renderApp();
-      }
+      NotificationPlatformBridge.routeNotificationClickPayload(d).catch(() => {});
     }
   });
 }

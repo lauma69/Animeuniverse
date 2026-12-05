@@ -117,6 +117,7 @@ import com.example.ui.widgets.NavDestinationItem
 import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.ui.widgets.QuickSearchBottomSheet
 import com.example.ui.widgets.rememberReducedMotion
+import com.example.push.PushTokenSyncManager
 import com.example.viewmodel.AnimeViewModel
 import com.example.viewmodel.OnboardingStage
 import com.example.worker.ScheduleUpdateWorker
@@ -146,6 +147,7 @@ class MainActivity : ComponentActivity() {
 
         runCatching {
             ScheduleUpdateWorker.createNotificationChannel(applicationContext)
+            PushTokenSyncManager.ensureNotificationChannels(applicationContext)
         }
         runCatching {
             window?.decorView?.post {
@@ -164,6 +166,7 @@ class MainActivity : ComponentActivity() {
 
         runCatching {
             viewModel.handleDeepLinkUri(intent?.data)
+            viewModel.handleNotificationTapIntent(intent)
         }
 
         setContent {
@@ -220,7 +223,9 @@ class MainActivity : ComponentActivity() {
                 var requestedPostNotifications by rememberSaveable { mutableStateOf(false) }
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
-                ) { _ -> }
+                ) { _ ->
+                    viewModel.syncPushDeviceRegistration()
+                }
 
                 LaunchedEffect(showWorkspace, showSplash) {
                     if (showWorkspace && !showSplash && !requestedPostNotifications) {
@@ -431,6 +436,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             setIntent(intent)
             viewModel.handleDeepLinkUri(intent.data)
+            viewModel.handleNotificationTapIntent(intent)
         }
     }
 }
@@ -454,7 +460,20 @@ private fun AnimeUniverseMainScaffold(
     val feedback by viewModel.dynamicIslandFeedback.collectAsState()
     val unreadNotificationCount by viewModel.unreadNotificationCount.collectAsState()
     val unseenDiscussionAnime by viewModel.unseenDiscussionAnime.collectAsState()
+    val pendingNotificationJump by viewModel.pendingNotificationJump.collectAsState()
     val hasCommunityRedDot = unreadNotificationCount > 0 || unseenDiscussionAnime.isNotEmpty()
+
+    LaunchedEffect(pendingNotificationJump) {
+        val jump = pendingNotificationJump ?: return@LaunchedEffect
+        if (jump.animeId > 0) {
+            val targetRoute = "detail/${jump.animeId}"
+            if (currentRoute != targetRoute) {
+                navController.navigate(targetRoute) {
+                    launchSingleTop = true
+                }
+            }
+        }
+    }
 
     var showQuickSearch by remember { mutableStateOf(false) }
 

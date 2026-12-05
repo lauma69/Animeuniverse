@@ -13,7 +13,103 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.49.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.51.0';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(val) {
+  return UUID_RE.test(String(val || '').trim());
+}
+
+/**
+ * Builds the database-efficient RPC payload for sharing a reel into chat.
+ * When a canonical feed_reels UUID exists, ONLY message_type='reel' + reel_id
+ * are sent — zero duplicated URLs, thumbnails, titles, or JSON blobs.
+ */
+export function buildLightweightReelSharePayload({
+  content = '',
+  replyTo = null,
+  reel = null,
+  clientNonce = null,
+  taggedUserIds = []
+} = {}) {
+  const cleanText = String(content || '').trim();
+  const base = {
+    p_content: cleanText,
+    p_reply_to: replyTo || null,
+    p_client_nonce: clientNonce || null
+  };
+
+  if (Array.isArray(taggedUserIds) && taggedUserIds.length > 0) {
+    base.p_tagged_user_ids = taggedUserIds;
+  }
+
+  if (!reel || typeof reel !== 'object') {
+    return {
+      ...base,
+      p_message_type: 'text',
+      p_reel_id: null,
+      p_shared_reel: null
+    };
+  }
+
+  const candidateId = String(reel.id || reel.reel_id || '').trim();
+  if (isValidUuid(candidateId)) {
+    return {
+      ...base,
+      p_message_type: 'reel',
+      p_reel_id: candidateId,
+      p_shared_reel: null
+    };
+  }
+
+  // Fallback for a live-discovered reel not yet persisted in feed_reels:
+  // Server RPC registers ONE canonical row in feed_reels and stores ONLY reel_id (shared_reel=NULL).
+  const ytId = String(reel.youtube_id || '').trim();
+  return {
+    ...base,
+    p_message_type: 'reel',
+    p_reel_id: null,
+    p_shared_reel: isValidYouTubeId(ytId)
+      ? {
+          youtube_id: ytId,
+          title: String(reel.title || 'Anime Reel').slice(0, 200),
+          channel_title: String(reel.channel_title || 'Creator').slice(0, 120),
+          channel_id: String(reel.channel_id || '').slice(0, 80),
+          category: String(reel.category || reel.content_type || 'anime_edit').slice(0, 40),
+          is_vertical: reel.is_vertical !== false
+        }
+      : null
+  };
+}
+
+/**
+ * Normalizes a chat message's reel reference (joined from feed_reels or unavailable).
+ */
+export function resolveMessageReelView(msg) {
+  if (!msg || msg.deleted_at) return null;
+  const sr = msg.shared_reel;
+  if (sr && typeof sr === 'object') {
+    if (sr.unavailable === true) {
+      return { unavailable: true, reel_id: msg.reel_id || sr.reel_id || sr.id || null };
+    }
+    const ytId = String(sr.youtube_id || '').trim();
+    if (isValidYouTubeId(ytId)) {
+      return {
+        ...sr,
+        id: msg.reel_id || sr.id || sr.reel_id || null,
+        reel_id: msg.reel_id || sr.reel_id || sr.id || null,
+        youtube_id: ytId,
+        unavailable: false
+      };
+    }
+    return { unavailable: true, reel_id: msg.reel_id || sr.reel_id || null };
+  }
+  if (msg.message_type === 'reel' || msg.reel_id) {
+    return { unavailable: true, reel_id: msg.reel_id || null };
+  }
+  return null;
+}
 
 const QUICK_REACTIONS = ['❤️', '😂', '🔥', '😮', '👏', '🎬'];
 const STANDARD_EMOJIS = [
@@ -110,6 +206,8 @@ export function createFeedChatController(bridge) {
     unreadCount: 0,
     unseenWhileScrolledUp: 0,
     isNearBottom: true,
+    savedScrollTop: null,
+    hasSavedScroll: false,
     firstUnreadMessageId: null,
     pendingJumpMessageId: null,
     highlightMessageId: null,
@@ -122,6 +220,7 @@ export function createFeedChatController(bridge) {
   let wsReconnectTimer = null;
   let wsRefCounter = 1;
   let profileCache = new Map();
+  let reelRefCache = new Map(); // reel_id UUID -> canonical feed_reels metadata
   let onOpenReel = null;
   let onUnreadChange = null;
   let viewportCleanup = null;
@@ -131,6 +230,70 @@ export function createFeedChatController(bridge) {
   let mentionSearchSeq = 0;
   let onlineBound = null;
   let offlineBound = null;
+
+  function cacheReelFromMessage(msg) {
+    if (!msg || msg.deleted_at) return;
+    const sr = msg.shared_reel;
+    const rid = String(msg.reel_id || sr?.reel_id || sr?.id || '').trim();
+    if (isValidUuid(rid) && sr && sr.unavailable !== true && isValidYouTubeId(sr.youtube_id)) {
+      reelRefCache.set(rid, {
+        id: rid,
+        reel_id: rid,
+        youtube_id: sr.youtube_id,
+        title: sr.title || 'Anime Reel',
+        channel_title: sr.channel_title || 'Creator',
+        channel_id: sr.channel_id || '',
+        thumbnail_url: sanitizeReelThumbUrl(sr.thumbnail_url, sr.youtube_id),
+        category: sr.category || sr.content_type || 'anime_edit',
+        content_type: sr.content_type || sr.category || 'anime_edit',
+        is_vertical: sr.is_vertical !== false,
+        source: sr.source || 'youtube',
+        unavailable: false
+      });
+    }
+  }
+
+  async function resolveReelReference(reelId, fallbackSharedReel = null) {
+    const rid = String(reelId || '').trim();
+    if (isValidUuid(rid)) {
+      if (reelRefCache.has(rid)) return reelRefCache.get(rid);
+      try {
+        const rows = await bridge.supabaseRequest(
+          `/rest/v1/feed_reels?id=eq.${encodeURIComponent(rid)}&select=id,youtube_id,title,channel_title,channel_id,thumbnail_url,category,is_vertical,is_available&limit=1`,
+          'GET'
+        );
+        const r = Array.isArray(rows) ? rows[0] : null;
+        if (r && r.is_available !== false && isValidYouTubeId(r.youtube_id)) {
+          const entry = {
+            id: r.id,
+            reel_id: r.id,
+            youtube_id: r.youtube_id,
+            title: r.title || 'Anime Reel',
+            channel_title: r.channel_title || 'Creator',
+            channel_id: r.channel_id || '',
+            thumbnail_url: sanitizeReelThumbUrl(r.thumbnail_url, r.youtube_id),
+            category: r.category || 'anime_edit',
+            content_type: r.category || 'anime_edit',
+            is_vertical: r.is_vertical !== false,
+            source: 'youtube',
+            unavailable: false
+          };
+          reelRefCache.set(rid, entry);
+          return entry;
+        }
+        return { id: rid, reel_id: rid, unavailable: true };
+      } catch (_) {
+        if (fallbackSharedReel && isValidYouTubeId(fallbackSharedReel.youtube_id)) {
+          return { ...fallbackSharedReel, id: rid, reel_id: rid, unavailable: false };
+        }
+        return { id: rid, reel_id: rid, unavailable: true };
+      }
+    }
+    if (fallbackSharedReel && typeof fallbackSharedReel === 'object') {
+      return fallbackSharedReel;
+    }
+    return { unavailable: true, reel_id: null };
+  }
 
   function esc(v) {
     return bridge.escapeHtml(String(v ?? ''));
@@ -377,6 +540,7 @@ export function createFeedChatController(bridge) {
       });
       const incoming = Array.isArray(res?.messages) ? res.messages : [];
       cacheProfilesFromList(incoming);
+      incoming.forEach(cacheReelFromMessage);
       await hydrateReferencedProfiles(incoming);
 
       if (initial) {
@@ -590,8 +754,15 @@ export function createFeedChatController(bridge) {
         (m) => m.id === rec.id || (rec.client_nonce && m.client_nonce === rec.client_nonce)
       );
       const prof = await resolveProfile(rec.user_id);
+      let resolvedSharedReel = rec.deleted_at ? null : rec.shared_reel || null;
+      if (!rec.deleted_at && (rec.message_type === 'reel' || rec.reel_id)) {
+        resolvedSharedReel = await resolveReelReference(rec.reel_id, rec.shared_reel);
+      }
       const hydrated = {
         ...rec,
+        message_type: rec.deleted_at ? 'text' : (rec.message_type || (rec.reel_id || resolvedSharedReel ? 'reel' : 'text')),
+        reel_id: rec.deleted_at ? null : (rec.reel_id || null),
+        shared_reel: resolvedSharedReel,
         username: prof.username,
         avatar_key: prof.avatar_key,
         avatar_url: prof.avatar_url,
@@ -602,6 +773,7 @@ export function createFeedChatController(bridge) {
         _pending: false,
         _failed: false
       };
+      cacheReelFromMessage(hydrated);
 
       if (existingIdx >= 0) {
         state.messages[existingIdx] = hydrated;
@@ -628,16 +800,25 @@ export function createFeedChatController(bridge) {
     } else if (evType === 'UPDATE' && rec?.id) {
       const idx = state.messages.findIndex((m) => m.id === rec.id);
       if (idx >= 0) {
+        let nextSharedReel = rec.deleted_at ? null : state.messages[idx].shared_reel;
+        if (!rec.deleted_at && (rec.message_type === 'reel' || rec.reel_id)) {
+          nextSharedReel = await resolveReelReference(rec.reel_id, rec.shared_reel || state.messages[idx].shared_reel);
+        } else if (!rec.deleted_at && rec.shared_reel !== undefined) {
+          nextSharedReel = rec.shared_reel;
+        }
         state.messages[idx] = {
           ...state.messages[idx],
           content: rec.deleted_at ? '' : rec.content,
-          shared_reel: rec.deleted_at ? null : rec.shared_reel,
+          message_type: rec.deleted_at ? 'text' : (rec.message_type || state.messages[idx].message_type || 'text'),
+          reel_id: rec.deleted_at ? null : (rec.reel_id !== undefined ? rec.reel_id : state.messages[idx].reel_id),
+          shared_reel: nextSharedReel,
           mentions: rec.deleted_at ? [] : (Array.isArray(rec.mentions) ? rec.mentions : state.messages[idx].mentions),
           edited_at: rec.edited_at,
           deleted_at: rec.deleted_at,
           updated_at: rec.updated_at,
           reactions: rec.deleted_at ? [] : state.messages[idx].reactions
         };
+        cacheReelFromMessage(state.messages[idx]);
         if (state.active) renderMessagesListInPlace();
       }
     } else if (evType === 'DELETE') {
@@ -715,6 +896,10 @@ export function createFeedChatController(bridge) {
       mentioned_username: u.username
     }));
 
+    const optimisticReelId = sharedReel && isValidUuid(sharedReel.id || sharedReel.reel_id)
+      ? String(sharedReel.id || sharedReel.reel_id).trim()
+      : null;
+
     const optimisticMsg = {
       id: tempId,
       user_id: uid,
@@ -724,6 +909,8 @@ export function createFeedChatController(bridge) {
       avatar_frame: prof.avatar_frame,
       comment_decoration_id: prof.comment_decoration_id,
       content: cleanText,
+      message_type: sharedReel ? 'reel' : 'text',
+      reel_id: optimisticReelId,
       reply_to: replyTo || null,
       shared_reel: sharedReel || null,
       mentions: optimisticMentions,
@@ -751,26 +938,53 @@ export function createFeedChatController(bridge) {
     }
 
     try {
-      const basePayload = {
-        p_content: cleanText,
-        p_reply_to: replyTo || null,
-        p_shared_reel: sharedReel || null,
-        p_client_nonce: nonce
-      };
-      const payload = validTags.length > 0
-        ? { ...basePayload, p_tagged_user_ids: validTags.map((u) => u.id) }
-        : basePayload;
+      const payload = buildLightweightReelSharePayload({
+        content: cleanText,
+        replyTo: replyTo || null,
+        reel: sharedReel || null,
+        clientNonce: nonce,
+        taggedUserIds: validTags.map((u) => u.id)
+      });
+
       let res;
       try {
         res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', payload);
       } catch (rpcErr) {
         const msgLower = String(rpcErr?.message || '').toLowerCase();
-        if (validTags.length > 0 && (rpcErr?.code === 'PGRST202' || msgLower.includes('p_tagged_user_ids'))) {
-          const fallbackPrefix = validTags.map((u) => `@${u.username}`).join(' ');
-          res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
-            ...basePayload,
-            p_content: [fallbackPrefix, cleanText].filter(Boolean).join(' ').slice(0, 2000)
-          });
+        const isSchemaMismatch =
+          rpcErr?.code === 'PGRST202' ||
+          msgLower.includes('p_reel_id') ||
+          msgLower.includes('p_message_type') ||
+          msgLower.includes('p_tagged_user_ids');
+        if (isSchemaMismatch) {
+          // Graceful backward compatibility if migration 20261207 has not been applied on remote yet
+          const legacySharedReel = sharedReel
+            ? {
+                youtube_id: sharedReel.youtube_id,
+                title: String(sharedReel.title || 'Anime Reel').slice(0, 200),
+                channel_title: String(sharedReel.channel_title || 'Creator').slice(0, 120),
+                thumbnail_url: sanitizeReelThumbUrl(sharedReel.thumbnail_url, sharedReel.youtube_id),
+                category: sharedReel.category || sharedReel.content_type || 'anime_edit'
+              }
+            : null;
+          const legacyBase = {
+            p_content: cleanText,
+            p_reply_to: replyTo || null,
+            p_shared_reel: legacySharedReel,
+            p_client_nonce: nonce
+          };
+          if (validTags.length > 0 && !msgLower.includes('p_tagged_user_ids')) {
+            res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
+              ...legacyBase,
+              p_tagged_user_ids: validTags.map((u) => u.id)
+            });
+          } else {
+            const fallbackPrefix = validTags.map((u) => `@${u.username}`).join(' ');
+            res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
+              ...legacyBase,
+              p_content: [fallbackPrefix, cleanText].filter(Boolean).join(' ').slice(0, 2000)
+            });
+          }
         } else {
           throw rpcErr;
         }
@@ -780,6 +994,8 @@ export function createFeedChatController(bridge) {
         const idx = state.messages.findIndex((m) => m.id === tempId || m.id === confirmed.id);
         const normalized = {
           ...confirmed,
+          message_type: confirmed.message_type || (confirmed.reel_id || confirmed.shared_reel ? 'reel' : 'text'),
+          reel_id: confirmed.reel_id || null,
           avatar_key: normalizeAvatarKey(confirmed.avatar_key, confirmed.avatar_url, confirmed.avatar_frame),
           comment_decoration_id: normDecId(confirmed.comment_decoration_id ?? prof.comment_decoration_id),
           mentions: Array.isArray(confirmed.mentions) ? confirmed.mentions : optimisticMentions,
@@ -787,6 +1003,7 @@ export function createFeedChatController(bridge) {
           _pending: false,
           _failed: false
         };
+        cacheReelFromMessage(normalized);
         if (idx >= 0) state.messages[idx] = normalized;
         else state.messages.push(normalized);
         const seen = new Set();
@@ -1273,14 +1490,14 @@ export function createFeedChatController(bridge) {
   function renderSharedReelCardHtml(reel) {
     if (!reel || typeof reel !== 'object') return '';
     const ytId = String(reel.youtube_id || '').trim();
-    const valid = isValidYouTubeId(ytId);
+    const valid = !reel.unavailable && isValidYouTubeId(ytId);
     if (!valid) {
       return `
-        <div class="au-chat-reel-card is-unavailable">
-          <div class="au-chat-reel-unavail-icon">🎬</div>
+        <div class="au-chat-reel-card is-unavailable" data-reel-unavailable="1">
+          <div class="au-chat-reel-unavail-icon" aria-hidden="true">🎬</div>
           <div class="au-chat-reel-meta">
             <div class="au-chat-reel-title">Reel unavailable</div>
-            <div class="au-chat-reel-source">This shared video can no longer be played.</div>
+            <div class="au-chat-reel-source">This shared reel was removed or is no longer playable.</div>
           </div>
         </div>
       `;
@@ -1288,10 +1505,12 @@ export function createFeedChatController(bridge) {
     const thumb = sanitizeReelThumbUrl(reel.thumbnail_url, ytId);
     const contentType = reel.content_type || reel.category || 'anime_edit';
     const isVert = reel.is_vertical === false ? '0' : '1';
+    const reelUuid = String(reel.id || reel.reel_id || '').trim();
     return `
       <button type="button" class="au-chat-reel-card" data-open-reel="${esc(ytId)}"
+        data-reel-id="${esc(reelUuid)}"
         data-reel-title="${esc(reel.title || 'Anime Reel')}"
-        data-reel-channel="${esc(reel.channel_title || 'YouTube')}"
+        data-reel-channel="${esc(reel.channel_title || 'Creator')}"
         data-reel-channel-id="${esc(reel.channel_id || '')}"
         data-reel-thumb="${esc(thumb)}"
         data-reel-cat="${esc(contentType)}"
@@ -1306,11 +1525,11 @@ export function createFeedChatController(bridge) {
         </div>
         <div class="au-chat-reel-meta">
           <span class="au-chat-reel-pill">
-            <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>
-            YouTube Reel
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true"><polygon points="8 5 19 12 8 19 8 5"/></svg>
+            Anime Universe Reel
           </span>
           <div class="au-chat-reel-title">${esc(reel.title || 'Anime Reel')}</div>
-          <div class="au-chat-reel-source">${esc(reel.channel_title || 'YouTube')} · Tap to watch</div>
+          <div class="au-chat-reel-source">${esc(reel.channel_title || 'Creator')} · Tap to watch</div>
         </div>
       </button>
     `;
@@ -1440,12 +1659,15 @@ export function createFeedChatController(bridge) {
         ? `<div class="au-chat-avatar-spacer"></div>`
         : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, m.avatar_url || '')}</div>`;
 
+      const resolvedReel = resolveMessageReelView(m);
+      const hasReelCard = Boolean(resolvedReel);
+
       const soloEid =
-        !isDeleted && !isEditing && !m.shared_reel && typeof bridge.extractSoloEmojiId === 'function'
+        !isDeleted && !isEditing && !hasReelCard && typeof bridge.extractSoloEmojiId === 'function'
           ? bridge.extractSoloEmojiId(m.content)
           : null;
       const isUnicodeSolo =
-        !isDeleted && !isEditing && !m.shared_reel && !soloEid && typeof bridge.isSoloUnicodeEmoji === 'function'
+        !isDeleted && !isEditing && !hasReelCard && !soloEid && typeof bridge.isSoloUnicodeEmoji === 'function'
           ? bridge.isSoloUnicodeEmoji(m.content)
           : false;
       const isSoloSticker = Boolean(soloEid || isUnicodeSolo);
@@ -1530,7 +1752,7 @@ export function createFeedChatController(bridge) {
           : '';
         const innerHtml = `
           ${renderReplyQuoteForMessage(m, uid, false)}
-          ${m.shared_reel ? renderSharedReelCardHtml(m.shared_reel) : ''}
+          ${hasReelCard ? renderSharedReelCardHtml(resolvedReel) : ''}
           ${m.content ? `<div class="au-chat-text c-bubble-body-text">${renderedContent}</div>` : ''}
           ${statusMetaHtml}
         `;
@@ -1541,14 +1763,14 @@ export function createFeedChatController(bridge) {
                 authorUserId: m.user_id,
                 viewerUserId: uid,
                 decorationId: decId,
-                bubbleClasses: `au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${m.shared_reel ? 'has-reel' : ''}`,
+                bubbleClasses: `au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${hasReelCard ? 'has-reel' : ''}`,
                 innerHtml
               })}
             </div>
           `;
         } else {
           bubbleBlockHtml = `
-            <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${m.shared_reel ? 'has-reel' : ''}" data-msg-bubble="${esc(m.id)}">
+            <div class="au-chat-bubble ${isOwn ? 'is-own' : 'is-other'} ${hasReelCard ? 'has-reel' : ''}" data-msg-bubble="${esc(m.id)}">
               ${innerHtml}
             </div>
           `;
@@ -1866,12 +2088,19 @@ export function createFeedChatController(bridge) {
           state.suppressNextClick = false;
           return;
         }
+        const scroller = containerEl?.querySelector('.au-chat-messages');
+        if (scroller) {
+          state.savedScrollTop = scroller.scrollTop;
+          state.hasSavedScroll = true;
+        }
         const ytId = btn.getAttribute('data-open-reel') || '';
+        const reelUuid = btn.getAttribute('data-reel-id') || '';
         const reelMeta = {
+          ...(isValidUuid(reelUuid) ? { id: reelUuid, reel_id: reelUuid } : {}),
           youtube_id: ytId,
           embed_url: `https://www.youtube.com/embed/${ytId}`,
           title: btn.getAttribute('data-reel-title') || 'Shared Anime Reel',
-          channel_title: btn.getAttribute('data-reel-channel') || 'YouTube',
+          channel_title: btn.getAttribute('data-reel-channel') || 'Creator',
           channel_id: btn.getAttribute('data-reel-channel-id') || '',
           thumbnail_url: sanitizeReelThumbUrl(btn.getAttribute('data-reel-thumb'), ytId),
           content_type: btn.getAttribute('data-reel-cat') || 'anime_edit',
@@ -2325,12 +2554,26 @@ export function createFeedChatController(bridge) {
         state.pendingJumpMessageId = null;
         setTimeout(() => scrollToMessageById(jumpId), 80);
         scheduleMarkRead();
+      } else if ((callbacks.preserveScroll || !state.isNearBottom) && state.hasSavedScroll && state.savedScrollTop !== null) {
+        const scroller = containerEl?.querySelector('.au-chat-messages');
+        if (scroller) {
+          scroller.scrollTop = state.savedScrollTop;
+          const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+          state.isNearBottom = distFromBottom < 90;
+          syncJumpBtn();
+        }
+        if (state.isNearBottom) scheduleMarkRead();
       } else {
         scrollToBottom(false);
         scheduleMarkRead();
       }
     },
     unmount() {
+      const scroller = containerEl?.querySelector('.au-chat-messages');
+      if (scroller) {
+        state.savedScrollTop = scroller.scrollTop;
+        state.hasSavedScroll = true;
+      }
       state.active = false;
       state.contextMenu = null;
       state.emojiPickerOpen = false;
@@ -2394,18 +2637,19 @@ export function createFeedChatController(bridge) {
         bridge.showToast('Unable to share this reel.', true);
         return false;
       }
+      const reelUuid = String(reel.id || reel.reel_id || '').trim();
       const sharedReel = {
+        ...(isValidUuid(reelUuid) ? { id: reelUuid, reel_id: reelUuid } : {}),
         youtube_id: reel.youtube_id,
-        embed_url: reel.embed_url || `https://www.youtube.com/embed/${reel.youtube_id}`,
         title: String(reel.title || 'Anime Reel').slice(0, 200),
-        channel_title: String(reel.channel_title || 'YouTube').slice(0, 120),
+        channel_title: String(reel.channel_title || 'Creator').slice(0, 120),
         channel_id: String(reel.channel_id || '').slice(0, 80),
         thumbnail_url: sanitizeReelThumbUrl(reel.thumbnail_url, reel.youtube_id),
         source: reel.source || 'youtube',
         content_type: reel.content_type || reel.category || 'anime_edit',
         category: reel.category || reel.content_type || 'anime_edit',
         is_vertical: reel.is_vertical !== false,
-        verification_status: 'verified_fan'
+        unavailable: false
       };
       return sendMessage({ text: caption, sharedReel });
     },
@@ -2424,10 +2668,16 @@ export function createFeedChatController(bridge) {
       disconnectRealtime();
       state.messages = [];
       state.unreadCount = 0;
+      state.savedScrollTop = null;
+      state.hasSavedScroll = false;
+      reelRefCache.clear();
       notifyUnread();
     },
     getUnreadCount() {
       return state.unreadCount;
+    },
+    getSavedScrollTop() {
+      return state.savedScrollTop;
     }
   };
 }

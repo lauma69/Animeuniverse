@@ -418,26 +418,78 @@ class MainActivity : TauriActivity() {
         val notificationId = extras.getString("notification_id")
             ?: extras.getString("google.message_id")
             ?: return
-        val targetScreen = extras.getString("target_screen") ?: "notifications"
+        val screen = extras.getString("screen")
+            ?: extras.getString("target_screen")
+            ?: "notifications"
+        val targetScreen = extras.getString("target_screen") ?: screen
+        val subtab = extras.getString("subtab") ?: ""
         val topic = extras.getString("topic") ?: "general"
+        val animeId = extras.getString("anime_id")
+            ?: extras.getInt("anime_id", 0).takeIf { it > 0 }?.toString()
+            ?: ""
+        val animeTitle = extras.getString("anime_title") ?: ""
+        val commentId = extras.getString("comment_id") ?: ""
+        val threadId = extras.getString("thread_id") ?: ""
+        val replyId = extras.getString("reply_id") ?: ""
         val messageId = extras.getString("message_id") ?: ""
+        val parentMessageId = extras.getString("parent_message_id") ?: ""
         val type = extras.getString("type") ?: "message"
 
         runCatching {
             val payload = JSONObject().apply {
                 put("notification_id", notificationId)
+                put("screen", screen)
                 put("target_screen", targetScreen)
+                put("subtab", subtab)
                 put("topic", topic)
+                put("anime_id", animeId)
+                put("anime_title", animeTitle)
+                put("comment_id", commentId)
+                put("thread_id", threadId)
+                put("reply_id", replyId)
                 put("message_id", messageId)
+                put("parent_message_id", parentMessageId)
                 put("type", type)
                 put("clicked_at", System.currentTimeMillis())
             }
             val file = File(applicationContext.filesDir, "pending_notif_click.json")
             file.writeText(payload.toString())
+
+            // If WebView is already live (app backgrounded/foregrounded), route immediately
+            val jsonLiteral = JSONObject.quote(payload.toString())
+            runOnUiThread {
+                activeWebView?.evaluateJavascript(
+                    "window.__onAnimeNativeNotifClick && window.__onAnimeNativeNotifClick(JSON.parse($jsonLiteral));",
+                    null
+                )
+            }
         }
     }
 
-    private fun refreshFcmPushTokenIfAvailable() {
+    fun readStoredPushToken(): String {
+        return runCatching {
+            val file = File(applicationContext.filesDir, "device_push_token.json")
+            if (!file.exists()) return@runCatching ""
+            val raw = file.readText().trim()
+            if (raw.startsWith("{")) {
+                JSONObject(raw).optString("token", "").trim()
+            } else {
+                raw
+            }
+        }.getOrDefault("")
+    }
+
+    fun consumePendingNotificationClickJson(): String {
+        return runCatching {
+            val file = File(applicationContext.filesDir, "pending_notif_click.json")
+            if (!file.exists()) return@runCatching ""
+            val raw = file.readText().trim()
+            file.delete()
+            raw
+        }.getOrDefault("")
+    }
+
+    fun refreshFcmPushTokenIfAvailable() {
         runCatching {
             val fcmClass = Class.forName("com.google.firebase.messaging.FirebaseMessaging")
             val getInstanceMethod = fcmClass.getMethod("getInstance")
@@ -455,13 +507,21 @@ class MainActivity : TauriActivity() {
                     val isSuccessful = completedTask.javaClass.getMethod("isSuccessful").invoke(completedTask) as? Boolean ?: false
                     if (isSuccessful) {
                         val token = completedTask.javaClass.getMethod("getResult").invoke(completedTask) as? String
-                        if (!token.isNullOrBlank()) {
+                        val cleanToken = token?.trim().orEmpty()
+                        if (cleanToken.isNotEmpty()) {
                             val tokenJson = JSONObject().apply {
-                                put("token", token.trim())
+                                put("token", cleanToken)
                                 put("provider", "fcm")
                                 put("updated_at", System.currentTimeMillis())
                             }
                             File(applicationContext.filesDir, "device_push_token.json").writeText(tokenJson.toString())
+                            val quotedToken = JSONObject.quote(cleanToken)
+                            runOnUiThread {
+                                activeWebView?.evaluateJavascript(
+                                    "window.__onAnimeNativePushToken && window.__onAnimeNativePushToken($quotedToken, 'fcm');",
+                                    null
+                                )
+                            }
                         }
                     }
                 }
@@ -487,6 +547,21 @@ class AnimeAndroidNotifBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun openNotificationSettings(): Boolean {
         return activity.launchAppNotificationSettings()
+    }
+
+    @JavascriptInterface
+    fun getPushToken(): String {
+        return activity.readStoredPushToken()
+    }
+
+    @JavascriptInterface
+    fun refreshPushToken() {
+        activity.refreshFcmPushTokenIfAvailable()
+    }
+
+    @JavascriptInterface
+    fun consumePendingNotificationClick(): String {
+        return activity.consumePendingNotificationClickJson()
     }
 
     @JavascriptInterface

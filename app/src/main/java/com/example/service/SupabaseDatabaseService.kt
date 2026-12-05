@@ -182,7 +182,123 @@ class SupabaseDatabaseService {
     }
 
     /**
-     * Registers or updates the user's push notification token in Supabase `user_push_tokens`.
+     * Registers or refreshes this Android device's FCM token in Supabase `public.user_devices`
+     * via the authenticated `register-device` Edge Function (with `upsert_user_device` RPC fallback).
+     * Supports multiple devices per user and token reassignment across accounts.
+     */
+    suspend fun registerDeviceToken(
+        session: AuthSession,
+        deviceId: String,
+        pushToken: String?,
+        permissionStatus: String,
+        deviceName: String,
+        appVersion: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!AppConfig.isSupabaseConfigured || session.accessToken.isBlank() || deviceId.isBlank()) {
+            return@withContext Result.success(Unit)
+        }
+        val cleanToken = pushToken?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanPerm = permissionStatus.trim().lowercase().ifBlank { "prompt" }
+        val provider = if (cleanToken != null) "fcm" else "tauri_local"
+
+        try {
+            val edgePayload = JSONObject()
+                .put("device_id", deviceId.trim())
+                .put("platform", "android")
+                .put("push_token", cleanToken ?: JSONObject.NULL)
+                .put("push_provider", provider)
+                .put("permission_status", cleanPerm)
+                .put("device_name", deviceName.take(100))
+                .put("app_version", appVersion.take(40))
+
+            val edgeReq = Request.Builder()
+                .url("${AppConfig.supabaseUrl}/functions/v1/register-device")
+                .addHeader("apikey", AppConfig.supabaseAnonKey)
+                .addHeader("Authorization", "Bearer ${session.accessToken}")
+                .addHeader("Content-Type", "application/json")
+                .post(edgePayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(edgeReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    return@withContext Result.success(Unit)
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to RPC fallback
+        }
+
+        try {
+            val rpcPayload = JSONObject()
+                .put("p_device_id", deviceId.trim())
+                .put("p_platform", "android")
+                .put("p_push_token", cleanToken ?: JSONObject.NULL)
+                .put("p_push_provider", provider)
+                .put("p_permission_status", cleanPerm)
+                .put("p_device_name", deviceName.take(100))
+                .put("p_app_version", appVersion.take(40))
+
+            val rpcReq = requestBuilder("/rest/v1/rpc/upsert_user_device", session.accessToken)
+                .post(rpcPayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(rpcReq).execute().close()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Deactivates this Android device's FCM token on sign-out so the signed-out account
+     * stops receiving background push notifications on this device.
+     */
+    suspend fun unregisterDeviceToken(
+        session: AuthSession,
+        deviceId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!AppConfig.isSupabaseConfigured || session.accessToken.isBlank() || deviceId.isBlank()) {
+            return@withContext Result.success(Unit)
+        }
+        try {
+            val edgePayload = JSONObject().put("device_id", deviceId.trim())
+            val edgeReq = Request.Builder()
+                .url("${AppConfig.supabaseUrl}/functions/v1/unregister-device")
+                .addHeader("apikey", AppConfig.supabaseAnonKey)
+                .addHeader("Authorization", "Bearer ${session.accessToken}")
+                .addHeader("Content-Type", "application/json")
+                .post(edgePayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(edgeReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    return@withContext Result.success(Unit)
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to direct RLS-scoped update
+        }
+
+        try {
+            val patchPayload = JSONObject()
+                .put("is_active", false)
+                .put("push_token", JSONObject.NULL)
+            val encodedUid = URLEncoder.encode(session.userId, "UTF-8")
+            val encodedDev = URLEncoder.encode(deviceId.trim(), "UTF-8")
+            val patchReq = requestBuilder(
+                "/rest/v1/user_devices?user_id=eq.$encodedUid&device_id=eq.$encodedDev",
+                session.accessToken
+            )
+                .patch(patchPayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(patchReq).execute().close()
+            Result.success(Unit)
+        } catch (_: Exception) {
+            Result.success(Unit)
+        }
+    }
+
+    /**
+     * Registers or updates the user's push notification token in legacy `user_push_tokens`.
      */
     suspend fun syncPushToken(
         session: AuthSession,

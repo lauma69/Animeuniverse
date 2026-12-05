@@ -7,6 +7,10 @@ plugins {
   alias(libs.plugins.secrets)
 }
 
+if (file("google-services.json").exists()) {
+  apply(plugin = "com.google.gms.google-services")
+}
+
 android {
   namespace = "com.example"
   compileSdk = 36
@@ -287,6 +291,8 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.androidx.datastore.preferences)
+  implementation(platform(libs.firebase.bom))
+  implementation(libs.firebase.messaging)
   // Removed Media3 streaming dependencies (streaming feature completely removed)
   // implementation(libs.androidx.media3.exoplayer)
   // implementation(libs.androidx.media3.exoplayer.hls)

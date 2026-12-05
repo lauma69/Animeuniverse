@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.49.0';
-import { createFeedChatController } from './feed-chat.js?v=2.49.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.51.0';
+import { createFeedChatController } from './feed-chat.js?v=2.51.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -79,12 +79,15 @@ export function createUnifiedFeed(bridge) {
 
     if (activeSubTab === 'reels') {
       chatCtrl.unmount();
+      if (!opts.keepReturnContext) {
+        reelsCtrl.setOpenedFromChat(false);
+      }
       if (reelsPane) {
         reelsCtrl.mount(reelsPane, {
           onShare: (reel) => openShareSheet(reel),
-          onReturnToChat: () => switchSubTab('chat'),
+          onReturnToChat: () => switchSubTab('chat', { preserveScroll: true }),
           onOpenFeedChat: () => switchSubTab('chat', { focusComposer: true }),
-          onSwitchSubTab: (tab) => switchSubTab(tab),
+          onSwitchSubTab: (tab) => switchSubTab(tab, tab === 'chat' ? { preserveScroll: true } : {}),
           getUnreadCount: () => unreadCount
         });
       }
@@ -94,10 +97,11 @@ export function createUnifiedFeed(bridge) {
       if (chatPane) {
         chatCtrl.mount(chatPane, {
           targetMessageId: opts.targetMessageId || null,
+          preserveScroll: Boolean(opts.preserveScroll),
           onOpenReel: (reelMeta) => {
             saveSubTab('reels');
             reelsCtrl.openSpecificReel(reelMeta, true);
-            switchSubTab('reels');
+            switchSubTab('reels', { keepReturnContext: true });
           },
           onUnreadChange: updateUnreadIndicators
         });
@@ -158,15 +162,15 @@ export function createUnifiedFeed(bridge) {
       <div class="au-feed-modal-backdrop" data-share-close="1">
         <div class="au-feed-modal-card au-share-sheet-card" onclick="event.stopPropagation()">
           <div class="au-share-sheet-head">
-            <h4>Share to Feed Chat</h4>
+            <h4>Share to Chat</h4>
             <button type="button" class="au-share-close-btn" data-share-close="1" aria-label="Close">✕</button>
           </div>
           <div class="au-share-preview-box">
             <img class="au-share-preview-thumb" src="${esc(thumb)}" alt="" />
             <div class="au-share-preview-meta">
-              <span class="au-chat-reel-pill">YouTube Reel</span>
+              <span class="au-chat-reel-pill">Anime Universe Reel</span>
               <div class="au-share-preview-title">${esc(shareDraftReel.title || 'Anime Reel')}</div>
-              <div class="au-share-preview-sub">${esc(shareDraftReel.channel_title || 'YouTube')}</div>
+              <div class="au-share-preview-sub">${esc(shareDraftReel.channel_title || 'Creator')}</div>
             </div>
           </div>
           <textarea id="au-share-caption-input" class="au-feed-modal-textarea" rows="2" maxlength="500" placeholder="Add an optional note for the community...">${esc(shareCaption)}</textarea>
