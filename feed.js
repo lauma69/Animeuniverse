@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.48.0';
-import { createFeedChatController } from './feed-chat.js?v=2.48.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.49.0';
+import { createFeedChatController } from './feed-chat.js?v=2.49.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -39,18 +39,19 @@ export function createUnifiedFeed(bridge) {
 
   function updateUnreadIndicators(count) {
     unreadCount = Math.max(0, Number(count || 0));
-    // Update in-Feed Chat tab badge
+    const badgeText = unreadCount > 99 ? '99+' : String(unreadCount);
+    const badgeDisplay = unreadCount > 0 ? 'inline-flex' : 'none';
+    // Update all in-Feed Chat badges (topbar Chat header & Reels bottom indicator)
     if (mountedRoot) {
-      const badge = mountedRoot.querySelector('[data-feed-chat-badge]');
-      if (badge) {
-        badge.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
-        badge.style.display = unreadCount > 0 ? 'inline-flex' : 'none';
-      }
+      mountedRoot.querySelectorAll('[data-feed-chat-badge]').forEach((badge) => {
+        badge.textContent = badgeText;
+        badge.style.display = badgeDisplay;
+      });
     }
     // Update main Anime Universe navigation badges for Feed tab
     document.querySelectorAll('[data-feed-nav-badge]').forEach((el) => {
-      el.textContent = unreadCount > 99 ? '99+' : String(unreadCount);
-      el.style.display = unreadCount > 0 ? 'inline-flex' : 'none';
+      el.textContent = badgeText;
+      el.style.display = badgeDisplay;
     });
     if (typeof bridge.onFeedUnreadChange === 'function') {
       bridge.onFeedUnreadChange(unreadCount);
@@ -61,6 +62,9 @@ export function createUnifiedFeed(bridge) {
     const normalized = nextTab === 'chat' ? 'chat' : 'reels';
     saveSubTab(normalized);
     if (!mountedRoot) return;
+
+    mountedRoot.classList.toggle('is-reels-mode', activeSubTab === 'reels');
+    mountedRoot.classList.toggle('is-chat-mode', activeSubTab === 'chat');
 
     mountedRoot.querySelectorAll('[data-feed-subtab]').forEach((btn) => {
       const isAct = btn.getAttribute('data-feed-subtab') === activeSubTab;
@@ -79,9 +83,12 @@ export function createUnifiedFeed(bridge) {
         reelsCtrl.mount(reelsPane, {
           onShare: (reel) => openShareSheet(reel),
           onReturnToChat: () => switchSubTab('chat'),
-          onOpenFeedChat: () => switchSubTab('chat', { focusComposer: true })
+          onOpenFeedChat: () => switchSubTab('chat', { focusComposer: true }),
+          onSwitchSubTab: (tab) => switchSubTab(tab),
+          getUnreadCount: () => unreadCount
         });
       }
+      updateUnreadIndicators(unreadCount);
     } else {
       reelsCtrl.pause();
       if (chatPane) {
@@ -200,8 +207,9 @@ export function createUnifiedFeed(bridge) {
     renderContainerHtml() {
       const badgeStyle = unreadCount > 0 ? 'inline-flex' : 'none';
       const badgeText = unreadCount > 99 ? '99+' : String(unreadCount);
+      const modeClass = activeSubTab === 'chat' ? 'is-chat-mode' : 'is-reels-mode';
       return `
-        <section class="au-feed-root" id="au-unified-feed-root" aria-label="Anime Universe Feed">
+        <section class="au-feed-root ${modeClass}" id="au-unified-feed-root" aria-label="Anime Universe Feed">
           <header class="au-feed-topbar">
             <div class="au-feed-brand-block">
               <span class="au-feed-eyebrow micro-label">ANIME UNIVERSE</span>

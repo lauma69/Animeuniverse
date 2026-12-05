@@ -13,7 +13,7 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.48.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.49.0';
 
 const QUICK_REACTIONS = ['❤️', '😂', '🔥', '😮', '👏', '🎬'];
 const STANDARD_EMOJIS = [

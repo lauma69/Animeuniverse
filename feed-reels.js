@@ -564,6 +564,7 @@ export function createFeedReelsController(bridge) {
     playerReady: false,
     playerBuffering: false,
     isPlaying: false,
+    userPaused: false,
     autoplayBlocked: false,
     centerFlashIcon: '', // 'play' | 'pause' | ''
     isFullscreen: false,
@@ -576,7 +577,6 @@ export function createFeedReelsController(bridge) {
     currentTime: 0,
     duration: 0,
     seeking: false,
-    expandedCaptions: new Set(),
     unavailableMap: new Map()
   };
 
@@ -585,7 +585,10 @@ export function createFeedReelsController(bridge) {
   let scrollDebounceTimer = null;
   let progressTimer = null;
   let autoplayWatchTimer = null;
+  let bufferingWatchTimer = null;
+  let bufferingRecoveryAttempted = false;
   let centerFlashTimer = null;
+  let activePlayerSlideIdx = -1;
   let wheelLockUntil = 0;
   let programmaticScrollLockUntil = 0;
   let discoveryAttempted = false;
@@ -593,10 +596,13 @@ export function createFeedReelsController(bridge) {
   let liveDiscoveryMode = false;
   let liveDiscoveryPage = 0;
   let onShareCallback = null;
+  let onSwitchSubTabCallback = null;
+  let getUnreadCountCallback = null;
   let preconnectInjected = false;
   const preloadedThumbs = new Set();
   const prewarmedMetaIds = new Set();
-  const preloadedPlayers = new Map(); // slideIdx -> { ytId, player, ready, hostEl }
+  const preloadedPlayers = new Map(); // slideIdx -> { ytId, player, ready, hostEl, shouldWarmBuffer, warming, warmBuffered }
+  const preloadAbortControllers = new Map(); // slideIdx -> AbortController
   const preloadTimers = new Set();
   let keydownBound = null;
   let onlineBound = null;
@@ -696,7 +702,7 @@ export function createFeedReelsController(bridge) {
   function injectYouTubePreconnects() {
     if (preconnectInjected || typeof document === 'undefined' || !document.head) return;
     preconnectInjected = true;
-    for (const origin of ['https://www.youtube.com', 'https://i.ytimg.com']) {
+    for (const origin of ['https://www.youtube.com', 'https://i.ytimg.com', 'https://s.ytimg.com']) {
       if (!document.head.querySelector(`link[rel="preconnect"][href="${origin}"]`)) {
         const link = document.createElement('link');
         link.rel = 'preconnect';
@@ -705,16 +711,29 @@ export function createFeedReelsController(bridge) {
         document.head.appendChild(link);
       }
     }
+    if (!document.head.querySelector('link[rel="dns-prefetch"][href="https://googlevideo.com"]')) {
+      const dns = document.createElement('link');
+      dns.rel = 'dns-prefetch';
+      dns.href = 'https://googlevideo.com';
+      document.head.appendChild(dns);
+    }
   }
 
-  function isSlowConnection() {
+  function getAdaptivePreloadProfile() {
     try {
       const conn = navigator?.connection || navigator?.mozConnection || navigator?.webkitConnection;
-      if (!conn) return false;
-      return Boolean(conn.saveData || /^(slow-2g|2g)$/i.test(String(conn.effectiveType || '')));
-    } catch (_) {
-      return false;
-    }
+      const effectiveType = String(conn?.effectiveType || '').toLowerCase();
+      const saveData = Boolean(conn?.saveData);
+      const memGb = Number(navigator?.deviceMemory || 0);
+
+      if (saveData || effectiveType === 'slow-2g' || effectiveType === '2g') {
+        return { queueDepth: 2, playerDepth: 1, warmBufferDepth: 0, delays: [120, 450], tier: 'slow' };
+      }
+      if (effectiveType === '3g' || (memGb > 0 && memGb <= 2)) {
+        return { queueDepth: 3, playerDepth: 2, warmBufferDepth: 1, delays: [60, 280, 620], tier: 'moderate' };
+      }
+    } catch (_) {}
+    return { queueDepth: 4, playerDepth: 4, warmBufferDepth: 2, delays: [40, 220, 520, 900], tier: 'fast' };
   }
 
   function clearPendingPreloadTimers() {
@@ -724,7 +743,15 @@ export function createFeedReelsController(bridge) {
     preloadTimers.clear();
   }
 
+  function abortPreloadRequest(slideIdx) {
+    const ac = preloadAbortControllers.get(slideIdx);
+    if (!ac) return;
+    preloadAbortControllers.delete(slideIdx);
+    try { ac.abort(); } catch (_) {}
+  }
+
   function destroyPreloadedEntry(slideIdx) {
+    abortPreloadRequest(slideIdx);
     const entry = preloadedPlayers.get(slideIdx);
     if (!entry) return;
     preloadedPlayers.delete(slideIdx);
@@ -737,20 +764,79 @@ export function createFeedReelsController(bridge) {
 
   function releaseAllPreloadedPlayers() {
     clearPendingPreloadTimers();
+    for (const idx of Array.from(preloadAbortControllers.keys())) {
+      abortPreloadRequest(idx);
+    }
     for (const idx of Array.from(preloadedPlayers.keys())) {
       destroyPreloadedEntry(idx);
     }
   }
 
-  function releaseDistantPreloadedPlayers() {
+  function releaseDistantPreloadedPlayers(profile = getAdaptivePreloadProfile()) {
     const minKeep = state.currentIndex + 1;
-    const maxKeep = state.currentIndex + 2;
+    const maxKeep = state.currentIndex + profile.queueDepth;
+    for (const idx of Array.from(preloadAbortControllers.keys())) {
+      if (idx < minKeep || idx > maxKeep) {
+        abortPreloadRequest(idx);
+      }
+    }
     for (const [idx, entry] of Array.from(preloadedPlayers.entries())) {
       const expectedId = state.reels[idx]?.youtube_id;
       if (idx < minKeep || idx > maxKeep || !expectedId || entry.ytId !== expectedId) {
         destroyPreloadedEntry(idx);
       }
     }
+  }
+
+  function clearBufferingWatch() {
+    if (bufferingWatchTimer) {
+      clearTimeout(bufferingWatchTimer);
+      bufferingWatchTimer = null;
+    }
+    bufferingRecoveryAttempted = false;
+  }
+
+  function startBufferingWatchdog(reel, slideIdx) {
+    if (!reel || !state.active) return;
+    if (bufferingWatchTimer) {
+      clearTimeout(bufferingWatchTimer);
+      bufferingWatchTimer = null;
+    }
+    const isStillBufferingSame = () =>
+      state.active &&
+      state.currentIndex === slideIdx &&
+      getCurrentReel()?.youtube_id === reel.youtube_id &&
+      state.playerBuffering &&
+      !state.isPlaying &&
+      !state.userPaused &&
+      !state.autoplayBlocked;
+
+    bufferingWatchTimer = setTimeout(() => {
+      bufferingWatchTimer = null;
+      if (!isStillBufferingSame()) return;
+
+      if (!bufferingRecoveryAttempted && state.player) {
+        bufferingRecoveryAttempted = true;
+        logDebug('buffering_watchdog_retry', reel.youtube_id);
+        try {
+          state.player.seekTo?.(Math.max(0, state.currentTime || 0), true);
+          state.player.playVideo?.();
+        } catch (_) {}
+
+        bufferingWatchTimer = setTimeout(() => {
+          bufferingWatchTimer = null;
+          if (!isStillBufferingSame()) return;
+          logWarn('buffering_watchdog_stalled', reel.youtube_id);
+          state.playerBuffering = false;
+          state.unavailableMap.set(
+            reel.youtube_id,
+            'Playback stalled while buffering. Tap Retry or swipe to the next reel.'
+          );
+          destroyPlayer();
+          render();
+        }, 6000);
+      }
+    }, 6500);
   }
 
   function attachYoutubePlayerEvents(playerGetter, reel, slideIdx, { isPreload = false } = {}) {
@@ -767,10 +853,15 @@ export function createFeedReelsController(bridge) {
           preEntry.ready = true;
         }
         if (!isCurrentlyActive()) {
-          // Remain muted & paused until promoted to active slide
+          // Keep background players strictly muted; warm-buffer opening frames when eligible
           try {
             ev.target.mute();
-            ev.target.pauseVideo();
+            if (preEntry && preEntry.player === ev.target && preEntry.shouldWarmBuffer && !preEntry.warmBuffered && !preEntry.warming) {
+              preEntry.warming = true;
+              ev.target.playVideo();
+            } else {
+              ev.target.pauseVideo();
+            }
           } catch (_) {}
           return;
         }
@@ -781,34 +872,12 @@ export function createFeedReelsController(bridge) {
         try {
           if (state.isMuted) ev.target.mute();
           else ev.target.unMute();
-          ev.target.playVideo();
+          if (!state.userPaused) ev.target.playVideo();
         } catch (_) {}
 
-        clearAutoplayWatch();
-        autoplayWatchTimer = setTimeout(() => {
-          if (!isCurrentlyActive()) return;
-          try {
-            const ps = state.player.getPlayerState?.();
-            if (ps !== 1 && ps !== 3) {
-              if (!state.isMuted) {
-                persistMute(true);
-                state.player.mute();
-                state.player.playVideo();
-                setTimeout(() => {
-                  if (!state.isPlaying && isCurrentlyActive()) {
-                    state.playerBuffering = false;
-                    state.autoplayBlocked = true;
-                    syncControlsDom();
-                  }
-                }, 700);
-              } else {
-                state.playerBuffering = false;
-                state.autoplayBlocked = true;
-                syncControlsDom();
-              }
-            }
-          } catch (_) {}
-        }, 950);
+        if (!state.userPaused) {
+          armAutoplayWatch(isCurrentlyActive);
+        }
 
         startProgressLoop();
         syncControlsDom();
@@ -817,24 +886,37 @@ export function createFeedReelsController(bridge) {
         const code = ev.data;
         if (!isCurrentlyActive()) {
           if (code === 1) {
-            try { ev.target.pauseVideo(); } catch (_) {}
+            // Immediately halt background warm-buffer playback after first playing frame
+            try {
+              ev.target.pauseVideo();
+              ev.target.seekTo?.(0, true);
+            } catch (_) {}
+            const preEntry = preloadedPlayers.get(slideIdx);
+            if (preEntry && preEntry.player === ev.target) {
+              preEntry.warming = false;
+              preEntry.warmBuffered = true;
+            }
           }
           return;
         }
         if (code === 1) {
           clearAutoplayWatch();
+          clearBufferingWatch();
           state.isPlaying = true;
+          state.userPaused = false;
           state.playerBuffering = false;
           state.autoplayBlocked = false;
           markReelViewed(reel.youtube_id);
           startProgressLoop();
         } else if (code === 2) {
+          clearBufferingWatch();
           state.isPlaying = false;
           state.playerBuffering = false;
         } else if (code === 3) {
-          if (!state.autoplayBlocked) {
+          if (!state.autoplayBlocked && !state.userPaused) {
             state.isPlaying = false;
             state.playerBuffering = true;
+            startBufferingWatchdog(reel, slideIdx);
           }
         } else if (code === 0) {
           try {
@@ -859,6 +941,7 @@ export function createFeedReelsController(bridge) {
                 ? 'Invalid YouTube video ID.'
                 : 'This video cannot be played in the embedded player right now.';
         logWarn('youtube_player_error', `${reel.youtube_id} code=${errCode} ${reason}`);
+        clearBufferingWatch();
         state.unavailableMap.set(reel.youtube_id, reason);
         if (bridge.getSession()?.accessToken) {
           bridge.supabaseRequest('/rest/v1/rpc/mark_feed_reel_unavailable', 'POST', {
@@ -871,9 +954,59 @@ export function createFeedReelsController(bridge) {
     };
   }
 
-  async function preloadUpcomingReelSlot(targetIdx, priority = 1) {
+  function armAutoplayWatch(isCurrentlyActive) {
+    clearAutoplayWatch();
+    autoplayWatchTimer = setTimeout(() => {
+      if (!isCurrentlyActive()) return;
+      try {
+        const ps = state.player.getPlayerState?.();
+        if (ps !== 1 && ps !== 3) {
+          if (!state.isMuted) {
+            persistMute(true);
+            state.player.mute();
+            state.player.playVideo();
+            setTimeout(() => {
+              if (!state.isPlaying && isCurrentlyActive()) {
+                state.playerBuffering = false;
+                state.autoplayBlocked = true;
+                syncControlsDom();
+              }
+            }, 700);
+          } else {
+            state.playerBuffering = false;
+            state.autoplayBlocked = true;
+            syncControlsDom();
+          }
+        }
+      } catch (_) {}
+    }, 950);
+  }
+
+  function buildOfficialPlayerVars(youtubeId, autoplay) {
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin && window.location.origin.startsWith('http')
+        ? window.location.origin
+        : undefined;
+    return {
+      autoplay: autoplay ? 1 : 0,
+      playsinline: 1,
+      controls: 0,
+      modestbranding: 1,
+      rel: 0,
+      fs: 0,
+      iv_load_policy: 3,
+      cc_load_policy: 0,
+      disablekb: 1,
+      loop: 1,
+      playlist: youtubeId,
+      enablejsapi: 1,
+      ...(origin ? { origin } : {})
+    };
+  }
+
+  async function preloadUpcomingReelSlot(targetIdx, rank = 1, profile = getAdaptivePreloadProfile()) {
     if (!state.active || !containerEl) return;
-    if (targetIdx <= state.currentIndex || targetIdx > state.currentIndex + 2) return;
+    if (targetIdx <= state.currentIndex || targetIdx > state.currentIndex + profile.queueDepth) return;
     const upcoming = state.reels[targetIdx];
     if (!upcoming || !isValidYouTubeId(upcoming.youtube_id) || state.unavailableMap.has(upcoming.youtube_id)) {
       return;
@@ -886,30 +1019,54 @@ export function createFeedReelsController(bridge) {
       if (typeof Image === 'function') {
         const img = new Image();
         img.decoding = 'async';
-        try { img.fetchPriority = priority === 1 ? 'high' : 'low'; } catch (_) {}
+        try { img.fetchPriority = rank <= 2 ? 'high' : 'low'; } catch (_) {}
         img.src = thumbUrl;
       }
     }
 
-    // 2. Metadata prefetch (deduplicated lightweight JSON)
-    if (!prewarmedMetaIds.has(upcoming.youtube_id) && typeof fetch === 'function') {
+    // 2. Metadata prefetch ONLY when title or creator is missing (avoids redundant HTTP calls)
+    const needsMeta = !upcoming.title || !upcoming.channel_title || upcoming.channel_title === 'Creator';
+    if (needsMeta && !prewarmedMetaIds.has(upcoming.youtube_id) && typeof fetch === 'function') {
       prewarmedMetaIds.add(upcoming.youtube_id);
+      abortPreloadRequest(targetIdx);
+      const ac = typeof AbortController === 'function' ? new AbortController() : null;
+      if (ac) preloadAbortControllers.set(targetIdx, ac);
       const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${upcoming.youtube_id}`)}`;
-      fetch(oUrl).then((r) => (r.ok ? r.json() : null)).then((oe) => {
-        if (oe?.author_name && (!upcoming.channel_title || upcoming.channel_title === 'Creator')) {
-          upcoming.channel_title = String(oe.author_name).slice(0, 120);
-        }
-        if (oe?.title && !upcoming.title) {
-          upcoming.title = String(oe.title).slice(0, 220);
-        }
-      }).catch(() => {});
+      fetch(oUrl, ac ? { signal: ac.signal } : undefined)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((oe) => {
+          if (oe?.author_name && (!upcoming.channel_title || upcoming.channel_title === 'Creator')) {
+            upcoming.channel_title = String(oe.author_name).slice(0, 120);
+          }
+          if (oe?.title && !upcoming.title) {
+            upcoming.title = String(oe.title).slice(0, 220);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (ac && preloadAbortControllers.get(targetIdx) === ac) {
+            preloadAbortControllers.delete(targetIdx);
+          }
+        });
     }
 
-    // 3. Video player pre-initialization (paused & muted, skips iframe warm on slow/Save-Data connections for slot +2)
-    if (isSlowConnection() && priority > 1) return;
+    // 3. Adaptive YouTube player pre-initialization & warm-buffering
+    if (rank > profile.playerDepth) return;
+    const shouldWarmBuffer = rank <= profile.warmBufferDepth;
 
     const existing = preloadedPlayers.get(targetIdx);
     if (existing && existing.ytId === upcoming.youtube_id && existing.hostEl?.querySelector('iframe')) {
+      // Upgrade existing preloaded player to warm-buffered when it moves closer to currentIndex
+      if (shouldWarmBuffer && !existing.shouldWarmBuffer) {
+        existing.shouldWarmBuffer = true;
+        if (existing.ready && !existing.warmBuffered && !existing.warming) {
+          existing.warming = true;
+          try {
+            existing.player?.mute?.();
+            existing.player?.playVideo?.();
+          } catch (_) {}
+        }
+      }
       return;
     }
     destroyPreloadedEntry(targetIdx);
@@ -921,16 +1078,12 @@ export function createFeedReelsController(bridge) {
     try {
       const YT = await loadYouTubeIframeApi();
       if (!state.active || !containerEl) return;
-      if (targetIdx <= state.currentIndex || targetIdx > state.currentIndex + 2) return;
+      const latestProfile = getAdaptivePreloadProfile();
+      if (targetIdx <= state.currentIndex || targetIdx > state.currentIndex + latestProfile.queueDepth) return;
       if (state.reels[targetIdx]?.youtube_id !== upcoming.youtube_id) return;
 
       const domId = `au-reel-yt-pre-${targetIdx}-${upcoming.youtube_id}`;
       hostEl.innerHTML = `<div id="${domId}"></div>`;
-
-      const origin =
-        window.location?.origin && window.location.origin.startsWith('http')
-          ? window.location.origin
-          : undefined;
 
       let prePlayer = null;
       const events = attachYoutubePlayerEvents(() => prePlayer, upcoming, targetIdx, { isPreload: true });
@@ -940,20 +1093,7 @@ export function createFeedReelsController(bridge) {
         width: '100%',
         height: '100%',
         host: 'https://www.youtube.com',
-        playerVars: {
-          autoplay: 0,
-          playsinline: 1,
-          controls: 0,
-          modestbranding: 1,
-          rel: 0,
-          fs: 0,
-          iv_load_policy: 3,
-          disablekb: 1,
-          loop: 1,
-          playlist: upcoming.youtube_id,
-          enablejsapi: 1,
-          ...(origin ? { origin } : {})
-        },
+        playerVars: buildOfficialPlayerVars(upcoming.youtube_id, false),
         events
       });
 
@@ -961,7 +1101,10 @@ export function createFeedReelsController(bridge) {
         ytId: upcoming.youtube_id,
         player: prePlayer,
         ready: false,
-        hostEl
+        hostEl,
+        shouldWarmBuffer,
+        warming: false,
+        warmBuffered: false
       });
     } catch (_) {}
   }
@@ -969,24 +1112,25 @@ export function createFeedReelsController(bridge) {
   function prewarmNearbyReels(allowLoadMore = true) {
     injectYouTubePreconnects();
     clearPendingPreloadTimers();
-    releaseDistantPreloadedPlayers();
+    const profile = getAdaptivePreloadProfile();
+    releaseDistantPreloadedPlayers(profile);
 
     if (state.active) {
-      // Prioritize Next Reel (+1) immediately, then Second-Next (+2) in the background
-      const t1 = setTimeout(() => {
-        preloadTimers.delete(t1);
-        preloadUpcomingReelSlot(state.currentIndex + 1, 1);
-      }, 180);
-      preloadTimers.add(t1);
-
-      const t2 = setTimeout(() => {
-        preloadTimers.delete(t2);
-        preloadUpcomingReelSlot(state.currentIndex + 2, 2);
-      }, 850);
-      preloadTimers.add(t2);
+      // Rolling adaptive 3-4 reel preload window ahead of currentIndex
+      for (let rank = 1; rank <= profile.queueDepth; rank += 1) {
+        const targetIdx = state.currentIndex + rank;
+        if (targetIdx >= state.reels.length) break;
+        const delayMs = profile.delays[rank - 1] ?? rank * 250;
+        const timerId = setTimeout(() => {
+          preloadTimers.delete(timerId);
+          preloadUpcomingReelSlot(targetIdx, rank, profile);
+        }, delayMs);
+        preloadTimers.add(timerId);
+      }
     }
 
-    if (allowLoadMore && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 3) {
+    // Fetch next batch early so the rolling preload queue never runs dry
+    if (allowLoadMore && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 6) {
       fetchReelsPage(false);
     }
   }
@@ -1027,11 +1171,9 @@ export function createFeedReelsController(bridge) {
     if (!activeSlide) return;
     const fill = activeSlide.querySelector('.au-reel-progress-fill');
     const thumb = activeSlide.querySelector('.au-reel-progress-thumb');
-    const timeEl = activeSlide.querySelector('.au-reel-time-readout');
     const pct = state.duration > 0 ? Math.min(100, Math.max(0, (state.currentTime / state.duration) * 100)) : 0;
     if (fill) fill.style.width = `${pct.toFixed(2)}%`;
     if (thumb) thumb.style.left = `${pct.toFixed(2)}%`;
-    if (timeEl) timeEl.textContent = `${formatDurationClock(state.currentTime)} / ${formatDurationClock(state.duration)}`;
   }
 
   function flashCenterFeedback(iconKind) {
@@ -1041,31 +1183,33 @@ export function createFeedReelsController(bridge) {
     centerFlashTimer = setTimeout(() => {
       state.centerFlashIcon = '';
       syncControlsDom();
-    }, 550);
+    }, 520);
   }
 
   function destroyPlayer({ preserveHostIdx = -1 } = {}) {
     stopProgressLoop();
     clearAutoplayWatch();
-    const prevIdx = state.currentIndex;
+    clearBufferingWatch();
     if (state.player) {
       try { state.player.stopVideo?.(); } catch (_) {}
       try { state.player.destroy?.(); } catch (_) {}
     }
     state.player = null;
     state.playerMountedVideoId = null;
+    activePlayerSlideIdx = -1;
     state.playerReady = false;
     state.playerBuffering = false;
     state.isPlaying = false;
+    state.userPaused = false;
     state.autoplayBlocked = false;
     state.currentTime = 0;
     state.duration = 0;
 
     if (containerEl) {
-      // Preserve promoted host and preloaded player hosts for [currentIndex + 1, currentIndex + 2]
+      // Preserve promoted host and all active preloaded player hosts
       containerEl.querySelectorAll('.au-reel-slide').forEach((slideEl) => {
         const sIdx = Number(slideEl.getAttribute('data-slide-idx'));
-        if (sIdx !== preserveHostIdx && sIdx !== prevIdx + 1 && sIdx !== prevIdx + 2 && !preloadedPlayers.has(sIdx)) {
+        if (sIdx !== preserveHostIdx && !preloadedPlayers.has(sIdx)) {
           const host = slideEl.querySelector('.au-reel-yt-host');
           if (host) host.innerHTML = '';
         }
@@ -1078,6 +1222,7 @@ export function createFeedReelsController(bridge) {
 
   function pausePlayback() {
     clearAutoplayWatch();
+    clearBufferingWatch();
     if (state.player && state.playerReady) {
       try { state.player.pauseVideo?.(); } catch (_) {}
     }
@@ -1090,14 +1235,18 @@ export function createFeedReelsController(bridge) {
     state.autoplayBlocked = false;
     try {
       const ps = state.player.getPlayerState?.();
-      if (ps === 1 || ps === 3) {
+      if (ps === 1 || ps === 3 || state.isPlaying) {
+        state.userPaused = true;
+        state.isPlaying = false;
         state.player.pauseVideo();
         flashCenterFeedback('pause');
       } else {
+        state.userPaused = false;
         state.player.playVideo();
         flashCenterFeedback('play');
       }
     } catch (_) {}
+    syncControlsDom();
   }
 
   function toggleMute() {
@@ -1162,28 +1311,42 @@ export function createFeedReelsController(bridge) {
     const activeSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
     if (activeSlide) {
       const reel = getCurrentReel();
+      const isUnavailable = Boolean(state.unavailableMap.has(reel?.youtube_id));
       const showBlackBuffering = Boolean(
         state.playerBuffering &&
         !state.isPlaying &&
+        !state.userPaused &&
         !state.autoplayBlocked &&
-        !state.unavailableMap.has(reel?.youtube_id)
+        !isUnavailable
       );
       activeSlide.classList.toggle('is-playing-live', state.isPlaying && state.playerReady);
       activeSlide.classList.toggle('is-buffering-live', showBlackBuffering);
 
-      const flashEl = activeSlide.querySelector('.au-reel-center-flash');
-      if (flashEl) {
-        flashEl.classList.toggle('visible', Boolean(state.centerFlashIcon));
-        if (state.centerFlashIcon === 'pause') {
-          flashEl.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`;
-        } else if (state.centerFlashIcon === 'play') {
-          flashEl.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
-        }
-      }
+      // Single unified Play/Pause control (zero duplicate YouTube/custom buttons)
+      const playCtrl = activeSlide.querySelector('.au-reel-play-control');
+      if (playCtrl) {
+        const showPausedPersistent = Boolean(
+          !showBlackBuffering &&
+          !isUnavailable &&
+          (state.autoplayBlocked || (state.userPaused && !state.isPlaying))
+        );
+        const showTransientPulse = Boolean(!showBlackBuffering && !isUnavailable && state.centerFlashIcon);
+        const isVisible = showPausedPersistent || showTransientPulse;
 
-      const autoplayCta = activeSlide.querySelector('.au-reel-tap-play-cta');
-      if (autoplayCta) {
-        autoplayCta.classList.toggle('visible', Boolean(state.autoplayBlocked && !state.isPlaying));
+        playCtrl.classList.toggle('is-visible', isVisible);
+        playCtrl.classList.toggle('is-interactive', showPausedPersistent);
+
+        const iconMode = showPausedPersistent
+          ? 'play'
+          : state.centerFlashIcon === 'pause'
+            ? 'pause'
+            : 'play';
+
+        playCtrl.setAttribute('aria-label', iconMode === 'play' ? 'Play reel' : 'Pause reel');
+        playCtrl.innerHTML =
+          iconMode === 'pause'
+            ? `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`
+            : `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
       }
 
       const muteBtn = activeSlide.querySelector('[data-reel-action="toggle-mute"]');
@@ -1230,40 +1393,52 @@ export function createFeedReelsController(bridge) {
       return;
     }
 
-    const activeSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
+    const targetSlideIdx = state.currentIndex;
+    const activeSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${targetSlideIdx}"]`);
     if (!activeSlide) return;
     const hostEl = activeSlide.querySelector('.au-reel-yt-host');
     if (!hostEl) return;
 
-    // Case 1: Active player already mounted cleanly for this slide
+    // Case 1: Active player already mounted cleanly on this exact slide (never restart playing video)
     if (
       state.player &&
-      state.playerReady &&
+      activePlayerSlideIdx === targetSlideIdx &&
       state.playerMountedVideoId === reel.youtube_id &&
       hostEl.querySelector('iframe')
     ) {
-      try {
-        if (state.isMuted) state.player.mute();
-        else state.player.unMute();
-        const ps = state.player.getPlayerState?.();
-        if (ps !== 1 && ps !== 3) state.player.playVideo();
-      } catch (_) {}
-      startProgressLoop();
+      if (state.playerReady && !state.userPaused) {
+        try {
+          if (state.isMuted) state.player.mute();
+          else state.player.unMute();
+          const ps = state.player.getPlayerState?.();
+          if (ps !== 1 && ps !== 3) state.player.playVideo();
+        } catch (_) {}
+        startProgressLoop();
+      }
       syncControlsDom();
       return;
     }
 
-    // Case 2: Promote preloaded player for this slide for instantaneous playback!
-    const preEntry = preloadedPlayers.get(state.currentIndex);
+    // Case 2: Atomic promotion of preloaded/warm-buffered player for instantaneous playback
+    const preEntry = preloadedPlayers.get(targetSlideIdx);
     if (preEntry && preEntry.ytId === reel.youtube_id && preEntry.hostEl === hostEl && hostEl.querySelector('iframe')) {
-      preloadedPlayers.delete(state.currentIndex);
-      destroyPlayer({ preserveHostIdx: state.currentIndex });
+      preloadedPlayers.delete(targetSlideIdx);
+      abortPreloadRequest(targetSlideIdx);
+      destroyPlayer({ preserveHostIdx: targetSlideIdx });
       state.player = preEntry.player;
+      activePlayerSlideIdx = targetSlideIdx;
       state.playerMountedVideoId = reel.youtube_id;
       state.duration = Number(reel.duration_seconds || 0);
       state.playerReady = Boolean(preEntry.ready);
-      state.playerBuffering = !preEntry.ready;
+      state.playerBuffering = !preEntry.ready && !preEntry.warmBuffered;
       syncControlsDom();
+
+      const isCurrentlyActive = () =>
+        state.active &&
+        state.currentIndex === targetSlideIdx &&
+        state.player === preEntry.player &&
+        getCurrentReel()?.youtube_id === reel.youtube_id;
+
       if (preEntry.ready) {
         markReelViewed(reel.youtube_id);
         try {
@@ -1271,7 +1446,10 @@ export function createFeedReelsController(bridge) {
           else state.player.unMute();
           state.player.playVideo();
         } catch (_) {}
+        armAutoplayWatch(isCurrentlyActive);
         startProgressLoop();
+      } else {
+        startBufferingWatchdog(reel, targetSlideIdx);
       }
       return;
     }
@@ -1280,52 +1458,37 @@ export function createFeedReelsController(bridge) {
     destroyPlayer();
     state.playerBuffering = true;
     state.playerMountedVideoId = reel.youtube_id;
+    activePlayerSlideIdx = targetSlideIdx;
     state.duration = Number(reel.duration_seconds || 0);
     syncControlsDom();
+    startBufferingWatchdog(reel, targetSlideIdx);
 
     try {
       const YT = await loadYouTubeIframeApi();
       if (!state.active || !containerEl) return;
       const cur = getCurrentReel();
-      if (!cur || cur.youtube_id !== reel.youtube_id) return;
+      if (!cur || cur.youtube_id !== reel.youtube_id || state.currentIndex !== targetSlideIdx) return;
 
-      const curSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
+      const curSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${targetSlideIdx}"]`);
       const targetHost = curSlide?.querySelector('.au-reel-yt-host');
       if (!targetHost) return;
 
-      const playerDomId = `au-reel-yt-inner-${state.currentIndex}-${reel.youtube_id}`;
+      const playerDomId = `au-reel-yt-inner-${targetSlideIdx}-${reel.youtube_id}`;
       targetHost.innerHTML = `<div id="${playerDomId}"></div>`;
 
-      const origin =
-        window.location?.origin && window.location.origin.startsWith('http')
-          ? window.location.origin
-          : undefined;
-
-      const events = attachYoutubePlayerEvents(() => state.player, reel, state.currentIndex, { isPreload: false });
+      const events = attachYoutubePlayerEvents(() => state.player, reel, targetSlideIdx, { isPreload: false });
 
       state.player = new YT.Player(playerDomId, {
         videoId: reel.youtube_id,
         width: '100%',
         height: '100%',
         host: 'https://www.youtube.com',
-        playerVars: {
-          autoplay: 1,
-          playsinline: 1,
-          controls: 0,
-          modestbranding: 1,
-          rel: 0,
-          fs: 0,
-          iv_load_policy: 3,
-          disablekb: 1,
-          loop: 1,
-          playlist: reel.youtube_id,
-          enablejsapi: 1,
-          ...(origin ? { origin } : {})
-        },
+        playerVars: buildOfficialPlayerVars(reel.youtube_id, true),
         events
       });
     } catch (err) {
       logWarn('youtube_api_init_failed', err?.message || err);
+      clearBufferingWatch();
       state.playerBuffering = false;
       state.initStatus = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'playback_error';
       state.error = err?.message || 'Unable to initialize YouTube player.';
@@ -1513,6 +1676,7 @@ export function createFeedReelsController(bridge) {
 
   async function fetchReelsPage(reset = false, opts = {}) {
     const manualRetry = Boolean(opts.manualRetry);
+    let hydratedFromCache = false;
 
     if (reset) {
       state.loading = true;
@@ -1525,6 +1689,8 @@ export function createFeedReelsController(bridge) {
         discoveryAttempted = false;
         liveDiscoveryMode = false;
         liveDiscoveryPage = 0;
+        releaseAllPreloadedPlayers();
+        destroyPlayer();
       }
 
       if (!manualRetry) {
@@ -1532,6 +1698,7 @@ export function createFeedReelsController(bridge) {
         if (cached && cached.items.length > 0 && state.reels.length === 0) {
           const verifiedCached = cached.items.map(normalizeAndVerifyReel).filter(Boolean);
           if (verifiedCached.length > 0) {
+            hydratedFromCache = true;
             state.reels = diversifyAndShuffleReels(verifiedCached, viewedMap, state.feedSeed);
             state.hasMore = Boolean(cached.hasMore);
             state.nextOffset = Number(cached.nextOffset || verifiedCached.length);
@@ -1559,7 +1726,7 @@ export function createFeedReelsController(bridge) {
     let appendedNewSlides = false;
 
     try {
-      if (reset) {
+      if (reset && !hydratedFromCache) {
         state.initStatus = state.offline ? 'offline' : 'loading_videos';
       }
 
@@ -1599,7 +1766,27 @@ export function createFeedReelsController(bridge) {
         state.poolTotal = Math.max(0, Number(res.pool_total));
       }
 
-      if (reset) {
+      if (reset && hydratedFromCache) {
+        // Never restart or replace the active playing video after cache hydration — append unseen items only
+        if (res) {
+          const seen = new Set(state.reels.map((r) => r.youtube_id));
+          const freshOnly = [];
+          for (const item of verifiedIncoming) {
+            if (!seen.has(item.youtube_id)) {
+              seen.add(item.youtube_id);
+              freshOnly.push(item);
+            }
+          }
+          const diversifiedFresh = diversifyAndShuffleReels(freshOnly, viewedMap, state.feedSeed);
+          if (diversifiedFresh.length > 0) {
+            state.reels.push(...diversifiedFresh);
+            appendedNewSlides = true;
+          }
+          state.nextOffset = Math.max(state.nextOffset, rawIncoming.length);
+          state.hasMore = Boolean(res.has_more);
+          writeCachedReels(state.reels, state.hasMore, state.nextOffset);
+        }
+      } else if (reset) {
         const deduped = [];
         const seen = new Set();
         for (const item of verifiedIncoming) {
@@ -1705,7 +1892,7 @@ export function createFeedReelsController(bridge) {
     } finally {
       state.loading = false;
       state.loadingMore = false;
-      if (reset || state.reels.length === 0) {
+      if ((reset && !hydratedFromCache) || state.reels.length === 0) {
         render();
         if (state.active && state.reels.length > 0) {
           mountActivePlayer();
@@ -1756,9 +1943,16 @@ export function createFeedReelsController(bridge) {
     const changed = bounded !== state.currentIndex;
 
     if (changed) {
+      // Immediately pause the previously active player synchronously before swapping
+      if (state.player) {
+        try { state.player.pauseVideo?.(); } catch (_) {}
+      }
+      clearAutoplayWatch();
+      clearBufferingWatch();
+      state.isPlaying = false;
+      state.userPaused = false;
       state.autoplayBlocked = false;
       state.currentIndex = bounded;
-      destroyPlayer();
     }
 
     if (scroll && containerEl) {
@@ -1799,10 +1993,11 @@ export function createFeedReelsController(bridge) {
 
   function refreshSlideVisualClasses() {
     if (!containerEl) return;
+    const depth = getAdaptivePreloadProfile().queueDepth;
     containerEl.querySelectorAll('.au-reel-slide').forEach((slideEl) => {
       const idx = Number(slideEl.getAttribute('data-slide-idx'));
       const isCurrent = idx === state.currentIndex;
-      const isNear = idx >= state.currentIndex && idx <= state.currentIndex + 2;
+      const isNear = idx >= state.currentIndex && idx <= state.currentIndex + depth;
       slideEl.classList.toggle('is-active-slide', isCurrent);
       slideEl.classList.toggle('is-nearby-slide', isNear);
     });
@@ -1843,23 +2038,38 @@ export function createFeedReelsController(bridge) {
     }
   }
 
+  function buildBottomNavIndicatorHtml() {
+    const unread = typeof getUnreadCountCallback === 'function' ? Number(getUnreadCountCallback() || 0) : 0;
+    const badgeText = unread > 99 ? '99+' : String(unread);
+    return `
+      <nav class="au-reel-bottom-nav-wrap" aria-label="Anime Universe feed switcher">
+        <div class="au-reel-bottom-nav-pill" role="tablist" aria-label="Feed views">
+          <button type="button" class="au-reel-bottom-nav-btn active" role="tab" aria-selected="true" data-reel-subtab="reels">
+            <span>Reels</span>
+          </button>
+          <button type="button" class="au-reel-bottom-nav-btn" role="tab" aria-selected="false" data-reel-subtab="chat">
+            <span>Chat</span>
+            <span class="au-feed-unread-pill" data-feed-chat-badge ${unread > 0 ? '' : 'hidden'}>${badgeText}</span>
+          </button>
+        </div>
+      </nav>
+    `;
+  }
+
   function buildSlideHtml(reel, idx) {
     const ytId = reel.youtube_id;
-    const ytWatchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytId)}`;
     const thumbUrl = sanitizeReelThumbUrl(reel.thumbnail_url, ytId);
     const unavailableReason = state.unavailableMap.get(ytId);
     const isActive = idx === state.currentIndex;
-    const isNear = Math.abs(idx - state.currentIndex) <= 1;
+    const isNear = idx >= state.currentIndex && idx <= state.currentIndex + 4;
     const landscape = isSlideLandscape(reel);
     const pct = isActive && state.duration > 0 ? Math.min(100, Math.max(0, (state.currentTime / state.duration) * 100)) : 0;
-
-    const channelName = reel.channel_title || 'Creator';
-    const handle = buildHandleFromChannel(channelName);
-    const [palBg, palFg] = channelAvatarPalette(channelName);
-    const initial = String(channelName.replace(/^@/, '')[0] || 'A').toUpperCase();
-
-    const expanded = state.expandedCaptions.has(ytId);
-    const hasDesc = Boolean(reel.description && reel.description.trim().length > 0);
+    const showBlackBuffering = Boolean(
+      isActive && state.playerBuffering && !state.isPlaying && !state.userPaused && !state.autoplayBlocked && !unavailableReason
+    );
+    const showPausedControl = Boolean(
+      isActive && !showBlackBuffering && !unavailableReason && (state.autoplayBlocked || (state.userPaused && !state.isPlaying))
+    );
 
     return `
       <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}">
@@ -1885,7 +2095,7 @@ export function createFeedReelsController(bridge) {
                      <p>${esc(unavailableReason)}</p>
                      <div class="au-reel-empty-actions">
                        <button type="button" class="au-feed-btn-primary" data-reel-action="next">Next Reel ↓</button>
-                       <a class="au-feed-btn-secondary" href="${ytWatchUrl}" target="_blank" rel="noopener noreferrer">Open on YouTube</a>
+                       <button type="button" class="au-feed-btn-secondary" data-reel-action="retry-slide">Retry</button>
                      </div>
                    </div>`
                 : `<div class="au-reel-yt-host"></div>`
@@ -1900,20 +2110,22 @@ export function createFeedReelsController(bridge) {
           }
 
           <!-- Clean Pure-Black Cinematic Buffering Curtain (Zero Text, Only Centered Theme Spinner While Buffering) -->
-          <div class="au-reel-black-buffer-curtain ${isActive && state.playerBuffering && !state.isPlaying && !state.autoplayBlocked && !unavailableReason ? 'visible' : ''}" aria-hidden="true">
+          <div class="au-reel-black-buffer-curtain ${showBlackBuffering ? 'visible' : ''}" aria-hidden="true">
             <div class="au-reel-cinematic-spinner"></div>
           </div>
 
-          <!-- Center Play/Pause Flash & Autoplay Fallback CTA -->
-          <div class="au-reel-center-flash" aria-hidden="true"></div>
-          <button type="button" class="au-reel-tap-play-cta ${isActive && state.autoplayBlocked && !state.isPlaying ? 'visible' : ''}" data-reel-action="toggle-play" aria-label="Play reel">
-            <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
-            <span>Tap to Play</span>
+          <!-- Strictly Single Native Play/Pause Control -->
+          <button
+            type="button"
+            class="au-reel-play-control ${showPausedControl ? 'is-visible is-interactive' : ''}"
+            data-reel-action="toggle-play"
+            aria-label="Play reel"
+          >
+            <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
           </button>
 
-          <!-- Minimal Top Overlay: Share to Feed Chat & Essential Utilities -->
+          <!-- Minimal Floating Top-Right Utilities (No title/channel/YouTube clutter) -->
           <div class="au-reel-top-overlay">
-            <div class="au-reel-top-left"></div>
             <div class="au-reel-top-right">
               ${
                 landscape && !unavailableReason
@@ -1939,36 +2151,6 @@ export function createFeedReelsController(bridge) {
                     : `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
                 }
               </button>
-              <a class="au-reel-source-link" href="${ytWatchUrl}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>
-                <span>YouTube</span>
-              </a>
-            </div>
-          </div>
-
-          <!-- Clean Bottom Scrim HUD: Creator Info & Caption Only (No Like/Save/Chat clutter) -->
-          <div class="au-reel-hud-bottom">
-            <div class="au-reel-hud-meta">
-              <div class="au-reel-creator-row">
-                <span class="au-reel-creator-avatar" style="background:${palBg};color:${palFg};" aria-hidden="true">${esc(initial)}</span>
-                <span class="au-reel-creator-handle">${esc(handle)}</span>
-              </div>
-
-              <div class="au-reel-caption-wrap ${expanded ? 'is-expanded' : ''}">
-                <h3 class="au-reel-title">${esc(reel.title || 'Anime Fan Edit')}</h3>
-                ${hasDesc ? `<p class="au-reel-desc">${esc(reel.description)}</p>` : ''}
-                ${
-                  hasDesc || String(reel.title || '').length > 68
-                    ? `<button type="button" class="au-reel-more-btn" data-reel-action="toggle-caption">${expanded ? 'less' : 'more'}</button>`
-                    : ''
-                }
-              </div>
-
-              <div class="au-reel-audio-strip">
-                <span class="au-reel-audio-note">♪</span>
-                <span class="au-reel-audio-label">${esc(channelName)} · Fan Creation</span>
-                <span class="au-reel-time-readout tabular-num">${formatDurationClock(isActive ? state.currentTime : 0)} / ${formatDurationClock((isActive && state.duration) || reel.duration_seconds || 0)}</span>
-              </div>
             </div>
           </div>
 
@@ -1995,8 +2177,16 @@ export function createFeedReelsController(bridge) {
       .map((reel, relIdx) => buildSlideHtml(reel, existingCount + relIdx))
       .join('');
     viewport.insertAdjacentHTML('beforeend', fragHtml);
-    bindSlideEvents(viewport);
-    observeSlides(viewport);
+
+    // Incrementally bind & observe only the newly appended slides
+    const allSlides = viewport.querySelectorAll('.au-reel-slide');
+    for (let i = existingCount; i < allSlides.length; i += 1) {
+      const slideEl = allSlides[i];
+      bindSlideEvents(slideEl);
+      if (slideObserver) {
+        try { slideObserver.observe(slideEl); } catch (_) {}
+      }
+    }
   }
 
   function observeSlides(viewport) {
@@ -2048,16 +2238,13 @@ export function createFeedReelsController(bridge) {
           } else if (typeof bridge.openShareSheet === 'function' && targetReel) {
             bridge.openShareSheet(targetReel);
           }
-        }
-        else if (act === 'toggle-caption') {
+        } else if (act === 'retry-slide') {
           if (targetReel?.youtube_id) {
-            if (state.expandedCaptions.has(targetReel.youtube_id)) state.expandedCaptions.delete(targetReel.youtube_id);
-            else state.expandedCaptions.add(targetReel.youtube_id);
-            const cap = slide?.querySelector('.au-reel-caption-wrap');
-            if (cap) {
-              const exp = state.expandedCaptions.has(targetReel.youtube_id);
-              cap.classList.toggle('is-expanded', exp);
-              btn.textContent = exp ? 'less' : 'more';
+            state.unavailableMap.delete(targetReel.youtube_id);
+            render();
+            if (state.active) {
+              mountActivePlayer();
+              prewarmNearbyReels(false);
             }
           }
         } else if (act === 'prev') navigateReel(-1);
@@ -2132,6 +2319,7 @@ export function createFeedReelsController(bridge) {
     const reel = getCurrentReel();
     const prof = bridge.getProfile();
     const isAdmin = Boolean(prof?.isAdmin || prof?.role === 'admin');
+    const bottomNavHtml = buildBottomNavIndicatorHtml();
 
     let stageHtml = '';
     if ((state.offline && !reel) || state.initStatus === 'offline') {
@@ -2144,11 +2332,13 @@ export function createFeedReelsController(bridge) {
             <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry</button>
           </div>
         </div>
+        ${bottomNavHtml}
       `;
     } else if (state.loading && !reel) {
       stageHtml = `
         <div class="au-reel-black-loader-viewport" data-init-status="${esc(state.initStatus)}">
           <div class="au-reel-cinematic-spinner" aria-hidden="true"></div>
+          ${bottomNavHtml}
         </div>
       `;
     } else if (!reel && state.initStatus === 'quota_exceeded') {
@@ -2161,6 +2351,7 @@ export function createFeedReelsController(bridge) {
             <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Try Again</button>
           </div>
         </div>
+        ${bottomNavHtml}
       `;
     } else if (!reel && state.initStatus === 'network_error') {
       stageHtml = `
@@ -2172,6 +2363,7 @@ export function createFeedReelsController(bridge) {
             <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry</button>
           </div>
         </div>
+        ${bottomNavHtml}
       `;
     } else if (!reel && (state.initStatus === 'init_failed' || state.error)) {
       stageHtml = `
@@ -2190,6 +2382,7 @@ export function createFeedReelsController(bridge) {
             }
           </div>
         </div>
+        ${bottomNavHtml}
       `;
     } else if (!reel) {
       stageHtml = `
@@ -2208,13 +2401,17 @@ export function createFeedReelsController(bridge) {
             }
           </div>
         </div>
+        ${bottomNavHtml}
       `;
     } else {
       const slidesHtml = state.reels.map((item, idx) => buildSlideHtml(item, idx)).join('');
       stageHtml = `
         <div class="au-reel-viewport-wrap ${state.isFullscreen ? 'is-fullscreen' : ''}" data-init-status="ready">
-          <div class="au-reels-scroll-viewport" role="region" aria-label="Unified vertical anime fan reels feed" tabindex="0">
-            ${slidesHtml}
+          <div class="au-reels-stage-frame">
+            <div class="au-reels-scroll-viewport" role="region" aria-label="Unified vertical anime fan reels feed" tabindex="0">
+              ${slidesHtml}
+            </div>
+            ${bottomNavHtml}
           </div>
 
           <!-- Desktop / Tablet Side Vertical Nav Rail -->
@@ -2243,6 +2440,18 @@ export function createFeedReelsController(bridge) {
     if (!containerEl) return;
 
     bindSlideEvents(containerEl);
+
+    containerEl.querySelectorAll('[data-reel-subtab]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const target = btn.getAttribute('data-reel-subtab');
+        if (target === 'chat' && typeof onSwitchSubTabCallback === 'function') {
+          onSwitchSubTabCallback('chat');
+        } else if (target === 'reels' && typeof onSwitchSubTabCallback === 'function') {
+          onSwitchSubTabCallback('reels');
+        }
+      };
+    });
 
     const viewport = containerEl.querySelector('.au-reels-scroll-viewport');
     if (viewport) {
@@ -2347,6 +2556,17 @@ export function createFeedReelsController(bridge) {
       if (callbacks && typeof callbacks.onShare === 'function') {
         onShareCallback = callbacks.onShare;
       }
+      if (callbacks && typeof callbacks.onSwitchSubTab === 'function') {
+        onSwitchSubTabCallback = callbacks.onSwitchSubTab;
+      }
+      if (callbacks && typeof callbacks.getUnreadCount === 'function') {
+        getUnreadCountCallback = callbacks.getUnreadCount;
+      }
+
+      // Eagerly preconnect & begin loading YouTube IFrame API immediately on Feed mount
+      injectYouTubePreconnects();
+      loadYouTubeIframeApi().catch(() => {});
+
       const sameContainer = containerEl === el;
       const curReel = getCurrentReel();
       const preservedIframe = Boolean(
@@ -2354,6 +2574,7 @@ export function createFeedReelsController(bridge) {
           el?.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"] .au-reel-yt-host iframe`) &&
           state.player &&
           state.playerReady &&
+          activePlayerSlideIdx === state.currentIndex &&
           curReel &&
           state.playerMountedVideoId === curReel.youtube_id
       );
@@ -2396,6 +2617,7 @@ export function createFeedReelsController(bridge) {
         clearTimeout(centerFlashTimer);
         centerFlashTimer = null;
       }
+      clearBufferingWatch();
       releaseAllPreloadedPlayers();
       destroyPlayer();
       containerEl = null;
@@ -2410,18 +2632,29 @@ export function createFeedReelsController(bridge) {
     toggleDesktopFullscreen,
     getCurrentReel,
     getInitStatus: () => state.initStatus,
-    getState: () => ({
-      currentIndex: state.currentIndex,
-      initStatus: state.initStatus,
-      isPlaying: state.isPlaying,
-      isMuted: state.isMuted,
-      isFullscreen: state.isFullscreen,
-      fitMode: state.fitMode,
-      reelsCount: state.reels.length,
-      preloadedCount: preloadedPlayers.size,
-      preloadedIndices: Array.from(preloadedPlayers.keys()),
-      feedSeed: state.feedSeed,
-      recentlyViewedCount: viewedMap.size
-    })
+    getState: () => {
+      const profile = getAdaptivePreloadProfile();
+      return {
+        currentIndex: state.currentIndex,
+        activePlayerSlideIdx,
+        initStatus: state.initStatus,
+        isPlaying: state.isPlaying,
+        userPaused: state.userPaused,
+        isMuted: state.isMuted,
+        isFullscreen: state.isFullscreen,
+        fitMode: state.fitMode,
+        reelsCount: state.reels.length,
+        preloadedCount: preloadedPlayers.size,
+        preloadedIndices: Array.from(preloadedPlayers.keys()).sort((a, b) => a - b),
+        warmBufferedIndices: Array.from(preloadedPlayers.entries())
+          .filter(([, entry]) => Boolean(entry.warmBuffered))
+          .map(([idx]) => idx)
+          .sort((a, b) => a - b),
+        preloadTier: profile.tier,
+        preloadWindowDepth: profile.queueDepth,
+        feedSeed: state.feedSeed,
+        recentlyViewedCount: viewedMap.size
+      };
+    }
   };
 }

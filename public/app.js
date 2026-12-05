@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.48.0';
+import { createUnifiedFeed } from './feed.js?v=2.49.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
