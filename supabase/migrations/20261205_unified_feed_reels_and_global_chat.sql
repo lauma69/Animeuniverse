@@ -987,3 +987,29 @@ GRANT EXECUTE ON FUNCTION public.report_feed_chat_message(UUID, TEXT) TO authent
 
 REVOKE ALL ON FUNCTION public.toggle_block_feed_user(UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.toggle_block_feed_user(UUID) TO authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 10. TABLE-LEVEL GRANTS & SCHEMA CACHE RELOAD
+-- ----------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+
+GRANT SELECT ON public.feed_reels TO anon, authenticated;
+GRANT ALL ON public.feed_reels TO service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.feed_chat_messages TO authenticated;
+GRANT ALL ON public.feed_chat_messages TO service_role;
+
+GRANT SELECT, INSERT, DELETE ON public.feed_chat_reactions TO authenticated;
+GRANT ALL ON public.feed_chat_reactions TO service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.feed_chat_read_state TO authenticated;
+GRANT ALL ON public.feed_chat_read_state TO service_role;
+
+GRANT SELECT, INSERT, DELETE ON public.feed_chat_blocks TO authenticated;
+GRANT ALL ON public.feed_chat_blocks TO service_role;
+
+GRANT SELECT, INSERT, UPDATE ON public.feed_chat_reports TO authenticated;
+GRANT ALL ON public.feed_chat_reports TO service_role;
+
+NOTIFY pgrst, 'reload schema';
+
