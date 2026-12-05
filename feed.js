@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.54.0';
-import { createFeedChatController } from './feed-chat.js?v=2.54.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.55.0';
+import { createFeedChatController } from './feed-chat.js?v=2.55.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -99,7 +99,8 @@ export function createUnifiedFeed(bridge) {
                   ? { forceRefresh: true }
                   : {}
             ),
-          getUnreadCount: () => unreadCount
+          getUnreadCount: () => unreadCount,
+          hasFeedTagUnread: () => Boolean(typeof bridge.hasFeedTagUnread === 'function' && bridge.hasFeedTagUnread())
         });
       }
       updateUnreadIndicators(unreadCount);
@@ -272,6 +273,7 @@ export function createUnifiedFeed(bridge) {
     renderContainerHtml() {
       const badgeStyle = unreadCount > 0 ? 'inline-flex' : 'none';
       const badgeText = unreadCount > 99 ? '99+' : String(unreadCount);
+      const hasTagDot = Boolean(typeof bridge.hasFeedTagUnread === 'function' && bridge.hasFeedTagUnread());
       const modeClass = activeSubTab === 'chat' ? 'is-chat-mode' : 'is-reels-mode';
       return `
         <section class="au-feed-root ${modeClass}" id="au-unified-feed-root" aria-label="Anime Universe Feed">
@@ -289,6 +291,7 @@ export function createUnifiedFeed(bridge) {
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
                 <span>Chat</span>
                 <span class="au-feed-unread-pill" data-feed-chat-badge style="display:${badgeStyle};">${badgeText}</span>
+                ${hasTagDot ? '<span class="feed-chat-tag-red-dot" data-feed-tag-dot="1" aria-label="You were tagged in Feed Chat"></span>' : ''}
               </button>
             </div>
           </header>

@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.54.0';
+import { createUnifiedFeed } from './feed.js?v=2.55.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -1131,11 +1131,13 @@ const state = {
     emojiTrayOpen: false
   },
 
-  // Unseen Discussion Red Dot State (shown on Community tab & specific anime cards)
+  // Unseen Discussion & Feed Tag Red Dot State (shown on Community tab, Feed catalogue tab & anime cards)
   notifications: {
     items: [],
     unseenAnime: [],
     unreadCount: 0,
+    unreadFeedTagIds: new Set(),
+    unreadFeedTagCount: 0,
     totalCount: 0,
     hasMore: false,
     loading: false,
@@ -3196,6 +3198,25 @@ function normalizeAnimeGenresWithAdult(genres, isAdult = false) {
   return list;
 }
 
+function isFeedChatNotificationRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const screen = String(row.target_screen || row.targetScreen || meta.screen || meta.target_screen || '').trim().toLowerCase();
+  const subtab = String(row.target_subtab || row.subtab || meta.subtab || '').trim().toLowerCase();
+  return screen === 'feed' || subtab === 'chat';
+}
+
+function syncFeedTagUnreadFromSnapshot(snap) {
+  const nextIds = new Set(snap?.unreadFeedTagIds || []);
+  state.notifications.unreadFeedTagIds = nextIds;
+  state.notifications.unreadFeedTagCount = nextIds.size;
+}
+
+function clearFeedTagUnreadState() {
+  state.notifications.unreadFeedTagIds = new Set();
+  state.notifications.unreadFeedTagCount = 0;
+}
+
 function updateCommunityRedDotsInPlace() {
   const exactUnread = Math.max(0, Number(state.notifications.unreadCount || 0));
   if (exactUnread === 0 && (state.notifications.unseenAnime || []).length > 0) {
@@ -3214,6 +3235,35 @@ function updateCommunityRedDotsInPlace() {
       existingDot.remove();
     }
   });
+
+  // Feed catalogue Red Dot whenever someone tags or replies to the user in Feed Chat
+  const hasFeedTagUnseen = Math.max(0, Number(state.notifications.unreadFeedTagCount || 0)) > 0;
+  document.querySelectorAll('[data-nav="feed"]').forEach((btn) => {
+    btn.classList.toggle('has-feed-tag-dot', hasFeedTagUnseen);
+    const existingDot = btn.querySelector('.nav-red-dot');
+    if (hasFeedTagUnseen && !existingDot) {
+      const iconWrap = btn.querySelector('.nav-icon-badge-wrap');
+      const dot = document.createElement('span');
+      dot.className = iconWrap ? 'nav-red-dot' : 'nav-red-dot inline';
+      dot.setAttribute('aria-label', 'You were tagged in Feed Chat');
+      (iconWrap || btn).appendChild(dot);
+    } else if (!hasFeedTagUnseen && existingDot) {
+      existingDot.remove();
+    }
+  });
+  document.querySelectorAll('[data-feed-subtab="chat"], [data-reel-subtab="chat"]').forEach((btn) => {
+    const existingDot = btn.querySelector('[data-feed-tag-dot]');
+    if (hasFeedTagUnseen && !existingDot) {
+      const dot = document.createElement('span');
+      dot.className = 'feed-chat-tag-red-dot';
+      dot.setAttribute('data-feed-tag-dot', '1');
+      dot.setAttribute('aria-label', 'You were tagged in Feed Chat');
+      btn.appendChild(dot);
+    } else if (!hasFeedTagUnseen && existingDot) {
+      existingDot.remove();
+    }
+  });
+
   document.querySelectorAll('[data-comm-view-tab="tagged"]').forEach((tabBtn) => {
     const existingBadge = tabBtn.querySelector('.tagged-count-badge');
     if (exactUnread > 0) {
@@ -12245,6 +12295,7 @@ async function fetchAuthoritativeUnreadSnapshot() {
     fetchModernUnread()
   ]);
   const unreadIds = new Set();
+  const unreadFeedTagIds = new Set();
   const unreadCountByAnime = new Map();
   const rowsById = new Map();
   const seenLegacyIds = new Set();
@@ -12281,6 +12332,9 @@ async function fetchAuthoritativeUnreadSnapshot() {
       const targetScreen = String(meta.screen || meta.target_screen || '').trim().toLowerCase();
       const subtab = String(meta.subtab || '').trim().toLowerCase();
       unreadIds.add(id);
+      if (targetScreen === 'feed' || subtab === 'chat') {
+        unreadFeedTagIds.add(id);
+      }
       rowsById.set(id, {
         id,
         type: row?.type || 'message',
@@ -12302,7 +12356,14 @@ async function fetchAuthoritativeUnreadSnapshot() {
       }
     });
   }
-  return { unreadIds, unreadCount: unreadIds.size, unreadCountByAnime, rowsById };
+  return {
+    unreadIds,
+    unreadFeedTagIds,
+    unreadFeedTagCount: unreadFeedTagIds.size,
+    unreadCount: unreadIds.size,
+    unreadCountByAnime,
+    rowsById
+  };
 }
 
 async function refreshUnreadNotificationCount() {
@@ -12311,6 +12372,7 @@ async function refreshUnreadNotificationCount() {
     NotificationSyncState.reset();
     state.notifications.unreadCount = 0;
     state.notifications.unseenAnime = [];
+    clearFeedTagUnreadState();
     return;
   }
   const startGen = NotificationSyncState.currentGeneration();
@@ -12326,6 +12388,7 @@ async function refreshUnreadNotificationCount() {
       return;
     }
     state.notifications.unreadCount = NotificationSyncState.unreadCount;
+    syncFeedTagUnreadFromSnapshot(snap);
     if (typeof NativeNotificationBridge !== 'undefined') {
       const newlyDetectedIds = [];
       snap.unreadIds.forEach((nid) => {
@@ -12528,11 +12591,15 @@ async function loadUserNotifications(reset = true) {
     if (snap) {
       if (NotificationSyncState.applyAuthoritativeUnreadIds(snap.unreadIds, startGen)) {
         state.notifications.unreadCount = NotificationSyncState.unreadCount;
+        syncFeedTagUnreadFromSnapshot(snap);
         if (state.notifications.unreadCount === 0) state.notifications.unseenAnime = [];
       }
     } else if (NotificationSyncState.applyFetchedPage(mergedIncoming, Number(data?.unread_count ?? 0), startGen)) {
       state.notifications.unreadCount = NotificationSyncState.unreadCount;
-      if (state.notifications.unreadCount === 0) state.notifications.unseenAnime = [];
+      if (state.notifications.unreadCount === 0) {
+        state.notifications.unseenAnime = [];
+        clearFeedTagUnreadState();
+      }
     }
     state.notifications.totalCount = Math.max(Number(data?.total_count ?? 0), state.notifications.items.length);
     state.notifications.hasMore = Boolean(data?.has_more) || modernIncoming.length >= 25;
@@ -12568,8 +12635,12 @@ async function markNotificationRead(notificationId) {
   const nextUnread = NotificationSyncState.markLocalRead(notificationId);
   const mutGen = NotificationSyncState.currentGeneration();
   state.notifications.unreadCount = nextUnread;
+  if (state.notifications.unreadFeedTagIds?.delete(String(notificationId))) {
+    state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
+  }
   if (nextUnread === 0) {
     state.notifications.unseenAnime = [];
+    clearFeedTagUnreadState();
   } else if (targetAnimeId > 0) {
     const stillUnreadForAnime = state.notifications.items.some(
       (n) => Number(n.anime_id) === targetAnimeId && !n.is_read
@@ -12606,6 +12677,7 @@ async function markNotificationRead(notificationId) {
     const snap = await fetchAuthoritativeUnreadSnapshot();
     if (state.session?.userId === uid && NotificationSyncState.applyAuthoritativeUnreadIds(snap.unreadIds, mutGen)) {
       state.notifications.unreadCount = NotificationSyncState.unreadCount;
+      syncFeedTagUnreadFromSnapshot(snap);
       if (state.notifications.unreadCount === 0) {
         state.notifications.unseenAnime = [];
       }
@@ -12628,6 +12700,7 @@ async function markAllNotificationsRead() {
   );
   state.notifications.unseenAnime = [];
   state.notifications.unreadCount = 0;
+  clearFeedTagUnreadState();
   updateCommunityRedDotsInPlace();
   renderApp();
   try {
@@ -12646,6 +12719,7 @@ async function markAllNotificationsRead() {
     const snap = await fetchAuthoritativeUnreadSnapshot();
     if (state.session?.userId === uid && NotificationSyncState.applyAuthoritativeUnreadIds(snap.unreadIds, mutGen)) {
       state.notifications.unreadCount = NotificationSyncState.unreadCount;
+      syncFeedTagUnreadFromSnapshot(snap);
       if (state.notifications.unreadCount === 0) state.notifications.unseenAnime = [];
       updateCommunityRedDotsInPlace();
     }
@@ -12664,6 +12738,9 @@ async function deleteUserNotification(notificationId) {
   if (target && !target.is_read) {
     const nextUnread = NotificationSyncState.markLocalRead(notificationId);
     state.notifications.unreadCount = nextUnread;
+  }
+  if (state.notifications.unreadFeedTagIds?.delete(String(notificationId))) {
+    state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
   }
   state.notifications.totalCount = Math.max(0, (state.notifications.totalCount || 1) - 1);
   updateCommunityRedDotsInPlace();
@@ -17374,7 +17451,14 @@ function getUnifiedFeedInstance() {
       renderCommentDecorationBubbleHtml,
       renderCompactReplyQuoteHtml,
       resolveAuthorEffectiveDecorationId,
-      onFeedChatMentionOrReply: () => {
+      hasFeedTagUnread: () => Math.max(0, Number(state.notifications.unreadFeedTagCount || 0)) > 0,
+      onFeedChatMentionOrReply: (msg) => {
+        if (msg?.id) {
+          if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
+          state.notifications.unreadFeedTagIds.add(`pending_feed_${msg.id}`);
+          state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
+          updateCommunityRedDotsInPlace();
+        }
         setTimeout(() => {
           refreshUnreadNotificationCount().then(() => {
             updateCommunityRedDotsInPlace();
@@ -17385,6 +17469,8 @@ function getUnifiedFeedInstance() {
         }, 350);
       },
       onFeedChatMarkedRead: () => {
+        clearFeedTagUnreadState();
+        updateCommunityRedDotsInPlace();
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
       }
     });
@@ -17511,12 +17597,13 @@ function renderApp() {
   }
 
   const hasCommunityUnseen = state.notifications.unreadCount > 0 || (state.notifications.unseenAnime || []).length > 0;
+  const hasFeedTagUnseen = Math.max(0, Number(state.notifications.unreadFeedTagCount || 0)) > 0;
   const feedUnreadCount = getUnifiedFeedInstance().getUnreadCount();
 
   const sidebarTabs = [
     { id: 'home', title: 'Home', icon: SVG_ICONS.home },
     { id: 'discover', title: 'Explore', icon: SVG_ICONS.explore },
-    { id: 'feed', title: 'Feed', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount },
+    { id: 'feed', title: 'Feed', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount, showRedDot: hasFeedTagUnseen },
     { id: 'mylist', title: 'Library', icon: SVG_ICONS.library },
     { id: 'community', title: 'Community', icon: SVG_ICONS.community, showRedDot: hasCommunityUnseen },
     { id: 'profile', title: 'Profile', icon: SVG_ICONS.profile }
@@ -17525,7 +17612,7 @@ function renderApp() {
   const bottomDockTabs = [
     { id: 'home', title: 'Home', icon: SVG_ICONS.home },
     { id: 'discover', title: 'Explore', icon: SVG_ICONS.explore },
-    { id: 'feed', title: 'Feed', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount },
+    { id: 'feed', title: 'Feed', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount, showRedDot: hasFeedTagUnseen },
     { id: 'mylist', title: 'Library', icon: SVG_ICONS.library },
     { id: 'community', title: 'Community', icon: SVG_ICONS.community, showRedDot: hasCommunityUnseen }
   ];
@@ -17558,10 +17645,10 @@ function renderApp() {
         ${sidebarTabs
           .map(
             (t) => `
-            <button class="sidebar-item ${state.tab === t.id ? 'active' : ''}" data-nav="${t.id}">
+            <button class="sidebar-item ${state.tab === t.id ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
               ${t.icon}
               <span>${t.title}</span>
-              ${t.showRedDot ? `<span class="nav-red-dot inline" aria-label="Unseen discussion messages"></span>` : ''}
+              ${t.showRedDot ? `<span class="nav-red-dot inline" aria-label="${t.id === 'feed' ? 'You were tagged in Feed Chat' : 'Unseen discussion messages'}"></span>` : ''}
               ${renderFeedBadge(t)}
             </button>`
           )
@@ -17582,10 +17669,10 @@ function renderApp() {
         ${sidebarTabs
           .map(
             (t) => `
-            <button class="rail-item ${state.tab === t.id ? 'active' : ''}" data-nav="${t.id}">
+            <button class="rail-item ${state.tab === t.id ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
               <span class="nav-icon-badge-wrap">
                 ${t.icon}
-                ${t.showRedDot ? `<span class="nav-red-dot" aria-label="Unseen discussion messages"></span>` : ''}
+                ${t.showRedDot ? `<span class="nav-red-dot" aria-label="${t.id === 'feed' ? 'You were tagged in Feed Chat' : 'Unseen discussion messages'}"></span>` : ''}
                 ${renderFeedBadge(t)}
               </span>
               <span>${t.title}</span>
@@ -17608,10 +17695,10 @@ function renderApp() {
                 ${bottomDockTabs
                   .map(
                     (t) => `
-                    <button class="dock-tab ${state.tab === t.id ? 'active' : ''}" data-nav="${t.id}">
+                    <button class="dock-tab ${state.tab === t.id ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
                       <span class="nav-icon-badge-wrap">
                         ${t.icon}
-                        ${t.showRedDot ? `<span class="nav-red-dot" aria-label="Unseen discussion messages"></span>` : ''}
+                        ${t.showRedDot ? `<span class="nav-red-dot" aria-label="${t.id === 'feed' ? 'You were tagged in Feed Chat' : 'Unseen discussion messages'}"></span>` : ''}
                         ${renderFeedBadge(t)}
                       </span>
                       <span class="dock-tab-label">${t.title}</span>
@@ -22492,6 +22579,11 @@ const NotificationRealtimeManager = {
                 uid
               );
               state.notifications.unreadCount = outcome.unreadCount;
+              if (!normalized.is_read && isFeedChatNotificationRow(normalized)) {
+                if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
+                state.notifications.unreadFeedTagIds.add(normalized.id);
+                state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
+              }
               if (!state.notifications.items.some((item) => String(item.id) === normalized.id)) {
                 state.notifications.items = [normalized, ...state.notifications.items];
                 state.notifications.totalCount = Math.max(state.notifications.totalCount || 0, state.notifications.items.length);
@@ -22526,6 +22618,15 @@ const NotificationRealtimeManager = {
               const updatedId = String(rec.id || '').trim();
               const newIsRead = Boolean(rec.is_read);
               const newReadAt = rec.read_at || null;
+              if (updatedId) {
+                if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
+                if (newIsRead) {
+                  state.notifications.unreadFeedTagIds.delete(updatedId);
+                } else if (isFeedChatNotificationRow(normalizeModernNotificationRow(rec))) {
+                  state.notifications.unreadFeedTagIds.add(updatedId);
+                }
+                state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
+              }
               if (updatedId && state.notifications.items.length > 0) {
                 let changedItem = false;
                 state.notifications.items = state.notifications.items.map((n) => {
@@ -22540,7 +22641,10 @@ const NotificationRealtimeManager = {
                 }
               }
               state.notifications.unreadCount = outcome.unreadCount;
-              if (outcome.unreadCount === 0) state.notifications.unseenAnime = [];
+              if (outcome.unreadCount === 0) {
+                state.notifications.unseenAnime = [];
+                clearFeedTagUnreadState();
+              }
               updateCommunityRedDotsInPlace();
               if (outcome.needsReconcile) {
                 refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());

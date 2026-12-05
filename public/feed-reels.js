@@ -797,6 +797,7 @@ export function createFeedReelsController(bridge) {
   let onReturnToChatCallback = null;
   let onSwitchSubTabCallback = null;
   let getUnreadCountCallback = null;
+  let hasFeedTagUnreadCallback = null;
   let activeGestureCanceler = null;
   let preconnectInjected = false;
   const preloadedThumbs = new Set();
@@ -2449,6 +2450,7 @@ export function createFeedReelsController(bridge) {
   function buildBottomNavIndicatorHtml() {
     const unread = typeof getUnreadCountCallback === 'function' ? Number(getUnreadCountCallback() || 0) : 0;
     const badgeText = unread > 99 ? '99+' : String(unread);
+    const hasTagDot = Boolean(typeof hasFeedTagUnreadCallback === 'function' && hasFeedTagUnreadCallback());
     return `
       <nav class="au-reel-bottom-nav-wrap" aria-label="Anime Universe feed switcher">
         <div class="au-reel-bottom-nav-pill" role="tablist" aria-label="Feed views">
@@ -2458,6 +2460,7 @@ export function createFeedReelsController(bridge) {
           <button type="button" class="au-reel-bottom-nav-btn" role="tab" aria-selected="false" data-reel-subtab="chat">
             <span>Chat</span>
             <span class="au-feed-unread-pill" data-feed-chat-badge ${unread > 0 ? '' : 'hidden'}>${badgeText}</span>
+            ${hasTagDot ? '<span class="feed-chat-tag-red-dot" data-feed-tag-dot="1" aria-label="You were tagged in Feed Chat"></span>' : ''}
           </button>
         </div>
       </nav>
@@ -3026,6 +3029,9 @@ export function createFeedReelsController(bridge) {
       }
       if (callbacks && typeof callbacks.getUnreadCount === 'function') {
         getUnreadCountCallback = callbacks.getUnreadCount;
+      }
+      if (callbacks && typeof callbacks.hasFeedTagUnread === 'function') {
+        hasFeedTagUnreadCallback = callbacks.hasFeedTagUnread;
       }
 
       // Eagerly preconnect & begin loading YouTube IFrame API immediately on Feed mount
