@@ -14,7 +14,8 @@
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const REELS_CACHE_KEY = 'au_feed_reels_unified_cache_v4';
 const REELS_MUTE_KEY = 'au_feed_reels_muted';
-const REELS_DIMS_CACHE_KEY = 'au_feed_reels_dims_v1';
+const REELS_DIMS_CACHE_KEY = 'au_feed_reels_dims_v2';
+const REELS_LEGACY_DIMS_CACHE_KEY = 'au_feed_reels_dims_v1';
 const REELS_SEED_KEY = 'au_feed_reels_seed_v1';
 const REELS_VIEWED_KEY = 'au_feed_reels_viewed_v1';
 const VIEWED_TTL_MS = 48 * 60 * 60 * 1000;
@@ -224,10 +225,11 @@ export function classifyFanMadeAnimeVideo(meta = {}) {
 }
 
 /**
- * Classifies a video's actual pixel dimensions into a proportional feed display mode:
- * - 'portrait_full' (ratio <= 0.68): 9:16 and taller vertical reels keep full-screen vertical display.
- * - 'landscape' (ratio >= 1.15): 16:9, 4:3, 21:9, etc. render centered with exact aspect ratio over ambient backdrop.
- * - 'proportional' (0.68 < ratio < 1.15): 1:1, 4:5, 3:4 render centered proportionally without unwanted cropping.
+ * Classifies a video's actual pixel dimensions (videoWidth x videoHeight or verified oEmbed dims):
+ * - 'portrait' (ratio <= 0.72, ~0.5625 for 9:16): exact original full-screen vertical rendering.
+ * - 'landscape_16_9' (ratio >= 1.55, ~1.7778 for 16:9): ONLY these use the centered 16:9 layout
+ *   with a blurred, enlarged video background.
+ * - 'other' (0.72 < ratio < 1.55): preserves original proportional rendering without breaking layouts.
  */
 export function classifyVideoAspectRatio(rawWidth, rawHeight) {
   let w = Number(rawWidth || 0);
@@ -240,8 +242,7 @@ export function classifyVideoAspectRatio(rawWidth, rawHeight) {
   let ratio = w / h;
   let cssAspectRatio = `${w} / ${h}`;
 
-  // Snap near-canonical ratios caused by YouTube oEmbed integer rounding (e.g., 200x113 -> 16/9)
-  // so YouTube's internal iframe never shows 1px letterbox slivers.
+  // Snap near-canonical ratios caused by YouTube oEmbed integer rounding (e.g. 200x113 -> 16/9, 113x200 -> 9/16)
   if (Math.abs(ratio - 16 / 9) <= 0.025) {
     ratio = 16 / 9;
     cssAspectRatio = '16 / 9';
@@ -256,19 +257,22 @@ export function classifyVideoAspectRatio(rawWidth, rawHeight) {
     cssAspectRatio = '1 / 1';
   }
 
-  const mode = ratio <= 0.68 ? 'portrait_full' : ratio >= 1.15 ? 'landscape' : 'proportional';
+  const mode = ratio <= 0.72 ? 'portrait' : ratio >= 1.55 ? 'landscape_16_9' : 'other';
   return {
     mode,
     width: w,
     height: h,
     ratio,
     cssAspectRatio,
-    isVerticalFull: mode === 'portrait_full'
+    isLandscape16x9: mode === 'landscape_16_9',
+    isVerticalFull: mode !== 'landscape_16_9'
   };
 }
 
 /**
- * Resolves the best-known initial aspect ratio for a reel prior to live oEmbed / metadata confirmation.
+ * Resolves the initial aspect ratio for a reel.
+ * Always defaults to original 9:16 portrait full-screen rendering unless real verified dimensions
+ * (or explicit is_vertical === false) confirm it is a 16:9 landscape video.
  */
 export function resolveInitialReelAspect(reel, dimCache = null) {
   if (!reel) return classifyVideoAspectRatio(9, 16);
@@ -292,19 +296,6 @@ export function resolveInitialReelAspect(reel, dimCache = null) {
     return classifyVideoAspectRatio(16, 9);
   }
 
-  const hintText = `${reel.title || ''} ${reel.description || ''} ${reel.embed_url || ''} ${reel.source_query || ''}`;
-  const ct = String(reel.content_type || '').toLowerCase();
-  const dur = Number(reel.duration_seconds || 0);
-
-  if (/#shorts?\b|\/shorts\//i.test(hintText) || ct === 'shorts') {
-    return classifyVideoAspectRatio(9, 16);
-  }
-  if (ct === 'amv' || ct === 'compilation_edit' || dur > 65) {
-    return classifyVideoAspectRatio(16, 9);
-  }
-  if (w > 0 && h > 0) {
-    return classifyVideoAspectRatio(w, h);
-  }
   return classifyVideoAspectRatio(9, 16);
 }
 
@@ -891,6 +882,7 @@ export function createFeedReelsController(bridge) {
   const verifiedDimCache = (() => {
     const map = new Map();
     try {
+      sessionStorage.removeItem(REELS_LEGACY_DIMS_CACHE_KEY);
       const raw = sessionStorage.getItem(REELS_DIMS_CACHE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -905,6 +897,14 @@ export function createFeedReelsController(bridge) {
     } catch (_) {}
     return map;
   })();
+  // Live blurred enlarged background video player — strictly for active 16:9 landscape reels only
+  let landscapeBgPlayer = null;
+  let landscapeBgSlideIdx = -1;
+  let landscapeBgVideoId = null;
+  let landscapeBgReady = false;
+  let landscapeBgStartedAt = 0;
+  let landscapeBgDisabledForSession = false;
+  let directVideoBgRaf = null;
   const preloadedPlayers = new Map(); // slideIdx -> { ytId, player, ready, hostEl, shouldWarmBuffer, warming, warmBuffered, warmHoldTimer }
   const preloadAbortControllers = new Map(); // slideIdx -> AbortController
   const preloadTimers = new Set();
@@ -1016,24 +1016,213 @@ export function createFeedReelsController(bridge) {
     return resolveInitialReelAspect(reel, verifiedDimCache);
   }
 
+  function stopDirectVideoBgMirror() {
+    if (directVideoBgRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(directVideoBgRaf);
+    }
+    directVideoBgRaf = null;
+  }
+
+  function destroyLandscapeBgPlayer() {
+    stopDirectVideoBgMirror();
+    if (landscapeBgPlayer) {
+      try { landscapeBgPlayer.stopVideo?.(); } catch (_) {}
+      try { landscapeBgPlayer.destroy?.(); } catch (_) {}
+    }
+    landscapeBgPlayer = null;
+    landscapeBgReady = false;
+    landscapeBgVideoId = null;
+    landscapeBgStartedAt = 0;
+    if (containerEl) {
+      containerEl.querySelectorAll('.au-reel-landscape-bg-yt-host').forEach((el) => {
+        el.classList.remove('is-bg-video-live');
+        el.innerHTML = '';
+      });
+    }
+    landscapeBgSlideIdx = -1;
+  }
+
+  function syncLandscapeBgPlayerPlayback(action = 'sync', rate = null) {
+    if (!landscapeBgPlayer || !landscapeBgReady) return;
+    try {
+      landscapeBgPlayer.mute?.();
+      if (rate !== null && typeof landscapeBgPlayer.setPlaybackRate === 'function') {
+        landscapeBgPlayer.setPlaybackRate(rate);
+      }
+      if (action === 'pause') {
+        landscapeBgPlayer.pauseVideo?.();
+        return;
+      }
+      if (action === 'play') {
+        if (state.player && state.playerReady) {
+          const t = Number(state.player.getCurrentTime?.() || 0);
+          if (Number.isFinite(t) && t >= 0) landscapeBgPlayer.seekTo?.(t, true);
+        }
+        landscapeBgPlayer.playVideo?.();
+        return;
+      }
+      if (action === 'restart') {
+        landscapeBgPlayer.seekTo?.(0, true);
+        landscapeBgPlayer.playVideo?.();
+        return;
+      }
+      if (state.player && state.playerReady && state.isPlaying) {
+        const mainT = Number(state.player.getCurrentTime?.() || 0);
+        const bgT = Number(landscapeBgPlayer.getCurrentTime?.() || 0);
+        if (Number.isFinite(mainT) && Number.isFinite(bgT) && Math.abs(mainT - bgT) > 0.45) {
+          landscapeBgPlayer.seekTo?.(mainT, true);
+        }
+        const bgState = landscapeBgPlayer.getPlayerState?.();
+        if (bgState !== 1 && bgState !== 3) {
+          landscapeBgPlayer.playVideo?.();
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function ensureLandscapeBgPlayer(reel, slideIdx) {
+    if (!state.active || !containerEl || !reel || landscapeBgDisabledForSession) return;
+    if (slideIdx !== state.currentIndex || !state.isPlaying || state.userPaused) return;
+    const aspect = resolveReelAspect(reel);
+    if (!aspect.isLandscape16x9) {
+      destroyLandscapeBgPlayer();
+      return;
+    }
+    if (getAdaptivePreloadProfile().tier === 'slow') return;
+
+    const slideEl = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${slideIdx}"]`);
+    const bgHost = slideEl?.querySelector('.au-reel-landscape-bg-yt-host');
+    if (!bgHost) return;
+
+    if (
+      landscapeBgPlayer &&
+      landscapeBgSlideIdx === slideIdx &&
+      landscapeBgVideoId === reel.youtube_id &&
+      bgHost.querySelector('iframe')
+    ) {
+      syncLandscapeBgPlayerPlayback('play', state.playbackSpeed);
+      return;
+    }
+
+    destroyLandscapeBgPlayer();
+    landscapeBgSlideIdx = slideIdx;
+    landscapeBgVideoId = reel.youtube_id;
+    landscapeBgStartedAt = Date.now();
+
+    try {
+      const YT = await loadYouTubeIframeApi();
+      if (!state.active || !containerEl || state.currentIndex !== slideIdx || getCurrentReel()?.youtube_id !== reel.youtube_id) {
+        return;
+      }
+      if (!resolveReelAspect(reel).isLandscape16x9) return;
+      const curBgHost = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${slideIdx}"] .au-reel-landscape-bg-yt-host`);
+      if (!curBgHost) return;
+
+      const bgDomId = `au-reel-yt-bg-${slideIdx}-${reel.youtube_id}`;
+      curBgHost.innerHTML = `<div id="${bgDomId}"></div>`;
+
+      const bgVars = {
+        ...buildOfficialPlayerVars(reel.youtube_id, true),
+        mute: 1
+      };
+
+      landscapeBgPlayer = new YT.Player(bgDomId, {
+        videoId: reel.youtube_id,
+        width: '100%',
+        height: '100%',
+        host: 'https://www.youtube.com',
+        playerVars: bgVars,
+        events: {
+          onReady: (ev) => {
+            if (landscapeBgPlayer !== ev.target || state.currentIndex !== slideIdx || !state.active) {
+              try { ev.target.destroy?.(); } catch (_) {}
+              return;
+            }
+            landscapeBgReady = true;
+            try {
+              ev.target.mute();
+              const t = Number(state.player?.getCurrentTime?.() || 0);
+              if (Number.isFinite(t) && t > 0) ev.target.seekTo(t, true);
+              if (state.playbackSpeed > 1) ev.target.setPlaybackRate?.(state.playbackSpeed);
+              if (state.isPlaying && !state.userPaused) ev.target.playVideo();
+            } catch (_) {}
+          },
+          onStateChange: (ev) => {
+            if (landscapeBgPlayer !== ev.target) return;
+            const liveHost = containerEl?.querySelector(`.au-reel-slide[data-slide-idx="${slideIdx}"] .au-reel-landscape-bg-yt-host`);
+            if (ev.data === 1) {
+              liveHost?.classList.add('is-bg-video-live');
+            } else if (ev.data === 0) {
+              try {
+                ev.target.seekTo(0, true);
+                if (state.isPlaying && !state.userPaused) ev.target.playVideo();
+              } catch (_) {}
+            }
+          },
+          onError: () => {
+            destroyLandscapeBgPlayer();
+          }
+        }
+      });
+    } catch (_) {
+      destroyLandscapeBgPlayer();
+    }
+  }
+
+  function startDirectVideoBgMirror(slideEl, videoEl) {
+    stopDirectVideoBgMirror();
+    const canvas = slideEl?.querySelector('.au-reel-landscape-bg-canvas');
+    if (!canvas || !videoEl || typeof requestAnimationFrame !== 'function') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    canvas.width = 160;
+    canvas.height = 90;
+    const draw = () => {
+      if (!state.active || !videoEl.isConnected) {
+        stopDirectVideoBgMirror();
+        return;
+      }
+      if (!videoEl.paused && !videoEl.ended && videoEl.readyState >= 2) {
+        try {
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+          canvas.classList.add('is-bg-video-live');
+        } catch (_) {}
+      }
+      directVideoBgRaf = requestAnimationFrame(draw);
+    };
+    directVideoBgRaf = requestAnimationFrame(draw);
+  }
+
   function applySlideAspectLayoutInPlace(slideIdx, reel) {
     if (!containerEl || !reel) return;
     const slideEl = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${slideIdx}"]`);
     if (!slideEl || slideEl.getAttribute('data-youtube-id') !== reel.youtube_id) return;
 
     const aspect = resolveReelAspect(reel);
+    const isLandscape16x9 = aspect.isLandscape16x9;
     slideEl.setAttribute('data-aspect-mode', aspect.mode);
+    slideEl.classList.toggle('is-landscape-16-9', isLandscape16x9);
 
     const cardEl = slideEl.querySelector('.au-reel-slide-card');
     if (cardEl) cardEl.setAttribute('data-aspect-mode', aspect.mode);
 
     const stageEl = slideEl.querySelector('.au-reel-media-stage');
     if (stageEl) {
-      stageEl.classList.remove('is-vertical', 'is-portrait_full', 'is-landscape', 'is-proportional', 'is-fit-mode', 'is-fill-mode');
-      stageEl.classList.add(`is-${aspect.mode}`);
-      if (aspect.isVerticalFull) stageEl.classList.add('is-vertical');
+      stageEl.classList.remove('is-vertical', 'is-landscape-16-9', 'is-other-aspect');
+      stageEl.classList.add(isLandscape16x9 ? 'is-landscape-16-9' : 'is-vertical');
+      if (aspect.mode === 'other') stageEl.classList.add('is-other-aspect');
       stageEl.style.setProperty('--reel-aspect-ratio', aspect.cssAspectRatio);
       stageEl.style.setProperty('--reel-ar-num', aspect.ratio.toFixed(6));
+    }
+
+    if (slideIdx === state.currentIndex) {
+      if (isLandscape16x9 && state.isPlaying && !state.userPaused) {
+        const directVideo = slideEl.querySelector('video');
+        if (directVideo) startDirectVideoBgMirror(slideEl, directVideo);
+        else ensureLandscapeBgPlayer(reel, slideIdx);
+      } else if (!isLandscape16x9 && landscapeBgSlideIdx === slideIdx) {
+        destroyLandscapeBgPlayer();
+      }
     }
   }
 
@@ -1079,14 +1268,15 @@ export function createFeedReelsController(bridge) {
       return Promise.resolve(cached);
     }
 
-    // 2. Already verified (e.g. from /api/reels-discover oEmbed or direct video metadata)
+    // 2. Already verified (e.g. from /api/reels-discover /shorts/ oEmbed or direct video metadata)
     if (reel.dimensions_verified && Number(reel.video_width) > 0 && Number(reel.video_height) > 0) {
       persistVerifiedDimensions(ytId, reel.video_width, reel.video_height);
       applySlideAspectLayoutInPlace(slideIdx, reel);
       return Promise.resolve({ w: Number(reel.video_width), h: Number(reel.video_height) });
     }
 
-    // 3. Probe official YouTube oEmbed for authoritative video aspect ratio + missing metadata
+    // 3. Probe official YouTube /shorts/ oEmbed (CRITICAL: /watch?v= forces landscape 200x113/200x150
+    // even for 9:16 Shorts, whereas /shorts/<id> returns 113x200 for 9:16 Shorts and 200x113 for 16:9!)
     if (typeof fetch !== 'function') return Promise.resolve(null);
     if (inFlightDimProbes.has(ytId)) {
       return inFlightDimProbes.get(ytId).then((dims) => {
@@ -1102,7 +1292,7 @@ export function createFeedReelsController(bridge) {
     }
 
     prewarmedMetaIds.add(ytId);
-    const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}`;
+    const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/shorts/${ytId}`)}`;
     const probePromise = fetch(oUrl, signal ? { signal } : undefined)
       .then((r) => (r.ok ? r.json() : null))
       .then((oe) => {
@@ -1409,15 +1599,36 @@ export function createFeedReelsController(bridge) {
           startProgressLoop();
           // Reveal video after YouTube's internal brief startup HUD clears (~150ms)
           scheduleVideoFrameReveal(state.videoFrameVisible ? 0 : 150);
+          // For 16:9 landscape reels only, start/sync the blurred enlarged background video once active playback begins
+          if (resolveReelAspect(reel).isLandscape16x9) {
+            ensureLandscapeBgPlayer(reel, slideIdx);
+          } else {
+            destroyLandscapeBgPlayer();
+          }
           // Phase 2: Now that active reel is actively playing, warm-start the next reel's opening chunk!
           prewarmNearbyReels(true, { allowPlayerPreload: true });
         } else if (code === 2) {
+          // Guard: if a device's media decoder paused the main video right as the blurred bg video started,
+          // disable the live bg player for this session and keep the crisp blurred frame so playback never stalls.
+          if (
+            landscapeBgPlayer &&
+            landscapeBgStartedAt > 0 &&
+            Date.now() - landscapeBgStartedAt < 1800 &&
+            !state.userPaused &&
+            !state.isScrolling
+          ) {
+            landscapeBgDisabledForSession = true;
+            destroyLandscapeBgPlayer();
+            try { ev.target.playVideo(); } catch (_) {}
+            return;
+          }
           clearBufferingWatch();
           clearBufferSpinnerTimer();
           clearVideoRevealTimer();
           state.isPlaying = false;
           state.videoFrameVisible = false;
           state.playerBuffering = false;
+          syncLandscapeBgPlayerPlayback('pause');
         } else if (code === 3) {
           if (!state.autoplayBlocked && !state.userPaused) {
             state.isPlaying = false;
@@ -1430,6 +1641,7 @@ export function createFeedReelsController(bridge) {
             ev.target.seekTo(0, true);
             ev.target.playVideo();
           } catch (_) {}
+          syncLandscapeBgPlayerPlayback('restart');
         }
         syncControlsDom();
       },
@@ -1650,6 +1862,9 @@ export function createFeedReelsController(bridge) {
           state.duration = dur;
           state.currentTime = Math.min(cur, dur);
           updateProgressDomInPlace();
+          if (landscapeBgPlayer && landscapeBgReady) {
+            syncLandscapeBgPlayerPlayback('sync');
+          }
         }
       } catch (_) {}
     }, 200);
@@ -1697,6 +1912,7 @@ export function createFeedReelsController(bridge) {
 
     state.playbackSpeed = result.rate;
     state.speedZone = zone === 'left' ? 'left' : 'right';
+    syncLandscapeBgPlayerPlayback('sync', result.rate);
     syncControlsDom();
     return true;
   }
@@ -1710,6 +1926,7 @@ export function createFeedReelsController(bridge) {
     } else if (getActiveDirectVideoEl()) {
       applyPlayerPlaybackRate(null, 1, getActiveDirectVideoEl());
     }
+    syncLandscapeBgPlayerPlayback('sync', 1);
     if (wasFast) {
       syncControlsDom();
     }
@@ -1725,6 +1942,7 @@ export function createFeedReelsController(bridge) {
 
   function destroyPlayer({ preserveHostIdx = -1 } = {}) {
     cancelActiveGesture('destroy');
+    destroyLandscapeBgPlayer();
     clearVideoRevealTimer();
     clearBufferSpinnerTimer();
     stopProgressLoop();
@@ -1784,6 +2002,7 @@ export function createFeedReelsController(bridge) {
       try { state.player.setPlaybackRate?.(1); } catch (_) {}
       try { state.player.pauseVideo?.(); } catch (_) {}
     }
+    syncLandscapeBgPlayerPlayback('pause');
   }
 
   function togglePlayPause() {
@@ -1799,10 +2018,12 @@ export function createFeedReelsController(bridge) {
         state.videoFrameVisible = false;
         syncControlsDom();
         state.player.pauseVideo();
+        syncLandscapeBgPlayerPlayback('pause');
         flashCenterFeedback('pause');
       } else {
         state.userPaused = false;
         state.player.playVideo();
+        syncLandscapeBgPlayerPlayback('play');
         flashCenterFeedback('play');
       }
     } catch (_) {}
@@ -2688,7 +2909,12 @@ export function createFeedReelsController(bridge) {
     const isActive = idx === state.currentIndex;
     const isNear = idx >= state.currentIndex && idx <= state.currentIndex + 4;
     const aspect = resolveReelAspect(reel);
-    const stageClass = aspect.isVerticalFull ? 'is-portrait_full is-vertical' : `is-${aspect.mode}`;
+    const isLandscape16x9 = aspect.isLandscape16x9;
+    const stageClass = isLandscape16x9
+      ? 'is-landscape-16-9'
+      : aspect.mode === 'other'
+        ? 'is-vertical is-other-aspect'
+        : 'is-vertical';
     const stageStyle = `--reel-aspect-ratio: ${aspect.cssAspectRatio}; --reel-ar-num: ${aspect.ratio.toFixed(6)};`;
     const pct = isActive && state.duration > 0 ? Math.min(100, Math.max(0, (state.currentTime / state.duration) * 100)) : 0;
     const showBlackBuffering = Boolean(
@@ -2697,34 +2923,36 @@ export function createFeedReelsController(bridge) {
     const showSpeedPill = Boolean(isActive && state.playbackSpeed > 1 && !showBlackBuffering && !unavailableReason);
 
     return `
-      <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}" data-aspect-mode="${aspect.mode}">
+      <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''} ${isLandscape16x9 ? 'is-landscape-16-9' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}" data-aspect-mode="${aspect.mode}">
         <div class="au-reel-slide-card" data-aspect-mode="${aspect.mode}">
-          <!-- Ambient color-blended backdrop eliminates black bars around 16:9 and proportional videos -->
-          <div class="au-reel-ambient-bg" style="background-image:url('${esc(thumbUrl)}');"></div>
-          <div class="au-reel-ambient-tint" aria-hidden="true"></div>
+          <!-- Blurred enlarged video backdrop — strictly hidden on 9:16 portrait reels, shown ONLY for 16:9 landscape reels -->
+          <div class="au-reel-landscape-bg-layer" aria-hidden="true">
+            <div class="au-reel-landscape-bg-frame" style="background-image:url('${esc(thumbUrl)}');"></div>
+            <div class="au-reel-landscape-bg-yt-host"></div>
+            <canvas class="au-reel-landscape-bg-canvas"></canvas>
+            <div class="au-reel-landscape-bg-tint"></div>
+          </div>
 
-          <!-- Centered proportional video shell: full-screen for 9:16, exact centered aspect ratio for 16:9 / 4:3 / 1:1 / etc. -->
-          <div class="au-reel-stage-center-shell">
-            <div class="au-reel-media-stage ${stageClass}" style="${stageStyle}">
-              ${
-                unavailableReason
-                  ? `<div class="au-reel-unavail-overlay" data-init-status="video_unavailable">
-                       <div class="au-reel-empty-icon">🎬</div>
-                       <h4>Video Unavailable</h4>
-                       <p>${esc(unavailableReason)}</p>
-                       <div class="au-reel-empty-actions">
-                         <button type="button" class="au-feed-btn-secondary" data-reel-action="retry-slide">Retry</button>
-                       </div>
-                     </div>`
-                  : `<div class="au-reel-yt-host"></div>
-                     <img
-                       class="au-reel-poster-img"
-                       src="${esc(thumbUrl)}"
-                       alt="${esc(reel.title || 'Anime Fan Edit')}"
-                       loading="${isNear ? 'eager' : 'lazy'}"
-                     />`
-              }
-            </div>
+          <!-- Video Stage: exact original full-screen for 9:16 portrait reels; centered 16:9 only for landscape reels -->
+          <div class="au-reel-media-stage ${stageClass}" style="${stageStyle}">
+            ${
+              unavailableReason
+                ? `<div class="au-reel-unavail-overlay" data-init-status="video_unavailable">
+                     <div class="au-reel-empty-icon">🎬</div>
+                     <h4>Video Unavailable</h4>
+                     <p>${esc(unavailableReason)}</p>
+                     <div class="au-reel-empty-actions">
+                       <button type="button" class="au-feed-btn-secondary" data-reel-action="retry-slide">Retry</button>
+                     </div>
+                   </div>`
+                : `<div class="au-reel-yt-host"></div>
+                   <img
+                     class="au-reel-poster-img"
+                     src="${esc(thumbUrl)}"
+                     alt="${esc(reel.title || 'Anime Fan Edit')}"
+                     loading="${isNear ? 'eager' : 'lazy'}"
+                   />`
+            }
           </div>
 
           <!-- Native Gesture Layer: Single-tap Play/Pause + Left/Right Long-Press 2x Speed -->

@@ -418,7 +418,7 @@ async function discoverViaLiveSearch(queries, excludeSet, seed) {
 
   const enriched = await Promise.allSettled(
     topCandidates.map(async (c) => {
-      const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/watch?v=${c.youtube_id}`)}`;
+      const oUrl = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(`https://www.youtube.com/shorts/${c.youtube_id}`)}`;
       const r = await fetch(oUrl);
       if (!r.ok) return null;
       const oe = await r.json();
