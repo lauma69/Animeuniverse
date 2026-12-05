@@ -516,24 +516,26 @@ BEGIN
         END IF;
     END IF;
 
-    -- Resolve mentions from both explicit p_tagged_user_ids AND @username tokens (capped at 5)
+    -- Resolve mentions from both explicit p_tagged_user_ids AND @username tokens (capped at 5, excluding self)
     IF (p_tagged_user_ids IS NOT NULL AND array_length(p_tagged_user_ids, 1) > 0)
-       OR v_clean ~ '@[A-Za-z0-9_]{2,32}'
+       OR v_clean ~ '@[A-Za-z0-9_.-]{2,32}'
     THEN
         WITH explicit_tags AS (
             SELECT p.id AS target_uid, p.username AS target_uname, 1 AS prio
             FROM public.profiles p
             WHERE p_tagged_user_ids IS NOT NULL
               AND p.id = ANY(p_tagged_user_ids)
+              AND p.id <> v_uid
         ),
         parsed_tokens AS (
-            SELECT DISTINCT lower(m[1]) AS uname
-            FROM regexp_matches(v_clean, '(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_]{2,32})', 'g') AS m
+            SELECT DISTINCT rtrim(lower(m[1]), '.-') AS uname
+            FROM regexp_matches(v_clean, '(?:^|[^A-Za-z0-9_])@([A-Za-z0-9_.-]{2,32})', 'g') AS m
         ),
         inline_tags AS (
             SELECT p.id AS target_uid, p.username AS target_uname, 2 AS prio
             FROM parsed_tokens t
             JOIN public.profiles p ON lower(p.username) = t.uname
+            WHERE p.id <> v_uid
         ),
         merged AS (
             SELECT DISTINCT ON (target_uid) target_uid, target_uname, prio
@@ -542,7 +544,7 @@ BEGIN
                 UNION ALL
                 SELECT * FROM inline_tags
             ) combined
-            WHERE target_uid IS NOT NULL
+            WHERE target_uid IS NOT NULL AND target_uid <> v_uid
             ORDER BY target_uid, prio ASC
         ),
         capped AS (
@@ -589,25 +591,39 @@ BEGIN
     )
     RETURNING * INTO v_row;
 
+    -- Automatically advance sender's own Feed Chat read pointer
+    INSERT INTO public.feed_chat_read_state (user_id, last_read_message_id, last_read_at)
+    VALUES (v_uid, v_row.id, v_row.created_at)
+    ON CONFLICT (user_id) DO UPDATE
+        SET last_read_message_id = EXCLUDED.last_read_message_id,
+            last_read_at = GREATEST(public.feed_chat_read_state.last_read_at, EXCLUDED.last_read_at),
+            updated_at = NOW();
+
     -- Build notification preview text
     v_preview_text := CASE
-        WHEN char_length(v_clean) > 0 THEN left(v_clean, 140)
-        WHEN v_resolved_reel_id IS NOT NULL THEN 'Shared a reel: ' || left(COALESCE(v_reel_row.title, 'Anime Reel'), 110)
+        WHEN char_length(v_clean) > 0 THEN left(v_clean, 240)
+        WHEN v_resolved_reel_id IS NOT NULL THEN 'Shared a reel: ' || left(COALESCE(v_reel_row.title, 'Anime Reel'), 180)
         ELSE 'Sent a message in Feed Chat'
     END;
 
-    -- Notify replied-to user (if different, not blocked, and exists)
-    IF v_ref_author_id IS NOT NULL AND v_ref_author_id <> v_uid THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM public.feed_chat_blocks b
-            WHERE b.blocker_id = v_ref_author_id AND b.blocked_user_id = v_uid
-        ) THEN
-            IF to_regclass('public.user_notifications') IS NOT NULL THEN
-                INSERT INTO public.user_notifications (
+    -- Dispatch notifications into public.notifications (unified table powering Red Dot, Tagged You, Realtime & FCM Push)
+    IF to_regclass('public.notifications') IS NOT NULL THEN
+        -- Notify replied-to user (excluding self, blockers, and users who disabled reply notifications)
+        IF v_ref_author_id IS NOT NULL AND v_ref_author_id <> v_uid THEN
+            IF NOT EXISTS (
+                SELECT 1 FROM public.feed_chat_blocks b
+                WHERE b.blocker_id = v_ref_author_id AND b.blocked_user_id = v_uid
+            ) AND COALESCE((
+                SELECT COALESCE(s.master_enabled, TRUE) AND COALESCE(s.notifications_enabled, TRUE)
+                       AND COALESCE(s.messages_enabled, TRUE) AND COALESCE(s.replies_enabled, TRUE)
+                FROM public.user_notification_settings s
+                WHERE s.user_id = v_ref_author_id
+            ), TRUE) THEN
+                INSERT INTO public.notifications (
                     user_id,
-                    actor_id,
+                    sender_user_id,
                     title,
-                    body,
+                    message,
                     type,
                     metadata,
                     dedupe_key
@@ -619,38 +635,46 @@ BEGIN
                     'reply',
                     jsonb_build_object(
                         'screen', 'feed',
+                        'target_screen', 'feed',
                         'subtab', 'chat',
                         'message_id', v_row.id,
+                        'parent_message_id', v_ref_id,
                         'sender_user_id', v_uid,
                         'sender_name', v_username,
-                        'sender_avatar', v_avatar_key
+                        'sender_username', v_username,
+                        'sender_avatar', v_avatar_key,
+                        'sender_avatar_key', v_avatar_key
                     ),
                     'feed_reply_' || v_row.id::TEXT || '_' || v_ref_author_id::TEXT
                 )
                 ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING;
             END IF;
         END IF;
-    END IF;
 
-    -- Notify mentioned users (excluding self, excluding already-notified reply target, excluding blockers)
-    IF array_length(v_mention_ids, 1) > 0 THEN
-        FOR v_mention_rec IN
-            SELECT unnest(v_mention_ids) AS target_uid
-        LOOP
-            IF v_mention_rec.target_uid IS NOT NULL
-               AND v_mention_rec.target_uid <> v_uid
-               AND (v_ref_author_id IS NULL OR v_mention_rec.target_uid <> v_ref_author_id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM public.feed_chat_blocks b
-                   WHERE b.blocker_id = v_mention_rec.target_uid AND b.blocked_user_id = v_uid
-               )
-            THEN
-                IF to_regclass('public.user_notifications') IS NOT NULL THEN
-                    INSERT INTO public.user_notifications (
+        -- Notify mentioned/tagged users (excluding self, already-notified reply target, blockers, and muted settings)
+        IF array_length(v_mention_ids, 1) > 0 THEN
+            FOR v_mention_rec IN
+                SELECT unnest(v_mention_ids) AS target_uid
+            LOOP
+                IF v_mention_rec.target_uid IS NOT NULL
+                   AND v_mention_rec.target_uid <> v_uid
+                   AND (v_ref_author_id IS NULL OR v_mention_rec.target_uid <> v_ref_author_id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM public.feed_chat_blocks b
+                       WHERE b.blocker_id = v_mention_rec.target_uid AND b.blocked_user_id = v_uid
+                   )
+                   AND COALESCE((
+                       SELECT COALESCE(s.master_enabled, TRUE) AND COALESCE(s.notifications_enabled, TRUE)
+                              AND COALESCE(s.messages_enabled, TRUE) AND COALESCE(s.mentions_enabled, TRUE)
+                       FROM public.user_notification_settings s
+                       WHERE s.user_id = v_mention_rec.target_uid
+                   ), TRUE)
+                THEN
+                    INSERT INTO public.notifications (
                         user_id,
-                        actor_id,
+                        sender_user_id,
                         title,
-                        body,
+                        message,
                         type,
                         metadata,
                         dedupe_key
@@ -662,18 +686,21 @@ BEGIN
                         'mention',
                         jsonb_build_object(
                             'screen', 'feed',
+                            'target_screen', 'feed',
                             'subtab', 'chat',
                             'message_id', v_row.id,
                             'sender_user_id', v_uid,
                             'sender_name', v_username,
-                            'sender_avatar', v_avatar_key
+                            'sender_username', v_username,
+                            'sender_avatar', v_avatar_key,
+                            'sender_avatar_key', v_avatar_key
                         ),
                         'feed_mention_' || v_row.id::TEXT || '_' || v_mention_rec.target_uid::TEXT
                     )
                     ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING;
                 END IF;
-            END IF;
-        END LOOP;
+            END LOOP;
+        END IF;
     END IF;
 
     v_hydrated_reel := public.build_feed_chat_reel_payload(

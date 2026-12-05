@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.53.0';
+import { createUnifiedFeed } from './feed.js?v=2.54.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -12218,15 +12218,31 @@ async function fetchAuthoritativeUnreadSnapshot() {
   if (!uid) {
     return { unreadIds: new Set(), unreadCount: 0, unreadCountByAnime: new Map(), rowsById: new Map() };
   }
+  const fetchModernUnread = async () => {
+    try {
+      const rows = await supabaseRequest(
+        `/rest/v1/notifications?select=id,legacy_notification_id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
+        'GET'
+      );
+      return Array.isArray(rows) ? rows : [];
+    } catch (_) {
+      try {
+        const rows = await supabaseRequest(
+          `/rest/v1/notifications?select=id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
+          'GET'
+        );
+        return Array.isArray(rows) ? rows : [];
+      } catch (_2) {
+        return [];
+      }
+    }
+  };
   const [legacyRows, modernRows] = await Promise.all([
     supabaseRequest(
       `/rest/v1/user_notifications?select=id,anime_id,notification_type,preview_text&recipient_user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
       'GET'
     ).catch(() => []),
-    supabaseRequest(
-      `/rest/v1/notifications?select=id,legacy_notification_id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
-      'GET'
-    ).catch(() => [])
+    fetchModernUnread()
   ]);
   const unreadIds = new Set();
   const unreadCountByAnime = new Map();
@@ -12261,17 +12277,26 @@ async function fetchAuthoritativeUnreadSnapshot() {
       if (legacyId && seenLegacyIds.has(legacyId)) return;
       const id = String(row?.id || '').trim();
       if (!id) return;
+      const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+      const targetScreen = String(meta.screen || meta.target_screen || '').trim().toLowerCase();
+      const subtab = String(meta.subtab || '').trim().toLowerCase();
       unreadIds.add(id);
       rowsById.set(id, {
         id,
         type: row?.type || 'message',
         title: row?.title || 'Anime Universe • Notification',
         body: row?.message || '',
-        animeId: row?.metadata?.anime_id ? Number(row.metadata.anime_id) : null,
-        senderName: row?.metadata?.sender_name || '',
-        senderAvatar: row?.metadata?.sender_avatar || 'avatar_1'
+        animeId: meta.anime_id ? Number(meta.anime_id) : null,
+        targetScreen: targetScreen || (subtab === 'chat' ? 'feed' : ''),
+        subtab,
+        messageId: meta.message_id || null,
+        commentId: meta.comment_id || meta.message_id || null,
+        threadId: meta.thread_id || meta.parent_id || null,
+        replyId: meta.reply_id || null,
+        senderName: meta.sender_name || meta.sender_username || '',
+        senderAvatar: meta.sender_avatar || meta.sender_avatar_key || 'avatar_1'
       });
-      const aid = Number(row?.metadata?.anime_id || 0);
+      const aid = Number(meta.anime_id || 0);
       if (aid > 0) {
         unreadCountByAnime.set(aid, (unreadCountByAnime.get(aid) || 0) + 1);
       }
@@ -13967,7 +13992,12 @@ function renderCommunityScreen() {
                   ${nState.items
                     .map((n) => {
                       const nType = n.notification_type || n.type || 'mention_comment';
-                      const isFeedNotif = n.target_screen === 'feed' || n.metadata?.screen === 'feed';
+                      const isFeedNotif =
+                        n.target_screen === 'feed' ||
+                        n.target_subtab === 'chat' ||
+                        n.metadata?.screen === 'feed' ||
+                        n.metadata?.target_screen === 'feed' ||
+                        n.metadata?.subtab === 'chat';
                       const actionLabel =
                         nType === 'thread_reply' || nType === 'reply'
                           ? (isFeedNotif ? 'replied to you in Feed Chat' : 'replied to you')
@@ -15643,7 +15673,12 @@ function renderNotificationsScreen() {
                       : nType === 'reminder'
                       ? 'REMINDER'
                       : 'MESSAGE';
-                  const isFeedNotif = n.target_screen === 'feed' || n.metadata?.screen === 'feed';
+                  const isFeedNotif =
+                    n.target_screen === 'feed' ||
+                    n.target_subtab === 'chat' ||
+                    n.metadata?.screen === 'feed' ||
+                    n.metadata?.target_screen === 'feed' ||
+                    n.metadata?.subtab === 'chat';
                   const computedTitle =
                     n.title ||
                     (nType === 'thread_reply' || nType === 'reply'
@@ -17338,7 +17373,20 @@ function getUnifiedFeedInstance() {
       deriveCommentDecorationCloudPalette,
       renderCommentDecorationBubbleHtml,
       renderCompactReplyQuoteHtml,
-      resolveAuthorEffectiveDecorationId
+      resolveAuthorEffectiveDecorationId,
+      onFeedChatMentionOrReply: () => {
+        setTimeout(() => {
+          refreshUnreadNotificationCount().then(() => {
+            updateCommunityRedDotsInPlace();
+            if (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged')) {
+              loadUserNotifications(true);
+            }
+          });
+        }, 350);
+      },
+      onFeedChatMarkedRead: () => {
+        refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+      }
     });
   }
   return unifiedFeedInstance;
@@ -17346,9 +17394,16 @@ function getUnifiedFeedInstance() {
 
 function openFeedChatNotification(messageId = null) {
   state.inAppNotifBanner = null;
-  state.tab = 'feed';
-  renderApp();
-  getUnifiedFeedInstance().openChat({ targetMessageId: messageId ? String(messageId) : null });
+  const feed = getUnifiedFeedInstance();
+  const targetId = messageId ? String(messageId) : null;
+  if (state.tab !== 'feed') {
+    feed.openChat({ targetMessageId: targetId });
+    state.tab = 'feed';
+    renderApp();
+  } else {
+    renderApp();
+    feed.openChat({ targetMessageId: targetId });
+  }
 }
 
 function renderApp() {
@@ -17481,6 +17536,7 @@ function renderApp() {
   else if (state.tab === 'feed') screenHtml = getUnifiedFeedInstance().renderContainerHtml();
   else if (state.tab === 'mylist') screenHtml = renderMyListScreen();
   else if (state.tab === 'community') screenHtml = renderCommunityScreen();
+  else if (state.tab === 'notifications') screenHtml = renderNotificationsScreen();
   else if (state.tab === 'downloads') screenHtml = renderDownloadsScreen();
   else if (state.tab === 'profile') screenHtml = renderProfileScreen();
   else if (state.tab === 'settings') screenHtml = renderSettingsScreen();
@@ -22257,18 +22313,26 @@ const NativeNotificationBridge = {
 
   async alertNewlyDetectedUnread(notifId, summary, rowMeta = null) {
     if (!notifId || this.alertedIds.has(notifId)) return;
+    const isFeedAlert =
+      String(rowMeta?.targetScreen || '').toLowerCase() === 'feed' ||
+      String(rowMeta?.subtab || '').toLowerCase() === 'chat';
     const rawList = Array.isArray(summary?.anime) ? summary.anime : [];
-    const matchingAnime = rowMeta?.animeId
-      ? rawList.find((a) => Number(a.anime_id) === Number(rowMeta.animeId))
-      : null;
-    const top = matchingAnime || rawList[0] || null;
+    const matchingAnime =
+      !isFeedAlert && rowMeta?.animeId
+        ? rawList.find((a) => Number(a.anime_id) === Number(rowMeta.animeId))
+        : null;
+    const top = isFeedAlert ? null : (matchingAnime || rawList[0] || null);
     const ntype = rowMeta?.type || top?.latest_notification_type || 'message';
     if (!this.isCategoryEnabled(ntype)) return;
     const actionWord = ntype === 'reply' ? 'replied to you' : 'tagged you';
     const sender = rowMeta?.senderName || top?.latest_sender_username || 'Community Member';
     const title =
       (rowMeta?.title && String(rowMeta.title).trim()) ||
-      (top?.anime_title ? `${sender} ${actionWord} • ${top.anime_title}` : 'Anime Universe • New Notification');
+      (isFeedAlert
+        ? `${sender} ${actionWord} in Feed Chat`
+        : top?.anime_title
+        ? `${sender} ${actionWord} • ${top.anime_title}`
+        : 'Anime Universe • New Notification');
     const rawBody = (rowMeta?.body && String(rowMeta.body).trim()) || top?.latest_preview || '';
     const body = rawBody
       ? formatPlainPreviewWithEmojis(rawBody).slice(0, 140)
@@ -22278,16 +22342,16 @@ const NativeNotificationBridge = {
       title,
       body,
       type: ntype,
-      targetScreen: rowMeta?.targetScreen || '',
+      targetScreen: isFeedAlert ? 'feed' : (rowMeta?.targetScreen || ''),
       messageId: rowMeta?.messageId || null,
       senderName: sender,
       senderAvatar: rowMeta?.senderAvatar || top?.latest_sender_avatar_key || 'avatar_1',
-      animeId: rowMeta?.animeId || top?.anime_id || null,
-      animeTitle: top?.anime_title || '',
-      animeCover: top?.anime_cover_image || '',
-      commentId: top?.latest_comment_id || null,
-      threadId: top?.latest_thread_id || null,
-      replyId: top?.latest_reply_id || null
+      animeId: isFeedAlert ? null : (rowMeta?.animeId || top?.anime_id || null),
+      animeTitle: isFeedAlert ? '' : (top?.anime_title || ''),
+      animeCover: isFeedAlert ? '' : (top?.anime_cover_image || ''),
+      commentId: isFeedAlert ? (rowMeta?.messageId || rowMeta?.commentId || null) : (rowMeta?.commentId || top?.latest_comment_id || null),
+      threadId: isFeedAlert ? null : (rowMeta?.threadId || top?.latest_thread_id || null),
+      replyId: isFeedAlert ? null : (rowMeta?.replyId || top?.latest_reply_id || null)
     });
   }
 };
@@ -22423,10 +22487,18 @@ const NotificationRealtimeManager = {
                 return;
               }
               const normalized = normalizeModernNotificationRow(rec);
-              const outcome = NotificationSyncState.onRealtimeInsert({ id: normalized.id, recipient_user_id: uid, is_read: normalized.is_read }, uid);
+              const outcome = NotificationSyncState.onRealtimeInsert(
+                { id: normalized.id, recipient_user_id: uid, is_read: normalized.is_read },
+                uid
+              );
               state.notifications.unreadCount = outcome.unreadCount;
+              if (!state.notifications.items.some((item) => String(item.id) === normalized.id)) {
+                state.notifications.items = [normalized, ...state.notifications.items];
+                state.notifications.totalCount = Math.max(state.notifications.totalCount || 0, state.notifications.items.length);
+              }
               updateCommunityRedDotsInPlace();
               if (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged')) {
+                renderApp();
                 loadUserNotifications(true);
               } else {
                 refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
@@ -22436,7 +22508,7 @@ const NotificationRealtimeManager = {
                 title: normalized.title,
                 body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
                 type: normalized.type,
-                targetScreen: normalized.target_screen || '',
+                targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' ? 'feed' : ''),
                 messageId: normalized.message_id || normalized.comment_id || null,
                 senderName: normalized.sender_username,
                 senderAvatar: normalized.sender_avatar_key,
@@ -22445,7 +22517,35 @@ const NotificationRealtimeManager = {
                 threadId: normalized.thread_id,
                 replyId: normalized.reply_id
               });
-            } else if ((evType === 'UPDATE' || evType === 'DELETE') && (rec?.user_id === uid || oldRec?.user_id === uid)) {
+            } else if (evType === 'UPDATE' && rec && rec.user_id === uid) {
+              const outcome = NotificationSyncState.onRealtimeUpdate(
+                oldRec ? { ...oldRec, recipient_user_id: uid } : null,
+                { ...rec, recipient_user_id: uid },
+                uid
+              );
+              const updatedId = String(rec.id || '').trim();
+              const newIsRead = Boolean(rec.is_read);
+              const newReadAt = rec.read_at || null;
+              if (updatedId && state.notifications.items.length > 0) {
+                let changedItem = false;
+                state.notifications.items = state.notifications.items.map((n) => {
+                  if (String(n.id) === updatedId) {
+                    changedItem = true;
+                    return { ...n, is_read: newIsRead, read_at: newReadAt || n.read_at || null };
+                  }
+                  return n;
+                });
+                if (changedItem && (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged'))) {
+                  renderApp();
+                }
+              }
+              state.notifications.unreadCount = outcome.unreadCount;
+              if (outcome.unreadCount === 0) state.notifications.unseenAnime = [];
+              updateCommunityRedDotsInPlace();
+              if (outcome.needsReconcile) {
+                refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+              }
+            } else if (evType === 'DELETE' && (rec?.user_id === uid || oldRec?.user_id === uid)) {
               refreshUnreadNotificationCount().then(() => {
                 updateCommunityRedDotsInPlace();
                 if (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged')) {

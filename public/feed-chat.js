@@ -13,7 +13,7 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.53.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.54.0';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -507,6 +507,9 @@ export function createFeedChatController(bridge) {
         await bridge.supabaseRequest('/rest/v1/rpc/mark_feed_chat_read', 'POST', {
           p_last_message_id: last ? last.id : null
         });
+        if (typeof bridge.onFeedChatMarkedRead === 'function') {
+          bridge.onFeedChatMarkedRead();
+        }
       } catch (_) {}
     }, 350);
   }
@@ -780,12 +783,23 @@ export function createFeedChatController(bridge) {
       } else {
         state.messages.push(hydrated);
         if (rec.user_id !== uid) {
+          const mentionsMe =
+            Array.isArray(hydrated.mentions) &&
+            hydrated.mentions.some((m) => String(m?.mentioned_user_id || m?.user_id || '') === String(uid));
+          const repliesToMe =
+            String(rec.reply_to?.authorUserId || rec.reply_to?.author_user_id || '') === String(uid);
           if (!state.active) {
             state.unreadCount = Math.min(99, state.unreadCount + 1);
             notifyUnread();
+            if ((mentionsMe || repliesToMe) && typeof bridge.onFeedChatMentionOrReply === 'function') {
+              bridge.onFeedChatMentionOrReply(hydrated);
+            }
           } else if (!state.isNearBottom) {
             state.unseenWhileScrolledUp += 1;
             if (!state.firstUnreadMessageId) state.firstUnreadMessageId = rec.id;
+            if ((mentionsMe || repliesToMe) && typeof bridge.onFeedChatMentionOrReply === 'function') {
+              bridge.onFeedChatMentionOrReply(hydrated);
+            }
           } else {
             scheduleMarkRead();
           }
