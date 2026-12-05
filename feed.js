@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.52.0';
-import { createFeedChatController } from './feed-chat.js?v=2.52.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.53.0';
+import { createFeedChatController } from './feed-chat.js?v=2.53.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -24,6 +24,7 @@ export function createUnifiedFeed(bridge) {
   let shareSending = false;
   let shareSent = false;
   let shareCloseTimer = null;
+  let pendingRefreshOnMount = false;
   let unreadCount = 0;
 
   const reelsCtrl = createFeedReelsController(bridge);
@@ -85,10 +86,19 @@ export function createUnifiedFeed(bridge) {
       }
       if (reelsPane) {
         reelsCtrl.mount(reelsPane, {
+          forceRefresh: Boolean(opts.forceRefresh),
           onShare: (reel) => openShareSheet(reel),
           onReturnToChat: () => switchSubTab('chat', { preserveScroll: true }),
           onOpenFeedChat: () => switchSubTab('chat', { focusComposer: true }),
-          onSwitchSubTab: (tab) => switchSubTab(tab, tab === 'chat' ? { preserveScroll: true } : {}),
+          onSwitchSubTab: (tab) =>
+            switchSubTab(
+              tab,
+              tab === 'chat'
+                ? { preserveScroll: true }
+                : activeSubTab === 'reels'
+                  ? { forceRefresh: true }
+                  : {}
+            ),
           getUnreadCount: () => unreadCount
         });
       }
@@ -299,10 +309,14 @@ export function createUnifiedFeed(bridge) {
       mountedRoot.querySelectorAll('[data-feed-subtab]').forEach((btn) => {
         btn.onclick = () => {
           const next = btn.getAttribute('data-feed-subtab');
-          if (next) switchSubTab(next);
+          if (next) {
+            switchSubTab(next, next === 'reels' && activeSubTab === 'reels' ? { forceRefresh: true } : {});
+          }
         };
       });
-      switchSubTab(activeSubTab);
+      const shouldForceRefresh = pendingRefreshOnMount;
+      pendingRefreshOnMount = false;
+      switchSubTab(activeSubTab, shouldForceRefresh && activeSubTab === 'reels' ? { forceRefresh: true } : {});
       renderShareModal();
     },
 
@@ -313,11 +327,32 @@ export function createUnifiedFeed(bridge) {
       mountedRoot = null;
     },
 
+    prepareRefreshOnMount() {
+      pendingRefreshOnMount = true;
+      saveSubTab('reels');
+    },
+
+    refreshReels({ switchToReels = true } = {}) {
+      if (!mountedRoot) {
+        if (switchToReels) {
+          pendingRefreshOnMount = true;
+          saveSubTab('reels');
+        }
+        return;
+      }
+      if (switchToReels) {
+        switchSubTab('reels', { forceRefresh: true });
+      } else if (activeSubTab === 'reels') {
+        reelsCtrl.refreshReels();
+      }
+    },
+
     syncAuthSession() {
       chatCtrl.initBackgroundUnread(updateUnreadIndicators);
     },
 
     disconnectOnSignOut() {
+      pendingRefreshOnMount = false;
       reelsCtrl.unmount();
       chatCtrl.disconnect();
       unreadCount = 0;
@@ -325,6 +360,7 @@ export function createUnifiedFeed(bridge) {
     },
 
     openChat({ targetMessageId = null, focusComposer = false } = {}) {
+      pendingRefreshOnMount = false;
       saveSubTab('chat');
       if (mountedRoot) {
         switchSubTab('chat', { targetMessageId, focusComposer });

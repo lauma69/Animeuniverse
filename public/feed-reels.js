@@ -2016,6 +2016,7 @@ export function createFeedReelsController(bridge) {
 
   async function fetchReelsPage(reset = false, opts = {}) {
     const manualRetry = Boolean(opts.manualRetry);
+    const fallbackReels = Array.isArray(opts.fallbackReels) ? opts.fallbackReels : [];
     let hydratedFromCache = false;
 
     if (reset) {
@@ -2209,7 +2210,13 @@ export function createFeedReelsController(bridge) {
         }
 
         if (state.reels.length === 0) {
-          if (!disc.ok && disc.initStatus && disc.initStatus !== 'empty_pool') {
+          if (fallbackReels.length > 0) {
+            state.reels = diversifyAndShuffleReels(fallbackReels, viewedMap, state.feedSeed);
+            state.currentIndex = 0;
+            state.hasMore = true;
+            state.initStatus = 'ready';
+            state.error = '';
+          } else if (!disc.ok && disc.initStatus && disc.initStatus !== 'empty_pool') {
             state.initStatus = disc.initStatus;
             state.error = disc.error || 'Unable to load verified fan-made Reels right now.';
           } else if (rpcErr) {
@@ -2225,9 +2232,17 @@ export function createFeedReelsController(bridge) {
     } catch (err) {
       logWarn('fetch_reels_error', err?.message || err);
       if (reset && state.reels.length === 0) {
-        const cls = classifyDiscoveryFailure(err);
-        state.initStatus = cls.initStatus;
-        state.error = cls.error;
+        if (fallbackReels.length > 0) {
+          state.reels = diversifyAndShuffleReels(fallbackReels, viewedMap, state.feedSeed);
+          state.currentIndex = 0;
+          state.hasMore = true;
+          state.initStatus = 'ready';
+          state.error = '';
+        } else {
+          const cls = classifyDiscoveryFailure(err);
+          state.initStatus = cls.initStatus;
+          state.error = cls.error;
+        }
       }
     } finally {
       state.loading = false;
@@ -2235,6 +2250,11 @@ export function createFeedReelsController(bridge) {
       if ((reset && !hydratedFromCache) || state.reels.length === 0) {
         render();
         if (state.active && state.reels.length > 0) {
+          const viewport = containerEl?.querySelector('.au-reels-scroll-viewport');
+          if (viewport) {
+            programmaticScrollLockUntil = Date.now() + 250;
+            viewport.scrollTop = 0;
+          }
           mountActivePlayer();
           prewarmNearbyReels(false);
         }
@@ -2244,6 +2264,37 @@ export function createFeedReelsController(bridge) {
         prewarmNearbyReels(false);
       }
     }
+  }
+
+  async function refreshReels() {
+    if (state.loading && state.reels.length === 0) return;
+    cancelActiveGesture('refresh');
+    state.openedFromChat = false;
+    state.userPaused = false;
+    state.currentIndex = 0;
+    const previousReels = state.reels.slice();
+
+    if (state.offline && previousReels.length > 0) {
+      rotateFeedSeed();
+      releaseAllPreloadedPlayers();
+      destroyPlayer();
+      state.reels = diversifyAndShuffleReels(previousReels, viewedMap, state.feedSeed);
+      state.initStatus = 'ready';
+      render();
+      const viewport = containerEl?.querySelector('.au-reels-scroll-viewport');
+      if (viewport) {
+        programmaticScrollLockUntil = Date.now() + 250;
+        viewport.scrollTop = 0;
+      }
+      if (state.active) {
+        mountActivePlayer();
+        prewarmNearbyReels(false);
+      }
+      return;
+    }
+
+    state.reels = [];
+    await fetchReelsPage(true, { manualRetry: true, fallbackReels: previousReels });
   }
 
   async function triggerAdminDiscoverySync() {
@@ -2997,6 +3048,11 @@ export function createFeedReelsController(bridge) {
       state.active = true;
       attachGlobalListeners();
 
+      if (callbacks && callbacks.forceRefresh) {
+        refreshReels();
+        return;
+      }
+
       if (preservedIframe) {
         mountActivePlayer();
         prewarmNearbyReels();
@@ -3061,6 +3117,7 @@ export function createFeedReelsController(bridge) {
         }
       }
     },
+    refreshReels,
     openSpecificReel,
     activateSlide,
     toggleDesktopFullscreen,

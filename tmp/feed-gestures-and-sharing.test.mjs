@@ -358,3 +358,17 @@ test('15. Shared reels inside Feed Chat render as sleek standalone vertical medi
   assert.equal(cssSrc.includes('aspect-ratio: 9 / 14;'), true, 'Shared chat reel card must have vertical portrait aspect ratio');
 });
 
+test('16. Clicking the Feed catalog nav tab or active Reels tab refreshes Feed Reels cleanly', () => {
+  const appSrc = fs.readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+  const feedSrc = fs.readFileSync(new URL('../feed.js', import.meta.url), 'utf8');
+  const reelsSrc = fs.readFileSync(new URL('../feed-reels.js', import.meta.url), 'utf8');
+
+  assert.equal(appSrc.includes('getUnifiedFeedInstance().prepareRefreshOnMount()'), true);
+  assert.equal(appSrc.includes('getUnifiedFeedInstance().refreshReels({ switchToReels: true })'), true);
+  assert.equal(feedSrc.includes('prepareRefreshOnMount()'), true);
+  assert.equal(feedSrc.includes('forceRefresh: Boolean(opts.forceRefresh)'), true);
+  assert.equal(reelsSrc.includes('async function refreshReels()'), true);
+  assert.equal(reelsSrc.includes('if (callbacks && callbacks.forceRefresh)'), true);
+});
+
+

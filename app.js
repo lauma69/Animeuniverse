@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.52.0';
+import { createUnifiedFeed } from './feed.js?v=2.53.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -18139,13 +18139,20 @@ function bindAppEvents() {
       if (target === 'downloads' && isTauriAppEnvironment()) {
         return;
       }
+      const wasAlreadyOnFeed = state.tab === 'feed';
       state.settingsCategory = null;
       state.tab = target;
+      if (target === 'feed' && !wasAlreadyOnFeed) {
+        getUnifiedFeedInstance().prepareRefreshOnMount();
+      }
       if (target !== 'detail' && !state.communityCommentsAnimeId) {
         DiscussionRealtimeManager.disconnect();
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
       renderApp();
+      if (target === 'feed' && wasAlreadyOnFeed) {
+        getUnifiedFeedInstance().refreshReels({ switchToReels: true });
+      }
       if (target === 'community') {
         EmojiCacheManager.ensureMetadata(false);
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
