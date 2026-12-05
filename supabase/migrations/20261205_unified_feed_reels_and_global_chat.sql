@@ -1224,5 +1224,281 @@ GRANT ALL ON public.feed_chat_blocks TO service_role;
 GRANT SELECT, INSERT, UPDATE ON public.feed_chat_reports TO authenticated;
 GRANT ALL ON public.feed_chat_reports TO service_role;
 
+-- ----------------------------------------------------------------------------
+-- 11. REEL ENGAGEMENT (Likes & Saves) + REEL-SCOPED CHAT COMMENT LOOKUP
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.feed_reel_likes (
+    youtube_id TEXT NOT NULL CHECK (youtube_id ~ '^[A-Za-z0-9_-]{11}$'),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (youtube_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_reel_likes_user
+    ON public.feed_reel_likes (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.feed_reel_saves (
+    youtube_id TEXT NOT NULL CHECK (youtube_id ~ '^[A-Za-z0-9_-]{11}$'),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    reel_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (youtube_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_reel_saves_user
+    ON public.feed_reel_saves (user_id, created_at DESC);
+
+ALTER TABLE public.feed_reel_likes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.feed_reel_saves ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS feed_reel_likes_select_all ON public.feed_reel_likes;
+CREATE POLICY feed_reel_likes_select_all ON public.feed_reel_likes
+    FOR SELECT USING (TRUE);
+
+DROP POLICY IF EXISTS feed_reel_likes_insert_own ON public.feed_reel_likes;
+CREATE POLICY feed_reel_likes_insert_own ON public.feed_reel_likes
+    FOR INSERT TO authenticated WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS feed_reel_likes_delete_own ON public.feed_reel_likes;
+CREATE POLICY feed_reel_likes_delete_own ON public.feed_reel_likes
+    FOR DELETE TO authenticated USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS feed_reel_saves_own ON public.feed_reel_saves;
+CREATE POLICY feed_reel_saves_own ON public.feed_reel_saves
+    FOR ALL TO authenticated
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
+
+CREATE OR REPLACE FUNCTION public.toggle_feed_reel_like(p_youtube_id TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid UUID := auth.uid();
+    v_yt TEXT := trim(COALESCE(p_youtube_id, ''));
+    v_deleted INTEGER := 0;
+    v_liked BOOLEAN := FALSE;
+    v_count INTEGER := 0;
+BEGIN
+    IF v_uid IS NULL THEN
+        RAISE EXCEPTION 'Sign in to like reels.';
+    END IF;
+    IF v_yt !~ '^[A-Za-z0-9_-]{11}$' THEN
+        RAISE EXCEPTION 'Invalid YouTube video ID.';
+    END IF;
+
+    DELETE FROM public.feed_reel_likes
+    WHERE youtube_id = v_yt AND user_id = v_uid;
+    GET DIAGNOSTICS v_deleted = ROW_COUNT;
+
+    IF v_deleted = 0 THEN
+        INSERT INTO public.feed_reel_likes (youtube_id, user_id)
+        VALUES (v_yt, v_uid)
+        ON CONFLICT (youtube_id, user_id) DO NOTHING;
+        v_liked := TRUE;
+    ELSE
+        v_liked := FALSE;
+    END IF;
+
+    SELECT COUNT(*)::INTEGER INTO v_count
+    FROM public.feed_reel_likes
+    WHERE youtube_id = v_yt;
+
+    RETURN jsonb_build_object(
+        'ok', TRUE,
+        'youtube_id', v_yt,
+        'liked', v_liked,
+        'like_count', COALESCE(v_count, 0)
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.toggle_feed_reel_save(
+    p_youtube_id TEXT,
+    p_reel_meta JSONB DEFAULT '{}'::jsonb
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid UUID := auth.uid();
+    v_yt TEXT := trim(COALESCE(p_youtube_id, ''));
+    v_deleted INTEGER := 0;
+    v_saved BOOLEAN := FALSE;
+BEGIN
+    IF v_uid IS NULL THEN
+        RAISE EXCEPTION 'Sign in to save reels.';
+    END IF;
+    IF v_yt !~ '^[A-Za-z0-9_-]{11}$' THEN
+        RAISE EXCEPTION 'Invalid YouTube video ID.';
+    END IF;
+
+    DELETE FROM public.feed_reel_saves
+    WHERE youtube_id = v_yt AND user_id = v_uid;
+    GET DIAGNOSTICS v_deleted = ROW_COUNT;
+
+    IF v_deleted = 0 THEN
+        INSERT INTO public.feed_reel_saves (youtube_id, user_id, reel_meta)
+        VALUES (v_yt, v_uid, COALESCE(p_reel_meta, '{}'::jsonb))
+        ON CONFLICT (youtube_id, user_id) DO UPDATE
+            SET reel_meta = COALESCE(EXCLUDED.reel_meta, public.feed_reel_saves.reel_meta);
+        v_saved := TRUE;
+    ELSE
+        v_saved := FALSE;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'ok', TRUE,
+        'youtube_id', v_yt,
+        'saved', v_saved
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_feed_reel_engagement(p_youtube_ids TEXT[])
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid UUID := auth.uid();
+    v_ids TEXT[] := COALESCE(p_youtube_ids, ARRAY[]::TEXT[]);
+    v_stats JSONB := '{}'::jsonb;
+    v_saved_items JSONB := '[]'::jsonb;
+BEGIN
+    SELECT COALESCE(
+        jsonb_object_agg(
+            sub.youtube_id,
+            jsonb_build_object(
+                'like_count', sub.like_count,
+                'liked', sub.liked,
+                'saved', sub.saved,
+                'comment_count', sub.comment_count
+            )
+        ),
+        '{}'::jsonb
+    )
+    INTO v_stats
+    FROM (
+        SELECT
+            u.yt AS youtube_id,
+            COALESCE((SELECT COUNT(*)::INTEGER FROM public.feed_reel_likes l WHERE l.youtube_id = u.yt), 0) AS like_count,
+            CASE WHEN v_uid IS NULL THEN FALSE ELSE EXISTS (SELECT 1 FROM public.feed_reel_likes l WHERE l.youtube_id = u.yt AND l.user_id = v_uid) END AS liked,
+            CASE WHEN v_uid IS NULL THEN FALSE ELSE EXISTS (SELECT 1 FROM public.feed_reel_saves s WHERE s.youtube_id = u.yt AND s.user_id = v_uid) END AS saved,
+            COALESCE((
+                SELECT COUNT(*)::INTEGER
+                FROM public.feed_chat_messages m
+                WHERE m.deleted_at IS NULL
+                  AND m.shared_reel IS NOT NULL
+                  AND m.shared_reel->>'youtube_id' = u.yt
+            ), 0) AS comment_count
+        FROM unnest(v_ids) AS u(yt)
+        WHERE u.yt ~ '^[A-Za-z0-9_-]{11}$'
+    ) sub;
+
+    IF v_uid IS NOT NULL THEN
+        SELECT COALESCE(
+            jsonb_agg(
+                COALESCE(s.reel_meta, '{}'::jsonb) || jsonb_build_object('youtube_id', s.youtube_id)
+                ORDER BY s.created_at DESC
+            ),
+            '[]'::jsonb
+        )
+        INTO v_saved_items
+        FROM public.feed_reel_saves s
+        WHERE s.user_id = v_uid;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'stats', v_stats,
+        'saved_reels', v_saved_items
+    );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_reel_chat_comments(
+    p_youtube_id TEXT,
+    p_limit INTEGER DEFAULT 40
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid UUID := auth.uid();
+    v_yt TEXT := trim(COALESCE(p_youtube_id, ''));
+    v_limit INTEGER := LEAST(GREATEST(COALESCE(p_limit, 40), 1), 80);
+    v_items JSONB := '[]'::jsonb;
+BEGIN
+    IF v_yt !~ '^[A-Za-z0-9_-]{11}$' THEN
+        RETURN jsonb_build_object('comments', '[]'::jsonb);
+    END IF;
+
+    SELECT COALESCE(
+        jsonb_agg(
+            jsonb_build_object(
+                'id', t.id,
+                'user_id', t.user_id,
+                'username', COALESCE(p.username, 'Member'),
+                'avatar_key', COALESCE(NULLIF(p.avatar_key, ''), 'avatar_1'),
+                'avatar_url', p.avatar_url,
+                'avatar_frame', p.avatar_frame,
+                'comment_decoration_id', p.comment_decoration_id,
+                'content', t.content,
+                'shared_reel', t.shared_reel,
+                'created_at', t.created_at
+            ) ORDER BY t.created_at DESC
+        ),
+        '[]'::jsonb
+    )
+    INTO v_items
+    FROM (
+        SELECT m.*
+        FROM public.feed_chat_messages m
+        WHERE m.deleted_at IS NULL
+          AND m.shared_reel IS NOT NULL
+          AND m.shared_reel->>'youtube_id' = v_yt
+          AND (
+              v_uid IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM public.feed_chat_blocks b
+                  WHERE b.blocker_id = v_uid AND b.blocked_user_id = m.user_id
+              )
+          )
+        ORDER BY m.created_at DESC
+        LIMIT v_limit
+    ) t
+    LEFT JOIN public.profiles p ON p.id = t.user_id;
+
+    RETURN jsonb_build_object('comments', v_items);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.toggle_feed_reel_like(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.toggle_feed_reel_like(TEXT) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.toggle_feed_reel_save(TEXT, JSONB) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.toggle_feed_reel_save(TEXT, JSONB) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.get_feed_reel_engagement(TEXT[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_feed_reel_engagement(TEXT[]) TO anon, authenticated;
+
+REVOKE ALL ON FUNCTION public.get_reel_chat_comments(TEXT, INTEGER) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_reel_chat_comments(TEXT, INTEGER) TO anon, authenticated;
+
+GRANT SELECT, INSERT, DELETE ON public.feed_reel_likes TO authenticated;
+GRANT ALL ON public.feed_reel_likes TO service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.feed_reel_saves TO authenticated;
+GRANT ALL ON public.feed_reel_saves TO service_role;
+
 NOTIFY pgrst, 'reload schema';
 
