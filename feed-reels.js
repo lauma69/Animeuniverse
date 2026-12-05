@@ -683,6 +683,22 @@ export function createReelGestureRecognizer({
   };
 }
 
+export function buildCleanYouTubePlayerVars(autoplay = false, origin = undefined) {
+  return {
+    autoplay: autoplay ? 1 : 0,
+    playsinline: 1,
+    controls: 0,
+    modestbranding: 1,
+    rel: 0,
+    fs: 0,
+    iv_load_policy: 3,
+    cc_load_policy: 0,
+    disablekb: 1,
+    enablejsapi: 1,
+    ...(origin ? { origin } : {})
+  };
+}
+
 export function createFeedReelsController(bridge) {
   const initSeed = (() => {
     try {
@@ -736,7 +752,10 @@ export function createFeedReelsController(bridge) {
     playerMountedVideoId: null,
     playerReady: false,
     playerBuffering: false,
+    showBufferSpinner: false,
     isPlaying: false,
+    videoFrameVisible: false,
+    isScrolling: false,
     userPaused: false,
     autoplayBlocked: false,
     centerFlashIcon: '', // 'play' | 'pause' | ''
@@ -759,6 +778,9 @@ export function createFeedReelsController(bridge) {
   let containerEl = null;
   let slideObserver = null;
   let scrollDebounceTimer = null;
+  let scrollIdleTimer = null;
+  let videoRevealTimer = null;
+  let bufferSpinnerTimer = null;
   let progressTimer = null;
   let autoplayWatchTimer = null;
   let bufferingWatchTimer = null;
@@ -779,7 +801,7 @@ export function createFeedReelsController(bridge) {
   let preconnectInjected = false;
   const preloadedThumbs = new Set();
   const prewarmedMetaIds = new Set();
-  const preloadedPlayers = new Map(); // slideIdx -> { ytId, player, ready, hostEl, shouldWarmBuffer, warming, warmBuffered }
+  const preloadedPlayers = new Map(); // slideIdx -> { ytId, player, ready, hostEl, shouldWarmBuffer, warming, warmBuffered, warmHoldTimer }
   const preloadAbortControllers = new Map(); // slideIdx -> AbortController
   const preloadTimers = new Set();
   let keydownBound = null;
@@ -906,13 +928,14 @@ export function createFeedReelsController(bridge) {
       const memGb = Number(navigator?.deviceMemory || 0);
 
       if (saveData || effectiveType === 'slow-2g' || effectiveType === '2g') {
-        return { queueDepth: 2, playerDepth: 1, warmBufferDepth: 0, delays: [120, 450], tier: 'slow' };
+        return { queueDepth: 2, playerDepth: 1, warmBufferDepth: 0, delays: [350, 900], tier: 'slow' };
       }
       if (effectiveType === '3g' || (memGb > 0 && memGb <= 2)) {
-        return { queueDepth: 3, playerDepth: 2, warmBufferDepth: 1, delays: [60, 280, 620], tier: 'moderate' };
+        return { queueDepth: 2, playerDepth: 1, warmBufferDepth: 1, delays: [200, 850], tier: 'moderate' };
       }
     } catch (_) {}
-    return { queueDepth: 4, playerDepth: 4, warmBufferDepth: 2, delays: [40, 220, 520, 900], tier: 'fast' };
+    // Prioritize 100% bandwidth to active reel first; then warm-start next reel's opening chunk
+    return { queueDepth: 3, playerDepth: 2, warmBufferDepth: 1, delays: [120, 900, 1400], tier: 'fast' };
   }
 
   function clearPendingPreloadTimers() {
@@ -934,6 +957,10 @@ export function createFeedReelsController(bridge) {
     const entry = preloadedPlayers.get(slideIdx);
     if (!entry) return;
     preloadedPlayers.delete(slideIdx);
+    if (entry.warmHoldTimer) {
+      clearTimeout(entry.warmHoldTimer);
+      entry.warmHoldTimer = null;
+    }
     try { entry.player?.stopVideo?.(); } catch (_) {}
     try { entry.player?.destroy?.(); } catch (_) {}
     if (entry.hostEl && entry.hostEl.isConnected !== false) {
@@ -965,6 +992,50 @@ export function createFeedReelsController(bridge) {
         destroyPreloadedEntry(idx);
       }
     }
+  }
+
+  function clearVideoRevealTimer() {
+    if (videoRevealTimer) {
+      clearTimeout(videoRevealTimer);
+      videoRevealTimer = null;
+    }
+  }
+
+  function scheduleVideoFrameReveal(delayMs = 150) {
+    clearVideoRevealTimer();
+    if (delayMs <= 0) {
+      if (state.isPlaying && state.playerReady && !state.userPaused && !state.isScrolling) {
+        state.videoFrameVisible = true;
+        syncControlsDom();
+      }
+      return;
+    }
+    videoRevealTimer = setTimeout(() => {
+      videoRevealTimer = null;
+      if (state.isPlaying && state.playerReady && !state.userPaused && !state.isScrolling) {
+        state.videoFrameVisible = true;
+        syncControlsDom();
+      }
+    }, delayMs);
+  }
+
+  function clearBufferSpinnerTimer() {
+    if (bufferSpinnerTimer) {
+      clearTimeout(bufferSpinnerTimer);
+      bufferSpinnerTimer = null;
+    }
+    state.showBufferSpinner = false;
+  }
+
+  function scheduleBufferSpinner(delayMs = 380) {
+    if (bufferSpinnerTimer || state.showBufferSpinner) return;
+    bufferSpinnerTimer = setTimeout(() => {
+      bufferSpinnerTimer = null;
+      if (state.playerBuffering && !state.isPlaying && !state.userPaused && !state.autoplayBlocked) {
+        state.showBufferSpinner = true;
+        syncControlsDom();
+      }
+    }, delayMs);
   }
 
   function clearBufferingWatch() {
@@ -1065,15 +1136,28 @@ export function createFeedReelsController(bridge) {
         const code = ev.data;
         if (!isCurrentlyActive()) {
           if (code === 1) {
-            // Immediately halt background warm-buffer playback after first playing frame
-            try {
-              ev.target.pauseVideo();
-              ev.target.seekTo?.(0, true);
-            } catch (_) {}
             const preEntry = preloadedPlayers.get(slideIdx);
-            if (preEntry && preEntry.player === ev.target) {
-              preEntry.warming = false;
-              preEntry.warmBuffered = true;
+            if (preEntry && preEntry.player === ev.target && !preEntry.warmBuffered) {
+              // Hold muted warm-buffer for ~380ms so YouTube caches the opening segment in RAM,
+              // then rewind to 0 & pause so swiping starts instantaneously while streaming the rest!
+              if (!preEntry.warmHoldTimer) {
+                try { ev.target.mute(); } catch (_) {}
+                preEntry.warmHoldTimer = setTimeout(() => {
+                  preEntry.warmHoldTimer = null;
+                  if (isCurrentlyActive()) return;
+                  try {
+                    ev.target.pauseVideo();
+                    ev.target.seekTo?.(0, true);
+                  } catch (_) {}
+                  preEntry.warming = false;
+                  preEntry.warmBuffered = true;
+                }, 380);
+              }
+            } else {
+              try {
+                ev.target.pauseVideo();
+                ev.target.seekTo?.(0, true);
+              } catch (_) {}
             }
           }
           return;
@@ -1081,20 +1165,29 @@ export function createFeedReelsController(bridge) {
         if (code === 1) {
           clearAutoplayWatch();
           clearBufferingWatch();
+          clearBufferSpinnerTimer();
           state.isPlaying = true;
           state.userPaused = false;
           state.playerBuffering = false;
           state.autoplayBlocked = false;
           markReelViewed(reel.youtube_id);
           startProgressLoop();
+          // Reveal video after YouTube's internal brief startup HUD clears (~150ms)
+          scheduleVideoFrameReveal(state.videoFrameVisible ? 0 : 150);
+          // Phase 2: Now that active reel is actively playing, warm-start the next reel's opening chunk!
+          prewarmNearbyReels(true, { allowPlayerPreload: true });
         } else if (code === 2) {
           clearBufferingWatch();
+          clearBufferSpinnerTimer();
+          clearVideoRevealTimer();
           state.isPlaying = false;
+          state.videoFrameVisible = false;
           state.playerBuffering = false;
         } else if (code === 3) {
           if (!state.autoplayBlocked && !state.userPaused) {
             state.isPlaying = false;
             state.playerBuffering = true;
+            scheduleBufferSpinner(380);
             startBufferingWatchdog(reel, slideIdx);
           }
         } else if (code === 0) {
@@ -1121,6 +1214,8 @@ export function createFeedReelsController(bridge) {
                 : 'This video cannot be played in the embedded player right now.';
         logWarn('youtube_player_error', `${reel.youtube_id} code=${errCode} ${reason}`);
         clearBufferingWatch();
+        clearBufferSpinnerTimer();
+        clearVideoRevealTimer();
         state.unavailableMap.set(reel.youtube_id, reason);
         if (bridge.getSession()?.accessToken) {
           bridge.supabaseRequest('/rest/v1/rpc/mark_feed_reel_unavailable', 'POST', {
@@ -1166,21 +1261,9 @@ export function createFeedReelsController(bridge) {
       typeof window !== 'undefined' && window.location?.origin && window.location.origin.startsWith('http')
         ? window.location.origin
         : undefined;
-    return {
-      autoplay: autoplay ? 1 : 0,
-      playsinline: 1,
-      controls: 0,
-      modestbranding: 1,
-      rel: 0,
-      fs: 0,
-      iv_load_policy: 3,
-      cc_load_policy: 0,
-      disablekb: 1,
-      loop: 1,
-      playlist: youtubeId,
-      enablejsapi: 1,
-      ...(origin ? { origin } : {})
-    };
+    // Deliberately omit playlist/loop params: passing playlist=id triggers YouTube's
+    // built-in Prev/Pause/Next playlist HUD. Seamless looping is handled via onStateChange(0).
+    return buildCleanYouTubePlayerVars(autoplay, origin);
   }
 
   async function preloadUpcomingReelSlot(targetIdx, rank = 1, profile = getAdaptivePreloadProfile()) {
@@ -1229,13 +1312,13 @@ export function createFeedReelsController(bridge) {
         });
     }
 
-    // 3. Adaptive YouTube player pre-initialization & warm-buffering
-    if (rank > profile.playerDepth) return;
+    // 3. Adaptive YouTube player pre-initialization & opening-segment warm-buffering
+    // Only spawn background iframes AFTER the active reel has started playing (zero bandwidth theft!)
+    if (!profile.allowPlayerPreload || rank > profile.playerDepth) return;
     const shouldWarmBuffer = rank <= profile.warmBufferDepth;
 
     const existing = preloadedPlayers.get(targetIdx);
     if (existing && existing.ytId === upcoming.youtube_id && existing.hostEl?.querySelector('iframe')) {
-      // Upgrade existing preloaded player to warm-buffered when it moves closer to currentIndex
       if (shouldWarmBuffer && !existing.shouldWarmBuffer) {
         existing.shouldWarmBuffer = true;
         if (existing.ready && !existing.warmBuffered && !existing.warming) {
@@ -1283,23 +1366,25 @@ export function createFeedReelsController(bridge) {
         hostEl,
         shouldWarmBuffer,
         warming: false,
-        warmBuffered: false
+        warmBuffered: false,
+        warmHoldTimer: null
       });
     } catch (_) {}
   }
 
-  function prewarmNearbyReels(allowLoadMore = true) {
+  function prewarmNearbyReels(allowLoadMore = true, { allowPlayerPreload = false } = {}) {
     injectYouTubePreconnects();
     clearPendingPreloadTimers();
-    const profile = getAdaptivePreloadProfile();
-    releaseDistantPreloadedPlayers(profile);
+    const baseProfile = getAdaptivePreloadProfile();
+    const canSpawnPlayers = Boolean(allowPlayerPreload || (state.isPlaying && state.playerReady));
+    const profile = { ...baseProfile, allowPlayerPreload: canSpawnPlayers };
+    releaseDistantPreloadedPlayers(baseProfile);
 
     if (state.active) {
-      // Rolling adaptive 3-4 reel preload window ahead of currentIndex
       for (let rank = 1; rank <= profile.queueDepth; rank += 1) {
         const targetIdx = state.currentIndex + rank;
         if (targetIdx >= state.reels.length) break;
-        const delayMs = profile.delays[rank - 1] ?? rank * 250;
+        const delayMs = canSpawnPlayers ? (profile.delays[rank - 1] ?? rank * 450) : 0;
         const timerId = setTimeout(() => {
           preloadTimers.delete(timerId);
           preloadUpcomingReelSlot(targetIdx, rank, profile);
@@ -1414,9 +1499,22 @@ export function createFeedReelsController(bridge) {
 
   function destroyPlayer({ preserveHostIdx = -1 } = {}) {
     cancelActiveGesture('destroy');
+    clearVideoRevealTimer();
+    clearBufferSpinnerTimer();
     stopProgressLoop();
     clearAutoplayWatch();
     clearBufferingWatch();
+    state.videoFrameVisible = false;
+    state.isPlaying = false;
+    // Cover iframe with poster BEFORE calling stop/destroy so YouTube HUD never flashes
+    if (containerEl) {
+      containerEl.querySelectorAll('.au-reel-slide').forEach((slideEl) => {
+        const sIdx = Number(slideEl.getAttribute('data-slide-idx'));
+        if (sIdx !== preserveHostIdx) {
+          slideEl.classList.remove('is-playing-live', 'is-buffering-live');
+        }
+      });
+    }
     if (state.player) {
       try { state.player.setPlaybackRate?.(1); } catch (_) {}
       try { state.player.stopVideo?.(); } catch (_) {}
@@ -1427,7 +1525,6 @@ export function createFeedReelsController(bridge) {
     activePlayerSlideIdx = -1;
     state.playerReady = false;
     state.playerBuffering = false;
-    state.isPlaying = false;
     state.userPaused = false;
     state.autoplayBlocked = false;
     state.playbackSpeed = 1;
@@ -1443,23 +1540,24 @@ export function createFeedReelsController(bridge) {
           const host = slideEl.querySelector('.au-reel-yt-host');
           if (host) host.innerHTML = '';
         }
-        if (sIdx !== preserveHostIdx) {
-          slideEl.classList.remove('is-playing-live', 'is-buffering-live');
-        }
       });
     }
   }
 
   function pausePlayback() {
     cancelActiveGesture('pause');
+    clearVideoRevealTimer();
+    clearBufferSpinnerTimer();
     clearAutoplayWatch();
     clearBufferingWatch();
+    state.isPlaying = false;
+    state.videoFrameVisible = false;
+    // Cover iframe with crisp poster BEFORE calling pauseVideo so YouTube's pause/prev/next overlay never appears
+    syncControlsDom();
     if (state.player && state.playerReady) {
       try { state.player.setPlaybackRate?.(1); } catch (_) {}
       try { state.player.pauseVideo?.(); } catch (_) {}
     }
-    state.isPlaying = false;
-    syncControlsDom();
   }
 
   function togglePlayPause() {
@@ -1469,8 +1567,11 @@ export function createFeedReelsController(bridge) {
     try {
       const ps = state.player.getPlayerState?.();
       if (ps === 1 || ps === 3 || state.isPlaying) {
+        clearVideoRevealTimer();
         state.userPaused = true;
         state.isPlaying = false;
+        state.videoFrameVisible = false;
+        syncControlsDom();
         state.player.pauseVideo();
         flashCenterFeedback('pause');
       } else {
@@ -1546,13 +1647,21 @@ export function createFeedReelsController(bridge) {
       const reel = getCurrentReel();
       const isUnavailable = Boolean(state.unavailableMap.has(reel?.youtube_id));
       const showBlackBuffering = Boolean(
+        state.showBufferSpinner &&
         state.playerBuffering &&
         !state.isPlaying &&
         !state.userPaused &&
         !state.autoplayBlocked &&
         !isUnavailable
       );
-      activeSlide.classList.toggle('is-playing-live', state.isPlaying && state.playerReady);
+      const liveVisible = Boolean(
+        state.isPlaying &&
+        state.playerReady &&
+        state.videoFrameVisible &&
+        !state.userPaused &&
+        !state.isScrolling
+      );
+      activeSlide.classList.toggle('is-playing-live', liveVisible);
       activeSlide.classList.toggle('is-buffering-live', showBlackBuffering);
 
       // Transient-only center tap Play/Pause animation (auto-hides; zero permanent play buttons)
@@ -1647,6 +1756,10 @@ export function createFeedReelsController(bridge) {
     // Case 2: Atomic promotion of preloaded/warm-buffered player for instantaneous playback
     const preEntry = preloadedPlayers.get(targetSlideIdx);
     if (preEntry && preEntry.ytId === reel.youtube_id && preEntry.hostEl === hostEl && hostEl.querySelector('iframe')) {
+      if (preEntry.warmHoldTimer) {
+        clearTimeout(preEntry.warmHoldTimer);
+        preEntry.warmHoldTimer = null;
+      }
       preloadedPlayers.delete(targetSlideIdx);
       abortPreloadRequest(targetSlideIdx);
       destroyPlayer({ preserveHostIdx: targetSlideIdx });
@@ -1656,6 +1769,7 @@ export function createFeedReelsController(bridge) {
       state.duration = Number(reel.duration_seconds || 0);
       state.playerReady = Boolean(preEntry.ready);
       state.playerBuffering = !preEntry.ready && !preEntry.warmBuffered;
+      if (state.playerBuffering) scheduleBufferSpinner(380);
       syncControlsDom();
 
       const isCurrentlyActive = () =>
@@ -1679,9 +1793,10 @@ export function createFeedReelsController(bridge) {
       return;
     }
 
-    // Case 3: Fresh YT.Player initialization
+    // Case 3: Fresh YT.Player initialization (100% bandwidth dedicated until PLAYING fires)
     destroyPlayer();
     state.playerBuffering = true;
+    scheduleBufferSpinner(380);
     state.playerMountedVideoId = reel.youtube_id;
     activePlayerSlideIdx = targetSlideIdx;
     state.duration = Number(reel.duration_seconds || 0);
@@ -2168,15 +2283,23 @@ export function createFeedReelsController(bridge) {
     const changed = bounded !== state.currentIndex;
 
     if (changed) {
-      // Immediately reset 2x speed and pause the previously active player synchronously before swapping
+      // Cover outgoing iframe with poster FIRST, then reset speed & pause so YouTube overlay NEVER flashes
       cancelActiveGesture('slide-change');
+      clearVideoRevealTimer();
+      clearBufferSpinnerTimer();
+      state.videoFrameVisible = false;
+      state.isPlaying = false;
+      if (containerEl) {
+        containerEl.querySelectorAll('.au-reel-slide.is-playing-live').forEach((el) => {
+          el.classList.remove('is-playing-live');
+        });
+      }
       if (state.player) {
         try { state.player.setPlaybackRate?.(1); } catch (_) {}
         try { state.player.pauseVideo?.(); } catch (_) {}
       }
       clearAutoplayWatch();
       clearBufferingWatch();
-      state.isPlaying = false;
       state.userPaused = false;
       state.autoplayBlocked = false;
       state.centerFlashIcon = '';
@@ -2724,6 +2847,24 @@ export function createFeedReelsController(bridge) {
       viewport.addEventListener(
         'scroll',
         () => {
+          // Immediately shield video with crisp poster during active scroll so YouTube HUD never flashes
+          if (!state.isScrolling) {
+            state.isScrolling = true;
+            state.videoFrameVisible = false;
+            clearVideoRevealTimer();
+            containerEl?.querySelectorAll('.au-reel-slide.is-playing-live').forEach((el) => {
+              el.classList.remove('is-playing-live');
+            });
+          }
+          if (scrollIdleTimer) clearTimeout(scrollIdleTimer);
+          scrollIdleTimer = setTimeout(() => {
+            scrollIdleTimer = null;
+            state.isScrolling = false;
+            if (state.isPlaying && state.playerReady && !state.userPaused) {
+              scheduleVideoFrameReveal(60);
+            }
+          }, 150);
+
           if (Date.now() < programmaticScrollLockUntil) return;
           if (scrollDebounceTimer) clearTimeout(scrollDebounceTimer);
           scrollDebounceTimer = setTimeout(() => {
@@ -2733,7 +2874,7 @@ export function createFeedReelsController(bridge) {
             if (settledIdx !== state.currentIndex) {
               activateSlide(settledIdx, { scroll: false });
             }
-          }, 120);
+          }, 110);
         },
         { passive: true }
       );
@@ -2888,6 +3029,12 @@ export function createFeedReelsController(bridge) {
         clearTimeout(scrollDebounceTimer);
         scrollDebounceTimer = null;
       }
+      if (scrollIdleTimer) {
+        clearTimeout(scrollIdleTimer);
+        scrollIdleTimer = null;
+      }
+      clearVideoRevealTimer();
+      clearBufferSpinnerTimer();
       if (centerFlashTimer) {
         clearTimeout(centerFlashTimer);
         centerFlashTimer = null;

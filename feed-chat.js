@@ -13,7 +13,7 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.51.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.52.0';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1494,10 +1494,12 @@ export function createFeedChatController(bridge) {
     if (!valid) {
       return `
         <div class="au-chat-reel-card is-unavailable" data-reel-unavailable="1">
-          <div class="au-chat-reel-unavail-icon" aria-hidden="true">🎬</div>
-          <div class="au-chat-reel-meta">
+          <div class="au-chat-reel-unavail-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="20" rx="4"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+          </div>
+          <div class="au-chat-reel-unavail-meta">
             <div class="au-chat-reel-title">Reel unavailable</div>
-            <div class="au-chat-reel-source">This shared reel was removed or is no longer playable.</div>
+            <div class="au-chat-reel-source">This reel is no longer available.</div>
           </div>
         </div>
       `;
@@ -1515,21 +1517,21 @@ export function createFeedChatController(bridge) {
         data-reel-thumb="${esc(thumb)}"
         data-reel-cat="${esc(contentType)}"
         data-reel-vertical="${isVert}"
-        data-reel-source="${esc(reel.source || 'youtube')}">
-        <div class="au-chat-reel-thumb-wrap">
-          <img class="au-chat-reel-thumb" src="${esc(thumb)}" alt="" loading="lazy"
-            onerror="this.closest('.au-chat-reel-card')?.classList.add('thumb-fallback'); this.style.display='none';" />
-          <span class="au-chat-reel-play-badge" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
-          </span>
-        </div>
-        <div class="au-chat-reel-meta">
-          <span class="au-chat-reel-pill">
-            <svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true"><polygon points="8 5 19 12 8 19 8 5"/></svg>
-            Anime Universe Reel
-          </span>
+        data-reel-source="${esc(reel.source || 'youtube')}"
+        aria-label="Watch reel: ${esc(reel.title || 'Anime Reel')}">
+        <img class="au-chat-reel-thumb" src="${esc(thumb)}" alt="" loading="lazy"
+          onerror="this.closest('.au-chat-reel-card')?.classList.add('thumb-fallback'); this.style.display='none';" />
+        <div class="au-chat-reel-scrim" aria-hidden="true"></div>
+        <span class="au-chat-reel-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg>
+          Reel
+        </span>
+        <span class="au-chat-reel-play-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+        </span>
+        <div class="au-chat-reel-overlay-meta">
           <div class="au-chat-reel-title">${esc(reel.title || 'Anime Reel')}</div>
-          <div class="au-chat-reel-source">${esc(reel.channel_title || 'Creator')} · Tap to watch</div>
+          <div class="au-chat-reel-creator">${esc(reel.channel_title || 'Creator')}</div>
         </div>
       </button>
     `;
@@ -1708,6 +1710,8 @@ export function createFeedChatController(bridge) {
         `
         : '';
 
+      const isReelOnly = Boolean(!isDeleted && !isEditing && hasReelCard && !String(m.content || '').trim());
+
       let bubbleBlockHtml = '';
       if (isDeleted) {
         bubbleBlockHtml = `
@@ -1726,6 +1730,14 @@ export function createFeedChatController(bridge) {
                 <button type="button" class="au-feed-btn-primary au-btn-xs" data-chat-action="save-edit" data-msg-target="${esc(m.id)}">Save</button>
               </div>
             </div>
+          </div>
+        `;
+      } else if (isReelOnly) {
+        bubbleBlockHtml = `
+          <div class="au-chat-reel-only-wrap ${isOwn ? 'is-own' : ''}" data-msg-bubble="${esc(m.id)}">
+            ${renderReplyQuoteForMessage(m, uid, true)}
+            ${renderSharedReelCardHtml(resolvedReel)}
+            ${statusMetaHtml}
           </div>
         `;
       } else if (soloEid) {
@@ -1777,8 +1789,8 @@ export function createFeedChatController(bridge) {
         }
       }
 
-      const rowPaletteClass = activePalette && !isSoloSticker ? 'has-dec-msg' : '';
-      const rowPaletteStyle = activePalette && !isSoloSticker ? `style="${activePalette.cssVars}"` : '';
+      const rowPaletteClass = activePalette && !isSoloSticker && !isReelOnly ? 'has-dec-msg' : '';
+      const rowPaletteStyle = activePalette && !isSoloSticker && !isReelOnly ? `style="${activePalette.cssVars}"` : '';
 
       html += `
         <div class="au-chat-row ${isOwn ? 'is-own' : 'is-other'} ${isGrouped ? 'is-grouped' : ''} ${rowPaletteClass} ${isHighlighted ? 'au-chat-msg-highlight' : ''}" ${rowPaletteStyle} data-msg-id="${esc(m.id)}">
@@ -2560,7 +2572,7 @@ export function createFeedChatController(bridge) {
           scroller.scrollTop = state.savedScrollTop;
           const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
           state.isNearBottom = distFromBottom < 90;
-          syncJumpBtn();
+          updateJumpLatestPill();
         }
         if (state.isNearBottom) scheduleMarkRead();
       } else {
@@ -2632,7 +2644,7 @@ export function createFeedChatController(bridge) {
         }
       }
     },
-    async shareReelToChat(reel, caption = '') {
+    async shareReelToChat(reel) {
       if (!reel || !isValidYouTubeId(reel.youtube_id)) {
         bridge.showToast('Unable to share this reel.', true);
         return false;
@@ -2651,7 +2663,7 @@ export function createFeedChatController(bridge) {
         is_vertical: reel.is_vertical !== false,
         unavailable: false
       };
-      return sendMessage({ text: caption, sharedReel });
+      return sendMessage({ text: '', sharedReel });
     },
     initBackgroundUnread(cb) {
       if (cb) onUnreadChange = cb;

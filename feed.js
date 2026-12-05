@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.51.0';
-import { createFeedChatController } from './feed-chat.js?v=2.51.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.52.0';
+import { createFeedChatController } from './feed-chat.js?v=2.52.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -21,8 +21,9 @@ export function createUnifiedFeed(bridge) {
 
   let mountedRoot = null;
   let shareDraftReel = null;
-  let shareCaption = '';
   let shareSending = false;
+  let shareSent = false;
+  let shareCloseTimer = null;
   let unreadCount = 0;
 
   const reelsCtrl = createFeedReelsController(bridge);
@@ -112,38 +113,52 @@ export function createUnifiedFeed(bridge) {
     }
   }
 
+  function clearShareCloseTimer() {
+    if (shareCloseTimer) {
+      clearTimeout(shareCloseTimer);
+      shareCloseTimer = null;
+    }
+  }
+
   function openShareSheet(reel) {
     if (!bridge.getSession()?.userId) {
       bridge.showToast('Sign in to share reels into Feed Chat.', true);
       return;
     }
+    clearShareCloseTimer();
     shareDraftReel = reel;
-    shareCaption = '';
     shareSending = false;
+    shareSent = false;
     renderShareModal();
   }
 
   function closeShareSheet() {
+    clearShareCloseTimer();
     shareDraftReel = null;
-    shareCaption = '';
     shareSending = false;
+    shareSent = false;
     renderShareModal();
   }
 
   async function confirmShareReel(jumpToChat = false) {
-    if (!shareDraftReel || shareSending) return;
+    if (!shareDraftReel || shareSending || shareSent) return;
     shareSending = true;
     renderShareModal();
-    const ok = await chatCtrl.shareReelToChat(shareDraftReel, shareCaption);
+    const ok = await chatCtrl.shareReelToChat(shareDraftReel);
     shareSending = false;
     if (ok) {
-      const sharedTitle = shareDraftReel.title || 'Reel';
-      shareDraftReel = null;
-      shareCaption = '';
+      shareSent = true;
       renderShareModal();
-      bridge.showToast(`Shared "${sharedTitle.slice(0, 42)}" to Feed Chat!`);
+      clearShareCloseTimer();
       if (jumpToChat) {
-        switchSubTab('chat');
+        shareCloseTimer = setTimeout(() => {
+          closeShareSheet();
+          switchSubTab('chat');
+        }, 280);
+      } else {
+        shareCloseTimer = setTimeout(() => {
+          closeShareSheet();
+        }, 720);
       }
     } else {
       renderShareModal();
@@ -158,29 +173,69 @@ export function createUnifiedFeed(bridge) {
       return;
     }
     const thumb = sanitizeReelThumbUrl(shareDraftReel.thumbnail_url, shareDraftReel.youtube_id);
+    const sendLabel = shareSent
+      ? `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Sent</span>`
+      : shareSending
+        ? `<span>Sending…</span>`
+        : `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><span>Send</span>`;
+
     slot.innerHTML = `
       <div class="au-feed-modal-backdrop" data-share-close="1">
-        <div class="au-feed-modal-card au-share-sheet-card" onclick="event.stopPropagation()">
+        <div class="au-feed-modal-card au-share-sheet-card" role="dialog" aria-modal="true" aria-label="Share Reel" onclick="event.stopPropagation()">
+          <div class="au-share-sheet-handle" aria-hidden="true"></div>
           <div class="au-share-sheet-head">
-            <h4>Share to Chat</h4>
-            <button type="button" class="au-share-close-btn" data-share-close="1" aria-label="Close">✕</button>
+            <h4>Share Reel</h4>
+            <button type="button" class="au-share-close-btn" data-share-close="1" aria-label="Close">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
           </div>
-          <div class="au-share-preview-box">
-            <img class="au-share-preview-thumb" src="${esc(thumb)}" alt="" />
+
+          <div class="au-share-preview-card">
+            <div class="au-share-preview-poster">
+              <img class="au-share-preview-thumb" src="${esc(thumb)}" alt="" />
+              <span class="au-share-preview-play" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+              </span>
+            </div>
             <div class="au-share-preview-meta">
-              <span class="au-chat-reel-pill">Anime Universe Reel</span>
+              <span class="au-share-preview-tag">
+                <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true"><polygon points="8 5 19 12 8 19 8 5"/></svg>
+                Reel
+              </span>
               <div class="au-share-preview-title">${esc(shareDraftReel.title || 'Anime Reel')}</div>
               <div class="au-share-preview-sub">${esc(shareDraftReel.channel_title || 'Creator')}</div>
             </div>
           </div>
-          <textarea id="au-share-caption-input" class="au-feed-modal-textarea" rows="2" maxlength="500" placeholder="Add an optional note for the community...">${esc(shareCaption)}</textarea>
-          <div class="au-feed-modal-actions">
-            <button type="button" class="au-feed-btn-secondary" data-share-send="stay" ${shareSending ? 'disabled' : ''}>
-              ${shareSending ? 'Sharing...' : 'Send & Keep Watching'}
-            </button>
-            <button type="button" class="au-feed-btn-primary" data-share-send="jump" ${shareSending ? 'disabled' : ''}>
-              ${shareSending ? 'Sharing...' : 'Send & Open Chat'}
-            </button>
+
+          <div class="au-share-dest-list">
+            <div class="au-share-dest-row">
+              <div class="au-share-dest-info">
+                <div class="au-share-dest-avatar" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+                </div>
+                <div class="au-share-dest-text">
+                  <span class="au-share-dest-name">Feed Chat</span>
+                  <span class="au-share-dest-sub">Universal community chat</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="au-share-send-pill ${shareSent ? 'is-sent' : ''}"
+                data-share-send="stay"
+                ${shareSending || shareSent ? 'disabled' : ''}
+              >
+                ${sendLabel}
+              </button>
+            </div>
+          </div>
+
+          <div class="au-share-sheet-footer">
+            <span class="au-share-sheet-note">${shareSent ? 'Shared to Feed Chat' : 'Sends reel preview directly'}</span>
+            ${
+              shareSent
+                ? `<button type="button" class="au-share-open-chat-link" data-share-open-chat="1">View in Chat →</button>`
+                : `<button type="button" class="au-share-open-chat-link" data-share-send="jump" ${shareSending ? 'disabled' : ''}>Send &amp; Open Chat</button>`
+            }
           </div>
         </div>
       </div>
@@ -189,20 +244,16 @@ export function createUnifiedFeed(bridge) {
     slot.querySelectorAll('[data-share-close]').forEach((el) => {
       el.onclick = () => closeShareSheet();
     });
-    const capEl = slot.querySelector('#au-share-caption-input');
-    if (capEl) {
-      capEl.oninput = () => { shareCaption = capEl.value; };
-      capEl.onkeydown = (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
-          e.preventDefault();
-          confirmShareReel(true);
-        }
-      };
-    }
     slot.querySelectorAll('[data-share-send]').forEach((btn) => {
       btn.onclick = () => {
         const mode = btn.getAttribute('data-share-send');
         confirmShareReel(mode === 'jump');
+      };
+    });
+    slot.querySelectorAll('[data-share-open-chat]').forEach((btn) => {
+      btn.onclick = () => {
+        closeShareSheet();
+        switchSubTab('chat');
       };
     });
   }
@@ -256,6 +307,7 @@ export function createUnifiedFeed(bridge) {
     },
 
     unmount() {
+      clearShareCloseTimer();
       reelsCtrl.unmount();
       chatCtrl.unmount();
       mountedRoot = null;

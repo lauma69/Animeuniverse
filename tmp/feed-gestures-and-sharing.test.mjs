@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import {
   classifyReelGestureZone,
   createReelGestureRecognizer,
-  applyPlayerPlaybackRate
+  applyPlayerPlaybackRate,
+  buildCleanYouTubePlayerVars
 } from '../feed-reels.js';
 import {
   isValidUuid,
@@ -301,3 +302,59 @@ test('11. Chat scroll preservation & Back to Chat return context are wired acros
   assert.equal(chatSrc.includes('scroller.scrollTop = state.savedScrollTop;'), true);
   assert.equal(chatSrc.includes('data-reel-unavailable="1"'), true);
 });
+
+test('12. YouTube playerVars omit playlist & loop so YouTube |< || >| playlist HUD never appears', () => {
+  const vars = buildCleanYouTubePlayerVars(1, 'https://animeuniverse.app');
+  assert.equal('playlist' in vars, false, 'playlist param must be omitted to prevent YouTube |< || >| controls');
+  assert.equal('loop' in vars, false, 'loop param must be omitted (handled via YT ended event instead)');
+  assert.equal(vars.controls, 0);
+  assert.equal(vars.playsinline, 1);
+  assert.equal(vars.disablekb, 1);
+  assert.equal(vars.fs, 0);
+  assert.equal(vars.rel, 0);
+  assert.equal(vars.autoplay, 1);
+  assert.equal(vars.origin, 'https://animeuniverse.app');
+});
+
+test('13. Poster shields YouTube iframe above media stage (z-index 4 > 3) during scroll/pause and uses two-phase opening-segment preloading', () => {
+  const reelsSrc = fs.readFileSync(new URL('../feed-reels.js', import.meta.url), 'utf8');
+  const cssSrc = fs.readFileSync(new URL('../feed.css', import.meta.url), 'utf8');
+
+  const posterMatch = cssSrc.match(/\.au-reel-poster-img\s*\{[^}]*z-index:\s*(\d+)/);
+  const stageMatch = cssSrc.match(/\.au-reel-media-stage\s*\{[^}]*z-index:\s*(\d+)/);
+  assert.ok(posterMatch && stageMatch, 'Both poster and media stage z-index must be declared');
+  assert.ok(
+    Number(posterMatch[1]) > Number(stageMatch[1]),
+    `Poster z-index (${posterMatch[1]}) must be > media-stage z-index (${stageMatch[1]}) to hide YouTube pause/scroll HUD`
+  );
+
+  assert.equal(reelsSrc.includes('isScrolling'), true, 'Scroll shielding state must exist');
+  assert.equal(reelsSrc.includes('videoFrameVisible'), true, 'Delayed frame reveal must exist');
+  assert.equal(reelsSrc.includes('allowPlayerPreload'), true, 'Two-phase preloading must gate background iframes until active video plays');
+  assert.equal(reelsSrc.includes('warmHoldTimer'), true, 'Opening-segment warm-buffering hold timer must exist');
+});
+
+test('14. Professional Share Sheet is strictly reel-only (zero text input / caption) and sends empty text', () => {
+  const feedSrc = fs.readFileSync(new URL('../feed.js', import.meta.url), 'utf8');
+  const chatSrc = fs.readFileSync(new URL('../feed-chat.js', import.meta.url), 'utf8');
+
+  assert.equal(feedSrc.includes('au-share-caption-input'), false, 'Share Sheet must not contain caption textarea');
+  assert.equal(feedSrc.includes('<textarea'), false, 'Share Sheet must have zero textarea elements');
+  assert.equal(feedSrc.includes('shareCaption'), false, 'Share Sheet must not track caption text');
+  assert.equal(feedSrc.includes('au-share-send-pill'), true, 'Share Sheet must have sleek Send pill');
+  assert.equal(feedSrc.includes('shareCtrl.shareReelToChat(shareDraftReel)') || feedSrc.includes('chatCtrl.shareReelToChat(shareDraftReel)'), true);
+  assert.equal(chatSrc.includes("return sendMessage({ text: '', sharedReel });"), true, 'shareReelToChat must enforce reel-only empty text');
+});
+
+test('15. Shared reels inside Feed Chat render as sleek standalone vertical media cards without text clutter', () => {
+  const chatSrc = fs.readFileSync(new URL('../feed-chat.js', import.meta.url), 'utf8');
+  const cssSrc = fs.readFileSync(new URL('../feed.css', import.meta.url), 'utf8');
+
+  assert.equal(chatSrc.includes('au-chat-reel-only-wrap'), true, 'Reel-only chat messages must render frameless');
+  assert.equal(chatSrc.includes('au-chat-reel-badge'), true, 'Vertical reel card must include frosted Reel badge');
+  assert.equal(chatSrc.includes('au-chat-reel-scrim'), true, 'Vertical reel card must include gradient scrim');
+  assert.equal(chatSrc.includes('Tap to watch'), false, 'Must remove clunky "Tap to watch" text');
+  assert.equal(chatSrc.includes('YouTube Reel'), false, 'Must not show "YouTube Reel" branding');
+  assert.equal(cssSrc.includes('aspect-ratio: 9 / 14;'), true, 'Shared chat reel card must have vertical portrait aspect ratio');
+});
+
