@@ -1500,5 +1500,178 @@ GRANT ALL ON public.feed_reel_likes TO service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.feed_reel_saves TO authenticated;
 GRANT ALL ON public.feed_reel_saves TO service_role;
 
+-- ----------------------------------------------------------------------------
+-- 12. UNIFIED FAN-MADE REELS POOL (No Category Filtering, Verified Fan-Only,
+--     Seeded Randomization, Creator/Style Diversity & Recently Viewed Exclusion)
+-- ----------------------------------------------------------------------------
+ALTER TABLE public.feed_reels
+    ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'youtube',
+    ADD COLUMN IF NOT EXISTS embed_url TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS content_type TEXT NOT NULL DEFAULT 'anime_edit',
+    ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'verified_fan',
+    ADD COLUMN IF NOT EXISTS fan_confidence_score INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS anime_subject TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS is_vertical BOOLEAN NOT NULL DEFAULT TRUE;
+
+DO $$
+DECLARE
+    v_con_name TEXT;
+BEGIN
+    SELECT c.conname INTO v_con_name
+    FROM pg_constraint c
+    JOIN pg_class t ON c.conrelid = t.oid
+    JOIN pg_namespace n ON t.relnamespace = n.oid
+    WHERE n.nspname = 'public'
+      AND t.relname = 'feed_reels'
+      AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) ILIKE '%category IN%';
+
+    IF v_con_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE public.feed_reels DROP CONSTRAINT %I', v_con_name);
+    END IF;
+END $$;
+
+ALTER TABLE public.feed_reels DROP CONSTRAINT IF EXISTS feed_reels_verification_status_check;
+ALTER TABLE public.feed_reels
+    ADD CONSTRAINT feed_reels_verification_status_check
+    CHECK (verification_status IN ('verified_fan', 'uncertain', 'rejected_official'));
+
+-- Backfill embed_url / source and purge any legacy official-trailer fallback rows
+UPDATE public.feed_reels
+SET
+    source = COALESCE(NULLIF(source, ''), 'youtube'),
+    embed_url = CASE
+        WHEN COALESCE(embed_url, '') = '' THEN 'https://www.youtube.com/embed/' || youtube_id
+        ELSE embed_url
+    END,
+    content_type = COALESCE(NULLIF(content_type, ''), category, 'anime_edit');
+
+UPDATE public.feed_reels
+SET
+    verification_status = 'rejected_official',
+    is_available = FALSE
+WHERE source_query = 'anilist_public_oembed'
+   OR title ~* '\m(official\s+(trailer|teaser|pv|preview|opening|ending|op|ed|music\s+video|mv|cm|commercial|promo)|promotional\s+video|non-?credit|creditless|full\s+(episode|movie|film))\M'
+   OR channel_title ~* '\m(crunchyroll|aniplex|toho\s+animation|kadokawa|viz\s+media|shonen\s+jump|bandai\s+namco|funimation|muse\s+asia|ani-one|netflix|bilibili|tencent\s+video|wetv|iqiyi|ufotable|mappa|kyoto\s+animation|wit\s+studio|cloverworks|toei\s+animation|vevo)\M'
+   OR channel_title ~* ' - topic$';
+
+CREATE INDEX IF NOT EXISTS idx_feed_reels_verified_pool
+    ON public.feed_reels (discovered_at DESC, id DESC)
+    WHERE is_available = TRUE AND verification_status = 'verified_fan';
+
+DROP FUNCTION IF EXISTS public.get_feed_reels_page(INTEGER, INTEGER, TEXT);
+DROP FUNCTION IF EXISTS public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]);
+
+CREATE OR REPLACE FUNCTION public.get_feed_reels_page(
+    p_limit INTEGER DEFAULT 15,
+    p_offset INTEGER DEFAULT 0,
+    p_category TEXT DEFAULT NULL,
+    p_seed TEXT DEFAULT NULL,
+    p_exclude_ids TEXT[] DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_limit INTEGER := LEAST(GREATEST(COALESCE(p_limit, 15), 1), 40);
+    v_offset INTEGER := GREATEST(COALESCE(p_offset, 0), 0);
+    v_seed TEXT := COALESCE(NULLIF(trim(COALESCE(p_seed, '')), ''), to_char(NOW(), 'YYYY-MM-DD-HH24'));
+    v_excl TEXT[] := COALESCE(p_exclude_ids, ARRAY[]::TEXT[]);
+    v_pool_total INTEGER := 0;
+    v_unseen_total INTEGER := 0;
+    v_use_exclusion BOOLEAN := FALSE;
+    v_effective_total INTEGER := 0;
+    v_items JSONB := '[]'::jsonb;
+BEGIN
+    SELECT COUNT(*)::INTEGER INTO v_pool_total
+    FROM public.feed_reels r
+    WHERE r.is_available = TRUE
+      AND r.verification_status = 'verified_fan';
+
+    SELECT COUNT(*)::INTEGER INTO v_unseen_total
+    FROM public.feed_reels r
+    WHERE r.is_available = TRUE
+      AND r.verification_status = 'verified_fan'
+      AND (cardinality(v_excl) = 0 OR NOT (r.youtube_id = ANY(v_excl)));
+
+    -- Exclude recently viewed reels whenever unseen inventory remains
+    v_use_exclusion := (cardinality(v_excl) > 0 AND v_unseen_total > 0);
+    v_effective_total := CASE WHEN v_use_exclusion THEN v_unseen_total ELSE v_pool_total END;
+
+    WITH eligible AS (
+        SELECT
+            r.*,
+            COALESCE(NULLIF(r.channel_id, ''), lower(trim(r.channel_title)), 'unknown') AS creator_key,
+            COALESCE(NULLIF(r.content_type, ''), r.category, 'anime_edit') AS style_key,
+            md5(r.youtube_id || ':' || v_seed) AS rand_hash
+        FROM public.feed_reels r
+        WHERE r.is_available = TRUE
+          AND r.verification_status = 'verified_fan'
+          AND (NOT v_use_exclusion OR NOT (r.youtube_id = ANY(v_excl)))
+    ),
+    diversified AS (
+        SELECT
+            e.*,
+            ROW_NUMBER() OVER (PARTITION BY e.creator_key ORDER BY e.rand_hash) AS creator_rank,
+            ROW_NUMBER() OVER (PARTITION BY e.style_key ORDER BY e.rand_hash) AS style_rank
+        FROM eligible e
+    ),
+    ordered AS (
+        SELECT
+            d.*,
+            ROW_NUMBER() OVER (
+                ORDER BY
+                    ((d.creator_rank - 1) * 3 + (d.style_rank - 1)) ASC,
+                    d.rand_hash ASC
+            ) AS ord_idx
+        FROM diversified d
+        LIMIT v_limit OFFSET v_offset
+    )
+    SELECT COALESCE(
+        jsonb_agg(
+            jsonb_build_object(
+                'id', o.id,
+                'youtube_id', o.youtube_id,
+                'embed_url', COALESCE(NULLIF(o.embed_url, ''), 'https://www.youtube.com/embed/' || o.youtube_id),
+                'title', o.title,
+                'channel_title', o.channel_title,
+                'channel_id', o.channel_id,
+                'thumbnail_url', o.thumbnail_url,
+                'content_type', o.style_key,
+                'category', o.category,
+                'source', COALESCE(NULLIF(o.source, ''), 'youtube'),
+                'language', o.language,
+                'duration_seconds', o.duration_seconds,
+                'is_vertical', COALESCE(o.is_vertical, TRUE),
+                'verification_status', o.verification_status,
+                'fan_confidence_score', COALESCE(o.fan_confidence_score, 0),
+                'anime_subject', COALESCE(o.anime_subject, ''),
+                'published_at', o.published_at,
+                'discovered_at', o.discovered_at,
+                'is_available', o.is_available
+            ) ORDER BY o.ord_idx
+        ),
+        '[]'::jsonb
+    )
+    INTO v_items
+    FROM ordered o;
+
+    RETURN jsonb_build_object(
+        'items', v_items,
+        'total', v_effective_total,
+        'pool_total', v_pool_total,
+        'unseen_total', v_unseen_total,
+        'has_more', (v_offset + v_limit) < v_effective_total,
+        'seed', v_seed
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_feed_reels_page(INTEGER, INTEGER, TEXT, TEXT, TEXT[]) TO anon, authenticated;
+
 NOTIFY pgrst, 'reload schema';
 

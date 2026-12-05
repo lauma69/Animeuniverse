@@ -1,16 +1,20 @@
 // ============================================================================
 // ANIME UNIVERSE — Supabase Edge Function: feed-reels-discovery
-// Discovers verified, embeddable anime/donghua/AMV/phonk/multilingual short
-// videos via YouTube Data API v3 (public API key, no user OAuth needed) and
-// maintains a rolling ~500-video pool in public.feed_reels.
+// Unified Fan-Made Anime Content Discovery Pipeline (YouTube Data API v3).
 //
-// Built-in Supabase secrets used automatically (NO manual setup needed):
-//   - SUPABASE_URL
-//   - SUPABASE_ANON_KEY
-//   - SUPABASE_SERVICE_ROLE_KEY
+// Strict Content Rules:
+//  - Discovers diverse fan-made anime edits, donghua edits, AMVs, phonk,
+//    velocity, transition, fight, emotional, character, aesthetic & MAD edits
+//    into ONE unified, randomized rolling pool (~500 videos) in public.feed_reels.
+//  - Multi-signal verification (title + description + tags + creator channel +
+//    duration + YouTube categoryId) strictly excludes official trailers, PVs,
+//    studio promos, official OP/ED/MVs, full episodes, and unedited raw clips.
+//  - Uncertain / unverified candidates are rejected and never stored.
+//  - Never falls back to official anime trailers.
 //
-// Only 1 secret to set in Supabase Dashboard -> Edge Functions -> Secrets:
-//   - YOUTUBE_API_KEY (free Google Cloud YouTube Data API v3 key)
+// Required Supabase Edge Function Secret:
+//   - YOUTUBE_API_KEY (YouTube Data API v3 key)
+// Built-in secrets: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
 // ============================================================================
 
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
@@ -24,67 +28,195 @@ const corsHeaders = {
 
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const REELS_POOL_LIMIT = 500;
-const AUTO_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000; // Twice daily (12 hours)
-const MIN_HEALTHY_POOL = 30;
-const GUEST_OR_USER_COOLDOWN_MS = 180 * 1000; // 3 minutes protection against quota spam
+const AUTO_REFRESH_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const MIN_HEALTHY_POOL = 36;
+const GUEST_OR_USER_COOLDOWN_MS = 180 * 1000;
 const ADMIN_COOLDOWN_MS = 15 * 1000;
-
-const ALLOWED_CATEGORIES = new Set([
-  "all",
-  "anime_edit",
-  "donghua_edit",
-  "amv",
-  "music_edit",
-  "phonk_edit",
-  "recent",
-  "classic",
-  "popular",
-  "multilingual",
-]);
 
 interface DiscoveryQuery {
   q: string;
-  category: string;
+  contentType: string;
   language: string;
   order: "relevance" | "date" | "viewCount";
 }
 
-const REELS_DISCOVERY_QUERIES: DiscoveryQuery[] = [
-  // Anime edits & general shorts
-  { q: "anime edit #shorts", category: "anime_edit", language: "en", order: "relevance" },
-  { q: "anime twixtor edit #shorts", category: "anime_edit", language: "en", order: "date" },
-  { q: "anime badass edit 4k #shorts", category: "anime_edit", language: "en", order: "viewCount" },
-  { q: "anime cinema edit transition #shorts", category: "anime_edit", language: "en", order: "relevance" },
-  // Donghua edits
-  { q: "donghua edit #shorts", category: "donghua_edit", language: "zh", order: "relevance" },
-  { q: "chinese anime donghua cultivation edit #shorts", category: "donghua_edit", language: "zh", order: "date" },
-  { q: "国漫 剪辑 #shorts", category: "donghua_edit", language: "zh", order: "relevance" },
-  { q: "battle through the heavens soul land donghua edit #shorts", category: "donghua_edit", language: "zh", order: "viewCount" },
-  // AMVs & Anime Music Edits
-  { q: "anime amv short edit #shorts", category: "amv", language: "en", order: "relevance" },
-  { q: "best anime amv flow edit #shorts", category: "amv", language: "en", order: "viewCount" },
-  { q: "anime music edit aesthetic #shorts", category: "music_edit", language: "en", order: "relevance" },
-  { q: "anime typography music edit #shorts", category: "music_edit", language: "en", order: "date" },
+// Diverse fan-creation query matrix mixed automatically across every discovery cycle
+const UNIFIED_FAN_QUERIES: DiscoveryQuery[] = [
+  // Core fan-made anime edits & Twixtor/velocity
+  { q: "anime edit twixtor after effects #shorts", contentType: "anime_edit", language: "en", order: "relevance" },
+  { q: "anime velocity edit capcut alight motion #shorts", contentType: "velocity_edit", language: "en", order: "date" },
+  { q: "anime flow transition edit 4k #shorts", contentType: "transition_edit", language: "en", order: "relevance" },
+  { q: "anime badass character edit #shorts", contentType: "character_edit", language: "en", order: "viewCount" },
+  // Fight, emotional & aesthetic edits
+  { q: "anime fight scene edit #shorts", contentType: "fight_edit", language: "en", order: "relevance" },
+  { q: "emotional sad anime edit #shorts", contentType: "emotional_edit", language: "en", order: "relevance" },
+  { q: "aesthetic cinematic anime edit #shorts", contentType: "aesthetic_edit", language: "en", order: "relevance" },
+  // AMVs & fan music edits
+  { q: "anime amv edit #shorts", contentType: "amv", language: "en", order: "relevance" },
+  { q: "best anime amv flow edit #shorts", contentType: "amv", language: "en", order: "viewCount" },
+  { q: "anime typography music edit #shorts", contentType: "music_edit", language: "en", order: "date" },
   // Phonk edits
-  { q: "anime phonk edit #shorts", category: "phonk_edit", language: "en", order: "relevance" },
-  { q: "anime brazilian phonk edit #shorts", category: "phonk_edit", language: "en", order: "date" },
-  // Multilingual anime edits (Japanese, Hindi, Korean, Spanish, Arabic)
-  { q: "アニメ MAD 編集 #shorts", category: "multilingual", language: "ja", order: "relevance" },
-  { q: "anime edit hindi song #shorts", category: "multilingual", language: "hi", order: "relevance" },
-  { q: "애니 매드무비 편집 #shorts", category: "multilingual", language: "ko", order: "relevance" },
-  { q: "anime edit español #shorts", category: "multilingual", language: "es", order: "relevance" },
-  { q: "ايديت انمي #shorts", category: "multilingual", language: "ar", order: "relevance" },
-  // Recent & seasonal anime edits
-  { q: "new seasonal anime edit 2026 #shorts", category: "recent", language: "en", order: "date" },
-  { q: "latest anime episode edit #shorts", category: "recent", language: "en", order: "date" },
-  // Classic & retro anime edits
-  { q: "90s retro anime aesthetic edit #shorts", category: "classic", language: "en", order: "relevance" },
-  { q: "classic anime edit 2000s amv #shorts", category: "classic", language: "en", order: "viewCount" },
-  // Popular & all-time anime edits
-  { q: "best anime fight edit #shorts", category: "popular", language: "en", order: "viewCount" },
-  { q: "viral anime edit emotional #shorts", category: "popular", language: "en", order: "viewCount" },
-  { q: "anime sakuga animation edit #shorts", category: "popular", language: "ja", order: "relevance" },
+  { q: "anime phonk edit #shorts", contentType: "phonk_edit", language: "en", order: "relevance" },
+  { q: "anime brazilian phonk edit #shorts", contentType: "phonk_edit", language: "en", order: "date" },
+  // Donghua & Chinese anime edits
+  { q: "donghua cultivation edit #shorts", contentType: "donghua_edit", language: "zh", order: "relevance" },
+  { q: "donghua amv transition edit #shorts", contentType: "donghua_edit", language: "zh", order: "date" },
+  { q: "国漫 剪辑 踩点 #shorts", contentType: "donghua_edit", language: "zh", order: "relevance" },
+  // Fan compilations & multilingual MAD edits
+  { q: "anime edit compilation fanmade #shorts", contentType: "compilation_edit", language: "en", order: "relevance" },
+  { q: "アニメ MAD 手描き 編集 #shorts", contentType: "mad_edit", language: "ja", order: "relevance" },
+  { q: "애니 매드무비 편집 #shorts", contentType: "mad_edit", language: "ko", order: "relevance" },
+  { q: "anime edit español #shorts", contentType: "anime_edit", language: "es", order: "relevance" },
+  { q: "ايديت انمي #shorts", contentType: "anime_edit", language: "ar", order: "relevance" },
 ];
+
+// Hard exclusions for official studios, distributors, streaming platforms & music labels
+const OFFICIAL_CHANNEL_RE =
+  /(\b(crunchyroll|funimation|aniplex|toho\s*animation|kadokawa|kodansha|viz\s*media|shueisha|shonen\s*jump|bandai\s*namco|sunrise|pony\s*canyon|avex\s*pictures|king\s*records|lantis|sony\s*music|warner\s*bros\.?\s*japan|nbcuniversal|muse\s*asia|muse\s*indonesia|muse\s*vietnam|ani-?one|bilibili|tencent\s*video|wetv|iqiyi|youku|netflix\s*anime|netflix|kyoto\s*animation|ufotable|mappa|wit\s*studio|cloverworks|bones\s*studio|madhouse|a-1\s*pictures|toei\s*animation|pierrot|production\s*i\.?g|studio\s*trigger|tbs\s*animation|tv\s*tokyo|official\s*channel|anime\s*official)\b|\s-\s*topic$|\bvevo$)/i;
+
+// Hard exclusions for trailers, teasers, PVs, studio promos, OP/EDs, full episodes & unedited raw footage
+const OFFICIAL_CONTENT_RE =
+  /(\b(official\s+(trailer|teaser|pv|preview|opening|ending|op|ed|music\s*video|mv|lyric\s*video|clip|announcement|cm|commercial|promo|dub)|promotional\s*video|teaser\s*trailer|main\s*trailer|final\s*trailer|character\s*pv|non-?credit\s*(op|ed|opening|ending)|creditless\s*(op|ed|opening|ending)|blu-?ray\s*(cm|pv|spot)|bd\s*&\s*dvd|full\s+(episode|movie|film)|episode\s+\d+\s+(preview|full|synopsis)|web\s*preview|raw\s+clip|unedited\s+(clip|scene|footage)|anime\s+news|press\s+conference|season\s+\d+\s+trailer|cour\s+\d+\s+pv)\b|公式(PV|予告|OP|ED|アニメ)|ノンクレジット|本予告|特報|予告編|官方(预告|PV)|定档预告)/i;
+
+const SPAM_NOISE_RE =
+  /\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux|ai\s*voice\s*cover\s*scam|reaction\s+to\s+episode)\b/i;
+
+// High-confidence editing tools & fan-creation craft markers (+3 pts each signal matched)
+const FAN_CRAFT_SIGNALS: Array<{ re: RegExp; type: string }> = [
+  { re: /\btwixtor\b/i, type: "velocity_edit" },
+  { re: /\bvelocity(\s*edit)?\b/i, type: "velocity_edit" },
+  { re: /\bafter\s*effects\b|\bae\s*edit\b/i, type: "transition_edit" },
+  { re: /\balight\s*motion\b/i, type: "transition_edit" },
+  { re: /\bcapcut\b/i, type: "anime_edit" },
+  { re: /\bvideo\s*star\b|\bsony\s*vegas\b|\bpremiere\s*pro\b|\bdavinci\s*resolve\b/i, type: "transition_edit" },
+  { re: /\bflow\s*edit\b|\bshake\s*preset\b|\bcc\s*pack\b|\brsmb\b|\bflash\s*warning\b/i, type: "transition_edit" },
+  { re: /\bamv\b|\bamvs\b/i, type: "amv" },
+  { re: /\bmad\b|マッド|매드무비/i, type: "mad_edit" },
+  { re: /\bfan-?made\b|\bfan\s*edit\b|\beditz\b/i, type: "anime_edit" },
+  { re: /\bphonk\b/i, type: "phonk_edit" },
+  { re: /\btypography\s*edit\b/i, type: "music_edit" },
+  { re: /剪辑|踩点|混剪|鬼畜|편집|ايديت/i, type: "anime_edit" },
+];
+
+// Secondary fan-edit / compilation / style markers (+2 pts each)
+const FAN_STYLE_SIGNALS: Array<{ re: RegExp; type: string }> = [
+  { re: /\bdonghua(\s*edit)?\b|国漫|國漫|cultivation\s*edit/i, type: "donghua_edit" },
+  { re: /\banime\s*edit(s)?\b|#animeedit(s)?\b/i, type: "anime_edit" },
+  { re: /\bfight\s*edit\b|\bbattle\s*edit\b|\bsakuga\s*edit\b/i, type: "fight_edit" },
+  { re: /\bemotional\s*edit\b|\bsad\s*edit\b|\bcinematic\s*edit\b/i, type: "emotional_edit" },
+  { re: /\baesthetic\s*edit\b|\bretro\s*anime\s*edit\b/i, type: "aesthetic_edit" },
+  { re: /\bcharacter\s*edit\b/i, type: "character_edit" },
+  { re: /\bcompilation\b|\bmontage\b/i, type: "compilation_edit" },
+  { re: /\btransition(s)?\b|\bmusic\s*edit\b/i, type: "transition_edit" },
+  { re: /\b4k\s*edit\b|\b60fps\b|#amv\b|#donghua\b|#animereels?\b|#animeshorts?\b/i, type: "anime_edit" },
+];
+
+const ANIME_CONTEXT_RE =
+  /(\b(anime|donghua|amv|otaku|manga|sakuga|isekai|shonen|seinen|cultivation|jujutsu|kaisen|demon\s*slayer|naruto|one\s*piece|bleach|attack\s*on\s*titan|solo\s*leveling|chainsaw\s*man|dragon\s*ball|blue\s*lock|vinland|gojo|sukuna|luffy|zoro|itachi|madara|tanjiro|goku|jinwoo|xiao\s*yan|btth|soul\s*land|tang\s*san)\b|アニメ|애니|国漫|國漫|انمي)/i;
+
+const CREATOR_CHANNEL_RE =
+  /(edit|edits|editz|amv|amvs|vfx|fx|motion|mad|studio|cuts|ae|phonk|otaku|senpai|kun|chan)/i;
+
+interface FanClassification {
+  status: "verified_fan" | "uncertain" | "rejected_official";
+  score: number;
+  contentType: string;
+  reason: string;
+}
+
+function classifyFanMadeAnimeVideo(meta: {
+  title: string;
+  description: string;
+  channelTitle: string;
+  tags?: string[];
+  categoryId?: string;
+  durationSeconds?: number;
+  isVertical?: boolean;
+  defaultContentType?: string;
+}): FanClassification {
+  const title = String(meta.title || "").trim();
+  const description = String(meta.description || "").trim();
+  const channelTitle = String(meta.channelTitle || "").trim();
+  const tags = Array.isArray(meta.tags) ? meta.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+  const tagsText = tags.join(" ");
+  const duration = Number(meta.durationSeconds || 0);
+
+  if (meta.categoryId === "25") {
+    return { status: "rejected_official", score: 0, contentType: "uncertain", reason: "news_category" };
+  }
+  if (OFFICIAL_CHANNEL_RE.test(channelTitle)) {
+    return { status: "rejected_official", score: 0, contentType: "uncertain", reason: "official_channel" };
+  }
+
+  const combined = `${title}\n${description}\n${tagsText}`;
+  if (OFFICIAL_CONTENT_RE.test(combined) || SPAM_NOISE_RE.test(combined)) {
+    return { status: "rejected_official", score: 0, contentType: "uncertain", reason: "official_or_excluded_content" };
+  }
+
+  // Generic episode uploads without any editing provenance are uncertain/non-edit
+  if (duration > 180 || (duration > 0 && duration < 5)) {
+    return { status: "uncertain", score: 0, contentType: "uncertain", reason: "duration_out_of_range" };
+  }
+
+  let score = 0;
+  let craftHits = 0;
+  let detectedType = meta.defaultContentType || "anime_edit";
+
+  for (const sig of FAN_CRAFT_SIGNALS) {
+    if (sig.re.test(combined)) {
+      score += 3;
+      craftHits++;
+      detectedType = sig.type;
+    }
+  }
+
+  for (const sig of FAN_STYLE_SIGNALS) {
+    if (sig.re.test(combined)) {
+      score += 2;
+      craftHits++;
+      if (!meta.defaultContentType || sig.type === "donghua_edit") {
+        detectedType = sig.type;
+      }
+    }
+  }
+
+  // Re-prioritize Donghua detection cleanly across title/desc/tags
+  if (/\bdonghua\b|国漫|國漫|cultivation\s*edit|btth|soul\s*land/i.test(combined)) {
+    detectedType = "donghua_edit";
+  } else if (/\bphonk\b/i.test(combined)) {
+    detectedType = "phonk_edit";
+  }
+
+  if (CREATOR_CHANNEL_RE.test(channelTitle)) {
+    score += 2;
+  }
+
+  const hasAnimeContext = ANIME_CONTEXT_RE.test(`${combined} ${channelTitle}`);
+  if (hasAnimeContext) {
+    score += 2;
+  }
+
+  if (meta.isVertical === true || /#shorts?\b/i.test(combined) || (duration >= 6 && duration <= 65)) {
+    score += 1;
+  }
+
+  // Must prove BOTH anime/donghua context AND genuine fan-creation/edit signals, with score >= 5
+  if (!hasAnimeContext || craftHits === 0 || score < 5) {
+    return {
+      status: "uncertain",
+      score,
+      contentType: "uncertain",
+      reason: !hasAnimeContext ? "missing_anime_context" : craftHits === 0 ? "no_fan_craft_signal" : "low_confidence",
+    };
+  }
+
+  return {
+    status: "verified_fan",
+    score,
+    contentType: detectedType,
+    reason: "verified",
+  };
+}
 
 function jsonResp(payload: Record<string, unknown>, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -133,24 +265,6 @@ function parseYouTubeError(statusCode: number, rawBody: string): {
   };
 }
 
-function isLikelyRelevantAnimeReel(
-  title: string,
-  description: string,
-  categoryId: string | undefined,
-  queryCategory: string
-): boolean {
-  // Reject obvious News & Politics broadcasts
-  if (categoryId === "25") return false;
-  const hay = `${title} ${description}`.toLowerCase();
-  // Reject clickbait gambling/casino/crypto spam
-  if (/\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux)\b/i.test(hay)) {
-    return false;
-  }
-  // All discovery queries are anime/donghua/AMV/phonk scoped; avoid over-filtering valid short titles
-  if (queryCategory === "multilingual") return true;
-  return true;
-}
-
 async function fetchWithRetry(url: string, init: RequestInit = {}, retries = 1): Promise<Response> {
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -171,13 +285,10 @@ async function fetchWithRetry(url: string, init: RequestInit = {}, retries = 1):
   throw lastErr instanceof Error ? lastErr : new Error("Network request failed");
 }
 
-function selectQueriesForRun(
-  targetCategory: string,
-  availableCount: number,
-  queriesPerRun: number
-): DiscoveryQuery[] {
+function selectMixedFanQueries(queriesPerRun: number, availableCount: number): DiscoveryQuery[] {
   const chosen: DiscoveryQuery[] = [];
   const usedQ = new Set<string>();
+  const slotSeed = Math.floor(Date.now() / (3 * 60 * 60 * 1000));
 
   const pushUnique = (q: DiscoveryQuery) => {
     if (!q || usedQ.has(q.q)) return;
@@ -185,38 +296,33 @@ function selectQueriesForRun(
     chosen.push(q);
   };
 
-  if (targetCategory !== "all") {
-    const matching = REELS_DISCOVERY_QUERIES.filter((q) => q.category === targetCategory);
-    for (const q of matching) {
-      if (chosen.length >= queriesPerRun) break;
-      pushUnique(q);
-    }
-  }
-
-  // On initial empty/low pool, guarantee at least 1 query from each major category
+  // Guarantee variety across distinct fan creation styles on every discovery pass
   if (availableCount < MIN_HEALTHY_POOL) {
-    const coreCats = [
+    const priorityTypes = [
       "anime_edit",
       "donghua_edit",
       "amv",
-      "music_edit",
+      "velocity_edit",
       "phonk_edit",
-      "recent",
-      "classic",
-      "multilingual",
-      "popular",
+      "fight_edit",
+      "emotional_edit",
+      "aesthetic_edit",
+      "character_edit",
+      "mad_edit",
     ];
-    for (const cat of coreCats) {
+    for (const cType of priorityTypes) {
       if (chosen.length >= queriesPerRun) break;
-      const candidate = REELS_DISCOVERY_QUERIES.find((q) => q.category === cat && !usedQ.has(q.q));
-      if (candidate) pushUnique(candidate);
+      const matches = UNIFIED_FAN_QUERIES.filter((q) => q.contentType === cType && !usedQ.has(q.q));
+      if (matches.length > 0) {
+        pushUnique(matches[slotSeed % matches.length]);
+      }
     }
   }
 
-  const slotIndex = Math.floor(Date.now() / AUTO_REFRESH_INTERVAL_MS);
-  for (let i = 0; i < REELS_DISCOVERY_QUERIES.length && chosen.length < queriesPerRun; i++) {
-    const idx = (slotIndex * queriesPerRun + i) % REELS_DISCOVERY_QUERIES.length;
-    pushUnique(REELS_DISCOVERY_QUERIES[idx]);
+  // Rotate remaining slots across the full fan-content query matrix
+  for (let i = 0; i < UNIFIED_FAN_QUERIES.length && chosen.length < queriesPerRun; i++) {
+    const idx = (slotSeed * 5 + i * 3) % UNIFIED_FAN_QUERIES.length;
+    pushUnique(UNIFIED_FAN_QUERIES[idx]);
   }
 
   return chosen.slice(0, queriesPerRun);
@@ -238,22 +344,33 @@ serve(async (req: Request) => {
   const ytKey = (Deno.env.get("YOUTUBE_API_KEY") ?? "").trim();
 
   if (!supabaseUrl || !supabaseServiceKey) {
-    return jsonResp({
-      ok: false,
-      code: "server_misconfigured",
-      error: "Supabase Edge Function environment is incomplete.",
-    }, 500);
+    return jsonResp(
+      {
+        ok: false,
+        code: "server_misconfigured",
+        error: "Supabase Edge Function environment is incomplete.",
+      },
+      500
+    );
   }
 
-  let body: { force?: boolean; queriesPerRun?: number; category?: string } = {};
+  if (!ytKey) {
+    return jsonResp(
+      {
+        ok: false,
+        code: "youtube_api_key_missing",
+        error: "Server secret YOUTUBE_API_KEY is not configured in Supabase Edge Function Secrets.",
+      },
+      503
+    );
+  }
+
+  let body: { force?: boolean; queriesPerRun?: number } = {};
   try {
     body = await req.json();
   } catch {
     body = {};
   }
-
-  const rawCategory = String(body?.category || "all").trim().toLowerCase();
-  const targetCategory = ALLOWED_CATEGORIES.has(rawCategory) ? rawCategory : "all";
 
   const authHeader = (req.headers.get("Authorization") ?? "").trim();
   const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
@@ -298,29 +415,25 @@ serve(async (req: Request) => {
   const isPrivileged = authorizedByServiceRole || authorizedByCronSecret || isAdmin;
 
   try {
-    // 1. Check pool & category state + existing youtube_ids to prevent duplicates and protect quota
+    // 1. Inspect existing verified pool & IDs to avoid re-fetching or duplicating videos
     const { data: existingRows, error: existErr } = await adminClient
       .from("feed_reels")
-      .select("youtube_id, category, discovered_at, is_available")
+      .select("youtube_id, discovered_at, is_available, verification_status")
       .order("discovered_at", { ascending: false })
-      .limit(1000);
+      .limit(1200);
 
     if (existErr) {
-      throw new Error(`Failed reading existing reels: ${existErr.message}`);
+      throw new Error(`Failed reading existing reels pool: ${existErr.message}`);
     }
 
     const existingIds = new Set<string>();
     let availableCount = 0;
-    let categoryAvailableCount = 0;
     let latestDiscoveredMs = 0;
 
     for (const row of existingRows ?? []) {
       if (row?.youtube_id) existingIds.add(String(row.youtube_id));
-      if (row?.is_available) {
+      if (row?.is_available && (row?.verification_status ?? "verified_fan") === "verified_fan") {
         availableCount++;
-        if (targetCategory === "all" || row.category === targetCategory) {
-          categoryAvailableCount++;
-        }
         const ts = row.discovered_at ? Date.parse(String(row.discovered_at)) : 0;
         if (Number.isFinite(ts) && ts > latestDiscoveredMs) {
           latestDiscoveredMs = ts;
@@ -328,37 +441,27 @@ serve(async (req: Request) => {
       }
     }
 
-    const needsBootstrap =
-      availableCount === 0 || (targetCategory !== "all" && categoryAvailableCount === 0);
+    const needsBootstrap = availableCount < MIN_HEALTHY_POOL;
 
-    // Guests can only trigger cold-start bootstrap (empty pool / empty category), never arbitrary syncs
     if (!isPrivileged && !userId && !needsBootstrap) {
       return jsonResp({
         ok: true,
         code: "fresh",
         status: "fresh",
         total_available: availableCount,
-        category_available: categoryAvailableCount,
         verified_upserted: 0,
       });
     }
 
     const poolAgeMs = latestDiscoveredMs > 0 ? Date.now() - latestDiscoveredMs : Infinity;
-    const allowCategoryFetch = targetCategory !== "all" && categoryAvailableCount < 6;
-    const wantsForce = Boolean(body?.force) && (isPrivileged || needsBootstrap || allowCategoryFetch);
+    const wantsForce = Boolean(body?.force) && (isPrivileged || needsBootstrap);
 
-    if (
-      !wantsForce &&
-      availableCount >= MIN_HEALTHY_POOL &&
-      !allowCategoryFetch &&
-      poolAgeMs < AUTO_REFRESH_INTERVAL_MS
-    ) {
+    if (!wantsForce && availableCount >= MIN_HEALTHY_POOL && poolAgeMs < AUTO_REFRESH_INTERVAL_MS) {
       return jsonResp({
         ok: true,
         code: "fresh",
         status: "fresh",
         total_available: availableCount,
-        category_available: categoryAvailableCount,
         next_refresh_in_minutes: Math.max(
           1,
           Math.ceil((AUTO_REFRESH_INTERVAL_MS - poolAgeMs) / 60000)
@@ -367,7 +470,7 @@ serve(async (req: Request) => {
       });
     }
 
-    // Check DB-backed cooldown via feed_discovery_logs so repeated retries cannot exhaust YT quota
+    // Check DB-backed cooldown via feed_discovery_logs to protect YouTube Data API quota
     let recentLogTs = 0;
     let recentLogQuota = false;
     try {
@@ -382,7 +485,7 @@ serve(async (req: Request) => {
         recentLogQuota = Boolean(lastLog.quota_exhausted);
       }
     } catch {
-      // Ignore if table not migrated yet; function still operates safely
+      // Safe when logs table isn't initialized
     }
 
     const cooldownWindowMs = isPrivileged ? ADMIN_COOLDOWN_MS : GUEST_OR_USER_COOLDOWN_MS;
@@ -406,93 +509,100 @@ serve(async (req: Request) => {
           code: "cooldown_fresh",
           status: "fresh",
           total_available: availableCount,
-          category_available: categoryAvailableCount,
           retry_after_seconds: Math.ceil((cooldownWindowMs - elapsed) / 1000),
           verified_upserted: 0,
         });
       }
     }
 
-    // 2. Select diverse / category-targeted queries
-    const defaultQueries = availableCount < MIN_HEALTHY_POOL ? 8 : targetCategory !== "all" ? 4 : 6;
+    // 2. Select diverse unified queries across all fan-made edit styles
+    const defaultQueries = availableCount < MIN_HEALTHY_POOL ? 8 : 6;
     const requestedQueries = Number(body?.queriesPerRun) || defaultQueries;
     const queriesPerRun = Math.min(Math.max(requestedQueries, 1), isPrivileged ? 12 : 8);
-    const selectedQueries = selectQueriesForRun(targetCategory, availableCount, queriesPerRun);
+    const selectedQueries = selectMixedFanQueries(queriesPerRun, availableCount);
 
-    // 3. Query YouTube Data API v3 (embeddable short videos only)
+    // 3. Query YouTube Data API v3 (embeddable short-form videos)
     const candidateMap = new Map<
       string,
-      { youtube_id: string; category: string; language: string; source_query: string }
+      { youtube_id: string; defaultContentType: string; language: string; source_query: string }
     >();
     let quotaExhausted = false;
     let searchErrors = 0;
     let lastYtErrorReason = "";
     let lastYtErrorMessage = "";
 
-    if (ytKey) {
-      for (const item of selectedQueries) {
-        if (quotaExhausted) break;
-        try {
-          const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
-          searchUrl.searchParams.set("part", "snippet");
-          searchUrl.searchParams.set("type", "video");
-          searchUrl.searchParams.set("videoEmbeddable", "true");
-          searchUrl.searchParams.set("videoDuration", "short");
-          searchUrl.searchParams.set("safeSearch", "moderate");
-          searchUrl.searchParams.set("maxResults", "15");
-          searchUrl.searchParams.set("order", item.order);
-          searchUrl.searchParams.set("q", item.q);
-          searchUrl.searchParams.set("key", ytKey);
+    for (const item of selectedQueries) {
+      if (quotaExhausted) break;
+      try {
+        const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
+        searchUrl.searchParams.set("part", "snippet");
+        searchUrl.searchParams.set("type", "video");
+        searchUrl.searchParams.set("videoEmbeddable", "true");
+        searchUrl.searchParams.set("videoDuration", "short");
+        searchUrl.searchParams.set("safeSearch", "moderate");
+        searchUrl.searchParams.set("maxResults", "15");
+        searchUrl.searchParams.set("order", item.order);
+        searchUrl.searchParams.set("q", item.q);
+        searchUrl.searchParams.set("key", ytKey);
 
-          const resp = await fetchWithRetry(
-            searchUrl.toString(),
-            { headers: { Accept: "application/json" } },
-            1
-          );
-          if (!resp.ok) {
-            const errBody = await resp.text().catch(() => "");
-            const parsedErr = parseYouTubeError(resp.status, errBody);
-            lastYtErrorReason = parsedErr.reason;
-            lastYtErrorMessage = parsedErr.message;
-            if (parsedErr.isQuota) {
-              quotaExhausted = true;
-              break;
-            }
-            searchErrors++;
+        const resp = await fetchWithRetry(
+          searchUrl.toString(),
+          { headers: { Accept: "application/json" } },
+          1
+        );
+        if (!resp.ok) {
+          const errBody = await resp.text().catch(() => "");
+          const parsedErr = parseYouTubeError(resp.status, errBody);
+          lastYtErrorReason = parsedErr.reason;
+          lastYtErrorMessage = parsedErr.message;
+          if (parsedErr.isQuota) {
+            quotaExhausted = true;
+            break;
+          }
+          searchErrors++;
+          continue;
+        }
+        const data = await resp.json();
+        const items = Array.isArray(data?.items) ? data.items : [];
+        for (const entry of items) {
+          const vid = String(entry?.id?.videoId || "").trim();
+          const quickChannel = String(entry?.snippet?.channelTitle || "");
+          if (
+            !YT_ID_RE.test(vid) ||
+            existingIds.has(vid) ||
+            candidateMap.has(vid) ||
+            OFFICIAL_CHANNEL_RE.test(quickChannel)
+          ) {
             continue;
           }
-          const data = await resp.json();
-          const items = Array.isArray(data?.items) ? data.items : [];
-          for (const entry of items) {
-            const vid = String(entry?.id?.videoId || "").trim();
-            if (!YT_ID_RE.test(vid) || existingIds.has(vid) || candidateMap.has(vid)) continue;
-            candidateMap.set(vid, {
-              youtube_id: vid,
-              category: item.category,
-              language: item.language,
-              source_query: item.q,
-            });
-          }
-        } catch (err) {
-          searchErrors++;
-          lastYtErrorReason = "network_error";
-          lastYtErrorMessage = err instanceof Error ? err.message : "Network request failed";
+          candidateMap.set(vid, {
+            youtube_id: vid,
+            defaultContentType: item.contentType,
+            language: item.language,
+            source_query: item.q,
+          });
         }
+      } catch (err) {
+        searchErrors++;
+        lastYtErrorReason = "network_error";
+        lastYtErrorMessage = err instanceof Error ? err.message : "Network request failed";
       }
     }
 
-    // 4. Batch validate embeddability, public status, age-rating, region blocks & duration (6s..180s)
+    // 4. Batch validate full video details + strict fan-made classification
     const candidateIds = Array.from(candidateMap.keys());
     const verifiedRows: Array<Record<string, unknown>> = [];
     const seenVerifiedIds = new Set<string>();
     const nowIso = new Date().toISOString();
+    let rejectedOfficialCount = 0;
+    let rejectedUncertainCount = 0;
 
-    if (ytKey && candidateIds.length > 0) {
+    if (candidateIds.length > 0) {
       for (let i = 0; i < candidateIds.length && !quotaExhausted; i += 50) {
         const batch = candidateIds.slice(i, i + 50);
         try {
           const detailsUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
-          detailsUrl.searchParams.set("part", "snippet,contentDetails,status");
+          detailsUrl.searchParams.set("part", "snippet,contentDetails,status,statistics");
           detailsUrl.searchParams.set("id", batch.join(","));
           detailsUrl.searchParams.set("key", ytKey);
 
@@ -539,33 +649,66 @@ serve(async (req: Request) => {
             if (Array.isArray(allowedRegions) && allowedRegions.length === 0) continue;
 
             const durationSec = parseIsoDurationSeconds(cd.duration);
-            if (durationSec < 6 || durationSec > 180) continue;
+            if (durationSec < 5 || durationSec > 180) continue;
 
             const meta = candidateMap.get(vid) ?? {
-              category: targetCategory !== "all" ? targetCategory : "anime_edit",
+              defaultContentType: "anime_edit",
               language: "en",
               source_query: "",
             };
 
-            const rawTitle = String(sn.title || "Anime Edit").trim();
-            if (!rawTitle || !isLikelyRelevantAnimeReel(rawTitle, String(sn.description || ""), sn.categoryId, meta.category)) {
+            const rawTitle = String(sn.title || "").trim();
+            const rawDesc = String(sn.description || "").trim();
+            const rawChannel = String(sn.channelTitle || "").trim();
+            const tags = Array.isArray(sn.tags) ? sn.tags.map(String) : [];
+
+            const thumbObj = sn?.thumbnails?.maxres || sn?.thumbnails?.high || sn?.thumbnails?.medium || sn?.thumbnails?.default;
+            const thumbW = Number(thumbObj?.width || 0);
+            const thumbH = Number(thumbObj?.height || 0);
+            const isVertical =
+              (thumbH > thumbW && thumbW > 0) ||
+              /#shorts?\b/i.test(`${rawTitle} ${rawDesc} ${tags.join(" ")}`) ||
+              durationSec <= 60;
+
+            const classification = classifyFanMadeAnimeVideo({
+              title: rawTitle,
+              description: rawDesc,
+              channelTitle: rawChannel,
+              tags,
+              categoryId: String(sn.categoryId || ""),
+              durationSeconds: durationSec,
+              isVertical,
+              defaultContentType: meta.defaultContentType,
+            });
+
+            if (classification.status === "rejected_official") {
+              rejectedOfficialCount++;
+              continue;
+            }
+            if (classification.status !== "verified_fan") {
+              rejectedUncertainCount++;
               continue;
             }
 
             const thumb =
-              sn?.thumbnails?.high?.url ||
-              sn?.thumbnails?.medium?.url ||
-              sn?.thumbnails?.default?.url ||
-              `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+              thumbObj?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
 
             seenVerifiedIds.add(vid);
             verifiedRows.push({
               youtube_id: vid,
+              embed_url: `https://www.youtube.com/embed/${vid}`,
+              source: "youtube",
               title: rawTitle.slice(0, 240),
-              channel_title: String(sn.channelTitle || "YouTube").trim().slice(0, 140),
+              channel_title: (rawChannel || "Creator").slice(0, 140),
               channel_id: String(sn.channelId || "").trim().slice(0, 80),
               thumbnail_url: String(thumb).replace(/^http:\/\//i, "https://"),
-              category: meta.category,
+              content_type: classification.contentType,
+              category: ["anime_edit", "donghua_edit", "amv", "music_edit", "phonk_edit"].includes(classification.contentType)
+                ? classification.contentType
+                : "anime_edit",
+              verification_status: "verified_fan",
+              fan_confidence_score: classification.score,
+              is_vertical: isVertical,
               language: meta.language,
               duration_seconds: durationSec,
               source_query: meta.source_query,
@@ -583,82 +726,14 @@ serve(async (req: Request) => {
       }
     }
 
-    // Public zero-API-key fallback via AniList GraphQL + YouTube oEmbed
-    if (verifiedRows.length === 0) {
-      const publicQueries = [
-        { category: "anime_edit", sort: ["TRENDING_DESC"], genre: "Action", country: undefined, format: undefined },
-        { category: "donghua_edit", sort: ["POPULARITY_DESC"], genre: undefined, country: "CN", format: undefined },
-        { category: "amv", sort: ["POPULARITY_DESC"], genre: undefined, country: undefined, format: "MUSIC" },
-        { category: "popular", sort: ["POPULARITY_DESC"], genre: undefined, country: undefined, format: undefined },
-      ];
-      const chosenPub = targetCategory === "all"
-        ? publicQueries
-        : publicQueries.filter((p) => p.category === targetCategory).concat(publicQueries.slice(0, 1));
-
-      for (const pq of chosenPub) {
-        try {
-          const gqlResp = await fetch("https://graphql.anilist.co", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({
-              query: `query ($sort: [MediaSort], $country: CountryCode, $format: MediaFormat, $genre: String) {
-                Page(page: 1, perPage: 15) {
-                  media(type: ANIME, isAdult: false, sort: $sort, countryOfOrigin: $country, format: $format, genre: $genre) {
-                    countryOfOrigin
-                    format
-                    title { romaji english }
-                    trailer { id site thumbnail }
-                  }
-                }
-              }`,
-              variables: { sort: pq.sort, country: pq.country, format: pq.format, genre: pq.genre },
-            }),
-          });
-          if (!gqlResp.ok) continue;
-          const gqlData = await gqlResp.json();
-          const mediaList = Array.isArray(gqlData?.data?.Page?.media) ? gqlData.data.Page.media : [];
-          for (const m of mediaList) {
-            if (String(m?.trailer?.site || "").toLowerCase() !== "youtube") continue;
-            const vid = String(m?.trailer?.id || "").trim();
-            if (!YT_ID_RE.test(vid) || existingIds.has(vid) || seenVerifiedIds.has(vid)) continue;
-            const oeResp = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${vid}`)}&format=json`);
-            if (!oeResp.ok) continue;
-            const oe = await oeResp.json().catch(() => null);
-            const rawTitle = String(oe?.title || m?.title?.english || m?.title?.romaji || "Anime Reel").trim();
-            seenVerifiedIds.add(vid);
-            verifiedRows.push({
-              youtube_id: vid,
-              title: rawTitle.slice(0, 240),
-              channel_title: String(oe?.author_name || "YouTube").trim().slice(0, 140),
-              channel_id: "",
-              thumbnail_url: String(oe?.thumbnail_url || m?.trailer?.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`).replace(/^http:\/\//i, "https://"),
-              category: targetCategory !== "all" ? targetCategory : pq.category,
-              language: m?.countryOfOrigin === "CN" ? "zh" : "en",
-              duration_seconds: null,
-              source_query: "anilist_public_oembed",
-              published_at: null,
-              discovered_at: nowIso,
-              last_verified_at: nowIso,
-              is_available: true,
-              unavailable_reports: 0,
-            });
-            if (verifiedRows.length >= 20) break;
-          }
-        } catch {
-          // Continue to next public category batch
-        }
-        if (verifiedRows.length >= 20) break;
-      }
-    }
-
-    // 5. Upsert verified reels into Supabase & prune rolling pool to ~500
+    // 5. Store verified fan-made metadata & prune rolling pool
     let upserted = 0;
     if (verifiedRows.length > 0) {
       const { error: upsertErr } = await adminClient
         .from("feed_reels")
         .upsert(verifiedRows, { onConflict: "youtube_id" });
       if (upsertErr) {
-        throw new Error(`Failed saving discovered reels: ${upsertErr.message}`);
+        throw new Error(`Failed saving verified fan reels: ${upsertErr.message}`);
       }
       upserted = verifiedRows.length;
     }
@@ -684,7 +759,6 @@ serve(async (req: Request) => {
               ? "synced"
               : "empty_results";
 
-    // Audit log (best-effort)
     try {
       await adminClient.from("feed_discovery_logs").insert({
         trigger_source: isCronSecret(authorizedByCronSecret, authorizedByServiceRole)
@@ -693,7 +767,7 @@ serve(async (req: Request) => {
             ? "manual"
             : "auto",
         triggered_by: userId,
-        category: targetCategory,
+        category: "unified",
         status: resultCode,
         queries_run: selectedQueries.length,
         candidates_found: candidateIds.length,
@@ -744,10 +818,11 @@ serve(async (req: Request) => {
       ok: true,
       code: resultCode,
       status: resultCode,
-      category: targetCategory,
       queries_run: selectedQueries.length,
       candidates_found: candidateIds.length,
       verified_upserted: upserted,
+      rejected_official: rejectedOfficialCount,
+      rejected_uncertain: rejectedUncertainCount,
       pruned,
       total_available: availableCount + upserted,
       quota_exhausted: quotaExhausted,

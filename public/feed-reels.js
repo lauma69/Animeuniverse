@@ -1,33 +1,70 @@
 // ============================================================================
-// ANIME UNIVERSE — Feed Reels Module (True 9:16 Vertical Shorts/Reels Feed)
-// Scroll-snap vertical viewport, IntersectionObserver single-active YouTube
-// IFrame playback, ambient blur + Fit/Fill handling for landscape videos,
-// Like/Save/Comment drawer backed by Feed Chat, explicit state machine, and
-// zero-key public discovery + Supabase Edge Function pipeline.
+// ANIME UNIVERSE — Unified Fan-Made Anime Reels Feed (9:16 Shorts Experience)
+// - Single unified, category-free continuous vertical 9:16 scrolling feed
+// - Mixed randomized verified fan-made content (anime edits, donghua edits,
+//   AMVs, music/phonk edits, velocity, transitions, fight/emotional/character)
+// - Multi-signal official-source exclusion & fan-creation classifier (never
+//   converts official trailers/PVs or falls back to official content)
+// - Strict single active YouTube IFrame playback, mobile swipe, desktop
+//   wheel/keyboard navigation, video preloading, mute/unmute, and desktop
+//   fullscreen support
+// - Minimal uncluttered interface (no Like, Save, Chat, or extra action icons)
 // ============================================================================
 
 const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
-const REELS_CACHE_KEY = 'au_feed_reels_cache_v3';
+const REELS_CACHE_KEY = 'au_feed_reels_unified_cache_v4';
 const REELS_MUTE_KEY = 'au_feed_reels_muted';
 const REELS_FIT_MODE_KEY = 'au_feed_reels_fit_mode';
-const REELS_LIKES_STORAGE_KEY = 'au_feed_reels_likes_v1';
-const REELS_SAVES_STORAGE_KEY = 'au_feed_reels_saves_v1';
+const REELS_SEED_KEY = 'au_feed_reels_seed_v1';
+const REELS_VIEWED_KEY = 'au_feed_reels_viewed_v1';
+const VIEWED_TTL_MS = 48 * 60 * 60 * 1000;
+const SEED_TTL_MS = 20 * 60 * 1000;
+const MAX_VIEWED_MEMORY = 150;
 
-const REEL_CATEGORIES = [
-  { id: 'all', label: 'All' },
-  { id: 'anime_edit', label: 'Edits' },
-  { id: 'donghua_edit', label: 'Donghua' },
-  { id: 'amv', label: 'AMV' },
-  { id: 'music_edit', label: 'Music' },
-  { id: 'phonk_edit', label: 'Phonk' },
-  { id: 'recent', label: 'Recent' },
-  { id: 'classic', label: 'Classic' },
-  { id: 'popular', label: 'Popular' },
-  { id: 'multilingual', label: 'Global' },
-  { id: 'saved', label: 'Saved' }
+// Official studios, distributors, broadcasters, streaming platforms & music labels
+const OFFICIAL_CHANNEL_RE =
+  /(\b(crunchyroll|funimation|aniplex|toho\s*animation|kadokawa|kodansha|viz\s*media|shueisha|shonen\s*jump|bandai\s*namco|sunrise|pony\s*canyon|avex\s*pictures|king\s*records|lantis|sony\s*music|warner\s*bros\.?\s*japan|nbcuniversal|muse\s*asia|muse\s*indonesia|muse\s*vietnam|ani-?one|bilibili|tencent\s*video|wetv|iqiyi|youku|netflix\s*anime|netflix|kyoto\s*animation|ufotable|mappa|wit\s*studio|cloverworks|bones\s*studio|madhouse|a-1\s*pictures|toei\s*animation|pierrot|production\s*i\.?g|studio\s*trigger|tbs\s*animation|tv\s*tokyo|official\s*channel|anime\s*official)\b|\s-\s*topic$|\bvevo$)/i;
+
+// Official trailers, teasers, PVs, promos, OP/EDs, full episodes & unedited raw uploads
+const OFFICIAL_CONTENT_RE =
+  /(\b(official\s+(trailer|teaser|pv|preview|opening|ending|op|ed|music\s*video|mv|lyric\s*video|clip|announcement|cm|commercial|promo|dub)|promotional\s*video|teaser\s*trailer|main\s*trailer|final\s*trailer|character\s*pv|non-?credit\s*(op|ed|opening|ending)|creditless\s*(op|ed|opening|ending)|blu-?ray\s*(cm|pv|spot)|bd\s*&\s*dvd|full\s+(episode|movie|film)|episode\s+\d+\s+(preview|full|synopsis)|web\s*preview|raw\s+clip|unedited\s+(clip|scene|footage)|anime\s+news|press\s+conference|season\s+\d+\s+trailer|cour\s+\d+\s+pv)\b|公式(PV|予告|OP|ED|アニメ)|ノンクレジット|本予告|特報|予告編|官方(预告|PV)|定档预告)/i;
+
+const SPAM_NOISE_RE =
+  /\b(casino|gambling|betting|crypto\s*signal|forex\s*bot|free\s*robux|ai\s*voice\s*cover\s*scam|reaction\s+to\s+episode)\b/i;
+
+const FAN_CRAFT_SIGNALS = [
+  { re: /\btwixtor\b/i, type: 'velocity_edit' },
+  { re: /\bvelocity(\s*edit)?\b/i, type: 'velocity_edit' },
+  { re: /\bafter\s*effects\b|\bae\s*edit\b/i, type: 'transition_edit' },
+  { re: /\balight\s*motion\b/i, type: 'transition_edit' },
+  { re: /\bcapcut\b/i, type: 'anime_edit' },
+  { re: /\bvideo\s*star\b|\bsony\s*vegas\b|\bpremiere\s*pro\b|\bdavinci\s*resolve\b/i, type: 'transition_edit' },
+  { re: /\bflow\s*edit\b|\bshake\s*preset\b|\bcc\s*pack\b|\brsmb\b|\bflash\s*warning\b/i, type: 'transition_edit' },
+  { re: /\bamv\b|\bamvs\b/i, type: 'amv' },
+  { re: /\bmad\b|マッド|매드무비/i, type: 'mad_edit' },
+  { re: /\bfan-?made\b|\bfan\s*edit\b|\beditz\b/i, type: 'anime_edit' },
+  { re: /\bphonk\b/i, type: 'phonk_edit' },
+  { re: /\btypography\s*edit\b/i, type: 'music_edit' },
+  { re: /剪辑|踩点|混剪|鬼畜|편집|ايديت/i, type: 'anime_edit' }
 ];
 
-const CATEGORY_LABELS = Object.fromEntries(REEL_CATEGORIES.map((c) => [c.id, c.label]));
+const FAN_STYLE_SIGNALS = [
+  { re: /\bdonghua(\s*edit)?\b|国漫|國漫|cultivation\s*edit/i, type: 'donghua_edit' },
+  { re: /\banime\s*edit(s)?\b|#animeedit(s)?\b/i, type: 'anime_edit' },
+  { re: /\bfight\s*edit\b|\bbattle\s*edit\b|\bsakuga\s*edit\b/i, type: 'fight_edit' },
+  { re: /\bemotional\s*edit\b|\bsad\s*edit\b|\bcinematic\s*edit\b/i, type: 'emotional_edit' },
+  { re: /\baesthetic\s*edit\b|\bretro\s*anime\s*edit\b/i, type: 'aesthetic_edit' },
+  { re: /\bcharacter\s*edit\b/i, type: 'character_edit' },
+  { re: /\bcompilation\b|\bmontage\b/i, type: 'compilation_edit' },
+  { re: /\btransition(s)?\b|\bmusic\s*edit\b/i, type: 'transition_edit' },
+  { re: /\b4k\s*edit\b|\b60fps\b|#amv\b|#donghua\b|#animereels?\b|#animeshorts?\b/i, type: 'anime_edit' }
+];
+
+const ANIME_CONTEXT_RE =
+  /(\b(anime|donghua|amv|otaku|manga|sakuga|isekai|shonen|seinen|cultivation|jujutsu|kaisen|demon\s*slayer|naruto|one\s*piece|bleach|attack\s*on\s*titan|solo\s*leveling|chainsaw\s*man|dragon\s*ball|blue\s*lock|vinland|gojo|sukuna|luffy|zoro|itachi|madara|tanjiro|goku|jinwoo|xiao\s*yan|btth|soul\s*land|tang\s*san)\b|アニメ|애니|国漫|國漫|انمي)/i;
+
+const CREATOR_CHANNEL_RE =
+  /(edit|edits|editz|amv|amvs|vfx|fx|motion|mad|studio|cuts|ae|phonk|otaku|senpai|kun|chan)/i;
 
 let ytApiPromise = null;
 
@@ -45,6 +82,245 @@ function logWarn(stage, detail = '') {
       console.warn(`[FeedReels] ${stage}`, detail || '');
     }
   } catch (_) {}
+}
+
+export function isValidYouTubeId(id) {
+  return YT_ID_RE.test(String(id || '').trim());
+}
+
+export function buildYouTubeThumbnailUrl(youtubeId) {
+  const clean = String(youtubeId || '').trim();
+  return isValidYouTubeId(clean) ? `https://i.ytimg.com/vi/${clean}/hqdefault.jpg` : '';
+}
+
+export function sanitizeReelThumbUrl(rawUrl, youtubeId) {
+  const fallback = buildYouTubeThumbnailUrl(youtubeId);
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    const h = u.hostname.toLowerCase();
+    if (u.protocol === 'https:' && (h === 'i.ytimg.com' || h === 'img.youtube.com' || h.endsWith('.ytimg.com'))) {
+      return u.toString();
+    }
+  } catch (_) {}
+  return fallback;
+}
+
+/**
+ * Multi-signal fan-made anime content verification classifier.
+ * Never trusts titles alone: inspects title, description, tags, channel name,
+ * duration, and YouTube categoryId. Rejects official studios/trailers/PVs/OPs
+ * and classifies uncertain videos as 'uncertain'.
+ */
+export function classifyFanMadeAnimeVideo(meta = {}) {
+  const title = String(meta.title || '').trim();
+  const description = String(meta.description || '').trim();
+  const channelTitle = String(meta.channelTitle || meta.channel_title || '').trim();
+  const tags = Array.isArray(meta.tags) ? meta.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+  const tagsText = tags.join(' ');
+  const sourceQuery = String(meta.source_query || meta.sourceQuery || '').trim();
+  const duration = Number(meta.durationSeconds ?? meta.duration_seconds ?? 0);
+
+  if (sourceQuery === 'anilist_public_oembed') {
+    return { status: 'rejected_official', score: 0, contentType: 'uncertain', reason: 'official_trailer_source' };
+  }
+  if (String(meta.categoryId || '') === '25') {
+    return { status: 'rejected_official', score: 0, contentType: 'uncertain', reason: 'news_category' };
+  }
+  if (OFFICIAL_CHANNEL_RE.test(channelTitle)) {
+    return { status: 'rejected_official', score: 0, contentType: 'uncertain', reason: 'official_channel' };
+  }
+
+  const combined = `${title}\n${description}\n${tagsText}`;
+  if (OFFICIAL_CONTENT_RE.test(combined) || SPAM_NOISE_RE.test(combined)) {
+    return { status: 'rejected_official', score: 0, contentType: 'uncertain', reason: 'official_or_excluded_content' };
+  }
+
+  if (duration > 180 || (duration > 0 && duration < 5)) {
+    return { status: 'uncertain', score: 0, contentType: 'uncertain', reason: 'duration_out_of_range' };
+  }
+
+  // If already server-verified in feed_reels and free of official red flags above, preserve verification
+  if (meta.verification_status === 'verified_fan' && isValidYouTubeId(meta.youtube_id)) {
+    const type = String(meta.content_type || meta.category || 'anime_edit').trim() || 'anime_edit';
+    return {
+      status: 'verified_fan',
+      score: Math.max(5, Number(meta.fan_confidence_score || 6)),
+      contentType: type,
+      reason: 'server_verified_fan'
+    };
+  }
+
+  let score = 0;
+  let craftHits = 0;
+  let detectedType = String(meta.content_type || meta.category || 'anime_edit').trim() || 'anime_edit';
+
+  for (const sig of FAN_CRAFT_SIGNALS) {
+    if (sig.re.test(combined)) {
+      score += 3;
+      craftHits++;
+      detectedType = sig.type;
+    }
+  }
+
+  for (const sig of FAN_STYLE_SIGNALS) {
+    if (sig.re.test(combined)) {
+      score += 2;
+      craftHits++;
+      detectedType = sig.type;
+    }
+  }
+
+  if (/\bdonghua\b|国漫|國漫|cultivation\s*edit|btth|soul\s*land/i.test(combined)) {
+    detectedType = 'donghua_edit';
+  } else if (/\bphonk\b/i.test(combined)) {
+    detectedType = 'phonk_edit';
+  }
+
+  if (CREATOR_CHANNEL_RE.test(channelTitle)) {
+    score += 2;
+  }
+
+  const hasAnimeContext = ANIME_CONTEXT_RE.test(`${combined} ${channelTitle} ${sourceQuery}`);
+  if (hasAnimeContext) {
+    score += 2;
+  }
+
+  if (meta.is_vertical === true || /#shorts?\b/i.test(combined) || (duration >= 6 && duration <= 65)) {
+    score += 1;
+  }
+
+  if (!hasAnimeContext || craftHits === 0 || score < 5) {
+    return {
+      status: 'uncertain',
+      score,
+      contentType: 'uncertain',
+      reason: !hasAnimeContext ? 'missing_anime_context' : craftHits === 0 ? 'no_fan_craft_signal' : 'low_confidence'
+    };
+  }
+
+  return {
+    status: 'verified_fan',
+    score,
+    contentType: detectedType,
+    reason: 'verified_fan'
+  };
+}
+
+function normalizeAndVerifyReel(item) {
+  if (!item || !isValidYouTubeId(item.youtube_id)) return null;
+  const cls = classifyFanMadeAnimeVideo(item);
+  if (cls.status !== 'verified_fan') return null;
+
+  const ytId = String(item.youtube_id).trim();
+  const title = String(item.title || 'Anime Fan Edit').trim().slice(0, 220);
+  const channelTitle = String(item.channel_title || 'Creator').trim().slice(0, 120);
+  const w = Number(item.video_width || 0);
+  const h = Number(item.video_height || 0);
+  const explicitVertical =
+    item.is_vertical === true
+      ? true
+      : item.is_vertical === false
+        ? false
+        : w > 0 && h > 0
+          ? h >= w
+          : true;
+
+  return {
+    ...item,
+    youtube_id: ytId,
+    embed_url: item.embed_url || `https://www.youtube.com/embed/${ytId}`,
+    source: item.source || 'youtube',
+    title,
+    channel_title: channelTitle,
+    thumbnail_url: sanitizeReelThumbUrl(item.thumbnail_url, ytId),
+    content_type: cls.contentType,
+    verification_status: 'verified_fan',
+    fan_confidence_score: cls.score,
+    is_vertical: explicitVertical,
+    video_width: w > 0 ? w : explicitVertical ? 9 : 16,
+    video_height: h > 0 ? h : explicitVertical ? 16 : 9
+  };
+}
+
+function hashStringSeed(str) {
+  let h = 2166136261;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function titleFingerprint(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/#\S+/g, '')
+    .replace(/[^a-z0-9\u3040-\u30ff\u4e00-\u9fff]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .join(' ');
+}
+
+/**
+ * Randomizes eligible reels using the session seed while spacing out repeated
+ * creators, content styles, and similar anime titles, and pushing recently
+ * viewed videos behind unseen ones.
+ */
+function diversifyAndShuffleReels(items, viewedMap = new Map(), seed = '') {
+  const unseen = [];
+  const recentlyViewed = [];
+
+  for (const item of items || []) {
+    const score = hashStringSeed(`${item.youtube_id}:${seed}`);
+    const entry = { item, score };
+    if (viewedMap.has(item.youtube_id)) recentlyViewed.push(entry);
+    else unseen.push(entry);
+  }
+
+  unseen.sort((a, b) => a.score - b.score);
+  recentlyViewed.sort((a, b) => {
+    const ta = Number(viewedMap.get(a.item.youtube_id) || 0);
+    const tb = Number(viewedMap.get(b.item.youtube_id) || 0);
+    return ta - tb || a.score - b.score;
+  });
+
+  const interleaveBucket = (bucket) => {
+    const pool = bucket.map((b) => b.item);
+    const out = [];
+    let prevCreator = '';
+    let prevStyle = '';
+    let prevTitlePrefix = '';
+
+    while (pool.length > 0) {
+      let bestIdx = 0;
+      let bestPenalty = Infinity;
+      const scanLimit = Math.min(pool.length, 16);
+      for (let i = 0; i < scanLimit; i += 1) {
+        const cand = pool[i];
+        const creator = String(cand.channel_id || cand.channel_title || '').toLowerCase();
+        const style = String(cand.content_type || cand.category || '').toLowerCase();
+        const tPrefix = titleFingerprint(cand.title);
+        let penalty = i * 0.05;
+        if (creator && creator === prevCreator) penalty += 100;
+        if (style && style === prevStyle) penalty += 25;
+        if (tPrefix && tPrefix === prevTitlePrefix) penalty += 40;
+        if (penalty < bestPenalty) {
+          bestPenalty = penalty;
+          bestIdx = i;
+        }
+      }
+      const [picked] = pool.splice(bestIdx, 1);
+      out.push(picked);
+      prevCreator = String(picked.channel_id || picked.channel_title || '').toLowerCase();
+      prevStyle = String(picked.content_type || picked.category || '').toLowerCase();
+      prevTitlePrefix = titleFingerprint(picked.title);
+    }
+    return out;
+  };
+
+  return [...interleaveBucket(unseen), ...interleaveBucket(recentlyViewed)];
 }
 
 function loadYouTubeIframeApi() {
@@ -92,13 +368,6 @@ function formatDurationClock(sec) {
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
-function formatCompactCount(n) {
-  const num = Math.max(0, Number(n) || 0);
-  if (num >= 1000000) return `${(num / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
-  if (num >= 1000) return `${(num / 1000).toFixed(1).replace(/\.0$/, '')}K`;
-  return String(num);
-}
-
 function channelAvatarPalette(name) {
   const palettes = [
     ['#d4af37', '#2b220b'],
@@ -117,32 +386,11 @@ function channelAvatarPalette(name) {
 }
 
 function buildHandleFromChannel(name) {
-  const clean = String(name || 'animeuniverse')
+  const clean = String(name || 'Creator')
     .replace(/^@+/, '')
     .replace(/\s+/g, '')
     .slice(0, 28);
-  return clean ? `@${clean}` : '@YouTube';
-}
-
-export function isValidYouTubeId(id) {
-  return YT_ID_RE.test(String(id || '').trim());
-}
-
-export function buildYouTubeThumbnailUrl(youtubeId) {
-  const clean = String(youtubeId || '').trim();
-  return isValidYouTubeId(clean) ? `https://i.ytimg.com/vi/${clean}/hqdefault.jpg` : '';
-}
-
-export function sanitizeReelThumbUrl(rawUrl, youtubeId) {
-  const fallback = buildYouTubeThumbnailUrl(youtubeId);
-  try {
-    const u = new URL(String(rawUrl || '').trim());
-    const h = u.hostname.toLowerCase();
-    if (u.protocol === 'https:' && (h === 'i.ytimg.com' || h === 'img.youtube.com' || h.endsWith('.ytimg.com'))) {
-      return u.toString();
-    }
-  } catch (_) {}
-  return fallback;
+  return clean ? `@${clean}` : '@Creator';
 }
 
 function classifyDiscoveryFailure(err) {
@@ -153,7 +401,7 @@ function classifyDiscoveryFailure(err) {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       initStatus: 'offline',
-      error: 'You are offline. Reconnect to discover and stream anime Reels.'
+      error: 'You are offline. Reconnect to discover and watch fan-made anime Reels.'
     };
   }
   if (
@@ -165,25 +413,25 @@ function classifyDiscoveryFailure(err) {
   ) {
     return {
       initStatus: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'network_error',
-      error: 'Network request failed while loading the Reels discovery service.'
+      error: 'Network request failed while loading fan-made anime Reels.'
     };
   }
   if (status === 429 || lower.includes('quota_exceeded') || lower.includes('quotaexceeded') || lower.includes('daily quota')) {
     return {
       initStatus: 'quota_exceeded',
-      error: msg || 'YouTube Data API daily quota exceeded. Please try again later.'
+      error: msg || 'YouTube Data API daily quota exceeded. Discovery will resume when quota resets.'
     };
   }
   if (status === 404 || lower.includes('requested function was not found') || lower.includes('"not_found"')) {
     return {
       initStatus: 'init_failed',
-      error: 'The Supabase Edge Function "feed-reels-discovery" is not deployed yet. Deploy it and configure YOUTUBE_API_KEY in Edge Function Secrets.'
+      error: 'Reels discovery service ("feed-reels-discovery") is not deployed in Supabase yet.'
     };
   }
   if (status === 503 || lower.includes('youtube_api_key')) {
     return {
       initStatus: 'init_failed',
-      error: 'Server secret YOUTUBE_API_KEY is missing in Supabase Edge Function Secrets.'
+      error: 'YOUTUBE_API_KEY is not configured in Supabase Edge Function Secrets.'
     };
   }
   if (status === 401 || status === 403) {
@@ -194,150 +442,8 @@ function classifyDiscoveryFailure(err) {
   }
   return {
     initStatus: 'init_failed',
-    error: msg || 'Unable to initialize Reels right now.'
+    error: msg || 'Unable to load verified fan-made Reels right now.'
   };
-}
-
-const PUBLIC_REELS_ANILIST_VARS = {
-  all: { sort: ['TRENDING_DESC', 'POPULARITY_DESC'] },
-  anime_edit: { sort: ['TRENDING_DESC'], genre: 'Action' },
-  donghua_edit: { sort: ['POPULARITY_DESC', 'TRENDING_DESC'], country: 'CN' },
-  amv: { sort: ['POPULARITY_DESC'], format: 'MUSIC' },
-  music_edit: { sort: ['SCORE_DESC', 'TRENDING_DESC'], format: 'MUSIC' },
-  phonk_edit: { sort: ['FAVOURITES_DESC'], format: 'MUSIC' },
-  recent: { sort: ['START_DATE_DESC'], startAfter: 20240101 },
-  classic: { sort: ['SCORE_DESC'], startBefore: 20120101 },
-  popular: { sort: ['POPULARITY_DESC'] },
-  multilingual: { sort: ['TRENDING_DESC'], country: 'KR' }
-};
-
-function stripHtmlTags(raw) {
-  return String(raw || '')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-async function discoverPublicAnimeReels(category = 'all', page = 1, seenIds = new Set(), unavailableMap = new Map()) {
-  if (typeof fetch !== 'function') return { ok: false, items: [], hasMore: false };
-  const vars = PUBLIC_REELS_ANILIST_VARS[category] || PUBLIC_REELS_ANILIST_VARS.all;
-  const query = `query ($page: Int, $sort: [MediaSort], $country: CountryCode, $format: MediaFormat, $genre: String, $startBefore: FuzzyDateInt, $startAfter: FuzzyDateInt) {
-    Page(page: $page, perPage: 14) {
-      pageInfo { hasNextPage }
-      media(type: ANIME, isAdult: false, sort: $sort, countryOfOrigin: $country, format: $format, genre: $genre, startDate_lesser: $startBefore, startDate_greater: $startAfter) {
-        id
-        countryOfOrigin
-        format
-        genres
-        seasonYear
-        description(asHtml: false)
-        title { romaji english }
-        trailer { id site thumbnail }
-      }
-    }
-  }`;
-
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
-  let gqlJson = null;
-  try {
-    const resp = await fetch('https://graphql.anilist.co', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ query, variables: { page, ...vars } }),
-      ...(controller ? { signal: controller.signal } : {})
-    });
-    if (!resp.ok) {
-      return { ok: false, items: [], hasMore: false, error: `Public catalog returned HTTP ${resp.status}` };
-    }
-    gqlJson = await resp.json();
-  } catch (err) {
-    return { ok: false, items: [], hasMore: false, error: err?.message || 'Unable to contact public anime catalog.' };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-
-  const pageObj = gqlJson?.data?.Page;
-  const hasMore = Boolean(pageObj?.pageInfo?.hasNextPage);
-  const rawMedia = Array.isArray(pageObj?.media) ? pageObj.media : [];
-  const candidates = [];
-  const localSeen = new Set(seenIds);
-
-  for (const m of rawMedia) {
-    if (String(m?.trailer?.site || '').toLowerCase() !== 'youtube') continue;
-    const ytId = String(m?.trailer?.id || '').trim();
-    if (!isValidYouTubeId(ytId) || localSeen.has(ytId) || unavailableMap.has(ytId)) continue;
-    localSeen.add(ytId);
-    const title = String(m?.title?.english || m?.title?.romaji || 'Anime Reel').trim();
-    const genres = Array.isArray(m?.genres) ? m.genres.slice(0, 3).join(' · ') : '';
-    const yearTag = m?.seasonYear ? `${m.seasonYear}` : '';
-    const rawDesc = stripHtmlTags(m?.description || '');
-    const captionPrefix = [genres, yearTag].filter(Boolean).join(' • ');
-    const fullDesc = [captionPrefix, rawDesc].filter(Boolean).join(' — ').slice(0, 260);
-    candidates.push({
-      id: `pub-${ytId}`,
-      youtube_id: ytId,
-      title,
-      description: fullDesc,
-      channel_title: 'YouTube',
-      thumbnail_url: sanitizeReelThumbUrl(m?.trailer?.thumbnail, ytId),
-      category: category === 'all' ? (m?.countryOfOrigin === 'CN' ? 'donghua_edit' : m?.format === 'MUSIC' ? 'amv' : 'anime_edit') : category,
-      language: m?.countryOfOrigin === 'CN' ? 'zh' : m?.countryOfOrigin === 'KR' ? 'ko' : 'en',
-      duration_seconds: null,
-      video_width: 16,
-      video_height: 9,
-      is_vertical: false
-    });
-  }
-
-  if (candidates.length === 0) {
-    return { ok: true, items: [], hasMore };
-  }
-
-  // Verify up to 8 candidates via official public YouTube oEmbed (bounded 4.5s timeout)
-  const toVerify = candidates.slice(0, 8);
-  const verified = [];
-  await Promise.all(
-    toVerify.map(async (item) => {
-      const oCtrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const oTimer = oCtrl ? setTimeout(() => oCtrl.abort(), 4500) : null;
-      try {
-        const oUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${item.youtube_id}`)}&format=json`;
-        const r = await fetch(oUrl, { method: 'GET', ...(oCtrl ? { signal: oCtrl.signal } : {}) });
-        if (r.status === 401 || r.status === 403 || r.status === 404) {
-          unavailableMap.set(item.youtube_id, 'This video cannot be embedded on YouTube.');
-          return;
-        }
-        if (r.ok) {
-          const meta = await r.json().catch(() => null);
-          const vw = Number(meta?.width || 16);
-          const vh = Number(meta?.height || 9);
-          verified.push({
-            ...item,
-            title: String(meta?.title || item.title).slice(0, 220),
-            channel_title: String(meta?.author_name || item.channel_title || 'YouTube').slice(0, 120),
-            thumbnail_url: sanitizeReelThumbUrl(meta?.thumbnail_url || item.thumbnail_url, item.youtube_id),
-            video_width: vw > 0 ? vw : 16,
-            video_height: vh > 0 ? vh : 9,
-            is_vertical: vh > vw
-          });
-          return;
-        }
-        verified.push(item);
-      } catch (_) {
-        verified.push(item);
-      } finally {
-        if (oTimer) clearTimeout(oTimer);
-      }
-    })
-  );
-
-  const verifiedById = new Map(verified.map((v) => [v.youtube_id, v]));
-  const ordered = toVerify.map((c) => verifiedById.get(c.youtube_id)).filter(Boolean);
-  return { ok: true, items: ordered, hasMore };
 }
 
 function readLocalJson(key, fallback) {
@@ -355,18 +461,53 @@ function writeLocalJson(key, val) {
   } catch (_) {}
 }
 
+function createFreshSeed() {
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
 export function createFeedReelsController(bridge) {
+  const initSeed = (() => {
+    try {
+      const raw = sessionStorage.getItem(REELS_SEED_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.seed && Date.now() - Number(parsed.ts || 0) < SEED_TTL_MS) {
+          return String(parsed.seed);
+        }
+      }
+    } catch (_) {}
+    const fresh = createFreshSeed();
+    try { sessionStorage.setItem(REELS_SEED_KEY, JSON.stringify({ seed: fresh, ts: Date.now() })); } catch (_) {}
+    return fresh;
+  })();
+
+  const viewedMap = (() => {
+    const m = new Map();
+    const raw = readLocalJson(REELS_VIEWED_KEY, {});
+    const now = Date.now();
+    if (raw && typeof raw === 'object') {
+      for (const [ytId, ts] of Object.entries(raw)) {
+        const nTs = Number(ts || 0);
+        if (isValidYouTubeId(ytId) && now - nTs < VIEWED_TTL_MS) {
+          m.set(ytId, nTs);
+        }
+      }
+    }
+    return m;
+  })();
+
   const state = {
     reels: [],
     currentIndex: 0,
-    category: 'all',
     poolTotal: null,
+    feedSeed: initSeed,
     // Separate explicit initialization & playback states:
-    // 'initializing' | 'loading_videos' | 'ready' | 'empty_pool' | 'empty_category' | 'empty_saved' | 'network_error' | 'offline' | 'quota_exceeded' | 'init_failed'
+    // 'initializing' | 'loading_videos' | 'ready' | 'empty_pool' | 'network_error' | 'offline' | 'quota_exceeded' | 'init_failed' | 'playback_error'
     initStatus: 'initializing',
     loading: false,
     loadingMore: false,
     hasMore: true,
+    nextOffset: 0,
     error: '',
     offline: typeof navigator !== 'undefined' ? !navigator.onLine : false,
     syncingAdmin: false,
@@ -380,6 +521,7 @@ export function createFeedReelsController(bridge) {
     isPlaying: false,
     autoplayBlocked: false,
     centerFlashIcon: '', // 'play' | 'pause' | ''
+    isFullscreen: false,
     fitMode: (() => {
       try { return localStorage.getItem(REELS_FIT_MODE_KEY) === 'fill' ? 'fill' : 'fit'; } catch (_) { return 'fit'; }
     })(),
@@ -389,28 +531,8 @@ export function createFeedReelsController(bridge) {
     currentTime: 0,
     duration: 0,
     seeking: false,
-    playbackRate: 1,
-    availableRates: [1],
-    speedMenuOpen: false,
-    longPressActive: false,
-    longPressRestoreRate: 1,
     expandedCaptions: new Set(),
-    unavailableMap: new Map(),
-    returnToChatOnBack: false,
-
-    // Social engagement (Likes, Saves, Comments Drawer)
-    likedSet: new Set(Object.keys(readLocalJson(REELS_LIKES_STORAGE_KEY, {}))),
-    likeCounts: readLocalJson(REELS_LIKES_STORAGE_KEY, {}),
-    savedMap: new Map(Object.entries(readLocalJson(REELS_SAVES_STORAGE_KEY, {}))),
-    commentCounts: {},
-
-    // Inline Comments Drawer (backed by existing feed_chat_messages)
-    commentsOpen: false,
-    commentsForId: null,
-    commentsLoading: false,
-    commentsPosting: false,
-    commentsDraft: '',
-    commentsList: []
+    unavailableMap: new Map()
   };
 
   let containerEl = null;
@@ -420,27 +542,47 @@ export function createFeedReelsController(bridge) {
   let autoplayWatchTimer = null;
   let centerFlashTimer = null;
   let wheelLockUntil = 0;
-  let longPressTimer = null;
-  let longPressStartX = 0;
-  let longPressStartY = 0;
-  let lastTapAt = 0;
-  let singleTapTimer = null;
   let programmaticScrollLockUntil = 0;
+  let discoveryAttempted = false;
+  let supportsExtendedRpc = true;
   const preloadedThumbs = new Set();
-  const discoveryAttemptedByCat = new Set();
-  const sourceModeByCat = new Map();
-  const publicPageByCat = new Map();
   let keydownBound = null;
-  let keyupBound = null;
   let onlineBound = null;
   let offlineBound = null;
   let visibilityBound = null;
-  let onShareRequest = null;
-  let onReturnToChat = null;
-  let onOpenFeedChat = null;
+  let fullscreenBound = null;
 
   function esc(v) {
     return bridge.escapeHtml(String(v ?? ''));
+  }
+
+  function rotateFeedSeed() {
+    state.feedSeed = createFreshSeed();
+    try {
+      sessionStorage.setItem(REELS_SEED_KEY, JSON.stringify({ seed: state.feedSeed, ts: Date.now() }));
+    } catch (_) {}
+    return state.feedSeed;
+  }
+
+  function markReelViewed(youtubeId) {
+    if (!isValidYouTubeId(youtubeId)) return;
+    viewedMap.set(youtubeId, Date.now());
+    if (viewedMap.size > MAX_VIEWED_MEMORY) {
+      const oldest = Array.from(viewedMap.entries()).sort((a, b) => a[1] - b[1]);
+      while (viewedMap.size > MAX_VIEWED_MEMORY && oldest.length > 0) {
+        viewedMap.delete(oldest.shift()[0]);
+      }
+    }
+    const obj = {};
+    viewedMap.forEach((ts, k) => { obj[k] = ts; });
+    writeLocalJson(REELS_VIEWED_KEY, obj);
+  }
+
+  function getRecentlyViewedList() {
+    return Array.from(viewedMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 80)
+      .map((e) => e[0]);
   }
 
   function boundedSupabaseRequest(path, method = 'GET', body = undefined, timeoutMs = 10000) {
@@ -459,40 +601,29 @@ export function createFeedReelsController(bridge) {
     try { sessionStorage.setItem(REELS_MUTE_KEY, state.isMuted ? '1' : '0'); } catch (_) {}
   }
 
-  function persistLikesLocal() {
-    const out = {};
-    state.likedSet.forEach((ytId) => {
-      out[ytId] = Math.max(1, Number(state.likeCounts[ytId] || 1));
-    });
-    writeLocalJson(REELS_LIKES_STORAGE_KEY, out);
-  }
-
-  function persistSavesLocal() {
-    const out = {};
-    state.savedMap.forEach((meta, ytId) => {
-      out[ytId] = meta;
-    });
-    writeLocalJson(REELS_SAVES_STORAGE_KEY, out);
-  }
-
-  function readCachedReels(category) {
+  function readCachedReels() {
     try {
-      const raw = sessionStorage.getItem(`${REELS_CACHE_KEY}:${category}`);
+      const raw = sessionStorage.getItem(REELS_CACHE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || !Array.isArray(parsed.items)) return null;
-      if (Date.now() - Number(parsed.ts || 0) > 5 * 60 * 1000) return null;
+      if (Date.now() - Number(parsed.ts || 0) > 6 * 60 * 1000) return null;
       return parsed;
     } catch (_) {
       return null;
     }
   }
 
-  function writeCachedReels(category, items, hasMore, sourceMode = 'supabase') {
+  function writeCachedReels(items, hasMore, nextOffset) {
     try {
       sessionStorage.setItem(
-        `${REELS_CACHE_KEY}:${category}`,
-        JSON.stringify({ items: items.slice(0, 60), hasMore: Boolean(hasMore), sourceMode, ts: Date.now() })
+        REELS_CACHE_KEY,
+        JSON.stringify({
+          items: items.slice(0, 80),
+          hasMore: Boolean(hasMore),
+          nextOffset: Number(nextOffset || items.length),
+          ts: Date.now()
+        })
       );
     } catch (_) {}
   }
@@ -504,23 +635,28 @@ export function createFeedReelsController(bridge) {
   function isSlideLandscape(reel) {
     if (!reel) return false;
     if (reel.is_vertical === true) return false;
-    const w = Number(reel.video_width || 16);
-    const h = Number(reel.video_height || 9);
-    return w >= h;
+    if (reel.is_vertical === false) return true;
+    const w = Number(reel.video_width || 9);
+    const h = Number(reel.video_height || 16);
+    return w > h;
   }
 
   function prewarmNearbyReels(allowLoadMore = true) {
-    const nextReel = state.reels[state.currentIndex + 1];
-    if (nextReel?.youtube_id) {
-      const url = nextReel.thumbnail_url || buildYouTubeThumbnailUrl(nextReel.youtube_id);
-      if (url && !preloadedThumbs.has(url)) {
-        preloadedThumbs.add(url);
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = url;
+    for (const delta of [1, 2]) {
+      const upcoming = state.reels[state.currentIndex + delta];
+      if (upcoming?.youtube_id) {
+        const url = upcoming.thumbnail_url || buildYouTubeThumbnailUrl(upcoming.youtube_id);
+        if (url && !preloadedThumbs.has(url)) {
+          preloadedThumbs.add(url);
+          if (typeof Image === 'function') {
+            const img = new Image();
+            img.decoding = 'async';
+            img.src = url;
+          }
+        }
       }
     }
-    if (allowLoadMore && state.category !== 'saved' && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 3) {
+    if (allowLoadMore && state.hasMore && !state.loadingMore && state.reels.length - state.currentIndex <= 3) {
       fetchReelsPage(false);
     }
   }
@@ -581,7 +717,6 @@ export function createFeedReelsController(bridge) {
   function destroyPlayer() {
     stopProgressLoop();
     clearAutoplayWatch();
-    endLongPressBoost(false);
     if (state.player) {
       try { state.player.stopVideo?.(); } catch (_) {}
       try { state.player.destroy?.(); } catch (_) {}
@@ -595,7 +730,6 @@ export function createFeedReelsController(bridge) {
     state.currentTime = 0;
     state.duration = 0;
 
-    // Clear all player mount slots across slides so zero orphaned iframes remain
     if (containerEl) {
       containerEl.querySelectorAll('.au-reel-yt-host').forEach((host) => {
         host.innerHTML = '';
@@ -608,93 +742,11 @@ export function createFeedReelsController(bridge) {
 
   function pausePlayback() {
     clearAutoplayWatch();
-    endLongPressBoost(false);
     if (state.player && state.playerReady) {
       try { state.player.pauseVideo?.(); } catch (_) {}
     }
     state.isPlaying = false;
     syncControlsDom();
-  }
-
-  function refreshAvailableRates() {
-    if (!state.player || !state.playerReady) return;
-    try {
-      const rates = state.player.getAvailablePlaybackRates?.();
-      if (Array.isArray(rates) && rates.length > 0) {
-        state.availableRates = rates.filter((n) => typeof n === 'number' && n > 0);
-      } else {
-        state.availableRates = [1];
-      }
-      const curRate = Number(state.player.getPlaybackRate?.() || 1);
-      if (curRate > 0) state.playbackRate = curRate;
-    } catch (_) {
-      state.availableRates = [1];
-    }
-    syncControlsDom();
-  }
-
-  function applyPlaybackRate(rate, silent = false) {
-    if (!state.player || !state.playerReady) return false;
-    const supported = state.availableRates;
-    if (!supported.includes(rate)) {
-      if (!silent) {
-        bridge.showToast('Playback speed change is not supported for this video.', true);
-      }
-      return false;
-    }
-    try {
-      state.player.setPlaybackRate(rate);
-      state.playbackRate = rate;
-      syncControlsDom();
-      return true;
-    } catch (_) {
-      if (!silent) bridge.showToast('Unable to change speed on this video.', true);
-      return false;
-    }
-  }
-
-  function beginLongPressBoost() {
-    if (!state.active || !state.player || !state.playerReady || state.longPressActive) return;
-    const reel = getCurrentReel();
-    if (!reel || state.unavailableMap.has(reel.youtube_id)) return;
-
-    refreshAvailableRates();
-    const targetRate = state.availableRates.includes(2)
-      ? 2
-      : state.availableRates.filter((r) => r > state.playbackRate).sort((a, b) => b - a)[0];
-
-    if (!targetRate) {
-      bridge.showToast('2× speed is not supported by this video player.', false);
-      return;
-    }
-    state.longPressRestoreRate = state.playbackRate || 1;
-    state.longPressActive = true;
-    try {
-      state.player.setPlaybackRate(targetRate);
-      state.playbackRate = targetRate;
-      if (!state.isPlaying) state.player.playVideo?.();
-    } catch (_) {
-      state.longPressActive = false;
-      return;
-    }
-    syncControlsDom();
-  }
-
-  function endLongPressBoost(syncUi = true) {
-    if (longPressTimer) {
-      clearTimeout(longPressTimer);
-      longPressTimer = null;
-    }
-    if (!state.longPressActive) return;
-    const restore = state.longPressRestoreRate || 1;
-    state.longPressActive = false;
-    if (state.player && state.playerReady) {
-      try {
-        state.player.setPlaybackRate(restore);
-        state.playbackRate = restore;
-      } catch (_) {}
-    }
-    if (syncUi) syncControlsDom();
   }
 
   function togglePlayPause() {
@@ -738,458 +790,81 @@ export function createFeedReelsController(bridge) {
     }
   }
 
-  async function toggleLike(reel = getCurrentReel(), forceLike = false) {
-    if (!reel || !isValidYouTubeId(reel.youtube_id)) return;
-    const ytId = reel.youtube_id;
-    const already = state.likedSet.has(ytId);
-    if (forceLike && already) {
-      syncActionRailDom(ytId);
-      return;
-    }
-
-    const nextLiked = forceLike ? true : !already;
-    const prevCount = Math.max(0, Number(state.likeCounts[ytId] || 0));
-    if (nextLiked) {
-      state.likedSet.add(ytId);
-      state.likeCounts[ytId] = prevCount + (already ? 0 : 1);
-    } else {
-      state.likedSet.delete(ytId);
-      state.likeCounts[ytId] = Math.max(0, prevCount - 1);
-    }
-    persistLikesLocal();
-    syncActionRailDom(ytId);
-
-    if (bridge.getSession()?.accessToken) {
-      try {
-        const res = await bridge.supabaseRequest('/rest/v1/rpc/toggle_feed_reel_like', 'POST', {
-          p_youtube_id: ytId
-        });
-        if (res && typeof res.liked === 'boolean') {
-          if (res.liked) state.likedSet.add(ytId);
-          else state.likedSet.delete(ytId);
-          if (typeof res.like_count === 'number') state.likeCounts[ytId] = res.like_count;
-          persistLikesLocal();
-          syncActionRailDom(ytId);
-        }
-      } catch (_) {
-        // Silent local persistence if RPC is not yet deployed remotely
-      }
-    }
-  }
-
-  async function toggleSave(reel = getCurrentReel()) {
-    if (!reel || !isValidYouTubeId(reel.youtube_id)) return;
-    const ytId = reel.youtube_id;
-    const nextSaved = !state.savedMap.has(ytId);
-    const compactMeta = {
-      id: reel.id || `saved-${ytId}`,
-      youtube_id: ytId,
-      title: String(reel.title || 'Anime Reel').slice(0, 220),
-      description: String(reel.description || '').slice(0, 260),
-      channel_title: String(reel.channel_title || 'YouTube').slice(0, 120),
-      thumbnail_url: sanitizeReelThumbUrl(reel.thumbnail_url, ytId),
-      category: reel.category || 'anime_edit',
-      language: reel.language || 'en',
-      duration_seconds: reel.duration_seconds || null,
-      video_width: reel.video_width || 16,
-      video_height: reel.video_height || 9,
-      is_vertical: Boolean(reel.is_vertical)
-    };
-
-    if (nextSaved) {
-      state.savedMap.set(ytId, compactMeta);
-      bridge.showToast('Saved reel to your collection.');
-    } else {
-      state.savedMap.delete(ytId);
-      bridge.showToast('Removed from Saved reels.');
-    }
-    persistSavesLocal();
-    syncActionRailDom(ytId);
-
-    if (bridge.getSession()?.accessToken) {
-      try {
-        await bridge.supabaseRequest('/rest/v1/rpc/toggle_feed_reel_save', 'POST', {
-          p_youtube_id: ytId,
-          p_reel_meta: compactMeta
-        });
-      } catch (_) {
-        // Silent local persistence fallback
-      }
-    }
-
-    if (state.category === 'saved' && !nextSaved) {
-      state.reels = Array.from(state.savedMap.values());
-      if (state.currentIndex >= state.reels.length) {
-        state.currentIndex = Math.max(0, state.reels.length - 1);
-      }
-      if (state.reels.length === 0) state.initStatus = 'empty_saved';
-      destroyPlayer();
-      render();
-      if (state.active && state.reels.length > 0) mountActivePlayer();
-    }
-  }
-
-  async function syncEngagementCounts(reelsList) {
-    const ids = (reelsList || []).map((r) => r.youtube_id).filter(isValidYouTubeId);
-    if (!ids.length) return;
-    try {
-      const res = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_reel_engagement', 'POST', {
-        p_youtube_ids: ids.slice(0, 30)
-      });
-      const stats = res?.stats;
-      if (stats && typeof stats === 'object') {
-        for (const [ytId, entry] of Object.entries(stats)) {
-          if (typeof entry.like_count === 'number') {
-            state.likeCounts[ytId] = Math.max(entry.like_count, state.likedSet.has(ytId) ? 1 : 0);
-          }
-          if (typeof entry.comment_count === 'number') {
-            state.commentCounts[ytId] = entry.comment_count;
-          }
-          if (bridge.getSession()?.userId) {
-            if (entry.liked === true) state.likedSet.add(ytId);
-            if (entry.saved === true && !state.savedMap.has(ytId)) {
-              const matched = reelsList.find((r) => r.youtube_id === ytId);
-              if (matched) state.savedMap.set(ytId, matched);
-            }
-          }
-        }
-        persistLikesLocal();
-        persistSavesLocal();
-        syncActionRailDom(getCurrentReel()?.youtube_id);
-      }
-    } catch (_) {}
-  }
-
-  function syncActionRailDom(youtubeId) {
-    if (!containerEl || !youtubeId) return;
-    const slide = containerEl.querySelector(`.au-reel-slide[data-youtube-id="${youtubeId}"]`);
-    if (!slide) return;
-
-    const isLiked = state.likedSet.has(youtubeId);
-    const likeCount = Math.max(0, Number(state.likeCounts[youtubeId] || (isLiked ? 1 : 0)));
-    const likeBtn = slide.querySelector('[data-reel-action="like"]');
-    if (likeBtn) {
-      likeBtn.classList.toggle('is-active', isLiked);
-      likeBtn.setAttribute('aria-pressed', isLiked ? 'true' : 'false');
-      const cntEl = likeBtn.querySelector('.au-reel-rail-count');
-      if (cntEl) cntEl.textContent = likeCount > 0 ? formatCompactCount(likeCount) : 'Like';
-    }
-
-    const isSaved = state.savedMap.has(youtubeId);
-    const saveBtn = slide.querySelector('[data-reel-action="save"]');
-    if (saveBtn) {
-      saveBtn.classList.toggle('is-active', isSaved);
-      saveBtn.setAttribute('aria-pressed', isSaved ? 'true' : 'false');
-      const cntEl = saveBtn.querySelector('.au-reel-rail-count');
-      if (cntEl) cntEl.textContent = isSaved ? 'Saved' : 'Save';
-    }
-
-    const commentBtn = slide.querySelector('[data-reel-action="comment"] .au-reel-rail-count');
-    if (commentBtn) {
-      const cCount = Number(state.commentCounts[youtubeId] || 0);
-      commentBtn.textContent = cCount > 0 ? formatCompactCount(cCount) : 'Chat';
-    }
-  }
-
-  function spawnHeartBurst(slideEl, clientX, clientY) {
-    if (!slideEl || typeof slideEl.getBoundingClientRect !== 'function') return;
-    const rect = slideEl.getBoundingClientRect();
-    const x = clientX ? clientX - rect.left : rect.width / 2;
-    const y = clientY ? clientY - rect.top : rect.height / 2;
-    const burst = document.createElement('div');
-    burst.className = 'au-reel-heart-burst';
-    burst.style.left = `${x}px`;
-    burst.style.top = `${y}px`;
-    burst.innerHTML = '❤️';
-    slideEl.appendChild(burst);
-    setTimeout(() => burst.remove(), 680);
-  }
-
-  // ---- Inline Reel Comments Drawer (reuses existing feed_chat_messages) ----
-  async function openCommentsDrawer(reel = getCurrentReel()) {
-    if (!reel || !isValidYouTubeId(reel.youtube_id)) return;
-    state.commentsOpen = true;
-    state.commentsForId = reel.youtube_id;
-    state.commentsLoading = true;
-    renderCommentsDrawer();
+  async function toggleDesktopFullscreen() {
+    if (typeof document === 'undefined' || !containerEl) return;
+    const targetEl =
+      containerEl.querySelector('.au-reel-viewport-wrap') ||
+      containerEl.querySelector('.au-reels-shell') ||
+      containerEl;
 
     try {
-      let rows = [];
-      try {
-        const res = await bridge.supabaseRequest('/rest/v1/rpc/get_reel_chat_comments', 'POST', {
-          p_youtube_id: reel.youtube_id,
-          p_limit: 40
-        });
-        if (Array.isArray(res?.comments)) rows = res.comments;
-      } catch (rpcErr) {
-        if (bridge.getSession()?.accessToken) {
-          const fallback = await bridge.supabaseRequest('/rest/v1/rpc/get_feed_chat_messages', 'POST', {
-            p_limit: 60,
-            p_before_created_at: null
-          });
-          const msgs = Array.isArray(fallback?.messages) ? fallback.messages : [];
-          rows = msgs
-            .filter((m) => !m.deleted_at && m.shared_reel?.youtube_id === reel.youtube_id)
-            .reverse();
-        }
-      }
-      if (state.commentsForId === reel.youtube_id) {
-        state.commentsList = rows;
-        state.commentCounts[reel.youtube_id] = rows.length;
-        syncActionRailDom(reel.youtube_id);
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+      if (fsEl) {
+        if (typeof document.exitFullscreen === 'function') await document.exitFullscreen();
+        else if (typeof document.webkitExitFullscreen === 'function') await document.webkitExitFullscreen();
+        state.isFullscreen = false;
+      } else if (typeof targetEl.requestFullscreen === 'function') {
+        await targetEl.requestFullscreen();
+        state.isFullscreen = true;
+      } else if (typeof targetEl.webkitRequestFullscreen === 'function') {
+        await targetEl.webkitRequestFullscreen();
+        state.isFullscreen = true;
+      } else {
+        bridge.showToast('Fullscreen is not supported in this window.', false);
       }
     } catch (_) {
-      if (state.commentsForId === reel.youtube_id) state.commentsList = [];
-    } finally {
-      state.commentsLoading = false;
-      renderCommentsDrawer();
+      state.isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
     }
-  }
-
-  function closeCommentsDrawer() {
-    if (!state.commentsOpen) return;
-    state.commentsOpen = false;
-    state.commentsDraft = '';
-    renderCommentsDrawer();
-  }
-
-  async function submitReelComment() {
-    const reel = getCurrentReel();
-    if (!reel || state.commentsPosting) return;
-    if (!bridge.getSession()?.userId) {
-      bridge.showToast('Sign in to comment on Reels.', true);
-      return;
-    }
-    const clean = String(state.commentsDraft || '').trim();
-    if (!clean) return;
-    state.commentsPosting = true;
-    renderCommentsDrawer();
-    try {
-      const sharedReelPayload = {
-        youtube_id: reel.youtube_id,
-        title: String(reel.title || 'Anime Reel').slice(0, 200),
-        channel_title: String(reel.channel_title || 'YouTube').slice(0, 120),
-        thumbnail_url: sanitizeReelThumbUrl(reel.thumbnail_url, reel.youtube_id),
-        source: 'YouTube',
-        category: reel.category || 'anime_edit'
-      };
-      const res = await bridge.supabaseRequest('/rest/v1/rpc/send_feed_chat_message', 'POST', {
-        p_content: clean,
-        p_reply_to: null,
-        p_shared_reel: sharedReelPayload,
-        p_client_nonce: `rc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-      });
-      const msg = res?.message;
-      if (msg) {
-        state.commentsList = [msg, ...state.commentsList];
-        state.commentCounts[reel.youtube_id] = state.commentsList.length;
-        syncActionRailDom(reel.youtube_id);
-      }
-      state.commentsDraft = '';
-      bridge.showToast('Comment posted to Reel & Feed Chat.');
-    } catch (err) {
-      bridge.showToast(err?.message || 'Unable to post comment right now.', true);
-    } finally {
-      state.commentsPosting = false;
-      renderCommentsDrawer();
-    }
-  }
-
-  function renderCommentsDrawer() {
-    const slot = containerEl?.querySelector('#au-reel-comments-slot');
-    if (!slot) return;
-    if (!state.commentsOpen) {
-      slot.innerHTML = '';
-      return;
-    }
-    const reel = getCurrentReel();
-    const isAuthed = Boolean(bridge.getSession()?.userId);
-
-    const listHtml = state.commentsLoading
-      ? `<div class="au-reel-comments-empty"><span class="au-reel-mini-spin"></span> Loading community discussion...</div>`
-      : state.commentsList.length === 0
-        ? `<div class="au-reel-comments-empty">No comments on this Reel yet. Start the discussion — messages sync directly with Feed Chat!</div>`
-        : state.commentsList
-            .map((c) => {
-              const avKey =
-                typeof bridge.normalizeAvatarCompositeKey === 'function'
-                  ? bridge.normalizeAvatarCompositeKey(c.avatar_key, c.avatar_url, c.avatar_frame)
-                  : c.avatar_key || 'avatar_1';
-              const bodyHtml =
-                typeof bridge.renderMentionHighlightedHtml === 'function'
-                  ? bridge.renderMentionHighlightedHtml(c.content || '', [])
-                  : esc(c.content || '');
-              return `
-                <div class="au-reel-comment-row">
-                  ${bridge.renderAvatarCircle(avKey, c.username || 'Member', 32)}
-                  <div class="au-reel-comment-body">
-                    <div class="au-reel-comment-head">
-                      <span class="au-reel-comment-user">${esc(c.username || 'Member')}</span>
-                    </div>
-                    <div class="au-reel-comment-text">${bodyHtml}</div>
-                  </div>
-                </div>
-              `;
-            })
-            .join('');
-
-    slot.innerHTML = `
-      <div class="au-reel-comments-backdrop" data-reel-comments-close="1">
-        <div class="au-reel-comments-sheet" role="dialog" aria-label="Reel comments" onclick="event.stopPropagation()">
-          <div class="au-reel-comments-handle"></div>
-          <div class="au-reel-comments-head">
-            <div>
-              <h4>Reel Discussion</h4>
-              <span class="au-reel-comments-sub">${esc((reel?.title || 'Anime Reel').slice(0, 64))}</span>
-            </div>
-            <div class="au-reel-comments-head-actions">
-              <button type="button" class="au-feed-btn-secondary au-btn-xs" data-reel-open-chat="1">Full Chat →</button>
-              <button type="button" class="au-share-close-btn" data-reel-comments-close="1" aria-label="Close comments">✕</button>
-            </div>
-          </div>
-          <div class="au-reel-comments-list">${listHtml}</div>
-          <div class="au-reel-comments-composer">
-            ${
-              isAuthed
-                ? `<input id="au-reel-comment-input" type="text" maxlength="500" placeholder="Add a comment on this Reel..." value="${esc(state.commentsDraft)}" />
-                   <button type="button" class="au-feed-btn-primary au-btn-xs" data-reel-comment-send="1" ${state.commentsPosting ? 'disabled' : ''}>
-                     ${state.commentsPosting ? '...' : 'Post'}
-                   </button>`
-                : `<div class="au-reel-comments-guest">Sign in to post comments synced with Feed Chat.</div>`
-            }
-          </div>
-        </div>
-      </div>
-    `;
-
-    if (typeof bridge.hydrateVisibleEmojiNodes === 'function') {
-      bridge.hydrateVisibleEmojiNodes();
-    }
-
-    slot.querySelectorAll('[data-reel-comments-close]').forEach((el) => {
-      el.onclick = () => closeCommentsDrawer();
-    });
-    const fullChatBtn = slot.querySelector('[data-reel-open-chat]');
-    if (fullChatBtn) {
-      fullChatBtn.onclick = () => {
-        closeCommentsDrawer();
-        pausePlayback();
-        if (typeof onOpenFeedChat === 'function') onOpenFeedChat();
-        else if (typeof onReturnToChat === 'function') onReturnToChat();
-      };
-    }
-    const inp = slot.querySelector('#au-reel-comment-input');
-    if (inp) {
-      inp.oninput = () => {
-        state.commentsDraft = inp.value;
-      };
-      inp.onkeydown = (e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
-          e.preventDefault();
-          submitReelComment();
-        }
-      };
-      inp.focus();
-    }
-    const sendBtn = slot.querySelector('[data-reel-comment-send]');
-    if (sendBtn) {
-      sendBtn.onclick = () => submitReelComment();
-    }
-  }
-
-  function renderSpeedPopoverHtml() {
-    if (!state.speedMenuOpen) return '';
-    const rates = state.availableRates.length > 0 ? state.availableRates : [1];
-    const hasChoices = rates.length > 1;
-    return `
-      <div class="au-reel-speed-popover" role="menu" aria-label="Playback speed">
-        <div class="au-reel-speed-head">Speed</div>
-        ${
-          hasChoices
-            ? `<div class="au-reel-speed-list">
-                ${rates
-                  .map(
-                    (r) => `
-                  <button type="button" class="au-reel-speed-opt ${state.playbackRate === r ? 'active' : ''}" data-reel-rate="${r}">
-                    <span>${r === 1 ? '1× Normal' : `${r}×`}</span>
-                    ${state.playbackRate === r ? '<span>✓</span>' : ''}
-                  </button>`
-                  )
-                  .join('')}
-              </div>`
-            : `<div class="au-reel-speed-unavail">Speed selection is unavailable on this embed.</div>`
-        }
-      </div>
-    `;
-  }
-
-  function syncSpeedPopoverDom() {
-    const activeSlide = containerEl?.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
-    const wrap = activeSlide?.querySelector('.au-reel-speed-wrap');
-    if (!wrap) return;
-    const oldPop = wrap.querySelector('.au-reel-speed-popover');
-    if (oldPop) oldPop.remove();
-    if (state.speedMenuOpen) {
-      wrap.insertAdjacentHTML('beforeend', renderSpeedPopoverHtml());
-      wrap.querySelectorAll('[data-reel-rate]').forEach((btn) => {
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          const r = Number(btn.getAttribute('data-reel-rate') || 1);
-          state.speedMenuOpen = false;
-          applyPlaybackRate(r);
-          syncSpeedPopoverDom();
-        };
-      });
-    }
+    syncControlsDom();
   }
 
   function syncControlsDom() {
     if (!containerEl) return;
+    const wrap = containerEl.querySelector('.au-reel-viewport-wrap');
+    if (wrap) wrap.classList.toggle('is-fullscreen', state.isFullscreen);
+
     const activeSlide = containerEl.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
-    if (!activeSlide) return;
+    if (activeSlide) {
+      activeSlide.classList.toggle('is-playing-live', state.isPlaying && state.playerReady);
 
-    activeSlide.classList.toggle('is-playing-live', state.isPlaying && state.playerReady);
-
-    const flashEl = activeSlide.querySelector('.au-reel-center-flash');
-    if (flashEl) {
-      flashEl.classList.toggle('visible', Boolean(state.centerFlashIcon));
-      if (state.centerFlashIcon === 'pause') {
-        flashEl.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`;
-      } else if (state.centerFlashIcon === 'play') {
-        flashEl.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
+      const flashEl = activeSlide.querySelector('.au-reel-center-flash');
+      if (flashEl) {
+        flashEl.classList.toggle('visible', Boolean(state.centerFlashIcon));
+        if (state.centerFlashIcon === 'pause') {
+          flashEl.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1.2"/><rect x="14" y="4" width="4" height="16" rx="1.2"/></svg>`;
+        } else if (state.centerFlashIcon === 'play') {
+          flashEl.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>`;
+        }
       }
-    }
 
-    const autoplayCta = activeSlide.querySelector('.au-reel-tap-play-cta');
-    if (autoplayCta) {
-      autoplayCta.classList.toggle('visible', Boolean(state.autoplayBlocked && !state.isPlaying));
-    }
+      const autoplayCta = activeSlide.querySelector('.au-reel-tap-play-cta');
+      if (autoplayCta) {
+        autoplayCta.classList.toggle('visible', Boolean(state.autoplayBlocked && !state.isPlaying));
+      }
 
-    const muteBtn = activeSlide.querySelector('[data-reel-action="toggle-mute"]');
-    if (muteBtn) {
-      muteBtn.setAttribute('aria-label', state.isMuted ? 'Unmute' : 'Mute');
-      muteBtn.classList.toggle('is-active', !state.isMuted);
-      muteBtn.innerHTML = state.isMuted
-        ? `<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
-        : `<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
-    }
+      const muteBtn = activeSlide.querySelector('[data-reel-action="toggle-mute"]');
+      if (muteBtn) {
+        muteBtn.setAttribute('aria-label', state.isMuted ? 'Unmute' : 'Mute');
+        muteBtn.classList.toggle('is-active', !state.isMuted);
+        muteBtn.innerHTML = state.isMuted
+          ? `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
+          : `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+      }
 
-    const speedBtn = activeSlide.querySelector('[data-reel-action="toggle-speed"]');
-    if (speedBtn) {
-      speedBtn.textContent = `${state.playbackRate}×`;
-      speedBtn.classList.toggle('is-active', state.playbackRate !== 1);
-    }
+      const fsBtn = activeSlide.querySelector('[data-reel-action="toggle-fullscreen"]');
+      if (fsBtn) {
+        fsBtn.setAttribute('aria-label', state.isFullscreen ? 'Exit fullscreen' : 'Fullscreen');
+        fsBtn.classList.toggle('is-active', state.isFullscreen);
+        fsBtn.innerHTML = state.isFullscreen
+          ? `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
+          : `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+      }
 
-    const boostBadge = activeSlide.querySelector('.au-reel-boost-badge');
-    if (boostBadge) {
-      boostBadge.classList.toggle('visible', state.longPressActive);
-      boostBadge.textContent = `${state.playbackRate}× Speed`;
-    }
-
-    const loader = activeSlide.querySelector('.au-reel-buffer-pill');
-    if (loader) {
-      const reel = getCurrentReel();
-      loader.classList.toggle('visible', state.playerBuffering && !state.unavailableMap.has(reel?.youtube_id));
+      const loader = activeSlide.querySelector('.au-reel-buffer-pill');
+      if (loader) {
+        const reel = getCurrentReel();
+        loader.classList.toggle('visible', state.playerBuffering && !state.unavailableMap.has(reel?.youtube_id));
+      }
     }
 
     const counterEl = containerEl.querySelector('.au-reel-counter');
@@ -1217,7 +892,6 @@ export function createFeedReelsController(bridge) {
     const hostEl = activeSlide.querySelector('.au-reel-yt-host');
     if (!hostEl) return;
 
-    // Preserve active running iframe on the exact same active slide & video
     if (
       state.player &&
       state.playerReady &&
@@ -1235,13 +909,10 @@ export function createFeedReelsController(bridge) {
       return;
     }
 
-    // Strict single-player rule: destroy previous slide's player cleanly
     destroyPlayer();
     state.playerBuffering = true;
     state.playerMountedVideoId = reel.youtube_id;
     state.duration = Number(reel.duration_seconds || 0);
-    state.playbackRate = 1;
-    state.speedMenuOpen = false;
     syncControlsDom();
 
     try {
@@ -1257,9 +928,10 @@ export function createFeedReelsController(bridge) {
       const playerDomId = `au-reel-yt-inner-${state.currentIndex}-${reel.youtube_id}`;
       targetHost.innerHTML = `<div id="${playerDomId}"></div>`;
 
-      const origin = window.location?.origin && window.location.origin.startsWith('http')
-        ? window.location.origin
-        : undefined;
+      const origin =
+        window.location?.origin && window.location.origin.startsWith('http')
+          ? window.location.origin
+          : undefined;
 
       state.player = new YT.Player(playerDomId, {
         videoId: reel.youtube_id,
@@ -1288,13 +960,13 @@ export function createFeedReelsController(bridge) {
             }
             state.playerReady = true;
             state.playerBuffering = false;
+            markReelViewed(reel.youtube_id);
             try {
               if (state.isMuted) ev.target.mute();
               else ev.target.unMute();
               ev.target.playVideo();
             } catch (_) {}
 
-            // Autoplay safeguard for browsers/WebViews blocking unmuted autoplay:
             clearAutoplayWatch();
             autoplayWatchTimer = setTimeout(() => {
               if (!state.active || !state.player || getCurrentReel()?.youtube_id !== reel.youtube_id) return;
@@ -1319,19 +991,17 @@ export function createFeedReelsController(bridge) {
               } catch (_) {}
             }, 950);
 
-            refreshAvailableRates();
             startProgressLoop();
             syncControlsDom();
           },
           onStateChange: (ev) => {
             const code = ev.data;
-            // 1 = PLAYING, 2 = PAUSED, 3 = BUFFERING, 0 = ENDED
             if (code === 1) {
               clearAutoplayWatch();
               state.isPlaying = true;
               state.playerBuffering = false;
               state.autoplayBlocked = false;
-              refreshAvailableRates();
+              markReelViewed(reel.youtube_id);
               startProgressLoop();
             } else if (code === 2) {
               state.isPlaying = false;
@@ -1346,18 +1016,12 @@ export function createFeedReelsController(bridge) {
             }
             syncControlsDom();
           },
-          onPlaybackRateChange: (ev) => {
-            if (typeof ev.data === 'number' && ev.data > 0) {
-              state.playbackRate = ev.data;
-              syncControlsDom();
-            }
-          },
           onError: (ev) => {
             const errCode = Number(ev.data || 0);
             const failedReel = getCurrentReel();
             const reason =
               errCode === 101 || errCode === 150
-                ? 'Embedding was disabled by the video owner (YouTube restriction).'
+                ? 'Embedding was disabled by the creator on YouTube.'
                 : errCode === 100
                   ? 'This video was removed or set to private on YouTube.'
                   : errCode === 2
@@ -1387,20 +1051,60 @@ export function createFeedReelsController(bridge) {
     }
   }
 
-  async function runDiscovery({ force = false, category = state.category, queriesPerRun = null } = {}) {
+  async function queryUnifiedReelsRpc(offset = 0) {
+    if (supportsExtendedRpc) {
+      try {
+        return await boundedSupabaseRequest(
+          '/rest/v1/rpc/get_feed_reels_page',
+          'POST',
+          {
+            p_limit: 16,
+            p_offset: offset,
+            p_category: null,
+            p_seed: state.feedSeed,
+            p_exclude_ids: getRecentlyViewedList()
+          },
+          10000
+        );
+      } catch (err) {
+        const msg = String(err?.message || '').toLowerCase();
+        if (err?.status === 404 || msg.includes('pgrst202') || msg.includes('could not find the function')) {
+          supportsExtendedRpc = false;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    return boundedSupabaseRequest(
+      '/rest/v1/rpc/get_feed_reels_page',
+      'POST',
+      {
+        p_limit: 16,
+        p_offset: offset,
+        p_category: null
+      },
+      10000
+    );
+  }
+
+  async function runDiscovery({ force = false, queriesPerRun = 8 } = {}) {
     if (state.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
       state.offline = true;
       state.initStatus = 'offline';
-      state.error = 'Network unavailable. Reconnect to discover anime Reels.';
+      state.error = 'Network unavailable. Reconnect to discover fan-made anime Reels.';
       return { ok: false, initStatus: 'offline', upserted: 0 };
+    }
+
+    if (typeof bridge.discoverFanReels === 'function') {
+      return bridge.discoverFanReels({ force, queriesPerRun, seed: state.feedSeed });
     }
 
     try {
       const payload = {
         force: Boolean(force),
-        category: category || 'all'
+        queriesPerRun
       };
-      if (queriesPerRun) payload.queriesPerRun = queriesPerRun;
 
       const data = await boundedSupabaseRequest('/functions/v1/feed-reels-discovery', 'POST', payload, 12000);
       logDebug('edge_discovery_response', `ok=${Boolean(data?.ok)} upserted=${data?.verified_upserted || 0}`);
@@ -1409,7 +1113,7 @@ export function createFeedReelsController(bridge) {
         return {
           ok: false,
           initStatus: 'quota_exceeded',
-          error: data.error || 'YouTube Data API quota exceeded. Please try again later.',
+          error: data.error || 'YouTube Data API daily quota exceeded. Please try again later.',
           upserted: 0,
           data
         };
@@ -1432,7 +1136,7 @@ export function createFeedReelsController(bridge) {
       };
     } catch (err) {
       const cls = classifyDiscoveryFailure(err);
-      logDebug('edge_discovery_fallback', cls.error);
+      logDebug('edge_discovery_error', cls.error);
       return {
         ok: false,
         initStatus: cls.initStatus,
@@ -1442,62 +1146,42 @@ export function createFeedReelsController(bridge) {
     }
   }
 
-  async function tryPublicFallbackDiscovery(catKey, page = 1) {
-    if (bridge.disablePublicDiscovery === true) return { ok: false, items: [], hasMore: false };
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      return { ok: false, items: [], hasMore: false };
-    }
-    const seen = new Set(state.reels.map((r) => r.youtube_id));
-    const pub =
-      typeof bridge.discoverPublicReels === 'function'
-        ? await bridge.discoverPublicReels(catKey, page, seen, state.unavailableMap)
-        : await discoverPublicAnimeReels(catKey, page, seen, state.unavailableMap);
-    logDebug('public_discovery', `cat=${catKey} page=${page} count=${pub?.items?.length || 0}`);
-    return pub || { ok: false, items: [], hasMore: false };
-  }
-
   async function fetchReelsPage(reset = false, opts = {}) {
     const manualRetry = Boolean(opts.manualRetry);
-    const catKey = state.category || 'all';
-
-    // Saved category loads directly from saved items
-    if (catKey === 'saved') {
-      state.loading = false;
-      state.loadingMore = false;
-      state.hasMore = false;
-      state.error = '';
-      state.reels = Array.from(state.savedMap.values()).filter((r) => isValidYouTubeId(r?.youtube_id));
-      state.currentIndex = 0;
-      state.initStatus = state.reels.length > 0 ? 'ready' : 'empty_saved';
-      render();
-      if (state.active && state.reels.length > 0) mountActivePlayer();
-      return;
-    }
 
     if (reset) {
       state.loading = true;
       state.initStatus = state.offline ? 'offline' : 'initializing';
       state.error = '';
       state.hasMore = true;
+      state.nextOffset = 0;
+      if (manualRetry) {
+        rotateFeedSeed();
+        discoveryAttempted = false;
+      }
 
       if (!manualRetry) {
-        const cached = readCachedReels(catKey);
+        const cached = readCachedReels();
         if (cached && cached.items.length > 0 && state.reels.length === 0) {
-          state.reels = cached.items;
-          state.hasMore = cached.hasMore;
-          if (cached.sourceMode) sourceModeByCat.set(catKey, cached.sourceMode);
-          state.initStatus = 'ready';
-          state.loading = false;
-          render();
-          mountActivePlayer();
-          prewarmNearbyReels(false);
+          const verifiedCached = cached.items.map(normalizeAndVerifyReel).filter(Boolean);
+          if (verifiedCached.length > 0) {
+            state.reels = diversifyAndShuffleReels(verifiedCached, viewedMap, state.feedSeed);
+            state.hasMore = Boolean(cached.hasMore);
+            state.nextOffset = Number(cached.nextOffset || verifiedCached.length);
+            state.initStatus = 'ready';
+            state.loading = false;
+            render();
+            if (state.active) {
+              mountActivePlayer();
+              prewarmNearbyReels(false);
+            }
+          } else {
+            render();
+          }
         } else {
           render();
         }
       } else {
-        discoveryAttemptedByCat.delete(catKey);
-        sourceModeByCat.delete(catKey);
-        publicPageByCat.delete(catKey);
         render();
       }
     } else {
@@ -1508,162 +1192,104 @@ export function createFeedReelsController(bridge) {
     let appendedNewSlides = false;
 
     try {
-      if (!reset && sourceModeByCat.get(catKey) === 'public') {
-        const nextPage = (publicPageByCat.get(catKey) || 1) + 1;
-        const pub = await tryPublicFallbackDiscovery(catKey, nextPage);
-        publicPageByCat.set(catKey, nextPage);
-        const seen = new Set(state.reels.map((r) => r.youtube_id));
-        const newItems = [];
-        for (const item of pub.items || []) {
-          if (isValidYouTubeId(item?.youtube_id) && !seen.has(item.youtube_id)) {
-            seen.add(item.youtube_id);
-            state.reels.push(item);
-            newItems.push(item);
-          }
-        }
-        appendedNewSlides = newItems.length > 0;
-        state.hasMore = Boolean(pub.hasMore) && appendedNewSlides;
-        writeCachedReels(catKey, state.reels, state.hasMore, 'public');
-        if (appendedNewSlides) syncEngagementCounts(newItems);
-        return;
-      }
-
       if (reset) {
         state.initStatus = state.offline ? 'offline' : 'loading_videos';
       }
 
-      const offset = reset ? 0 : state.reels.length;
-      const res = await boundedSupabaseRequest(
-        '/rest/v1/rpc/get_feed_reels_page',
-        'POST',
-        {
-          p_limit: 12,
-          p_offset: offset,
-          p_category: catKey === 'all' ? null : catKey
-        },
-        10000
-      );
+      const offset = reset ? 0 : state.nextOffset;
+      const res = await queryUnifiedReelsRpc(offset);
 
-      const incoming = Array.isArray(res?.items) ? res.items.filter((r) => isValidYouTubeId(r?.youtube_id)) : [];
+      const rawIncoming = Array.isArray(res?.items) ? res.items : [];
+      const verifiedIncoming = rawIncoming.map(normalizeAndVerifyReel).filter(Boolean);
+
       if (typeof res?.pool_total === 'number') {
         state.poolTotal = Math.max(0, Number(res.pool_total));
       }
 
-      const newlyAdded = [];
       if (reset) {
+        const deduped = [];
         const seen = new Set();
-        state.reels = incoming.filter((item) => {
-          if (seen.has(item.youtube_id)) return false;
-          seen.add(item.youtube_id);
-          return true;
-        });
-        state.currentIndex = 0;
-        newlyAdded.push(...state.reels);
-      } else {
-        const seen = new Set(state.reels.map((r) => r.youtube_id));
-        for (const item of incoming) {
+        for (const item of verifiedIncoming) {
           if (!seen.has(item.youtube_id)) {
             seen.add(item.youtube_id);
-            state.reels.push(item);
-            newlyAdded.push(item);
+            deduped.push(item);
           }
         }
-        appendedNewSlides = newlyAdded.length > 0;
+        state.reels = diversifyAndShuffleReels(deduped, viewedMap, state.feedSeed);
+        state.currentIndex = 0;
+        state.nextOffset = rawIncoming.length;
+      } else {
+        const seen = new Set(state.reels.map((r) => r.youtube_id));
+        const newBatch = [];
+        for (const item of verifiedIncoming) {
+          if (!seen.has(item.youtube_id)) {
+            seen.add(item.youtube_id);
+            newBatch.push(item);
+          }
+        }
+        const diversifiedBatch = diversifyAndShuffleReels(newBatch, viewedMap, state.feedSeed);
+        if (diversifiedBatch.length > 0) {
+          state.reels.push(...diversifiedBatch);
+          appendedNewSlides = true;
+        }
+        state.nextOffset = offset + rawIncoming.length;
       }
-      state.hasMore = reset ? Boolean(res?.has_more) : Boolean(res?.has_more) && appendedNewSlides;
+
+      state.hasMore = Boolean(res?.has_more);
       state.error = '';
 
       if (state.reels.length > 0) {
-        sourceModeByCat.set(catKey, 'supabase');
         state.initStatus = 'ready';
-        writeCachedReels(catKey, state.reels, state.hasMore, 'supabase');
-        syncEngagementCounts(newlyAdded);
+        writeCachedReels(state.reels, state.hasMore, state.nextOffset);
       } else {
-        const shouldDiscover = manualRetry || !discoveryAttemptedByCat.has(catKey);
-        let disc = { ok: false, initStatus: 'init_failed', error: '', upserted: 0 };
+        const shouldDiscover = manualRetry || !discoveryAttempted;
+        let disc = { ok: false, initStatus: 'empty_pool', error: '', upserted: 0 };
+
         if (shouldDiscover) {
-          discoveryAttemptedByCat.add(catKey);
+          discoveryAttempted = true;
           state.loading = true;
           state.initStatus = 'loading_videos';
           render();
 
           disc = await runDiscovery({
             force: manualRetry,
-            category: catKey,
-            queriesPerRun: catKey === 'all' ? 8 : 4
+            queriesPerRun: 8
           });
 
           if (disc.ok && disc.upserted > 0) {
-            const refreshed = await boundedSupabaseRequest(
-              '/rest/v1/rpc/get_feed_reels_page',
-              'POST',
-              {
-                p_limit: 12,
-                p_offset: 0,
-                p_category: catKey === 'all' ? null : catKey
-              },
-              10000
-            );
-            const freshItems = Array.isArray(refreshed?.items)
-              ? refreshed.items.filter((r) => isValidYouTubeId(r?.youtube_id))
-              : [];
+            const refreshed = await queryUnifiedReelsRpc(0);
+            const rawFresh = Array.isArray(refreshed?.items) ? refreshed.items : [];
+            const verifiedFresh = rawFresh.map(normalizeAndVerifyReel).filter(Boolean);
             if (typeof refreshed?.pool_total === 'number') {
               state.poolTotal = Math.max(0, Number(refreshed.pool_total));
             }
-            state.reels = freshItems;
-            state.currentIndex = 0;
-            state.hasMore = Boolean(refreshed?.has_more);
-            if (freshItems.length > 0) {
-              sourceModeByCat.set(catKey, 'supabase');
+            if (verifiedFresh.length > 0) {
+              state.reels = diversifyAndShuffleReels(verifiedFresh, viewedMap, state.feedSeed);
+              state.currentIndex = 0;
+              state.nextOffset = rawFresh.length;
+              state.hasMore = Boolean(refreshed?.has_more);
               state.initStatus = 'ready';
-              writeCachedReels(catKey, freshItems, state.hasMore, 'supabase');
-              syncEngagementCounts(freshItems);
+              writeCachedReels(state.reels, state.hasMore, state.nextOffset);
             }
           }
         }
 
         if (state.reels.length === 0) {
-          const pub = await tryPublicFallbackDiscovery(catKey, 1);
-          if (pub.ok && Array.isArray(pub.items) && pub.items.length > 0) {
-            sourceModeByCat.set(catKey, 'public');
-            publicPageByCat.set(catKey, 1);
-            state.reels = pub.items;
-            state.currentIndex = 0;
-            state.hasMore = Boolean(pub.hasMore);
-            state.initStatus = 'ready';
-            state.error = '';
-            writeCachedReels(catKey, pub.items, state.hasMore, 'public');
-            syncEngagementCounts(pub.items);
-          } else if (shouldDiscover && !disc.ok) {
-            state.initStatus = disc.initStatus || 'init_failed';
-            state.error = disc.error || 'Reels discovery failed.';
+          if (!disc.ok && disc.initStatus && disc.initStatus !== 'empty_pool') {
+            state.initStatus = disc.initStatus;
+            state.error = disc.error || 'Unable to load verified fan-made Reels right now.';
           } else {
-            state.initStatus =
-              state.category !== 'all' && Number(state.poolTotal || 0) > 0
-                ? 'empty_category'
-                : 'empty_pool';
+            state.initStatus = 'empty_pool';
+            state.error = '';
           }
         }
       }
     } catch (err) {
       logWarn('fetch_reels_error', err?.message || err);
       if (reset && state.reels.length === 0) {
-        const pub = await tryPublicFallbackDiscovery(catKey, 1);
-        if (pub.ok && Array.isArray(pub.items) && pub.items.length > 0) {
-          sourceModeByCat.set(catKey, 'public');
-          publicPageByCat.set(catKey, 1);
-          state.reels = pub.items;
-          state.currentIndex = 0;
-          state.hasMore = Boolean(pub.hasMore);
-          state.initStatus = 'ready';
-          state.error = '';
-          writeCachedReels(catKey, pub.items, state.hasMore, 'public');
-          syncEngagementCounts(pub.items);
-        } else {
-          const cls = classifyDiscoveryFailure(err);
-          state.initStatus = cls.initStatus;
-          state.error = cls.error;
-        }
+        const cls = classifyDiscoveryFailure(err);
+        state.initStatus = cls.initStatus;
+        state.error = cls.error;
       }
     } finally {
       state.loading = false;
@@ -1694,8 +1320,7 @@ export function createFeedReelsController(bridge) {
     try {
       const disc = await runDiscovery({
         force: true,
-        category: state.category || 'all',
-        queriesPerRun: 8
+        queriesPerRun: 10
       });
       if (!disc.ok) {
         if (state.reels.length === 0) {
@@ -1704,9 +1329,9 @@ export function createFeedReelsController(bridge) {
         }
         bridge.showToast(disc.error || 'Discovery sync failed.', true);
       } else {
-        bridge.showToast(`Synced ${disc.upserted} fresh verified reels.`);
-        discoveryAttemptedByCat.delete(state.category || 'all');
-        await fetchReelsPage(true);
+        bridge.showToast(`Verified ${disc.upserted} fan-made anime reels.`);
+        discoveryAttempted = false;
+        await fetchReelsPage(true, { manualRetry: true });
       }
     } finally {
       state.syncingAdmin = false;
@@ -1720,8 +1345,6 @@ export function createFeedReelsController(bridge) {
     const changed = bounded !== state.currentIndex;
 
     if (changed) {
-      endLongPressBoost(false);
-      state.speedMenuOpen = false;
       state.autoplayBlocked = false;
       state.currentIndex = bounded;
       destroyPlayer();
@@ -1757,7 +1380,7 @@ export function createFeedReelsController(bridge) {
     if (nextIdx >= state.reels.length) {
       if (state.hasMore && !state.loadingMore) {
         fetchReelsPage(false);
-        bridge.showToast('Loading more reels...');
+        bridge.showToast('Loading more fan edits...');
       }
       return;
     }
@@ -1776,42 +1399,22 @@ export function createFeedReelsController(bridge) {
     syncControlsDom();
   }
 
-  function openSpecificReel(reelMeta, fromChat = false) {
-    if (!reelMeta || !isValidYouTubeId(reelMeta.youtube_id)) {
-      bridge.showToast('This shared reel reference is invalid or unavailable.', true);
+  function openSpecificReel(reelMeta) {
+    const verified = normalizeAndVerifyReel(reelMeta);
+    if (!verified) {
+      bridge.showToast('This video could not be verified as embeddable fan-made anime content.', true);
       return;
     }
-    const ytId = String(reelMeta.youtube_id).trim();
-    state.returnToChatOnBack = Boolean(fromChat);
-    state.unavailableMap.delete(ytId);
+    state.unavailableMap.delete(verified.youtube_id);
 
-    if (state.category === 'saved') {
-      state.category = 'all';
-    }
-
-    const existingIdx = state.reels.findIndex((r) => r.youtube_id === ytId);
+    const existingIdx = state.reels.findIndex((r) => r.youtube_id === verified.youtube_id);
     if (existingIdx >= 0) {
       state.currentIndex = existingIdx;
     } else {
-      const normalized = {
-        id: reelMeta.id || `shared-${ytId}`,
-        youtube_id: ytId,
-        title: String(reelMeta.title || 'Shared Anime Reel').slice(0, 200),
-        description: String(reelMeta.description || '').slice(0, 260),
-        channel_title: String(reelMeta.channel_title || 'YouTube').slice(0, 120),
-        thumbnail_url: reelMeta.thumbnail_url || buildYouTubeThumbnailUrl(ytId),
-        category: reelMeta.category || 'anime_edit',
-        language: reelMeta.language || 'en',
-        duration_seconds: Number(reelMeta.duration_seconds || 0) || null,
-        video_width: Number(reelMeta.video_width || 16),
-        video_height: Number(reelMeta.video_height || 9),
-        is_vertical: Boolean(reelMeta.is_vertical)
-      };
-      state.reels.unshift(normalized);
+      state.reels.unshift(verified);
       state.currentIndex = 0;
     }
     state.initStatus = 'ready';
-    state.speedMenuOpen = false;
     render();
     if (state.active) {
       mountActivePlayer();
@@ -1822,7 +1425,6 @@ export function createFeedReelsController(bridge) {
   function buildSlideHtml(reel, idx) {
     const ytId = reel.youtube_id;
     const ytWatchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytId)}`;
-    const activeCatLabel = CATEGORY_LABELS[reel.category] || 'Anime Edit';
     const thumbUrl = sanitizeReelThumbUrl(reel.thumbnail_url, ytId);
     const unavailableReason = state.unavailableMap.get(ytId);
     const isActive = idx === state.currentIndex;
@@ -1830,33 +1432,29 @@ export function createFeedReelsController(bridge) {
     const landscape = isSlideLandscape(reel);
     const pct = isActive && state.duration > 0 ? Math.min(100, Math.max(0, (state.currentTime / state.duration) * 100)) : 0;
 
-    const channelName = reel.channel_title || 'YouTube';
+    const channelName = reel.channel_title || 'Creator';
     const handle = buildHandleFromChannel(channelName);
     const [palBg, palFg] = channelAvatarPalette(channelName);
     const initial = String(channelName.replace(/^@/, '')[0] || 'A').toUpperCase();
 
-    const isLiked = state.likedSet.has(ytId);
-    const likeCount = Math.max(0, Number(state.likeCounts[ytId] || (isLiked ? 1 : 0)));
-    const isSaved = state.savedMap.has(ytId);
-    const commentCount = Number(state.commentCounts[ytId] || 0);
     const expanded = state.expandedCaptions.has(ytId);
     const hasDesc = Boolean(reel.description && reel.description.trim().length > 0);
 
     return `
       <article class="au-reel-slide ${isActive ? 'is-active-slide' : ''} ${isNear ? 'is-nearby-slide' : ''}" data-slide-idx="${idx}" data-youtube-id="${esc(ytId)}">
         <div class="au-reel-slide-card">
-          <!-- Ambient blurred anime backdrop eliminates black pillarbox/letterbox gaps -->
+          <!-- Ambient blurred artwork eliminates pillarbox/letterbox gaps -->
           <div class="au-reel-ambient-bg" style="background-image:url('${esc(thumbUrl)}');"></div>
 
-          <!-- Preloaded crisp thumbnail poster (visible until active player begins playback) -->
+          <!-- Preloaded crisp poster shown seamlessly until playback begins -->
           <img
             class="au-reel-poster-img ${landscape && state.fitMode === 'fit' ? 'is-fit' : 'is-cover'}"
             src="${esc(thumbUrl)}"
-            alt="${esc(reel.title || 'Anime Reel')}"
+            alt="${esc(reel.title || 'Anime Fan Edit')}"
             loading="${isNear ? 'eager' : 'lazy'}"
           />
 
-          <!-- Strict 9:16 or Landscape-Adapted Video Media Stage -->
+          <!-- Proportion-preserving 9:16 video stage -->
           <div class="au-reel-media-stage ${landscape ? 'is-landscape' : 'is-vertical'} ${state.fitMode === 'fill' ? 'is-fill-mode' : 'is-fit-mode'}">
             ${
               unavailableReason
@@ -1873,32 +1471,23 @@ export function createFeedReelsController(bridge) {
             }
           </div>
 
-          <!-- Transparent Tap / Double-Tap / Long-Press Gesture Layer -->
+          <!-- Single-tap Play/Pause Gesture Surface -->
           ${
             !unavailableReason
-              ? `<div class="au-reel-gesture-layer" data-reel-gesture="1" role="button" tabindex="0" aria-label="Tap to play or pause, double tap to like, hold for 2x speed"></div>`
+              ? `<div class="au-reel-gesture-layer" data-reel-gesture="1" role="button" tabindex="0" aria-label="Tap to play or pause"></div>`
               : ''
           }
 
-          <!-- Center Play/Pause Flash & Autoplay Fallback Pill -->
+          <!-- Center Play/Pause Flash & Autoplay Fallback CTA -->
           <div class="au-reel-center-flash" aria-hidden="true"></div>
           <button type="button" class="au-reel-tap-play-cta ${isActive && state.autoplayBlocked && !state.isPlaying ? 'visible' : ''}" data-reel-action="toggle-play" aria-label="Play reel">
             <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
             <span>Tap to Play</span>
           </button>
 
-          <!-- Minimal Top Overlay Pills -->
+          <!-- Minimal Top Overlay: Playback Status & Essential Utilities Only -->
           <div class="au-reel-top-overlay">
             <div class="au-reel-top-left">
-              ${
-                state.returnToChatOnBack
-                  ? `<button type="button" class="au-reel-pill-btn au-reel-back-pill" data-reel-action="back-to-chat">← Chat</button>`
-                  : ''
-              }
-              <span class="au-reel-cat-badge">${esc(activeCatLabel)}</span>
-            </div>
-            <div class="au-reel-top-center">
-              <div class="au-reel-boost-badge ${isActive && state.longPressActive ? 'visible' : ''}">${state.playbackRate}× Speed</div>
               <div class="au-reel-buffer-pill ${isActive && state.playerBuffering && !unavailableReason ? 'visible' : ''}">
                 <span class="au-reel-mini-spin"></span> Loading...
               </div>
@@ -1911,6 +1500,20 @@ export function createFeedReelsController(bridge) {
                      </button>`
                   : ''
               }
+              <button type="button" class="au-reel-icon-pill ${!state.isMuted ? 'is-active' : ''}" data-reel-action="toggle-mute" aria-label="${state.isMuted ? 'Unmute' : 'Mute'}" title="Mute / Unmute (M)">
+                ${
+                  state.isMuted
+                    ? `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
+                    : `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`
+                }
+              </button>
+              <button type="button" class="au-reel-icon-pill au-reel-fs-btn ${state.isFullscreen ? 'is-active' : ''}" data-reel-action="toggle-fullscreen" aria-label="${state.isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}" title="Desktop Fullscreen (F)">
+                ${
+                  state.isFullscreen
+                    ? `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
+                    : `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
+                }
+              </button>
               <a class="au-reel-source-link" href="${ytWatchUrl}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">
                 <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6s-7.5 0-9.4.5A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>
                 <span>YouTube</span>
@@ -1918,7 +1521,7 @@ export function createFeedReelsController(bridge) {
             </div>
           </div>
 
-          <!-- Immersive Bottom Scrim HUD: Creator + Caption/Description + Right Action Rail -->
+          <!-- Clean Bottom Scrim HUD: Creator Info & Caption Only (No Like/Save/Chat clutter) -->
           <div class="au-reel-hud-bottom">
             <div class="au-reel-hud-meta">
               <div class="au-reel-creator-row">
@@ -1927,7 +1530,7 @@ export function createFeedReelsController(bridge) {
               </div>
 
               <div class="au-reel-caption-wrap ${expanded ? 'is-expanded' : ''}">
-                <h3 class="au-reel-title">${esc(reel.title || 'Anime Edit')}</h3>
+                <h3 class="au-reel-title">${esc(reel.title || 'Anime Fan Edit')}</h3>
                 ${hasDesc ? `<p class="au-reel-desc">${esc(reel.description)}</p>` : ''}
                 ${
                   hasDesc || String(reel.title || '').length > 68
@@ -1938,56 +1541,8 @@ export function createFeedReelsController(bridge) {
 
               <div class="au-reel-audio-strip">
                 <span class="au-reel-audio-note">♪</span>
-                <span class="au-reel-audio-label">Original Audio · ${esc(channelName)}</span>
+                <span class="au-reel-audio-label">${esc(channelName)} · Fan Creation</span>
                 <span class="au-reel-time-readout tabular-num">${formatDurationClock(isActive ? state.currentTime : 0)} / ${formatDurationClock((isActive && state.duration) || reel.duration_seconds || 0)}</span>
-              </div>
-            </div>
-
-            <!-- Right Vertical Reels Action Rail -->
-            <div class="au-reel-action-rail">
-              <button type="button" class="au-reel-rail-btn ${isLiked ? 'is-active' : ''}" data-reel-action="like" aria-label="Like reel" aria-pressed="${isLiked}">
-                <span class="au-reel-rail-icon">
-                  <svg viewBox="0 0 24 24" width="23" height="23" fill="${isLiked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
-                </span>
-                <span class="au-reel-rail-count">${likeCount > 0 ? formatCompactCount(likeCount) : 'Like'}</span>
-              </button>
-
-              <button type="button" class="au-reel-rail-btn" data-reel-action="comment" aria-label="Comments & chat">
-                <span class="au-reel-rail-icon">
-                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
-                </span>
-                <span class="au-reel-rail-count">${commentCount > 0 ? formatCompactCount(commentCount) : 'Chat'}</span>
-              </button>
-
-              <button type="button" class="au-reel-rail-btn ${isSaved ? 'is-active' : ''}" data-reel-action="save" aria-label="Save reel" aria-pressed="${isSaved}">
-                <span class="au-reel-rail-icon">
-                  <svg viewBox="0 0 24 24" width="21" height="21" fill="${isSaved ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
-                </span>
-                <span class="au-reel-rail-count">${isSaved ? 'Saved' : 'Save'}</span>
-              </button>
-
-              <button type="button" class="au-reel-rail-btn" data-reel-action="share" aria-label="Share reel to Feed Chat">
-                <span class="au-reel-rail-icon">
-                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
-                </span>
-                <span class="au-reel-rail-count">Share</span>
-              </button>
-
-              <button type="button" class="au-reel-rail-btn ${!state.isMuted ? 'is-active' : ''}" data-reel-action="toggle-mute" aria-label="${state.isMuted ? 'Unmute' : 'Mute'}" title="Mute / Unmute (M)">
-                <span class="au-reel-rail-icon">
-                  ${
-                    state.isMuted
-                      ? `<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
-                      : `<svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`
-                  }
-                </span>
-              </button>
-
-              <div class="au-reel-speed-wrap">
-                <button type="button" class="au-reel-rail-btn au-reel-speed-btn ${state.playbackRate !== 1 ? 'is-active' : ''}" data-reel-action="toggle-speed" aria-label="Playback speed" title="Speed">
-                  ${state.playbackRate}×
-                </button>
-                ${isActive ? renderSpeedPopoverHtml() : ''}
               </div>
             </div>
           </div>
@@ -2061,6 +1616,7 @@ export function createFeedReelsController(bridge) {
         if (act === 'toggle-play') togglePlayPause();
         else if (act === 'toggle-mute') toggleMute();
         else if (act === 'toggle-fit') toggleFitMode();
+        else if (act === 'toggle-fullscreen') toggleDesktopFullscreen();
         else if (act === 'toggle-caption') {
           if (targetReel?.youtube_id) {
             if (state.expandedCaptions.has(targetReel.youtube_id)) state.expandedCaptions.delete(targetReel.youtube_id);
@@ -2072,32 +1628,10 @@ export function createFeedReelsController(bridge) {
               btn.textContent = exp ? 'less' : 'more';
             }
           }
-        } else if (act === 'like') toggleLike(targetReel, false);
-        else if (act === 'save') toggleSave(targetReel);
-        else if (act === 'comment') openCommentsDrawer(targetReel);
-        else if (act === 'toggle-speed') {
-          refreshAvailableRates();
-          state.speedMenuOpen = !state.speedMenuOpen;
-          syncSpeedPopoverDom();
         } else if (act === 'prev') navigateReel(-1);
         else if (act === 'next') navigateReel(1);
         else if (act === 'retry') fetchReelsPage(true, { manualRetry: true });
-        else if (act === 'reset-cat') {
-          state.category = 'all';
-          state.reels = [];
-          state.currentIndex = 0;
-          destroyPlayer();
-          fetchReelsPage(true);
-        } else if (act === 'admin-sync') triggerAdminDiscoverySync();
-        else if (act === 'back-to-chat') {
-          state.returnToChatOnBack = false;
-          if (typeof onReturnToChat === 'function') onReturnToChat();
-        } else if (act === 'share') {
-          if (targetReel && typeof onShareRequest === 'function') {
-            pausePlayback();
-            onShareRequest(targetReel);
-          }
-        }
+        else if (act === 'admin-sync') triggerAdminDiscoverySync();
       };
     });
 
@@ -2105,67 +1639,24 @@ export function createFeedReelsController(bridge) {
       if (layer.dataset.bound === '1') return;
       layer.dataset.bound = '1';
 
+      let startX = 0;
+      let startY = 0;
       let moved = false;
+
       layer.addEventListener('pointerdown', (e) => {
+        startX = e.clientX || 0;
+        startY = e.clientY || 0;
         moved = false;
-        longPressStartX = e.clientX || 0;
-        longPressStartY = e.clientY || 0;
-        if (longPressTimer) clearTimeout(longPressTimer);
-        longPressTimer = setTimeout(() => {
-          beginLongPressBoost();
-        }, 200);
       });
-
       layer.addEventListener('pointermove', (e) => {
-        const dx = Math.abs((e.clientX || 0) - longPressStartX);
-        const dy = Math.abs((e.clientY || 0) - longPressStartY);
-        if (dx > 10 || dy > 10) {
+        if (Math.abs((e.clientX || 0) - startX) > 10 || Math.abs((e.clientY || 0) - startY) > 10) {
           moved = true;
-          if (longPressTimer) {
-            clearTimeout(longPressTimer);
-            longPressTimer = null;
-          }
         }
       });
-
-      const stopPtr = () => {
-        if (state.longPressActive) {
-          endLongPressBoost(true);
-          moved = true;
-        } else if (longPressTimer) {
-          clearTimeout(longPressTimer);
-          longPressTimer = null;
-        }
-      };
-
-      layer.addEventListener('pointerup', (e) => {
-        const wasLongPress = state.longPressActive;
-        stopPtr();
-        if (moved || wasLongPress) return;
-
-        const now = Date.now();
-        const slide = layer.closest('.au-reel-slide');
-        if (now - lastTapAt < 270) {
-          if (singleTapTimer) {
-            clearTimeout(singleTapTimer);
-            singleTapTimer = null;
-          }
-          lastTapAt = 0;
-          const idx = Number(slide?.getAttribute('data-slide-idx'));
-          const targetReel = state.reels[idx] || getCurrentReel();
-          toggleLike(targetReel, true);
-          spawnHeartBurst(slide?.querySelector('.au-reel-slide-card'), e.clientX, e.clientY);
-        } else {
-          lastTapAt = now;
-          singleTapTimer = setTimeout(() => {
-            singleTapTimer = null;
-            togglePlayPause();
-          }, 260);
-        }
+      layer.addEventListener('pointerup', () => {
+        if (moved) return;
+        togglePlayPause();
       });
-
-      layer.addEventListener('pointercancel', stopPtr);
-      layer.addEventListener('pointerleave', stopPtr);
       layer.addEventListener('contextmenu', (e) => e.preventDefault());
     });
 
@@ -2209,18 +1700,6 @@ export function createFeedReelsController(bridge) {
     const reel = getCurrentReel();
     const prof = bridge.getProfile();
     const isAdmin = Boolean(prof?.isAdmin || prof?.role === 'admin');
-    const catLabel = CATEGORY_LABELS[state.category] || 'Selected';
-
-    const catBarHtml = `
-      <div class="au-reels-cat-strip" role="tablist" aria-label="Reel categories">
-        ${REEL_CATEGORIES.map(
-          (c) => `
-          <button type="button" class="au-reels-cat-chip ${state.category === c.id ? 'active' : ''}" data-reel-cat="${c.id}">
-            ${esc(c.label)}
-          </button>`
-        ).join('')}
-      </div>
-    `;
 
     let stageHtml = '';
     if ((state.offline && !reel) || state.initStatus === 'offline') {
@@ -2228,7 +1707,7 @@ export function createFeedReelsController(bridge) {
         <div class="au-reel-empty-card" data-init-status="offline">
           <div class="au-reel-empty-icon">📡</div>
           <h3>Network Unavailable</h3>
-          <p>${esc(state.error || 'Reconnect to the internet to stream anime Reels.')}</p>
+          <p>${esc(state.error || 'Reconnect to the internet to stream fan-made anime Reels.')}</p>
           <div class="au-reel-empty-actions">
             <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry</button>
           </div>
@@ -2237,8 +1716,8 @@ export function createFeedReelsController(bridge) {
     } else if (state.loading && !reel) {
       const label =
         state.initStatus === 'initializing'
-          ? 'Initializing Reels feed...'
-          : 'Loading & verifying anime Reels...';
+          ? 'Preparing unified anime feed...'
+          : 'Loading verified fan-made edits & AMVs...';
       stageHtml = `
         <div class="au-reel-skeleton" data-init-status="${esc(state.initStatus)}">
           <div class="au-reel-spinner"></div>
@@ -2250,10 +1729,9 @@ export function createFeedReelsController(bridge) {
         <div class="au-reel-empty-card" data-init-status="quota_exceeded">
           <div class="au-reel-empty-icon">⏳</div>
           <h3>API Quota Exceeded</h3>
-          <p>${esc(state.error || 'YouTube Data API daily quota reached. Discovery resumes automatically when quota resets.')}</p>
+          <p>${esc(state.error || 'YouTube Data API daily quota reached. Discovery resumes when quota resets.')}</p>
           <div class="au-reel-empty-actions">
             <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Try Again</button>
-            ${state.category !== 'all' ? `<button type="button" class="au-feed-btn-secondary" data-reel-action="reset-cat">View All Reels</button>` : ''}
           </div>
         </div>
       `;
@@ -2272,8 +1750,8 @@ export function createFeedReelsController(bridge) {
       stageHtml = `
         <div class="au-reel-empty-card" data-init-status="init_failed">
           <div class="au-reel-empty-icon">⚠️</div>
-          <h3>Reels Feed Unavailable</h3>
-          <p>${esc(state.error || 'Unable to load Reels right now.')}</p>
+          <h3>Fan Feed Discovery Unavailable</h3>
+          <p>${esc(state.error || 'Unable to verify fan-made Reels right now.')}</p>
           <div class="au-reel-empty-actions">
             <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry</button>
             ${
@@ -2286,41 +1764,18 @@ export function createFeedReelsController(bridge) {
           </div>
         </div>
       `;
-    } else if (!reel && state.initStatus === 'empty_saved') {
-      stageHtml = `
-        <div class="au-reel-empty-card" data-init-status="empty_saved">
-          <div class="au-reel-empty-icon">🔖</div>
-          <h3>No Saved Reels Yet</h3>
-          <p>Tap Save on any Reel while watching to keep a personal collection here.</p>
-          <div class="au-reel-empty-actions">
-            <button type="button" class="au-feed-btn-primary" data-reel-action="reset-cat">Browse Reels</button>
-          </div>
-        </div>
-      `;
-    } else if (!reel && state.initStatus === 'empty_category') {
-      stageHtml = `
-        <div class="au-reel-empty-card" data-init-status="empty_category">
-          <div class="au-reel-empty-icon">🎞️</div>
-          <h3>No ${esc(catLabel)} Reels Yet</h3>
-          <p>No verified playable reels are currently indexed in the ${esc(catLabel)} category.</p>
-          <div class="au-reel-empty-actions">
-            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Discover ${esc(catLabel)} Reels</button>
-            <button type="button" class="au-feed-btn-secondary" data-reel-action="reset-cat">View All Reels</button>
-          </div>
-        </div>
-      `;
     } else if (!reel) {
       stageHtml = `
         <div class="au-reel-empty-card" data-init-status="empty_pool">
           <div class="au-reel-empty-icon">🎬</div>
-          <h3>No Playable Reels Available</h3>
-          <p>Discovery completed, but no verified embeddable anime videos are currently available in the feed.</p>
+          <h3>No Verified Fan Edits Available</h3>
+          <p>Discovery checked the catalog, and only verified fan-made anime edits and AMVs are shown in this feed.</p>
           <div class="au-reel-empty-actions">
-            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Retry Discovery</button>
+            <button type="button" class="au-feed-btn-primary" data-reel-action="retry">Refresh Feed</button>
             ${
               isAdmin
                 ? `<button type="button" class="au-feed-btn-secondary" data-reel-action="admin-sync" ${state.syncingAdmin ? 'disabled' : ''}>
-                    ${state.syncingAdmin ? 'Syncing Reels...' : 'Sync Reels Now'}
+                    ${state.syncingAdmin ? 'Syncing Reels...' : 'Discover Fan Edits'}
                   </button>`
                 : ''
             }
@@ -2330,8 +1785,8 @@ export function createFeedReelsController(bridge) {
     } else {
       const slidesHtml = state.reels.map((item, idx) => buildSlideHtml(item, idx)).join('');
       stageHtml = `
-        <div class="au-reel-viewport-wrap" data-init-status="ready">
-          <div class="au-reels-scroll-viewport" role="region" aria-label="Vertical anime reels feed" tabindex="0">
+        <div class="au-reel-viewport-wrap ${state.isFullscreen ? 'is-fullscreen' : ''}" data-init-status="ready">
+          <div class="au-reels-scroll-viewport" role="region" aria-label="Unified vertical anime fan reels feed" tabindex="0">
             ${slidesHtml}
           </div>
 
@@ -2351,30 +1806,14 @@ export function createFeedReelsController(bridge) {
 
     containerEl.innerHTML = `
       <div class="au-reels-shell">
-        ${catBarHtml}
         <div class="au-reels-body">${stageHtml}</div>
-        <div id="au-reel-comments-slot"></div>
       </div>
     `;
     bindDomEvents();
-    if (state.commentsOpen) renderCommentsDrawer();
   }
 
   function bindDomEvents() {
     if (!containerEl) return;
-
-    containerEl.querySelectorAll('[data-reel-cat]').forEach((btn) => {
-      btn.onclick = () => {
-        const nextCat = btn.getAttribute('data-reel-cat') || 'all';
-        if (nextCat === state.category) return;
-        state.category = nextCat;
-        state.reels = [];
-        state.currentIndex = 0;
-        closeCommentsDrawer();
-        destroyPlayer();
-        fetchReelsPage(true);
-      };
-    });
 
     bindSlideEvents(containerEl);
 
@@ -2382,7 +1821,6 @@ export function createFeedReelsController(bridge) {
     if (viewport) {
       observeSlides(viewport);
 
-      // Scroll-settle sync as resilient companion to IntersectionObserver
       viewport.addEventListener(
         'scroll',
         () => {
@@ -2400,11 +1838,9 @@ export function createFeedReelsController(bridge) {
         { passive: true }
       );
 
-      // Controlled mouse-wheel / trackpad stepping (1 reel per gesture, no multi-skipping)
       viewport.addEventListener(
         'wheel',
         (e) => {
-          if (state.commentsOpen) return;
           const now = Date.now();
           if (Math.abs(e.deltaY) < 16) return;
           e.preventDefault();
@@ -2415,7 +1851,6 @@ export function createFeedReelsController(bridge) {
         { passive: false }
       );
 
-      // Restore exact scroll offset when returning or opening specific slide
       if (state.currentIndex > 0) {
         const slideEl = viewport.querySelector(`.au-reel-slide[data-slide-idx="${state.currentIndex}"]`);
         if (slideEl) {
@@ -2429,7 +1864,7 @@ export function createFeedReelsController(bridge) {
   function attachGlobalListeners() {
     if (!keydownBound) {
       keydownBound = (e) => {
-        if (!state.active || state.commentsOpen) return;
+        if (!state.active) return;
         const tag = String(e.target?.tagName || '').toUpperCase();
         if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
         if (e.key === 'ArrowDown' || e.key === 'j') {
@@ -2444,15 +1879,12 @@ export function createFeedReelsController(bridge) {
         } else if (e.key === 'm' || e.key === 'M') {
           e.preventDefault();
           toggleMute();
-        } else if (e.key === '>' && !e.repeat) {
-          beginLongPressBoost();
+        } else if (e.key === 'f' || e.key === 'F') {
+          e.preventDefault();
+          toggleDesktopFullscreen();
         }
       };
-      keyupBound = (e) => {
-        if (e.key === '>') endLongPressBoost(true);
-      };
       window.addEventListener('keydown', keydownBound);
-      window.addEventListener('keyup', keyupBound);
     }
     if (!onlineBound) {
       onlineBound = () => {
@@ -2467,6 +1899,14 @@ export function createFeedReelsController(bridge) {
       window.addEventListener('online', onlineBound);
       window.addEventListener('offline', offlineBound);
     }
+    if (!fullscreenBound && typeof document !== 'undefined') {
+      fullscreenBound = () => {
+        state.isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+        syncControlsDom();
+      };
+      document.addEventListener('fullscreenchange', fullscreenBound);
+      document.addEventListener('webkitfullscreenchange', fullscreenBound);
+    }
     if (!visibilityBound && typeof document !== 'undefined') {
       visibilityBound = () => {
         if (document.hidden && state.active) pausePlayback();
@@ -2476,7 +1916,7 @@ export function createFeedReelsController(bridge) {
   }
 
   return {
-    mount(el, callbacks = {}) {
+    mount(el) {
       const sameContainer = containerEl === el;
       const curReel = getCurrentReel();
       const preservedIframe = Boolean(
@@ -2489,9 +1929,6 @@ export function createFeedReelsController(bridge) {
       );
 
       containerEl = el;
-      onShareRequest = callbacks.onShare || null;
-      onReturnToChat = callbacks.onReturnToChat || null;
-      onOpenFeedChat = callbacks.onOpenFeedChat || null;
       state.active = true;
       attachGlobalListeners();
 
@@ -2511,10 +1948,17 @@ export function createFeedReelsController(bridge) {
     },
     unmount() {
       state.active = false;
-      closeCommentsDrawer();
       if (slideObserver) {
         try { slideObserver.disconnect(); } catch (_) {}
         slideObserver = null;
+      }
+      if (scrollDebounceTimer) {
+        clearTimeout(scrollDebounceTimer);
+        scrollDebounceTimer = null;
+      }
+      if (centerFlashTimer) {
+        clearTimeout(centerFlashTimer);
+        centerFlashTimer = null;
       }
       destroyPlayer();
       containerEl = null;
@@ -2525,20 +1969,7 @@ export function createFeedReelsController(bridge) {
     },
     openSpecificReel,
     activateSlide,
-    toggleLike: (reel) => toggleLike(reel || getCurrentReel(), false),
-    toggleSave: (reel) => toggleSave(reel || getCurrentReel()),
-    openCommentsDrawer: (reel) => openCommentsDrawer(reel || getCurrentReel()),
-    closeCommentsDrawer,
-    setCategory(nextCat = 'all') {
-      const catId = String(nextCat || 'all');
-      if (catId === state.category && state.reels.length > 0) return;
-      state.category = catId;
-      state.reels = [];
-      state.currentIndex = 0;
-      closeCommentsDrawer();
-      destroyPlayer();
-      fetchReelsPage(true);
-    },
+    toggleDesktopFullscreen,
     getCurrentReel,
     getInitStatus: () => state.initStatus,
     getState: () => ({
@@ -2546,11 +1977,11 @@ export function createFeedReelsController(bridge) {
       initStatus: state.initStatus,
       isPlaying: state.isPlaying,
       isMuted: state.isMuted,
+      isFullscreen: state.isFullscreen,
       fitMode: state.fitMode,
       reelsCount: state.reels.length,
-      likedCount: state.likedSet.size,
-      savedCount: state.savedMap.size,
-      commentsOpen: state.commentsOpen
+      feedSeed: state.feedSeed,
+      recentlyViewedCount: viewedMap.size
     })
   };
 }
