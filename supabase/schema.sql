@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS public.user_anime (
     total_episodes INTEGER CHECK (total_episodes IS NULL OR total_episodes >= 0),
     personal_rating NUMERIC(3, 1) CHECK (
         personal_rating IS NULL
-        OR (personal_rating >= 1.0 AND personal_rating <= 5.0 AND MOD((personal_rating * 10)::INTEGER, 5) = 0)
+        OR (personal_rating >= 0.1 AND personal_rating <= 5.0)
     ),
     review_notes TEXT DEFAULT '',
     is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1496,8 +1496,8 @@ BEGIN
     ELSE
         v_val := p_raw;
     END IF;
-    v_val := ROUND(v_val * 2.0) / 2.0;
-    v_val := GREATEST(1.0, LEAST(5.0, v_val));
+    v_val := ROUND(v_val, 1);
+    v_val := GREATEST(0.1, LEAST(5.0, v_val));
     RETURN ROUND(v_val, 1)::NUMERIC(2, 1);
 END;
 $$;
@@ -1508,14 +1508,14 @@ CREATE TABLE IF NOT EXISTS public.community_notes (
     anime_id INTEGER NOT NULL REFERENCES public.anime(anilist_id) ON DELETE CASCADE,
     rating NUMERIC(3, 1) CHECK (
         rating IS NULL
-        OR (rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+        OR (rating >= 0.1 AND rating <= 5.0)
     ),
     note_text TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT unique_community_notes_user_anime UNIQUE (user_id, anime_id),
     CONSTRAINT chk_community_notes_non_empty CHECK (
-        (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+        (rating IS NOT NULL AND rating >= 0.1 AND rating <= 5.0)
         OR length(trim(COALESCE(note_text, ''))) > 0
     )
 );
@@ -1566,7 +1566,7 @@ CREATE POLICY community_notes_select_policy ON public.community_notes
             public.is_active_member(auth.uid())
             AND public.is_active_member(user_id)
             AND (
-                COALESCE(rating, 0) >= 1.0
+                COALESCE(rating, 0) >= 0.1
                 OR length(trim(COALESCE(note_text, ''))) > 0
             )
         )
@@ -1578,7 +1578,7 @@ CREATE POLICY community_notes_insert_own ON public.community_notes
         auth.uid() IS NOT NULL
         AND auth.uid() = user_id
         AND (
-            (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+            (rating IS NOT NULL AND rating >= 0.1 AND rating <= 5.0)
             OR length(trim(COALESCE(note_text, ''))) > 0
         )
     );
@@ -1590,7 +1590,7 @@ CREATE POLICY community_notes_update_own ON public.community_notes
         auth.uid() IS NOT NULL
         AND auth.uid() = user_id
         AND (
-            (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+            (rating IS NOT NULL AND rating >= 0.1 AND rating <= 5.0)
             OR length(trim(COALESCE(note_text, ''))) > 0
         )
     );

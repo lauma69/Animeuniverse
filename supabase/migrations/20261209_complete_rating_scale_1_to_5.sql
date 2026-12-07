@@ -1,24 +1,25 @@
 -- ============================================================================
--- ANIME UNIVERSE — Complete 1.0–5.0 Rating Scale Migration (0.5 Increments)
+-- ANIME UNIVERSE — Complete 1.0–5.0 Rating Scale Migration (0.1 Precision + 9 Realistic Tiers)
 -- ============================================================================
--- 1. Defines canonical 1.0–5.0 (step 0.5) rating normalizer:
---      5.0 = MASTERPIECE
---      4.5 = EXCELLENT
---      4.0 = GREAT
---      3.5 = GOOD
---      3.0 = AVERAGE
---      2.5 = BELOW AVG
---      2.0 = BORING
---      1.5 = BAD
---      1.0 = TERRIBLE
+-- 1. Defines canonical 0.1-precision star rating normalizer (0.1 to 5.0) paired
+--    with the 9 realistic rating tiers:
+--      4.7★ (4.6–5.0) = MASTERPIECE
+--      4.3★ (4.2–4.5) = EXCELLENT
+--      3.9★ (3.8–4.1) = GREAT
+--      3.5★ (3.4–3.7) = GOOD
+--      3.0★ (2.8–3.3) = AVERAGE
+--      2.5★ (2.3–2.7) = BELOW AVG
+--      2.0★ (1.8–2.2) = BORING
+--      1.5★ (1.3–1.7) = BAD
+--      1.0★ (0.1–1.2) = TERRIBLE
 -- 2. Safely migrates existing ratings in public.user_anime and public.community_notes
---    (converting legacy > 5.0 10-point values via / 2.0 and snapping to 0.5 increments)
+--    (converting legacy > 5.0 10-point values via / 2.0 and preserving 0.1 precision)
 --    without deleting any ratings, user records, or written review notes.
--- 3. Enforces 1.0–5.0 (0.5 step) CHECK constraints, BEFORE triggers, RLS policies,
+-- 3. Enforces 0.1–5.0 CHECK constraints, BEFORE triggers, RLS policies,
 --    and upsert_community_note RPC while keeping personal & community ratings separate.
 -- ============================================================================
 
--- 1. Canonical 1.0–5.0 (0.5 increment) star rating normalization function
+-- 1. Canonical 0.1–5.0 (0.1 increment) star rating normalization function
 CREATE OR REPLACE FUNCTION public.normalize_star_rating(p_raw NUMERIC)
 RETURNS NUMERIC(2, 1)
 LANGUAGE plpgsql
@@ -38,9 +39,9 @@ BEGIN
         v_val := p_raw;
     END IF;
 
-    -- Snap to nearest 0.5 increment and clamp to [1.0, 5.0]
-    v_val := ROUND(v_val * 2.0) / 2.0;
-    v_val := GREATEST(1.0, LEAST(5.0, v_val));
+    -- Round to 0.1 increment and clamp to [0.1, 5.0]
+    v_val := ROUND(v_val, 1);
+    v_val := GREATEST(0.1, LEAST(5.0, v_val));
 
     RETURN ROUND(v_val, 1)::NUMERIC(2, 1);
 END;
@@ -65,14 +66,13 @@ UPDATE public.community_notes
 SET rating = public.normalize_star_rating(rating)
 WHERE rating IS NOT NULL;
 
--- 4. Add strict 1.0–5.0 (0.5 step) CHECK constraints & ensure UNIQUE (user_id, anime_id)
+-- 4. Add 0.1–5.0 (0.1 step) CHECK constraints & ensure UNIQUE (user_id, anime_id)
 ALTER TABLE public.user_anime
     ADD CONSTRAINT user_anime_personal_rating_check CHECK (
         personal_rating IS NULL
         OR (
-            personal_rating >= 1.0
+            personal_rating >= 0.1
             AND personal_rating <= 5.0
-            AND MOD((personal_rating * 10)::INTEGER, 5) = 0
         )
     );
 
@@ -80,9 +80,8 @@ ALTER TABLE public.community_notes
     ADD CONSTRAINT community_notes_rating_check CHECK (
         rating IS NULL
         OR (
-            rating >= 1.0
+            rating >= 0.1
             AND rating <= 5.0
-            AND MOD((rating * 10)::INTEGER, 5) = 0
         )
     );
 
@@ -90,9 +89,8 @@ ALTER TABLE public.community_notes
     ADD CONSTRAINT chk_community_notes_non_empty CHECK (
         (
             rating IS NOT NULL
-            AND rating >= 1.0
+            AND rating >= 0.1
             AND rating <= 5.0
-            AND MOD((rating * 10)::INTEGER, 5) = 0
         )
         OR length(trim(COALESCE(note_text, ''))) > 0
     );
@@ -191,7 +189,7 @@ BEGIN
 END;
 $$;
 
--- 6. Refresh RLS Policies on public.community_notes for 1.0–5.0 scale
+-- 6. Refresh RLS Policies on public.community_notes for 0.1–5.0 scale
 DROP POLICY IF EXISTS community_notes_insert_own ON public.community_notes;
 CREATE POLICY community_notes_insert_own ON public.community_notes
     FOR INSERT TO authenticated
@@ -199,7 +197,7 @@ CREATE POLICY community_notes_insert_own ON public.community_notes
         auth.uid() IS NOT NULL
         AND auth.uid() = user_id
         AND (
-            (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+            (rating IS NOT NULL AND rating >= 0.1 AND rating <= 5.0)
             OR length(trim(COALESCE(note_text, ''))) > 0
         )
     );
@@ -212,12 +210,12 @@ CREATE POLICY community_notes_update_own ON public.community_notes
         auth.uid() IS NOT NULL
         AND auth.uid() = user_id
         AND (
-            (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+            (rating IS NOT NULL AND rating >= 0.1 AND rating <= 5.0)
             OR length(trim(COALESCE(note_text, ''))) > 0
         )
     );
 
--- 7. Update upsert_community_note RPC to store 1.0–5.0 (step 0.5) numeric ratings
+-- 7. Update upsert_community_note RPC to store 0.1–5.0 (step 0.1) numeric ratings
 CREATE OR REPLACE FUNCTION public.upsert_community_note(
     p_anime_id INTEGER,
     p_rating NUMERIC DEFAULT NULL,
@@ -275,7 +273,7 @@ $$;
 REVOKE ALL ON FUNCTION public.upsert_community_note(INTEGER, NUMERIC, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.upsert_community_note(INTEGER, NUMERIC, TEXT) TO authenticated;
 
--- 8. Helper RPC for accurate community rating summary (1.0–5.0 scale)
+-- 8. Helper RPC for accurate community rating summary (0.1–5.0 scale)
 CREATE OR REPLACE FUNCTION public.get_anime_community_rating_summary(p_anime_id INTEGER)
 RETURNS JSONB
 LANGUAGE sql
@@ -292,7 +290,7 @@ AS $$
     FROM public.community_notes
     WHERE anime_id = p_anime_id
       AND rating IS NOT NULL
-      AND rating >= 1.0
+      AND rating >= 0.1
       AND rating <= 5.0;
 $$;
 
