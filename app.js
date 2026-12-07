@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.57.0';
+import { createUnifiedFeed } from './feed.js?v=2.58.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -241,18 +241,105 @@ function playRandomSandroneVoice(triggerEl) {
   }
 }
 
-const SENTIMENTS = [
-  { key: 'cinema', shortLabel: 'Cinema', fullLabel: 'Absolute Cinema', minScore100: 90, suggestedStars: 4.5 },
-  { key: 'worth', shortLabel: 'Worth', fullLabel: 'Worth Watching', minScore100: 75, suggestedStars: 4.0 },
-  { key: 'avg', shortLabel: 'Avg', fullLabel: 'Average', minScore100: 55, suggestedStars: 3.0 },
-  { key: 'boring', shortLabel: 'Boring', fullLabel: 'Boring', minScore100: 35, suggestedStars: 2.0 },
-  { key: 'waste', shortLabel: 'Waste', fullLabel: 'Waste of Time', minScore100: 1, suggestedStars: 1.0 }
+const RATING_SCALE = [
+  { stars: 5.0, rating: 5.0, key: 'masterpiece', label: 'MASTERPIECE', shortLabel: 'MASTERPIECE', fullLabel: 'MASTERPIECE', minStars: 4.75, suggestedStars: 5.0 },
+  { stars: 4.5, rating: 4.5, key: 'excellent',   label: 'EXCELLENT',   shortLabel: 'EXCELLENT',   fullLabel: 'EXCELLENT',   minStars: 4.25, suggestedStars: 4.5 },
+  { stars: 4.0, rating: 4.0, key: 'great',       label: 'GREAT',       shortLabel: 'GREAT',       fullLabel: 'GREAT',       minStars: 3.75, suggestedStars: 4.0 },
+  { stars: 3.5, rating: 3.5, key: 'good',        label: 'GOOD',        shortLabel: 'GOOD',        fullLabel: 'GOOD',        minStars: 3.25, suggestedStars: 3.5 },
+  { stars: 3.0, rating: 3.0, key: 'average',     label: 'AVERAGE',     shortLabel: 'AVERAGE',     fullLabel: 'AVERAGE',     minStars: 2.75, suggestedStars: 3.0 },
+  { stars: 2.5, rating: 2.5, key: 'below_avg',   label: 'BELOW AVG',   shortLabel: 'BELOW AVG',   fullLabel: 'BELOW AVG',   minStars: 2.25, suggestedStars: 2.5 },
+  { stars: 2.0, rating: 2.0, key: 'boring',      label: 'BORING',      shortLabel: 'BORING',      fullLabel: 'BORING',      minStars: 1.75, suggestedStars: 2.0 },
+  { stars: 1.5, rating: 1.5, key: 'bad',         label: 'BAD',         shortLabel: 'BAD',         fullLabel: 'BAD',         minStars: 1.25, suggestedStars: 1.5 },
+  { stars: 1.0, rating: 1.0, key: 'terrible',    label: 'TERRIBLE',    shortLabel: 'TERRIBLE',    fullLabel: 'TERRIBLE',    minStars: 0.0,  suggestedStars: 1.0 }
 ];
 
+const SENTIMENTS = RATING_SCALE;
+
+function normalizeStarRating(rawRating) {
+  if (rawRating === null || rawRating === undefined || rawRating === '') return null;
+  const num = Number(rawRating);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  // Safely migrate legacy 10-point values (> 5.0) to 1.0–5.0
+  const scaled = num > 5.0 ? num / 2.0 : num;
+  const snapped = Math.round(scaled * 2) / 2;
+  return Number(Math.min(5.0, Math.max(1.0, snapped)).toFixed(1));
+}
+
 function roundStarsTenth(raw) {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.round(Math.min(5.0, Math.max(0.1, n)) * 10) / 10;
+  const norm = normalizeStarRating(raw);
+  return norm !== null ? norm : 0;
+}
+
+function renderRatingScaleSelectorHtml(opts = {}) {
+  const idPrefix = String(opts.idPrefix || 'rating-scale');
+  const normalizedSelected = normalizeStarRating(opts.selectedStars);
+  const compact = Boolean(opts.compact);
+  const disabledAttr = opts.disabled ? 'disabled' : '';
+
+  return `
+    <div
+      id="${idPrefix}-grid"
+      class="au-rating-scale-grid${compact ? ' is-compact' : ''}"
+      role="radiogroup"
+      aria-label="Select anime rating (1.0 to 5.0 stars)"
+      data-rating-scale-group="${idPrefix}"
+    >
+      ${RATING_SCALE.map((tier) => {
+        const isSelected = normalizedSelected !== null && Math.abs(normalizedSelected - tier.stars) < 0.01;
+        const starsText = `${tier.stars.toFixed(1)}★`;
+        return `
+          <button
+            type="button"
+            class="au-rating-option-btn tier-${tier.key}${isSelected ? ' selected active' : ''}"
+            role="radio"
+            aria-checked="${isSelected ? 'true' : 'false'}"
+            data-rating-group="${idPrefix}"
+            data-rating-stars="${tier.stars.toFixed(1)}"
+            data-rating-key="${tier.key}"
+            data-sentiment-key="${tier.key}"
+            data-pick-sentiment-stars="${tier.stars.toFixed(1)}"
+            ${disabledAttr}
+          >
+            <span class="au-rating-option-stars tabular-num">${starsText}</span>
+            <span class="au-rating-option-sep" aria-hidden="true"></span>
+            <span class="au-rating-option-label">${tier.label}</span>
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
+function updateRatingScaleGroupSelection(idPrefix, selectedStars) {
+  const normalized = normalizeStarRating(selectedStars);
+  const grid = document.getElementById(`${idPrefix}-grid`);
+  if (!grid) return normalized;
+  grid.querySelectorAll('.au-rating-option-btn[data-rating-stars]').forEach((btn) => {
+    const btnStars = Number(btn.getAttribute('data-rating-stars'));
+    const isMatch = normalized !== null && Math.abs(btnStars - normalized) < 0.01;
+    btn.classList.toggle('selected', isMatch);
+    btn.classList.toggle('active', isMatch);
+    btn.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+  });
+  return normalized;
+}
+
+function bindRatingScaleSelector(idPrefix, onSelect, opts = {}) {
+  const grid = document.getElementById(`${idPrefix}-grid`);
+  if (!grid) return;
+  const stopProp = Boolean(opts.stopProp);
+  grid.querySelectorAll('.au-rating-option-btn[data-rating-stars]').forEach((btn) => {
+    btn.onclick = (e) => {
+      if (stopProp && e && e.stopPropagation) e.stopPropagation();
+      if (btn.disabled) return;
+      const picked = normalizeStarRating(btn.getAttribute('data-rating-stars'));
+      if (!picked) return;
+      updateRatingScaleGroupSelection(idPrefix, picked);
+      if (typeof onSelect === 'function') {
+        onSelect(picked, sentimentFromRating10(picked));
+      }
+    };
+  });
 }
 
 let activeRatingSliderDragCount = 0;
@@ -582,33 +669,34 @@ function bindSmoothRatingSlider(sliderEl, { stopProp = false, onDragStart, onLiv
 }
 
 function starsToRating10(stars) {
-  const clean = roundStarsTenth(stars);
-  if (clean <= 0) return null;
-  return Number((clean * 2).toFixed(1));
+  return normalizeStarRating(stars);
 }
 
 function clampRating10(rawRating) {
-  if (rawRating === null || rawRating === undefined) return null;
-  const num = Number(rawRating);
-  if (!Number.isFinite(num) || num <= 0) return null;
-  return Number(Math.min(10, Math.max(0.2, num)).toFixed(1));
+  return normalizeStarRating(rawRating);
 }
 
 function normalizeRating10(rawRating) {
-  return clampRating10(rawRating);
+  return normalizeStarRating(rawRating);
 }
 
 function rating10ToStars(rawRating) {
-  const r10 = normalizeRating10(rawRating);
-  if (!r10) return null;
-  return roundStarsTenth(r10 / 2);
+  if (rawRating === null || rawRating === undefined || rawRating === '') return null;
+  const num = Number(rawRating);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  // Support both exact 0.5-increment user ratings and continuous community averages (e.g. 4.3)
+  const scaled = num > 5.0 ? num / 2.0 : num;
+  return Number(Math.min(5.0, Math.max(1.0, Math.round(scaled * 10) / 10)).toFixed(1));
 }
 
-function sentimentFromRating10(rating10) {
-  const r10 = normalizeRating10(rating10);
-  if (!r10 || r10 <= 0) return null;
-  const s100 = Math.round(r10 * 10);
-  return SENTIMENTS.find((s) => s100 >= s.minScore100) || SENTIMENTS[SENTIMENTS.length - 1];
+function sentimentFromRating10(rawRating) {
+  const snapped = normalizeStarRating(rawRating);
+  if (!snapped || snapped <= 0) return null;
+  return (
+    RATING_SCALE.find((s) => Math.abs(s.stars - snapped) < 0.01) ||
+    RATING_SCALE.find((s) => snapped >= s.minStars) ||
+    RATING_SCALE[RATING_SCALE.length - 1]
+  );
 }
 
 const WATCH_STATUSES = [
@@ -889,7 +977,21 @@ function readScopedArray(kind, sessionObj, isGuest, guestId) {
   if (!key) return [];
   try {
     const parsed = JSON.parse(localStorage.getItem(key) || '[]');
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    if (kind === 'vault') {
+      let migrated = false;
+      const normalizedVault = parsed.map((item) => {
+        if (!item || item.rating10 === null || item.rating10 === undefined) return item;
+        const norm = normalizeStarRating(item.rating10);
+        if (norm !== item.rating10) migrated = true;
+        return { ...item, rating10: norm };
+      });
+      if (migrated) {
+        try { localStorage.setItem(key, JSON.stringify(normalizedVault)); } catch (_) {}
+      }
+      return normalizedVault;
+    }
+    return parsed;
   } catch (_) {
     return [];
   }
@@ -3076,7 +3178,7 @@ async function loadCloudData(silent = false) {
             season: existingLocal.season || 1,
             watchedEpisodes: watchedEp,
             totalEpisodes: totalEp,
-            rating10: r.personal_rating !== null && r.personal_rating !== undefined ? Number(r.personal_rating) : null,
+            rating10: r.personal_rating !== null && r.personal_rating !== undefined ? normalizeStarRating(r.personal_rating) : null,
             reviewNotes: r.review_notes || '',
             isPinned: Boolean(existingLocal.isPinned),
             isFavorite: Boolean(r.is_favorite ?? existingLocal.isFavorite),
@@ -3318,7 +3420,7 @@ async function loadCommunityReviews() {
           user_id: String(n.user_id).trim(),
           anime_id: Number(n.anime_id),
           anime: n.anime || {},
-          rating: hasRating ? Number(n.rating) : null,
+          rating: hasRating ? normalizeStarRating(n.rating) : null,
           review_notes: String(n.note_text || '').trim(),
           updated_at: n.updated_at || new Date().toISOString()
         });
@@ -3453,7 +3555,12 @@ function groupCommunityReviewsByAnime(reviews) {
     const noted = uniqueUserReviews.filter((r) => String(r.review_notes || '').trim().length > 0);
     const avgRating10 =
       rated.length > 0
-        ? rated.reduce((acc, r) => acc + Number(r.rating || 0), 0) / rated.length
+        ? Number(
+            (
+              rated.reduce((acc, r) => acc + (normalizeStarRating(r.rating) || 0), 0) /
+              rated.length
+            ).toFixed(2)
+          )
         : null;
     const leadReview = noted.length > 0 ? noted[0] : uniqueUserReviews[0];
     const totalLikesCount = uniqueUserReviews.reduce((acc, r) => acc + Number(r.likes_count || 0), 0);
@@ -4151,6 +4258,51 @@ async function renderCommunityTemplateToPngBlob(grp) {
 
   if (sentiment) {
     const sentStyles = {
+      masterpiece: {
+        bg: `rgba(${accentRgb}, 0.22)`,
+        border: `rgba(${accentRgb}, 0.52)`,
+        text: accentPrimary
+      },
+      excellent: {
+        bg: `rgba(${accentRgb}, 0.16)`,
+        border: `rgba(${accentRgb}, 0.38)`,
+        text: accentPrimary
+      },
+      great: {
+        bg: 'rgba(80, 200, 130, 0.16)',
+        border: 'rgba(80, 200, 130, 0.38)',
+        text: '#50C882'
+      },
+      good: {
+        bg: 'rgba(56, 189, 248, 0.16)',
+        border: 'rgba(56, 189, 248, 0.38)',
+        text: '#38BDF8'
+      },
+      average: {
+        bg: 'rgba(158, 166, 186, 0.16)',
+        border: 'rgba(158, 166, 186, 0.35)',
+        text: '#9EA6BA'
+      },
+      below_avg: {
+        bg: 'rgba(212, 163, 115, 0.16)',
+        border: 'rgba(212, 163, 115, 0.35)',
+        text: '#D4A373'
+      },
+      boring: {
+        bg: 'rgba(229, 169, 60, 0.16)',
+        border: 'rgba(229, 169, 60, 0.35)',
+        text: '#E5A93C'
+      },
+      bad: {
+        bg: 'rgba(240, 113, 103, 0.16)',
+        border: 'rgba(240, 113, 103, 0.35)',
+        text: '#F07167'
+      },
+      terrible: {
+        bg: 'rgba(229, 90, 107, 0.18)',
+        border: 'rgba(229, 90, 107, 0.42)',
+        text: '#E55A6B'
+      },
       cinema: {
         bg: `rgba(${accentRgb}, 0.16)`,
         border: `rgba(${accentRgb}, 0.35)`,
@@ -4166,19 +4318,14 @@ async function renderCommunityTemplateToPngBlob(grp) {
         border: 'rgba(158, 166, 186, 0.35)',
         text: '#9EA6BA'
       },
-      boring: {
-        bg: 'rgba(229, 169, 60, 0.16)',
-        border: 'rgba(229, 169, 60, 0.35)',
-        text: '#E5A93C'
-      },
       waste: {
         bg: 'rgba(229, 90, 107, 0.16)',
         border: 'rgba(229, 90, 107, 0.35)',
         text: '#E55A6B'
       }
     };
-    const st = sentStyles[sentiment.key] || sentStyles.cinema;
-    const sLabel = String(sentiment.fullLabel || '').toUpperCase();
+    const st = sentStyles[sentiment.key] || sentStyles.masterpiece;
+    const sLabel = String(sentiment.label || sentiment.fullLabel || '').toUpperCase();
     ctx.font = '700 9.5px "Plus Jakarta Sans", sans-serif';
     const sW = ctx.measureText(sLabel).width + 20;
     const sH = 21;
@@ -7863,8 +8010,8 @@ function computeCommunityTopAnime(timeframe, limit) {
 
   const byAnime = new Map();
   for (const rev of state.communityReviews || []) {
-    const rating10 = Number(rev.rating ?? rev.personal_rating ?? 0);
-    if (!Number.isFinite(rating10) || rating10 <= 0) continue;
+    const starsVal = normalizeStarRating(rev.rating ?? rev.personal_rating);
+    if (!starsVal || starsVal <= 0) continue;
     if (cutoffMs > 0) {
       const ts = Date.parse(rev.updated_at || rev.created_at || '');
       if (!Number.isFinite(ts) || ts < cutoffMs) continue;
@@ -7881,12 +8028,12 @@ function computeCommunityTopAnime(timeframe, limit) {
         releaseYear: rev.anime_year || null,
         episodes: rev.anime_episodes || null,
         genres: Array.isArray(rev.anime_genres) ? rev.anime_genres : [],
-        sumRating10: 0,
+        sumStars: 0,
         voteCount: 0
       };
       byAnime.set(aid, bucket);
     }
-    bucket.sumRating10 += rating10;
+    bucket.sumStars += starsVal;
     bucket.voteCount += 1;
   }
 
@@ -7895,14 +8042,14 @@ function computeCommunityTopAnime(timeframe, limit) {
       animeId: b.animeId,
       title: b.title,
       coverImage: b.coverImage,
-      scoreDisplay: (b.sumRating10 / Math.max(1, b.voteCount) / 2).toFixed(1),
+      scoreDisplay: (b.sumStars / Math.max(1, b.voteCount)).toFixed(1),
       scoreScale: '5',
       voteCount: b.voteCount,
       format: b.format ? formatAnimeFormatLabel(b.format) : '',
       releaseYear: b.releaseYear || null,
       episodes: b.episodes || null,
       genres: b.genres.slice(0, 3),
-      sortScore: b.sumRating10 / Math.max(1, b.voteCount)
+      sortScore: b.sumStars / Math.max(1, b.voteCount)
     }))
     .sort((a, b) => {
       if (b.sortScore !== a.sortScore) return b.sortScore - a.sortScore;
@@ -14456,35 +14603,28 @@ function renderCommunityScreen() {
                     ${
                       state.session && state.communityQuickRate && Number(state.communityQuickRate.animeId) === Number(grp.anime_id)
                         ? (() => {
-                            const qrStars = Number(state.communityQuickRate.stars || 0);
-                            const qrSent = qrStars > 0 ? sentimentFromRating10(starsToRating10(qrStars)) : null;
+                            const qrStars = normalizeStarRating(state.communityQuickRate.stars) || 0;
+                            const qrSent = qrStars > 0 ? sentimentFromRating10(qrStars) : null;
                             return `
                               <div class="community-quick-rate-drawer" onclick="event.stopPropagation()">
                                 <div class="community-qr-header">
                                   <div class="community-qr-header-left">
                                     <span class="micro-label" style="color:var(--accent-primary);white-space:nowrap;">DIRECT RATING</span>
-                                    <span id="comm-qr-val-label" class="tabular-num community-qr-val">${qrStars > 0 ? `${qrStars.toFixed(1)} ★` : '4.0 ★'}</span>
+                                    <span id="comm-qr-val-label" class="tabular-num community-qr-val">${qrStars > 0 ? `${qrStars.toFixed(1)} ★` : 'Select Rating'}</span>
                                   </div>
                                   <div id="comm-qr-sentiment-slot" class="community-qr-sent-slot">${
                                     qrSent
-                                      ? `<span class="sentiment-pill soft ${qrSent.key}" style="font-size:9px;padding:2px 8px;white-space:nowrap;">${qrSent.shortLabel.toUpperCase()}</span>`
+                                      ? `<span class="sentiment-pill soft ${qrSent.key}" style="font-size:9px;padding:2px 8px;white-space:nowrap;">${qrSent.label}</span>`
                                       : ''
                                   }</div>
                                 </div>
-                                <div style="padding:2px 0;">
-                                  ${renderSmoothRatingSliderHtml({
-                                    id: 'comm-qr-slider',
-                                    value: qrStars > 0 ? qrStars : 4.0,
-                                    large: true,
-                                    showScale: true,
-                                    ariaLabel: 'Community direct rating slider'
-                                  })}
-                                </div>
-                                <div class="community-qr-footer">
-                                  <div style="display:flex;gap:6px;flex-shrink:0;">
-                                    <button type="button" class="capsule-pill" id="btn-comm-qr-minus" style="height:30px;padding:0 10px;font-size:11.5px;">−0.1 ★</button>
-                                    <button type="button" class="capsule-pill" id="btn-comm-qr-plus" style="height:30px;padding:0 10px;font-size:11.5px;">+0.1 ★</button>
-                                  </div>
+                                ${renderRatingScaleSelectorHtml({
+                                  idPrefix: 'comm-qr-rating',
+                                  selectedStars: qrStars > 0 ? qrStars : null,
+                                  compact: true,
+                                  disabled: state.communityQuickRate.saving
+                                })}
+                                <div class="community-qr-footer" style="justify-content:flex-end;">
                                   <div style="display:flex;gap:8px;flex-shrink:0;">
                                     <button type="button" class="btn-secondary" id="btn-comm-qr-close" style="height:34px;padding:0 13px;font-size:12px;">Cancel</button>
                                     <button type="button" class="btn-primary" id="btn-comm-qr-save" style="height:34px;padding:0 15px;font-size:12px;" ${
@@ -15274,47 +15414,28 @@ function renderAnimeDetailScreen() {
       </div>
 
       <div class="app-card" style="border-radius:24px;margin-bottom:16px;display:flex;flex-direction:column;gap:14px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <div>
             <div class="micro-label" style="color:var(--accent-primary);">YOUR STAR RATING</div>
             <div id="detail-star-heading" class="serif-heading" style="font-size:28px;color:${stars > 0 ? 'var(--highlight)' : 'var(--text-muted)'};">
               ${stars > 0 ? `${stars.toFixed(1)} ★` : 'Unrated'}
             </div>
           </div>
-          <div style="display:flex;gap:6px;">
-            <button class="capsule-pill" id="btn-star-minus">−0.1 ★</button>
-            <button class="capsule-pill" id="btn-star-plus">+0.1 ★</button>
+          <div id="detail-star-tier-badge" style="display:flex;align-items:center;">
+            ${
+              sentiment
+                ? `<span class="sentiment-pill soft ${sentiment.key}" style="font-size:10px;padding:5px 12px;">${sentiment.label}</span>`
+                : `<span class="micro-label" style="color:var(--text-muted);">SELECT A RATING (1.0★ – 5.0★)</span>`
+            }
           </div>
         </div>
 
-        <div style="display:flex;flex-direction:column;gap:10px;background:var(--elevated-surface);border-radius:20px;padding:12px 14px;">
-          <div id="detail-stars-row" style="display:flex;justify-content:space-evenly;">
-            ${[1, 2, 3, 4, 5]
-              .map(
-                (idx) => `
-                <button data-star-val="${idx}" style="background:none;border:none;font-size:32px;cursor:pointer;color:${
-                  stars >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)'
-                };">★</button>`
-              )
-              .join('')}
-          </div>
-          ${renderSmoothRatingSliderHtml({
-            id: 'detail-star-slider',
-            value: stars > 0 ? stars : 0.1,
-            large: true,
-            showScale: true,
-            ariaLabel: 'Anime star rating slider'
-          })}
-        </div>
-
-        <div id="detail-sentiment-strip" class="capsule-strip" style="margin-bottom:0;">
-          ${SENTIMENTS.map(
-            (s) => `
-            <button class="capsule-pill ${sentiment?.key === s.key ? 'active' : ''}" data-sentiment-key="${s.key}" data-pick-sentiment-stars="${s.suggestedStars}">
-              ${s.shortLabel.toUpperCase()} • ${s.suggestedStars.toFixed(1)}★
-            </button>`
-          ).join('')}
-        </div>
+        ${renderRatingScaleSelectorHtml({
+          idPrefix: 'detail-rating',
+          selectedStars: stars > 0 ? stars : null,
+          compact: false,
+          disabled: state.detailRatingSaving
+        })}
 
         <div class="micro-label" style="color:var(--accent-primary);margin-top:4px;">WRITTEN REVIEW NOTE</div>
         <textarea id="inp-detail-notes" class="auth-input" style="height:96px;padding:12px;resize:vertical;" placeholder="Write your thoughts on this anime...">${escapeHtml(
@@ -16657,32 +16778,19 @@ function renderModals() {
             <button class="stepper-circle-btn plus" id="qe-inc" style="width:40px;height:40px;">+</button>
           </div>
 
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <div id="qe-star-label" class="micro-label" style="color:var(--accent-primary);">STAR RATING (${stars > 0 ? `${stars.toFixed(1)} ★` : 'UNRATED'})</div>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="capsule-pill" id="qe-star-minus" style="height:28px;padding:0 10px;font-size:11.5px;">−0.1 ★</button>
-              <button type="button" class="capsule-pill" id="qe-star-plus" style="height:28px;padding:0 10px;font-size:11.5px;">+0.1 ★</button>
-            </div>
+            <div id="qe-star-tier-badge">${
+              stars > 0 && sentimentFromRating10(stars)
+                ? `<span class="sentiment-pill soft ${sentimentFromRating10(stars).key}" style="font-size:9px;padding:3px 9px;">${sentimentFromRating10(stars).label}</span>`
+                : ''
+            }</div>
           </div>
-          <div style="display:flex;flex-direction:column;gap:8px;background:var(--elevated-surface);border-radius:18px;padding:10px 12px;">
-            <div id="qe-stars-row" style="display:flex;justify-content:space-evenly;">
-              ${[1, 2, 3, 4, 5]
-                .map(
-                  (idx) => `
-                  <button data-qe-star="${idx}" style="background:none;border:none;font-size:28px;cursor:pointer;color:${
-                    stars >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)'
-                  };">★</button>`
-                )
-                .join('')}
-            </div>
-            ${renderSmoothRatingSliderHtml({
-              id: 'qe-star-slider',
-              value: stars > 0 ? stars : 0.1,
-              large: true,
-              showScale: true,
-              ariaLabel: 'Quick edit rating slider'
-            })}
-          </div>
+          ${renderRatingScaleSelectorHtml({
+            idPrefix: 'qe-rating',
+            selectedStars: stars > 0 ? stars : null,
+            compact: true
+          })}
 
           <textarea id="qe-notes" class="auth-input" style="height:78px;padding:10px;" placeholder="Add a review note...">${escapeHtml(a.reviewNotes || '')}</textarea>
 
@@ -17235,46 +17343,47 @@ function renderModals() {
                                     </div>
                                     ${
                                       isEditingMyRev
-                                        ? `
-                                          <div class="community-review-edit-box">
-                                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                                              <div style="display:flex;align-items:center;gap:8px;">
-                                                <span class="micro-label" style="color:var(--accent-primary);">EDIT YOUR REVIEW</span>
-                                                <span id="comm-edit-rev-star-label" class="tabular-num" style="font-size:13px;font-weight:800;color:var(--highlight);">${
-                                                  editStars > 0 ? `${editStars.toFixed(1)} ★` : 'Unrated'
-                                                }</span>
+                                        ? (() => {
+                                            const editSent = editStars > 0 ? sentimentFromRating10(editStars) : null;
+                                            return `
+                                              <div class="community-review-edit-box">
+                                                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                                                  <div style="display:flex;align-items:center;gap:8px;">
+                                                    <span class="micro-label" style="color:var(--accent-primary);">EDIT YOUR REVIEW</span>
+                                                    <span id="comm-edit-rev-star-label" class="tabular-num" style="font-size:13px;font-weight:800;color:var(--highlight);">${
+                                                      editStars > 0 ? `${editStars.toFixed(1)} ★` : 'Unrated'
+                                                    }</span>
+                                                  </div>
+                                                  <div id="comm-edit-rev-tier-slot">${
+                                                    editSent
+                                                      ? `<span class="sentiment-pill soft ${editSent.key}" style="font-size:9px;padding:2px 8px;">${editSent.label}</span>`
+                                                      : ''
+                                                  }</div>
+                                                </div>
+                                                ${renderRatingScaleSelectorHtml({
+                                                  idPrefix: 'comm-edit-rev-rating',
+                                                  selectedStars: editStars > 0 ? editStars : null,
+                                                  compact: true,
+                                                  disabled: state.editingCommunityReviewSaving
+                                                })}
+                                                <textarea
+                                                  id="inp-comm-edit-rev-note"
+                                                  class="auth-input"
+                                                  style="height:82px;padding:10px;resize:vertical;width:100%;"
+                                                  placeholder="Edit your review note..."
+                                                  ${state.editingCommunityReviewSaving ? 'disabled' : ''}
+                                                >${escapeHtml(state.editingCommunityReviewNote || '')}</textarea>
+                                                <div style="display:flex;justify-content:flex-end;gap:8px;">
+                                                  <button type="button" class="btn-secondary" id="btn-comm-edit-rev-cancel" style="height:34px;padding:0 13px;font-size:12px;" ${
+                                                    state.editingCommunityReviewSaving ? 'disabled' : ''
+                                                  }>Cancel</button>
+                                                  <button type="button" class="btn-primary" id="btn-comm-edit-rev-save" style="height:34px;padding:0 16px;font-size:12px;" ${
+                                                    state.editingCommunityReviewSaving ? 'disabled' : ''
+                                                  }>${state.editingCommunityReviewSaving ? 'SAVING...' : 'SAVE REVIEW'}</button>
+                                                </div>
                                               </div>
-                                              <div style="display:inline-flex;align-items:center;gap:5px;">
-                                                <button type="button" class="capsule-pill" id="btn-comm-edit-rev-minus" style="height:26px;padding:0 9px;font-size:11px;">−0.1 ★</button>
-                                                <button type="button" class="capsule-pill" id="btn-comm-edit-rev-plus" style="height:26px;padding:0 9px;font-size:11px;">+0.1 ★</button>
-                                              </div>
-                                            </div>
-                                            <div style="padding:2px 0;">
-                                              ${renderSmoothRatingSliderHtml({
-                                                id: 'comm-edit-rev-slider',
-                                                value: editStars > 0 ? editStars : 4.0,
-                                                large: false,
-                                                showScale: true,
-                                                ariaLabel: 'Edit review star rating slider'
-                                              })}
-                                            </div>
-                                            <textarea
-                                              id="inp-comm-edit-rev-note"
-                                              class="auth-input"
-                                              style="height:82px;padding:10px;resize:vertical;width:100%;"
-                                              placeholder="Edit your review note..."
-                                              ${state.editingCommunityReviewSaving ? 'disabled' : ''}
-                                            >${escapeHtml(state.editingCommunityReviewNote || '')}</textarea>
-                                            <div style="display:flex;justify-content:flex-end;gap:8px;">
-                                              <button type="button" class="btn-secondary" id="btn-comm-edit-rev-cancel" style="height:34px;padding:0 13px;font-size:12px;" ${
-                                                state.editingCommunityReviewSaving ? 'disabled' : ''
-                                              }>Cancel</button>
-                                              <button type="button" class="btn-primary" id="btn-comm-edit-rev-save" style="height:34px;padding:0 16px;font-size:12px;" ${
-                                                state.editingCommunityReviewSaving ? 'disabled' : ''
-                                              }>${state.editingCommunityReviewSaving ? 'SAVING...' : 'SAVE REVIEW'}</button>
-                                            </div>
-                                          </div>
-                                        `
+                                            `;
+                                          })()
                                         : hasNote
                                         ? `<div class="review-quote-box" style="padding:11px 14px;">
                                             <div class="review-quote-bar"></div>
@@ -17294,30 +17403,29 @@ function renderModals() {
                         ? (() => {
                             const myExistingRev = grp.reviews.find((r) => r.user_id === state.session.userId);
                             const hasMyRev = Boolean(myExistingRev);
+                            const draftSent = draftStars > 0 ? sentimentFromRating10(draftStars) : null;
                             return `<div class="hub-reviews-composer">
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:nowrap;min-height:28px;">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-height:28px;">
                               <div style="display:flex;align-items:center;gap:8px;min-width:0;">
                                 <span class="micro-label" style="color:var(--accent-primary);white-space:nowrap;">${
                                   hasMyRev ? 'UPDATE YOUR RATING &amp; REVIEW' : 'YOUR RATING &amp; REVIEW'
                                 }</span>
                                 <span id="comm-modal-star-label" class="tabular-num" style="font-size:13.5px;font-weight:800;color:var(--highlight);min-width:44px;white-space:nowrap;">${
-                                  draftStars > 0 ? `${draftStars.toFixed(1)} ★` : ''
+                                  draftStars > 0 ? `${draftStars.toFixed(1)} ★` : 'Select Rating'
                                 }</span>
                               </div>
-                              <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
-                                <button type="button" class="capsule-pill" id="btn-comm-modal-star-minus" style="height:26px;padding:0 9px;font-size:11px;">−0.1 ★</button>
-                                <button type="button" class="capsule-pill" id="btn-comm-modal-star-plus" style="height:26px;padding:0 9px;font-size:11px;">+0.1 ★</button>
-                              </div>
+                              <div id="comm-modal-tier-slot" style="display:inline-flex;align-items:center;">${
+                                draftSent
+                                  ? `<span class="sentiment-pill soft ${draftSent.key}" style="font-size:9px;padding:2px 8px;">${draftSent.label}</span>`
+                                  : ''
+                              }</div>
                             </div>
-                            <div style="padding:2px 0;">
-                              ${renderSmoothRatingSliderHtml({
-                                id: 'comm-modal-star-slider',
-                                value: draftStars > 0 ? draftStars : 4.0,
-                                large: true,
-                                showScale: true,
-                                ariaLabel: 'Community review rating slider'
-                              })}
-                            </div>
+                            ${renderRatingScaleSelectorHtml({
+                              idPrefix: 'comm-modal-rating',
+                              selectedStars: draftStars > 0 ? draftStars : null,
+                              compact: true,
+                              disabled: state.communityNoteSaving
+                            })}
                             <div style="display:flex;gap:8px;align-items:center;">
                               <input
                                 id="inp-comm-modal-note"
@@ -19612,25 +19720,28 @@ function bindAppEvents() {
   // Direct inline Community card rating with 0.1 precision & silent 3s untouched auto-commit
   const updateCommQrVisualsInPlace = (nextStars) => {
     if (!state.communityQuickRate) return;
-    state.communityQuickRate.stars = nextStars;
+    const norm = normalizeStarRating(nextStars);
+    if (!norm) return;
+    state.communityQuickRate.stars = norm;
+    updateRatingScaleGroupSelection('comm-qr-rating', norm);
     const valEl = document.getElementById('comm-qr-val-label');
-    if (valEl) valEl.textContent = `${nextStars.toFixed(1)} ★`;
+    if (valEl) valEl.textContent = `${norm.toFixed(1)} ★`;
     const sentSlot = document.getElementById('comm-qr-sentiment-slot');
     if (sentSlot) {
-      const sent = sentimentFromRating10(starsToRating10(nextStars));
+      const sent = sentimentFromRating10(norm);
       sentSlot.innerHTML = sent
-        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;white-space:nowrap;">${sent.shortLabel.toUpperCase()}</span>`
+        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;white-space:nowrap;">${sent.label}</span>`
         : '';
     }
     const saveBtn = document.getElementById('btn-comm-qr-save');
-    if (saveBtn && !state.communityQuickRate.saving) saveBtn.disabled = nextStars <= 0;
+    if (saveBtn && !state.communityQuickRate.saving) saveBtn.disabled = norm <= 0;
   };
 
   const commitCommunityQuickRate = async ({ silent = false } = {}) => {
     clearCommQuickRateAutoSave();
     if (!state.communityQuickRate || state.communityQuickRate.saving) return;
     const aid = Number(state.communityQuickRate.animeId);
-    const starsVal = roundStarsTenth(state.communityQuickRate.stars);
+    const starsVal = normalizeStarRating(state.communityQuickRate.stars);
     const rating10Val = starsToRating10(starsVal);
     if (!aid || !rating10Val) return;
     const allGroups = groupCommunityReviewsByAnime(state.communityReviews);
@@ -19652,62 +19763,33 @@ function bindAppEvents() {
     }
   };
 
-  const scheduleCommQuickRateAutoSave = () => {
-    // Disabled silent auto-save: ratings must only be submitted on explicit Save button click
-    clearCommQuickRateAutoSave();
-  };
-
   document.querySelectorAll('[data-comm-quick-rate]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       clearCommQuickRateAutoSave();
       const aid = Number(btn.getAttribute('data-comm-quick-rate'));
-      const existingStars = Number(btn.getAttribute('data-comm-my-stars') || 0);
+      const existingStars = normalizeStarRating(btn.getAttribute('data-comm-my-stars'));
       if (state.communityQuickRate && Number(state.communityQuickRate.animeId) === aid) {
         state.communityQuickRate = null;
       } else {
         state.communityQuickRate = {
           animeId: aid,
-          stars: existingStars > 0 ? roundStarsTenth(existingStars) : 4.0,
+          stars: existingStars || 0,
           saving: false
         };
       }
       renderApp();
     };
   });
-  const commQrSlider = document.getElementById('comm-qr-slider');
-  const btnCommQrMinus = document.getElementById('btn-comm-qr-minus');
-  if (btnCommQrMinus && state.communityQuickRate) {
-    btnCommQrMinus.onclick = (e) => {
-      e.stopPropagation();
-      const cur = Number(state.communityQuickRate.stars || 0);
-      const next = roundStarsTenth(Math.max(0.1, (cur > 0 ? cur : 0.2) - 0.1));
-      updateCommQrVisualsInPlace(next);
-      animateSmoothSliderToStars(commQrSlider, next);
-      scheduleCommQuickRateAutoSave();
-    };
-  }
-  const btnCommQrPlus = document.getElementById('btn-comm-qr-plus');
-  if (btnCommQrPlus && state.communityQuickRate) {
-    btnCommQrPlus.onclick = (e) => {
-      e.stopPropagation();
-      const cur = Number(state.communityQuickRate.stars || 0);
-      const next = roundStarsTenth(Math.min(5.0, (cur > 0 ? cur : 0) + 0.1));
-      updateCommQrVisualsInPlace(next);
-      animateSmoothSliderToStars(commQrSlider, next);
-      scheduleCommQuickRateAutoSave();
-    };
-  }
-  if (commQrSlider && state.communityQuickRate) {
-    bindSmoothRatingSlider(commQrSlider, {
-      stopProp: true,
-      onDragStart: () => clearCommQuickRateAutoSave(),
-      onLive: (nextStars) => updateCommQrVisualsInPlace(nextStars),
-      onCommit: (nextStars) => {
-        updateCommQrVisualsInPlace(nextStars);
-        scheduleCommQuickRateAutoSave();
-      }
-    });
+  if (state.communityQuickRate) {
+    bindRatingScaleSelector(
+      'comm-qr-rating',
+      (pickedStars) => {
+        clearCommQuickRateAutoSave();
+        updateCommQrVisualsInPlace(pickedStars);
+      },
+      { stopProp: true }
+    );
   }
   const btnCommQrClose = document.getElementById('btn-comm-qr-close');
   if (btnCommQrClose) {
@@ -19826,51 +19908,26 @@ function bindAppEvents() {
     };
   }
 
-  document.querySelectorAll('[data-comm-modal-star]').forEach((btn) => {
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      const clicked = Number(btn.getAttribute('data-comm-modal-star'));
-      const cur = Number(state.communityCommentDraftStars || 0);
-      state.communityCommentDraftStars = cur === clicked ? roundStarsTenth(Math.max(0.1, clicked - 0.1)) : clicked;
-      const inp = document.getElementById('inp-comm-modal-note');
-      if (inp) state.communityCommentDraftNote = inp.value;
-      renderApp();
-    };
-  });
-  const commModalStarSlider = document.getElementById('comm-modal-star-slider');
   const updateCommModalStarsInPlace = (nextStars) => {
+    const norm = normalizeStarRating(nextStars);
+    if (!norm) return;
     const inp = document.getElementById('inp-comm-modal-note');
     if (inp) state.communityCommentDraftNote = inp.value;
-    state.communityCommentDraftStars = nextStars;
+    state.communityCommentDraftStars = norm;
+    updateRatingScaleGroupSelection('comm-modal-rating', norm);
     const lbl = document.getElementById('comm-modal-star-label');
-    if (lbl) lbl.textContent = `${nextStars.toFixed(1)} ★`;
+    if (lbl) lbl.textContent = `${norm.toFixed(1)} ★`;
+    const tierSlot = document.getElementById('comm-modal-tier-slot');
+    if (tierSlot) {
+      const sent = sentimentFromRating10(norm);
+      tierSlot.innerHTML = sent
+        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;">${sent.label}</span>`
+        : '';
+    }
   };
-  const btnCommModalStarMinus = document.getElementById('btn-comm-modal-star-minus');
-  if (btnCommModalStarMinus) {
-    btnCommModalStarMinus.onclick = (e) => {
-      e.stopPropagation();
-      const cur = Number(state.communityCommentDraftStars || 0);
-      const next = roundStarsTenth(Math.max(0.1, (cur > 0 ? cur : 0.2) - 0.1));
-      updateCommModalStarsInPlace(next);
-      animateSmoothSliderToStars(commModalStarSlider, next);
-    };
-  }
-  const btnCommModalStarPlus = document.getElementById('btn-comm-modal-star-plus');
-  if (btnCommModalStarPlus) {
-    btnCommModalStarPlus.onclick = (e) => {
-      e.stopPropagation();
-      const cur = Number(state.communityCommentDraftStars || 0);
-      const next = roundStarsTenth(Math.min(5.0, (cur > 0 ? cur : 0) + 0.1));
-      updateCommModalStarsInPlace(next);
-      animateSmoothSliderToStars(commModalStarSlider, next);
-    };
-  }
-  if (commModalStarSlider) {
-    bindSmoothRatingSlider(commModalStarSlider, {
-      stopProp: true,
-      onLive: (nextStars) => updateCommModalStarsInPlace(nextStars)
-    });
-  }
+  bindRatingScaleSelector('comm-modal-rating', (pickedStars) => updateCommModalStarsInPlace(pickedStars), {
+    stopProp: true
+  });
   const inpCommModalNote = document.getElementById('inp-comm-modal-note');
   if (inpCommModalNote) {
     inpCommModalNote.oninput = (e) => {
@@ -19893,7 +19950,7 @@ function bindAppEvents() {
       const myRev = (grp?.reviews || []).find((r) => r.user_id === state.session.userId);
       const myVault = state.vault.find((v) => Number(v.animeId) === aid);
       const existingRating10 = myRev?.rating ?? myVault?.rating10 ?? null;
-      const existingStars = existingRating10 ? rating10ToStars(existingRating10) || 0 : 0;
+      const existingStars = existingRating10 ? normalizeStarRating(existingRating10) || 0 : 0;
       const existingNote = myRev?.review_notes || myVault?.reviewNotes || '';
       state.editingCommunityReviewAnimeId = aid;
       state.editingCommunityReviewStars = existingStars;
@@ -19912,40 +19969,26 @@ function bindAppEvents() {
     };
   });
 
-  const commEditRevSlider = document.getElementById('comm-edit-rev-slider');
   const updateCommEditRevStarsInPlace = (nextStars) => {
+    const norm = normalizeStarRating(nextStars);
+    if (!norm) return;
     const ta = document.getElementById('inp-comm-edit-rev-note');
     if (ta) state.editingCommunityReviewNote = ta.value;
-    state.editingCommunityReviewStars = nextStars;
+    state.editingCommunityReviewStars = norm;
+    updateRatingScaleGroupSelection('comm-edit-rev-rating', norm);
     const lbl = document.getElementById('comm-edit-rev-star-label');
-    if (lbl) lbl.textContent = `${nextStars.toFixed(1)} ★`;
+    if (lbl) lbl.textContent = `${norm.toFixed(1)} ★`;
+    const tierSlot = document.getElementById('comm-edit-rev-tier-slot');
+    if (tierSlot) {
+      const sent = sentimentFromRating10(norm);
+      tierSlot.innerHTML = sent
+        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;">${sent.label}</span>`
+        : '';
+    }
   };
-  const btnCommEditRevMinus = document.getElementById('btn-comm-edit-rev-minus');
-  if (btnCommEditRevMinus) {
-    btnCommEditRevMinus.onclick = (e) => {
-      e.stopPropagation();
-      const cur = Number(state.editingCommunityReviewStars || 0);
-      const next = roundStarsTenth(Math.max(0.1, (cur > 0 ? cur : 0.2) - 0.1));
-      updateCommEditRevStarsInPlace(next);
-      animateSmoothSliderToStars(commEditRevSlider, next);
-    };
-  }
-  const btnCommEditRevPlus = document.getElementById('btn-comm-edit-rev-plus');
-  if (btnCommEditRevPlus) {
-    btnCommEditRevPlus.onclick = (e) => {
-      e.stopPropagation();
-      const cur = Number(state.editingCommunityReviewStars || 0);
-      const next = roundStarsTenth(Math.min(5.0, (cur > 0 ? cur : 0) + 0.1));
-      updateCommEditRevStarsInPlace(next);
-      animateSmoothSliderToStars(commEditRevSlider, next);
-    };
-  }
-  if (commEditRevSlider) {
-    bindSmoothRatingSlider(commEditRevSlider, {
-      stopProp: true,
-      onLive: (nextStars) => updateCommEditRevStarsInPlace(nextStars)
-    });
-  }
+  bindRatingScaleSelector('comm-edit-rev-rating', (pickedStars) => updateCommEditRevStarsInPlace(pickedStars), {
+    stopProp: true
+  });
   const inpCommEditRevNote = document.getElementById('inp-comm-edit-rev-note');
   if (inpCommEditRevNote) {
     inpCommEditRevNote.oninput = (e) => {
@@ -20378,80 +20421,29 @@ function bindAppEvents() {
       }
     }
   };
-  const detailStarSlider = document.getElementById('detail-star-slider');
   const updateDetailStarsInPlace = (nextStars) => {
     if (!state.detailAnime) return;
+    const norm = normalizeStarRating(nextStars);
+    if (!norm) return;
     detailUserTouchedRating = true;
-    const r10 = starsToRating10(nextStars);
+    const r10 = starsToRating10(norm);
     state.detailAnime = { ...state.detailAnime, rating10: r10 };
+    updateRatingScaleGroupSelection('detail-rating', norm);
     const headingEl = document.getElementById('detail-star-heading');
     if (headingEl) {
-      headingEl.textContent = `${nextStars.toFixed(1)} ★`;
+      headingEl.textContent = `${norm.toFixed(1)} ★`;
       headingEl.style.color = 'var(--highlight)';
     }
-    document.querySelectorAll('#detail-stars-row [data-star-val]').forEach((b) => {
-      const idx = Number(b.getAttribute('data-star-val'));
-      b.style.color = nextStars >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)';
-    });
+    const tierBadgeEl = document.getElementById('detail-star-tier-badge');
     const sent = sentimentFromRating10(r10);
-    document.querySelectorAll('#detail-sentiment-strip [data-sentiment-key]').forEach((pill) => {
-      pill.classList.toggle('active', Boolean(sent && pill.getAttribute('data-sentiment-key') === sent.key));
-    });
+    if (tierBadgeEl && sent) {
+      tierBadgeEl.innerHTML = `<span class="sentiment-pill soft ${sent.key}" style="font-size:10px;padding:5px 12px;">${sent.label}</span>`;
+    }
   };
-  const scheduleDetailRatingAutoSave = (_nextStars) => {
-    // Disabled silent auto-save: ratings and reviews must only be submitted on explicit Save button click
+  bindRatingScaleSelector('detail-rating', (pickedStars) => {
     clearDetailRatingAutoSave();
-  };
-  document.querySelectorAll('[data-star-val]').forEach((btn) => {
-    btn.onclick = () => {
-      if (!state.detailAnime) return;
-      const clicked = Number(btn.getAttribute('data-star-val'));
-      const currentStars = rating10ToStars(state.detailAnime.rating10) || 0;
-      const nextStars = currentStars === clicked ? roundStarsTenth(Math.max(0.1, clicked - 0.1)) : clicked;
-      updateDetailStarsInPlace(nextStars);
-      animateSmoothSliderToStars(detailStarSlider, nextStars);
-      scheduleDetailRatingAutoSave(nextStars);
-    };
+    updateDetailStarsInPlace(pickedStars);
   });
-  document.querySelectorAll('[data-pick-sentiment-stars]').forEach((btn) => {
-    btn.onclick = () => {
-      if (!state.detailAnime) return;
-      const st = Number(btn.getAttribute('data-pick-sentiment-stars'));
-      updateDetailStarsInPlace(st);
-      animateSmoothSliderToStars(detailStarSlider, st);
-      scheduleDetailRatingAutoSave(st);
-    };
-  });
-  const btnStarMinus = document.getElementById('btn-star-minus');
-  if (btnStarMinus && state.detailAnime) {
-    btnStarMinus.onclick = () => {
-      const cur = rating10ToStars(state.detailAnime.rating10) || 0;
-      const nextStars = roundStarsTenth(Math.max(0.1, (cur > 0 ? cur : 0.2) - 0.1));
-      updateDetailStarsInPlace(nextStars);
-      animateSmoothSliderToStars(detailStarSlider, nextStars);
-      scheduleDetailRatingAutoSave(nextStars);
-    };
-  }
-  const btnStarPlus = document.getElementById('btn-star-plus');
-  if (btnStarPlus && state.detailAnime) {
-    btnStarPlus.onclick = () => {
-      const cur = rating10ToStars(state.detailAnime.rating10) || 0;
-      const nextStars = roundStarsTenth(Math.min(5.0, cur + 0.1));
-      updateDetailStarsInPlace(nextStars);
-      animateSmoothSliderToStars(detailStarSlider, nextStars);
-      scheduleDetailRatingAutoSave(nextStars);
-    };
-  }
-  if (detailStarSlider && state.detailAnime) {
-    bindSmoothRatingSlider(detailStarSlider, {
-      onDragStart: () => clearDetailRatingAutoSave(),
-      onLive: (nextStars) => updateDetailStarsInPlace(nextStars),
-      onCommit: (nextStars) => {
-        updateDetailStarsInPlace(nextStars);
-        scheduleDetailRatingAutoSave(nextStars);
-      }
-    });
-  }
   const inpDetailNotes = document.getElementById('inp-detail-notes');
   if (inpDetailNotes) {
     inpDetailNotes.onfocus = () => {
@@ -21317,49 +21309,21 @@ function bindAppEvents() {
         }
       };
     }
-    const qeStarSlider = document.getElementById('qe-star-slider');
     const updateQeStarsInPlace = (nextStars) => {
       if (!state.quickEditAnime) return;
-      state.quickEditAnime.rating10 = starsToRating10(nextStars);
+      const norm = normalizeStarRating(nextStars);
+      if (!norm) return;
+      state.quickEditAnime.rating10 = starsToRating10(norm);
+      updateRatingScaleGroupSelection('qe-rating', norm);
       const lbl = document.getElementById('qe-star-label');
-      if (lbl) lbl.textContent = `STAR RATING (${nextStars.toFixed(1)} ★)`;
-      document.querySelectorAll('#qe-stars-row [data-qe-star]').forEach((b) => {
-        const idx = Number(b.getAttribute('data-qe-star'));
-        b.style.color = nextStars >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)';
-      });
+      if (lbl) lbl.textContent = `STAR RATING (${norm.toFixed(1)} ★)`;
+      const tierBadge = document.getElementById('qe-star-tier-badge');
+      const sent = sentimentFromRating10(norm);
+      if (tierBadge && sent) {
+        tierBadge.innerHTML = `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:3px 9px;">${sent.label}</span>`;
+      }
     };
-    document.querySelectorAll('[data-qe-star]').forEach((btn) => {
-      btn.onclick = () => {
-        const clicked = Number(btn.getAttribute('data-qe-star'));
-        const cur = rating10ToStars(state.quickEditAnime.rating10) || 0;
-        const next = cur === clicked ? roundStarsTenth(Math.max(0.1, clicked - 0.1)) : clicked;
-        updateQeStarsInPlace(next);
-        animateSmoothSliderToStars(qeStarSlider, next);
-      };
-    });
-    const qeStarMinus = document.getElementById('qe-star-minus');
-    if (qeStarMinus) {
-      qeStarMinus.onclick = () => {
-        const cur = rating10ToStars(state.quickEditAnime.rating10) || 0;
-        const next = roundStarsTenth(Math.max(0.1, (cur > 0 ? cur : 0.2) - 0.1));
-        updateQeStarsInPlace(next);
-        animateSmoothSliderToStars(qeStarSlider, next);
-      };
-    }
-    const qeStarPlus = document.getElementById('qe-star-plus');
-    if (qeStarPlus) {
-      qeStarPlus.onclick = () => {
-        const cur = rating10ToStars(state.quickEditAnime.rating10) || 0;
-        const next = roundStarsTenth(Math.min(5.0, cur + 0.1));
-        updateQeStarsInPlace(next);
-        animateSmoothSliderToStars(qeStarSlider, next);
-      };
-    }
-    if (qeStarSlider) {
-      bindSmoothRatingSlider(qeStarSlider, {
-        onLive: (nextStars) => updateQeStarsInPlace(nextStars)
-      });
-    }
+    bindRatingScaleSelector('qe-rating', (pickedStars) => updateQeStarsInPlace(pickedStars));
     const qeSave = document.getElementById('qe-save');
     if (qeSave) {
       qeSave.onclick = async () => {

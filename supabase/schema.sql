@@ -59,7 +59,10 @@ CREATE TABLE IF NOT EXISTS public.user_anime (
     episode_progress INTEGER NOT NULL DEFAULT 0 CHECK (episode_progress >= 0),
     user_season INTEGER NOT NULL DEFAULT 1 CHECK (user_season >= 1 AND user_season <= 99),
     total_episodes INTEGER CHECK (total_episodes IS NULL OR total_episodes >= 0),
-    personal_rating NUMERIC(3, 1) CHECK (personal_rating IS NULL OR (personal_rating >= 0 AND personal_rating <= 10)),
+    personal_rating NUMERIC(3, 1) CHECK (
+        personal_rating IS NULL
+        OR (personal_rating >= 1.0 AND personal_rating <= 5.0 AND MOD((personal_rating * 10)::INTEGER, 5) = 0)
+    ),
     review_notes TEXT DEFAULT '',
     is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
     date_added TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -1477,17 +1480,42 @@ DROP POLICY IF EXISTS home_tracking_delete_own ON public.home_tracking;
 CREATE POLICY home_tracking_delete_own ON public.home_tracking
     FOR DELETE USING (auth.uid() = user_id);
 
+CREATE OR REPLACE FUNCTION public.normalize_star_rating(p_raw NUMERIC)
+RETURNS NUMERIC(2, 1)
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+    v_val NUMERIC;
+BEGIN
+    IF p_raw IS NULL OR p_raw <= 0 THEN
+        RETURN NULL;
+    END IF;
+    IF p_raw > 5.0 THEN
+        v_val := p_raw / 2.0;
+    ELSE
+        v_val := p_raw;
+    END IF;
+    v_val := ROUND(v_val * 2.0) / 2.0;
+    v_val := GREATEST(1.0, LEAST(5.0, v_val));
+    RETURN ROUND(v_val, 1)::NUMERIC(2, 1);
+END;
+$$;
+
 CREATE TABLE IF NOT EXISTS public.community_notes (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     anime_id INTEGER NOT NULL REFERENCES public.anime(anilist_id) ON DELETE CASCADE,
-    rating NUMERIC(3, 1) CHECK (rating IS NULL OR (rating > 0 AND rating <= 10)),
+    rating NUMERIC(3, 1) CHECK (
+        rating IS NULL
+        OR (rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
+    ),
     note_text TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT unique_community_notes_user_anime UNIQUE (user_id, anime_id),
     CONSTRAINT chk_community_notes_non_empty CHECK (
-        (rating IS NOT NULL AND rating > 0 AND rating <= 10)
+        (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
         OR length(trim(COALESCE(note_text, ''))) > 0
     )
 );
@@ -1513,8 +1541,8 @@ BEGIN
     ELSE
         NEW.note_text = left(trim(NEW.note_text), 500);
     END IF;
-    IF NEW.rating IS NOT NULL AND NEW.rating <= 0 THEN
-        NEW.rating = NULL;
+    IF NEW.rating IS NOT NULL THEN
+        NEW.rating = public.normalize_star_rating(NEW.rating);
     END IF;
     IF NEW.rating IS NULL AND length(trim(NEW.note_text)) = 0 THEN
         RAISE EXCEPTION 'Community post requires an explicit star rating or review note';
@@ -1538,7 +1566,7 @@ CREATE POLICY community_notes_select_policy ON public.community_notes
             public.is_active_member(auth.uid())
             AND public.is_active_member(user_id)
             AND (
-                COALESCE(rating, 0) > 0
+                COALESCE(rating, 0) >= 1.0
                 OR length(trim(COALESCE(note_text, ''))) > 0
             )
         )
@@ -1550,7 +1578,7 @@ CREATE POLICY community_notes_insert_own ON public.community_notes
         auth.uid() IS NOT NULL
         AND auth.uid() = user_id
         AND (
-            (rating IS NOT NULL AND rating > 0 AND rating <= 10)
+            (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
             OR length(trim(COALESCE(note_text, ''))) > 0
         )
     );
@@ -1562,7 +1590,7 @@ CREATE POLICY community_notes_update_own ON public.community_notes
         auth.uid() IS NOT NULL
         AND auth.uid() = user_id
         AND (
-            (rating IS NOT NULL AND rating > 0 AND rating <= 10)
+            (rating IS NOT NULL AND rating >= 1.0 AND rating <= 5.0 AND MOD((rating * 10)::INTEGER, 5) = 0)
             OR length(trim(COALESCE(note_text, ''))) > 0
         )
     );
@@ -1613,8 +1641,8 @@ BEGIN
     IF NEW.review_notes IS NOT NULL AND char_length(NEW.review_notes) > 500 THEN
         NEW.review_notes = left(trim(NEW.review_notes), 500);
     END IF;
-    IF NEW.personal_rating IS NOT NULL AND NEW.personal_rating <= 0 THEN
-        NEW.personal_rating = NULL;
+    IF NEW.personal_rating IS NOT NULL THEN
+        NEW.personal_rating = public.normalize_star_rating(NEW.personal_rating);
     END IF;
     IF NEW.episode_progress IS NULL OR NEW.episode_progress < 0 THEN
         NEW.episode_progress = 0;
@@ -1732,14 +1760,13 @@ AS $$
 DECLARE
     v_user_id UUID := auth.uid();
     v_clean_note TEXT := left(trim(COALESCE(p_note_text, '')), 500);
-    v_clean_rating NUMERIC(3, 1);
+    v_clean_rating NUMERIC(2, 1);
     v_row public.community_notes%ROWTYPE;
 BEGIN
     IF v_user_id IS NULL THEN RAISE EXCEPTION 'Authentication required'; END IF;
     IF p_anime_id IS NULL OR p_anime_id <= 0 THEN RAISE EXCEPTION 'Valid anime_id is required'; END IF;
-    IF p_rating IS NOT NULL THEN
-        IF p_rating < 0 OR p_rating > 10 THEN RAISE EXCEPTION 'Rating must be between 0 and 10'; END IF;
-        v_clean_rating := CASE WHEN p_rating > 0 THEN ROUND(p_rating, 1) ELSE NULL END;
+    IF p_rating IS NOT NULL AND p_rating > 0 THEN
+        v_clean_rating := public.normalize_star_rating(p_rating);
     ELSE
         v_clean_rating := NULL;
     END IF;
@@ -1753,11 +1780,6 @@ BEGIN
             note_text = EXCLUDED.note_text,
             updated_at = NOW()
     RETURNING * INTO v_row;
-    UPDATE public.user_anime
-    SET personal_rating = COALESCE(v_clean_rating, personal_rating),
-        review_notes = CASE WHEN v_clean_note <> '' THEN v_clean_note ELSE review_notes END,
-        updated_at = NOW()
-    WHERE user_id = v_user_id AND anime_id = p_anime_id;
     RETURN jsonb_build_object(
         'id', v_row.id,
         'user_id', v_row.user_id,
