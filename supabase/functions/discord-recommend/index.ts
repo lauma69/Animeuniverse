@@ -107,6 +107,113 @@ async function fetchJikanPoster(id: number): Promise<string> {
   } catch { return ""; }
 }
 
+function formatScore5Value(val: number): string {
+  const rounded = Math.round(val * 100) / 100;
+  return Number(rounded.toFixed(2)).toString();
+}
+
+export function normalizePersonalRating5(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const scaled = num > 5.0 ? num / 2.0 : num;
+  if (scaled <= 0 || scaled > 5.0) return null;
+  return Math.round(scaled * 100) / 100;
+}
+
+export function normalizeAniListScoreTo5(rawScore100: unknown): number | null {
+  if (rawScore100 === null || rawScore100 === undefined || rawScore100 === "") return null;
+  const num = Number(rawScore100);
+  if (!Number.isFinite(num) || num <= 0 || num > 100) return null;
+  const outOf5 = num / 20.0;
+  if (outOf5 <= 0 || outOf5 > 5.0) return null;
+  return Math.round(outOf5 * 100) / 100;
+}
+
+export function resolveInAppAnimeRatingAndNote(
+  communityNoteRows: Array<{ rating?: unknown; note_text?: unknown; user_id?: unknown; updated_at?: unknown }> | null | undefined,
+  userAnimeRows: Array<{ personal_rating?: unknown; review_notes?: unknown; user_id?: unknown; updated_at?: unknown }> | null | undefined,
+  preferredUserId?: string
+): { rating: number | null; note: string } {
+  const cnList = Array.isArray(communityNoteRows) ? communityNoteRows : [];
+  const uaList = Array.isArray(userAnimeRows) ? userAnimeRows : [];
+
+  // 1. Check in-app ratings from community_notes for this anime
+  const cnRatings = cnList
+    .map((r) => normalizePersonalRating5(r?.rating))
+    .filter((v): v is number => v !== null && v > 0);
+
+  // 2. Check in-app ratings from user_anime for this anime
+  const uaRatings = uaList
+    .map((r) => normalizePersonalRating5(r?.personal_rating))
+    .filter((v): v is number => v !== null && v > 0);
+
+  let rating: number | null = null;
+  if (cnRatings.length > 0) {
+    const sum = cnRatings.reduce((acc, v) => acc + v, 0);
+    rating = Math.round((sum / cnRatings.length) * 10) / 10;
+  } else if (uaRatings.length > 0) {
+    const sum = uaRatings.reduce((acc, v) => acc + v, 0);
+    rating = Math.round((sum / uaRatings.length) * 10) / 10;
+  }
+
+  // Resolve in-app review note (prefer sender's note if present, otherwise latest community/library note)
+  const cleanPrefId = String(preferredUserId || "").trim();
+  const ownCnNote = cleanPrefId
+    ? String(cnList.find((r) => String(r?.user_id || "").trim() === cleanPrefId && String(r?.note_text || "").trim())?.note_text || "").trim()
+    : "";
+  const anyCnNote = String(cnList.find((r) => String(r?.note_text || "").trim())?.note_text || "").trim();
+  const ownUaNote = cleanPrefId
+    ? String(uaList.find((r) => String(r?.user_id || "").trim() === cleanPrefId && String(r?.review_notes || "").trim())?.review_notes || "").trim()
+    : "";
+  const anyUaNote = String(uaList.find((r) => String(r?.review_notes || "").trim())?.review_notes || "").trim();
+
+  const note = ownCnNote || anyCnNote || ownUaNote || anyUaNote || "";
+  return { rating, note };
+}
+
+export function resolveDiscordRatingDisplay(
+  personalRatingRaw: unknown,
+  anilistScore100Raw: unknown
+): {
+  source: "personal" | "anilist" | "none";
+  rating5: number | null;
+  fieldName: string;
+  displayText: string;
+} {
+  // 1. Anime Universe In-App Rating (Highest Priority)
+  const personal5 = normalizePersonalRating5(personalRatingRaw);
+  if (personal5 !== null) {
+    const formatted = formatScore5Value(personal5);
+    return {
+      source: "personal",
+      rating5: personal5,
+      fieldName: "Your Rating",
+      displayText: `Your Rating: ${formatted}/5`,
+    };
+  }
+
+  // 2. AniList Rating (Fallback: 0–100 score converted to 0–5 by dividing by 20)
+  const anilist5 = normalizeAniListScoreTo5(anilistScore100Raw);
+  if (anilist5 !== null) {
+    const formatted = formatScore5Value(anilist5);
+    return {
+      source: "anilist",
+      rating5: anilist5,
+      fieldName: "AniList Rating",
+      displayText: `AniList: ${formatted}/5`,
+    };
+  }
+
+  // 3. Missing Rating
+  return {
+    source: "none",
+    rating5: null,
+    fieldName: "Rating",
+    displayText: "Not Rated",
+  };
+}
+
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "Method Not Allowed" }, 405);
@@ -155,8 +262,6 @@ serve(async (req: Request) => {
   const hex = String(body?.accent_color || body?.accentColor || "").trim().replace(/^#/, "");
   const embedColor = /^[0-9a-fA-F]{6}$/.test(hex) ? parseInt(hex, 16) : DEFAULT_COLOR;
   const info = body?.anime_info && typeof body.anime_info === "object" ? body.anime_info : {};
-  const userRating10 = Number(body?.user_rating10 || info?.user_rating10 || 0);
-  const userNote = String(body?.user_review_note || info?.user_review_note || "").trim().slice(0, 140);
 
   if (!Number.isFinite(animeId) || animeId <= 0) return json({ error: "Valid anime_id required." }, 400);
 
@@ -166,12 +271,27 @@ serve(async (req: Request) => {
   if (now - prev < 12_000) return json({ error: `Please wait ${Math.ceil((12_000 - (now - prev)) / 1000)}s.` }, 429);
 
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
-  const [profRes, cfgRes, ani] = await Promise.all([
+  const [profRes, cfgRes, commNotesRes, userAnimeRes, dbAnimeRes, ani] = await Promise.all([
     admin.from("profiles").select("username").eq("id", user.id).maybeSingle(),
     (() => {
       let q = admin.from("discord_server_configs").select("guild_id,channel_id,role_id").not("channel_id", "is", null).not("role_id", "is", null);
       return guildId ? q.eq("guild_id", guildId) : q;
     })(),
+    admin
+      .from("community_notes")
+      .select("rating, note_text, user_id, updated_at")
+      .eq("anime_id", animeId)
+      .order("updated_at", { ascending: false }),
+    admin
+      .from("user_anime")
+      .select("personal_rating, review_notes, user_id, updated_at")
+      .eq("anime_id", animeId)
+      .order("updated_at", { ascending: false }),
+    admin
+      .from("anime")
+      .select("average_score")
+      .eq("anilist_id", animeId)
+      .maybeSingle(),
     fetchAniList(animeId, clientTitle),
   ]);
   if (cfgRes.error) return json({ error: "Unable to read Discord server config." }, 500);
@@ -208,12 +328,34 @@ serve(async (req: Request) => {
   if (st) detailParts.push(rel ? `${st} (${rel})` : st);
   else if (rel) detailParts.push(rel);
 
-  const score10 = userRating10 > 0 ? userRating10 : Number(ani?.averageScore || info?.average_score || 0) / 10;
+  // Resolve the anime's rating in Anime Universe (from DB community_notes / user_anime, or client payload)
+  const dbInApp = resolveInAppAnimeRatingAndNote(commNotesRes.data, userAnimeRes.data, user.id);
+  const clientInAppRating = normalizePersonalRating5(
+    body?.personal_rating ?? body?.user_rating ?? body?.user_rating10 ?? info?.personal_rating ?? info?.user_rating10
+  );
+  const inAppRating5 = dbInApp.rating ?? clientInAppRating;
+
+  const userNote = String(
+    dbInApp.note || body?.user_review_note || info?.user_review_note || ""
+  ).trim().slice(0, 140);
+
+  // AniList 0–100 score (live AniList GraphQL -> cached public.anime.average_score -> payload fallback)
+  const rawAniListScore100 =
+    ani?.averageScore ??
+    dbAnimeRes.data?.average_score ??
+    body?.anilist_score ??
+    info?.average_score ??
+    info?.averageScore ??
+    null;
+
+  const ratingInfo = resolveDiscordRatingDisplay(inAppRating5, rawAniListScore100);
+
   const genres: string[] = ((Array.isArray(ani?.genres) && ani.genres.length ? ani.genres : null) || (Array.isArray(info?.genres) ? info.genres : []))
     .map((g: unknown) => String(g || "").trim()).filter(Boolean).slice(0, 5);
 
-  const fields: Array<{ name: string; value: string; inline?: boolean }> = [];
-  if (score10 > 0) fields.push({ name: "Rated", value: `⭐ ${score10.toFixed(1)} / 10`, inline: false });
+  const fields: Array<{ name: string; value: string; inline?: boolean }> = [
+    { name: ratingInfo.fieldName, value: ratingInfo.displayText, inline: false },
+  ];
   if (detailParts.length) fields.push({ name: isMovie ? "Runtime" : "Episodes", value: detailParts.join(" · "), inline: false });
   if (genres.length) fields.push({ name: "Genres", value: genres.join(" · "), inline: false });
   if (userNote) fields.push({ name: "Note", value: userNote, inline: false });
@@ -266,5 +408,13 @@ serve(async (req: Request) => {
     recentSent.delete(dedupeKey);
     return json({ error: errors[0] || "Failed to post to Discord." }, 502);
   }
-  return json({ ok: true, username, anime_id: animeId, delivered_servers: delivered });
+  return json({
+    ok: true,
+    username,
+    anime_id: animeId,
+    delivered_servers: delivered,
+    rating_source: ratingInfo.source,
+    rating_display: ratingInfo.displayText,
+    rating_value: ratingInfo.rating5,
+  });
 });

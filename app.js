@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.59.0';
+import { createUnifiedFeed } from './feed.js?v=2.60.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -4054,7 +4054,9 @@ async function renderCommunityTemplateToPngBlob(grp) {
   const leadText =
     rawLeadNote.length > 0
       ? `“${rawLeadNote}”`
-      : `${lead.username || 'Member'} rated this ${starsText || '5.0'} ★`;
+      : starsText
+      ? `${lead.username || 'Member'} rated this ${starsText} ★`
+      : `${lead.username || 'Member'} shared this anime (Not Rated)`;
 
   const leadDecId = resolveAuthorEffectiveDecorationId(lead.user_id, lead.comment_decoration_id);
   const displayMode = getCommentDecorationDisplayMode();
@@ -5574,6 +5576,86 @@ async function shareCommunityTemplate(animeId, options = {}) {
   }
 }
 
+function formatDiscordRating5Value(val) {
+  const rounded = Math.round(Number(val) * 100) / 100;
+  return Number(rounded.toFixed(2)).toString();
+}
+
+function normalizeAniListScoreTo5(rawScore100) {
+  if (rawScore100 === null || rawScore100 === undefined || rawScore100 === '') return null;
+  const num = Number(rawScore100);
+  if (!Number.isFinite(num) || num <= 0 || num > 100) return null;
+  const outOf5 = num / 20.0;
+  if (outOf5 <= 0 || outOf5 > 5.0) return null;
+  return Math.round(outOf5 * 100) / 100;
+}
+
+function resolveDiscordRatingDisplay(personalRatingRaw, anilistScore100Raw) {
+  const personal5 = normalizeStarRating(personalRatingRaw);
+  if (personal5 !== null && personal5 > 0) {
+    const formatted = formatDiscordRating5Value(personal5);
+    return {
+      source: 'personal',
+      rating5: personal5,
+      fieldName: 'Your Rating',
+      displayText: `Your Rating: ${formatted}/5`
+    };
+  }
+  const anilist5 = normalizeAniListScoreTo5(anilistScore100Raw);
+  if (anilist5 !== null && anilist5 > 0) {
+    const formatted = formatDiscordRating5Value(anilist5);
+    return {
+      source: 'anilist',
+      rating5: anilist5,
+      fieldName: 'AniList Rating',
+      displayText: `AniList: ${formatted}/5`
+    };
+  }
+  return {
+    source: 'none',
+    rating5: null,
+    fieldName: 'Rating',
+    displayText: 'Not Rated'
+  };
+}
+
+function resolveInAppAnimeRatingAndNote(animeId, grp = null) {
+  const aid = Number(animeId);
+  if (!Number.isFinite(aid) || aid <= 0) {
+    return { rating: null, note: '' };
+  }
+
+  const grpRating = grp && grp.average_rating10 ? normalizeStarRating(grp.average_rating10) : null;
+  const animeReviews = (state.communityReviews || []).filter((r) => Number(r.anime_id) === aid);
+  const ratedReviews = animeReviews
+    .map((r) => normalizeStarRating(r.rating ?? r.personal_rating))
+    .filter((v) => v !== null && v > 0);
+  const commAvgRating =
+    ratedReviews.length > 0
+      ? Math.round((ratedReviews.reduce((acc, v) => acc + v, 0) / ratedReviews.length) * 10) / 10
+      : null;
+
+  const vaultMatch = (state.vault || []).find((v) => Number(v.animeId) === aid) || null;
+  const detailMatch =
+    state.detailAnime && Number(state.detailAnime.animeId) === aid ? state.detailAnime : null;
+
+  const vaultRating = vaultMatch
+    ? normalizeStarRating(vaultMatch.rating10 ?? vaultMatch.personal_rating)
+    : null;
+  const detailRating = detailMatch
+    ? normalizeStarRating(detailMatch.rating10 ?? detailMatch.personal_rating)
+    : null;
+
+  const rating = grpRating ?? commAvgRating ?? vaultRating ?? detailRating ?? null;
+
+  const lead = grp?.lead_review || (grp?.reviews && grp.reviews[0]) || animeReviews[0] || {};
+  const note = String(
+    lead?.review_notes || vaultMatch?.reviewNotes || detailMatch?.reviewNotes || ''
+  ).trim();
+
+  return { rating, note };
+}
+
 async function executeDiscordRecommendationSlashCommand(activeAnime, commandText = '/recommend') {
   if (!state.session || !activeAnime) return;
   const cleanCommandText = String(commandText || '/recommend').trim() || '/recommend';
@@ -5608,6 +5690,15 @@ async function executeDiscordRecommendationSlashCommand(activeAnime, commandText
 
     const vaultMatch = (state.vault || []).find((v) => Number(v.animeId) === aid);
     const detailMatch = state.detailAnime && Number(state.detailAnime.animeId) === aid ? state.detailAnime : null;
+    const { rating: inAppRating, note: inAppReviewNote } = resolveInAppAnimeRatingAndNote(aid, grp);
+    const rawAniListScore100 =
+      aniMeta?.averageScore ??
+      detailMatch?.averageScore ??
+      vaultMatch?.averageScore ??
+      activeAnime?.averageScore ??
+      null;
+    const discordRatingInfo = resolveDiscordRatingDisplay(inAppRating, rawAniListScore100);
+
     const trailerUrl =
       aniMeta?.trailer?.site === 'youtube' && aniMeta?.trailer?.id
         ? `https://www.youtube.com/watch?v=${aniMeta.trailer.id}`
@@ -5620,7 +5711,7 @@ async function executeDiscordRecommendationSlashCommand(activeAnime, commandText
       season: aniMeta?.season || detailMatch?.season || null,
       seasonYear: aniMeta?.seasonYear ?? detailMatch?.seasonYear ?? null,
       startDate: aniMeta?.startDate || detailMatch?.startDate || null,
-      average_score: aniMeta?.averageScore ?? null,
+      average_score: rawAniListScore100,
       description: aniMeta?.description || detailMatch?.description || activeAnime?.description || '',
       native_title: aniMeta?.title?.native || '',
       romaji_title: aniMeta?.title?.romaji || '',
@@ -5640,8 +5731,14 @@ async function executeDiscordRecommendationSlashCommand(activeAnime, commandText
       anime_cover: grp.anime_cover_image || activeAnime?.coverImage || '',
       anime_banner: aniMeta?.bannerImage || detailMatch?.bannerImage || '',
       accent_color: accentColorHex,
-      user_rating10: grp.average_rating10 ? Number(grp.average_rating10) : 0,
-      user_review_note: String(lead.review_notes || '').trim(),
+      personal_rating: inAppRating,
+      has_personal_rating: inAppRating !== null,
+      anilist_score: rawAniListScore100,
+      rating_source: discordRatingInfo.source,
+      rating_display: discordRatingInfo.displayText,
+      user_rating10: inAppRating !== null ? inAppRating : 0,
+      has_personal_note: Boolean(inAppReviewNote),
+      user_review_note: inAppReviewNote,
       anime_info: animeInfo
     });
 
@@ -14458,7 +14555,9 @@ function renderCommunityScreen() {
                 const leadText =
                   lead && String(lead.review_notes || '').trim().length > 0
                     ? `“${escapeHtml(lead.review_notes)}”`
-                    : `${escapeHtml(lead?.username || 'Member')} rated this ${stars || '5.0'} ★`;
+                    : stars
+                    ? `${escapeHtml(lead?.username || 'Member')} rated this ${stars} ★`
+                    : `${escapeHtml(lead?.username || 'Member')} shared this anime (Not Rated)`;
                 const leadDecId = resolveAuthorEffectiveDecorationId(lead?.user_id, lead?.comment_decoration_id);
                 const leadDisplayMode = getCommentDecorationDisplayMode();
                 const leadDec = leadDisplayMode === 'CLASSIC' ? null : getCommentDecorationPreset(leadDecId);
