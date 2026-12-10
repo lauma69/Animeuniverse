@@ -239,7 +239,11 @@ class MainActivity : ComponentActivity() {
                                 runCatching {
                                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 }
+                            } else {
+                                viewModel.syncPushDeviceRegistration()
                             }
+                        } else {
+                            viewModel.syncPushDeviceRegistration()
                         }
                     }
                 }

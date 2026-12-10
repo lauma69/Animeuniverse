@@ -93,6 +93,21 @@ BEGIN
         v_clean_perm := 'prompt';
     END IF;
 
+    -- If this heartbeat arrived without a token, adopt any existing non-null token for the same user & platform
+    IF v_clean_token IS NULL THEN
+        SELECT d.push_token,
+               CASE WHEN v_clean_platform = 'android' THEN 'fcm' ELSE COALESCE(NULLIF(d.push_provider, ''), v_clean_provider) END
+        INTO v_clean_token, v_clean_provider
+        FROM public.user_devices d
+        WHERE d.user_id = v_uid
+          AND d.platform = v_clean_platform
+          AND d.push_token IS NOT NULL
+        ORDER BY d.updated_at DESC
+        LIMIT 1;
+    ELSIF v_clean_platform = 'android' THEN
+        v_clean_provider := 'fcm';
+    END IF;
+
     -- Prevent stale delivery to a prior account that signed out on the same physical device
     IF v_clean_token IS NOT NULL THEN
         UPDATE public.user_devices
@@ -101,7 +116,7 @@ BEGIN
             last_push_error = 'token_reassigned_to_another_session',
             updated_at = now()
         WHERE push_token = v_clean_token
-          AND (user_id <> v_uid OR device_id <> v_clean_device_id);
+          AND user_id <> v_uid;
     END IF;
 
     INSERT INTO public.user_devices (
@@ -137,6 +152,7 @@ BEGIN
         platform = EXCLUDED.platform,
         push_token = COALESCE(EXCLUDED.push_token, public.user_devices.push_token),
         push_provider = CASE
+            WHEN COALESCE(EXCLUDED.push_token, public.user_devices.push_token) IS NOT NULL AND EXCLUDED.platform = 'android' THEN 'fcm'
             WHEN EXCLUDED.push_token IS NOT NULL THEN EXCLUDED.push_provider
             ELSE public.user_devices.push_provider
         END,
@@ -158,9 +174,31 @@ BEGIN
         updated_at = now()
     RETURNING * INTO v_row;
 
+    -- Upgrade any sibling rows for the same user & platform that still have NULL push_token
+    IF v_row.push_token IS NOT NULL THEN
+        UPDATE public.user_devices
+        SET push_token = v_row.push_token,
+            push_provider = v_row.push_provider,
+            token_updated_at = COALESCE(token_updated_at, now()),
+            last_push_error = NULL,
+            updated_at = now()
+        WHERE user_id = v_uid
+          AND platform = v_clean_platform
+          AND (push_token IS NULL OR push_provider = 'tauri_local');
+    END IF;
+
     RETURN v_row;
 END;
 $$;
+
+DROP POLICY IF EXISTS "Users can insert own notifications" ON public.notifications;
+CREATE POLICY "Users can insert own notifications"
+  ON public.notifications FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    auth.uid() = user_id
+    AND (sender_user_id IS NULL OR sender_user_id = auth.uid())
+  );
 
 REVOKE ALL ON FUNCTION public.upsert_user_device(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.upsert_user_device(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO authenticated;

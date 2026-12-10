@@ -303,7 +303,33 @@ jobs:
           if [ "${HAS_FCM}" = "1" ] && [ -d "${ANDROID_PKG_DIR}" ] && [ -f "src-tauri/android-bg/AnimeFirebaseMessagingService.kt" ]; then
             cp src-tauri/android-bg/AnimeFirebaseMessagingService.kt "${ANDROID_PKG_DIR}/AnimeFirebaseMessagingService.kt"
             python3 -c '
+          import json
           from pathlib import Path
+          gs_path = Path("src-tauri/gen/android/app/google-services.json")
+          if gs_path.exists():
+              gs = json.loads(gs_path.read_text(encoding="utf-8"))
+              pinfo = gs.get("project_info", {})
+              client = (gs.get("client") or [{}])[0]
+              cinfo = client.get("client_info", {})
+              api_key = ((client.get("api_key") or [{}])[0]).get("current_key", "")
+              app_id = cinfo.get("mobilesdk_app_id", "")
+              sender_id = pinfo.get("project_number", "")
+              project_id = pinfo.get("project_id", "")
+              bucket = pinfo.get("storage_bucket", "")
+              res_values = Path("src-tauri/gen/android/app/src/main/res/values")
+              res_values.mkdir(parents=True, exist_ok=True)
+              xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="google_app_id" translatable="false">{app_id}</string>
+    <string name="gcm_defaultSenderId" translatable="false">{sender_id}</string>
+    <string name="default_web_client_id" translatable="false">{sender_id}</string>
+    <string name="google_api_key" translatable="false">{api_key}</string>
+    <string name="google_crash_reporting_api_key" translatable="false">{api_key}</string>
+    <string name="project_id" translatable="false">{project_id}</string>
+    <string name="google_storage_bucket" translatable="false">{bucket}</string>
+</resources>
+"""
+              (res_values / "google_services.xml").write_text(xml, encoding="utf-8")
           root_gradle = Path("src-tauri/gen/android/build.gradle.kts")
           if root_gradle.exists():
               gtxt = root_gradle.read_text(encoding="utf-8")

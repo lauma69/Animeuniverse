@@ -304,24 +304,36 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         }
                     }
 
+                    // 1. Try RPC upsert_user_device via POST (works even if register-device Edge Function is not deployed)
+                    val rpcBody = JSONObject().apply {
+                        put("p_device_id", deviceId)
+                        put("p_platform", "android")
+                        put("p_push_token", cleanToken)
+                        put("p_push_provider", "fcm")
+                        put("p_permission_status", permStatus)
+                        put("p_device_name", deviceName)
+                        put("p_app_version", "2.64.0")
+                    }.toString()
+                    var rpcStatus = postRpcUpsertUserDevice(supabaseUrl, anonKey, accessToken, rpcBody)
+                    if ((statusCode == 401 || rpcStatus == 401) && refreshToken.isNotEmpty()) {
+                        val refreshed = refreshSupabaseAccessToken(supabaseUrl, anonKey, refreshToken, session, sessionFile)
+                        if (!refreshed.isNullOrBlank()) {
+                            accessToken = refreshed
+                            postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
+                            postRpcUpsertUserDevice(supabaseUrl, anonKey, accessToken, rpcBody)
+                        }
+                    }
+
                     if (userId.isNotEmpty()) {
-                        // Always run direct PostgREST upsert & PATCH all Android rows for this user
-                        // so even if register-device Edge Function fails or JS used a different device_id,
-                        // every Android row for this user gets the real FCM token and push_provider='fcm'.
-                        postDirectUserDeviceUpsert(
+                        // 2. Always run direct PostgREST POST upsert for local deviceId AND all existing Android
+                        // device_ids of this user (using strictly GET + POST because Android HttpURLConnection
+                        // throws ProtocolException on requestMethod = "PATCH").
+                        syncAllAndroidDeviceRowsViaPost(
                             supabaseUrl = supabaseUrl,
                             anonKey = anonKey,
                             accessToken = accessToken,
                             userId = userId,
-                            deviceId = deviceId,
-                            pushToken = cleanToken,
-                            permissionStatus = permStatus
-                        )
-                        patchAllAndroidUserDevicesWithToken(
-                            supabaseUrl = supabaseUrl,
-                            anonKey = anonKey,
-                            accessToken = accessToken,
-                            userId = userId,
+                            localDeviceId = deviceId,
                             pushToken = cleanToken,
                             permissionStatus = permStatus
                         )
@@ -337,6 +349,31 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             bodyJson: String
         ): Int {
             val conn = (URL("$supabaseUrl/functions/v1/register-device").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("apikey", anonKey)
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            return try {
+                conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } catch (_: Throwable) {
+                0
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        private fun postRpcUpsertUserDevice(
+            supabaseUrl: String,
+            anonKey: String,
+            accessToken: String,
+            bodyJson: String
+        ): Int {
+            val conn = (URL("$supabaseUrl/rest/v1/rpc/upsert_user_device").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 8000
@@ -393,37 +430,49 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             }
         }
 
-        private fun patchAllAndroidUserDevicesWithToken(
+        private fun syncAllAndroidDeviceRowsViaPost(
             supabaseUrl: String,
             anonKey: String,
             accessToken: String,
             userId: String,
+            localDeviceId: String,
             pushToken: String,
             permissionStatus: String
-        ): Int {
-            val conn = (URL("$supabaseUrl/rest/v1/user_devices?user_id=eq.$userId&platform=eq.android").openConnection() as HttpURLConnection).apply {
-                requestMethod = "PATCH"
+        ) {
+            val deviceIds = linkedSetOf(localDeviceId)
+            val getConn = (URL("$supabaseUrl/rest/v1/user_devices?select=device_id&user_id=eq.$userId&platform=eq.android").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
                 connectTimeout = 8000
                 readTimeout = 8000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("Prefer", "return=minimal")
                 setRequestProperty("apikey", anonKey)
                 setRequestProperty("Authorization", "Bearer $accessToken")
             }
-            return try {
-                val patchJson = JSONObject().apply {
-                    put("push_token", pushToken)
-                    put("push_provider", "fcm")
-                    put("permission_status", permissionStatus)
-                    put("is_active", permissionStatus == "granted")
-                }.toString()
-                conn.outputStream.use { it.write(patchJson.toByteArray(Charsets.UTF_8)) }
-                conn.responseCode
+            try {
+                if (getConn.responseCode in 200..299) {
+                    val bodyText = getConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val arr = JSONArray(bodyText)
+                    for (i in 0 until arr.length()) {
+                        val did = arr.optJSONObject(i)?.optString("device_id")?.trim().orEmpty()
+                        if (did.isNotEmpty()) {
+                            deviceIds.add(did)
+                        }
+                    }
+                }
             } catch (_: Throwable) {
-                0
             } finally {
-                conn.disconnect()
+                getConn.disconnect()
+            }
+
+            for (did in deviceIds) {
+                postDirectUserDeviceUpsert(
+                    supabaseUrl = supabaseUrl,
+                    anonKey = anonKey,
+                    accessToken = accessToken,
+                    userId = userId,
+                    deviceId = did,
+                    pushToken = pushToken,
+                    permissionStatus = permissionStatus
+                )
             }
         }
 

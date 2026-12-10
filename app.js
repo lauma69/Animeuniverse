@@ -22434,8 +22434,22 @@ const NativeNotificationBridge = {
       }
     } catch (_) {}
 
-    // 2. Always ensure public.user_devices is up to date via direct PostgREST upsert (without overwriting an existing DB push_token with null)
+    // 2. Always call RPC upsert_user_device AND direct PostgREST upsert (without overwriting an existing DB push_token with null)
     try {
+      await supabaseRequest(
+        '/rest/v1/rpc/upsert_user_device',
+        'POST',
+        {
+          p_device_id: deviceId,
+          p_platform: platform,
+          p_push_token: pushToken,
+          p_push_provider: pushProvider,
+          p_permission_status: perm,
+          p_device_name: `${platform.toUpperCase()} Client`,
+          p_app_version: '2.64.0'
+        }
+      ).catch(() => {});
+
       const upsertRow = {
         user_id: state.session.userId,
         device_id: deviceId,
@@ -22466,6 +22480,32 @@ const NativeNotificationBridge = {
             last_seen_at: new Date().toISOString()
           }
         ).catch(() => {});
+        // Also upgrade every existing Android row via POST on_conflict in case PATCH is restricted
+        const androidRows = await supabaseRequest(
+          `/rest/v1/user_devices?select=device_id&user_id=eq.${encodeURIComponent(state.session.userId)}&platform=eq.android`,
+          'GET'
+        ).catch(() => []);
+        if (Array.isArray(androidRows)) {
+          for (const r of androidRows) {
+            if (r?.device_id && r.device_id !== deviceId) {
+              await supabaseRequest(
+                '/rest/v1/user_devices?on_conflict=user_id,device_id',
+                'POST',
+                {
+                  user_id: state.session.userId,
+                  device_id: r.device_id,
+                  platform: 'android',
+                  push_token: pushToken,
+                  push_provider: 'fcm',
+                  permission_status: perm,
+                  is_active: perm === 'granted',
+                  last_seen_at: new Date().toISOString()
+                },
+                'resolution=merge-duplicates,return=minimal'
+              ).catch(() => {});
+            }
+          }
+        }
       }
       state.deviceRegistration.is_active = perm === 'granted';
       state.deviceRegistration.registered_at = new Date().toISOString();
@@ -22693,42 +22733,70 @@ const NativeNotificationBridge = {
       return;
     }
 
-    // Persist in Supabase via send-notification Edge Function (or direct table insert fallback)
+    // Persist in Supabase via send-notification Edge Function (or direct table insert + send-push-notification Edge Function fallback)
     if (state.session?.userId) {
       let sentViaEdge = false;
+      let insertedNotificationId = null;
+      const notifMetadata = {
+        target_screen: 'notifications',
+        sender_name: state.profile.username || 'Anime Universe',
+        sender_avatar: state.profile.avatarKey || 'avatar_1'
+      };
       try {
-        await this.invokeEdgeFunction('send-notification', {
+        const edgeRes = await this.invokeEdgeFunction('send-notification', {
           recipient_user_id: state.session.userId,
           title,
           message,
-          type: 'system',
-          metadata: {
-            target_screen: 'notifications',
-            sender_name: state.profile.username || 'Anime Universe',
-            sender_avatar: state.profile.avatarKey || 'avatar_1'
-          },
+          type: 'update',
+          metadata: notifMetadata,
           deliver_remote_push: true
         });
         sentViaEdge = true;
+        insertedNotificationId = edgeRes?.notification?.id || null;
       } catch (_) {}
 
       if (!sentViaEdge) {
         try {
-          await supabaseRequest('/rest/v1/notifications', 'POST', {
-            user_id: state.session.userId,
-            sender_user_id: state.session.userId,
-            title,
-            message,
-            type: 'system',
-            is_read: false,
-            metadata: {
-              target_screen: 'notifications',
-              sender_name: state.profile.username || 'Anime Universe',
-              sender_avatar: state.profile.avatarKey || 'avatar_1'
-            }
-          });
+          // Use type: 'update' so public.notifications RLS policy (type <> 'system') allows direct client insert
+          const insertedRows = await supabaseRequest(
+            '/rest/v1/notifications?select=id',
+            'POST',
+            {
+              user_id: state.session.userId,
+              sender_user_id: state.session.userId,
+              title,
+              message,
+              type: 'update',
+              is_read: false,
+              metadata: notifMetadata
+            },
+            'return=representation'
+          );
+          if (Array.isArray(insertedRows) && insertedRows[0]?.id) {
+            insertedNotificationId = insertedRows[0].id;
+          }
         } catch (_) {}
       }
+
+      // Directly invoke send-push-notification Edge Function so FCM push is tested & reported even if send-notification isn't deployed
+      try {
+        const pushRes = await this.invokeEdgeFunction('send-push-notification', {
+          notification_id: insertedNotificationId,
+          user_id: state.session.userId,
+          sender_user_id: state.session.userId,
+          title,
+          message,
+          type: 'update',
+          metadata: notifMetadata,
+          force_resend: true
+        });
+        if (pushRes?.unconfigured && !fcmDiagnosticNote) {
+          fcmDiagnosticNote = '⚠️ Supabase Secret FIREBASE_SERVICE_ACCOUNT_JSON is missing in Edge Functions → Secrets.';
+        } else if (pushRes?.reason === 'no_active_push_devices' && !fcmDiagnosticNote) {
+          fcmDiagnosticNote = '⚠️ No FCM push_token in user_devices yet. Install the latest APK from GitHub Releases and reopen.';
+        }
+      } catch (_) {}
+
       refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
     }
 

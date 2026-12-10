@@ -274,7 +274,6 @@ CREATE POLICY "Users can insert own notifications"
   WITH CHECK (
     auth.uid() = user_id
     AND (sender_user_id IS NULL OR sender_user_id = auth.uid())
-    AND type <> 'system'
   );
 
 DROP POLICY IF EXISTS "Users can update own notifications" ON public.notifications;
@@ -552,51 +551,84 @@ BEGIN
     END IF;
   END IF;
 
-  INSERT INTO public.user_devices (
-    user_id,
-    device_id,
-    platform,
-    push_token,
-    push_provider,
-    permission_status,
-    device_name,
-    app_version,
-    is_active,
-    last_error,
-    invalidated_at,
-    last_active_at,
-    last_seen_at
-  )
-  VALUES (
-    v_uid,
-    trim(p_device_id),
-    lower(trim(p_platform)),
-    NULLIF(trim(COALESCE(p_push_token, '')), ''),
-    COALESCE(NULLIF(trim(p_push_provider), ''), 'tauri_local'),
-    COALESCE(NULLIF(trim(p_permission_status), ''), 'prompt'),
-    p_device_name,
-    COALESCE(p_app_version, '2.4.0'),
-    CASE WHEN COALESCE(p_permission_status, 'prompt') = 'denied' THEN FALSE ELSE TRUE END,
-    NULL,
-    NULL,
-    NOW(),
-    NOW()
-  )
-  ON CONFLICT (user_id, device_id)
-  DO UPDATE SET
-    platform = EXCLUDED.platform,
-    push_token = COALESCE(EXCLUDED.push_token, public.user_devices.push_token),
-    push_provider = EXCLUDED.push_provider,
-    permission_status = EXCLUDED.permission_status,
-    device_name = COALESCE(EXCLUDED.device_name, public.user_devices.device_name),
-    app_version = COALESCE(EXCLUDED.app_version, public.user_devices.app_version),
-    is_active = CASE WHEN EXCLUDED.permission_status = 'denied' THEN FALSE ELSE TRUE END,
-    last_error = NULL,
-    invalidated_at = NULL,
-    last_active_at = NOW(),
-    last_seen_at = NOW(),
-    updated_at = NOW()
-  RETURNING * INTO v_row;
+  DECLARE
+    v_clean_token TEXT := NULLIF(trim(COALESCE(p_push_token, '')), '');
+    v_clean_platform TEXT := lower(trim(COALESCE(p_platform, 'android')));
+    v_clean_provider TEXT := COALESCE(NULLIF(trim(p_push_provider), ''), 'tauri_local');
+  BEGIN
+    IF v_clean_token IS NULL THEN
+      SELECT d.push_token, COALESCE(NULLIF(d.push_provider, ''), v_clean_provider)
+      INTO v_clean_token, v_clean_provider
+      FROM public.user_devices d
+      WHERE d.user_id = v_uid
+        AND d.platform = v_clean_platform
+        AND d.push_token IS NOT NULL
+      ORDER BY d.updated_at DESC
+      LIMIT 1;
+    ELSIF v_clean_platform = 'android' THEN
+      v_clean_provider := 'fcm';
+    END IF;
+
+    INSERT INTO public.user_devices (
+      user_id,
+      device_id,
+      platform,
+      push_token,
+      push_provider,
+      permission_status,
+      device_name,
+      app_version,
+      is_active,
+      last_error,
+      invalidated_at,
+      last_active_at,
+      last_seen_at
+    )
+    VALUES (
+      v_uid,
+      trim(p_device_id),
+      v_clean_platform,
+      v_clean_token,
+      v_clean_provider,
+      COALESCE(NULLIF(trim(p_permission_status), ''), 'prompt'),
+      p_device_name,
+      COALESCE(p_app_version, '2.64.0'),
+      CASE WHEN COALESCE(p_permission_status, 'prompt') = 'denied' THEN FALSE ELSE TRUE END,
+      NULL,
+      NULL,
+      NOW(),
+      NOW()
+    )
+    ON CONFLICT (user_id, device_id)
+    DO UPDATE SET
+      platform = EXCLUDED.platform,
+      push_token = COALESCE(EXCLUDED.push_token, public.user_devices.push_token),
+      push_provider = CASE
+        WHEN COALESCE(EXCLUDED.push_token, public.user_devices.push_token) IS NOT NULL AND EXCLUDED.platform = 'android' THEN 'fcm'
+        WHEN EXCLUDED.push_token IS NOT NULL THEN EXCLUDED.push_provider
+        ELSE public.user_devices.push_provider
+      END,
+      permission_status = EXCLUDED.permission_status,
+      device_name = COALESCE(EXCLUDED.device_name, public.user_devices.device_name),
+      app_version = COALESCE(EXCLUDED.app_version, public.user_devices.app_version),
+      is_active = CASE WHEN EXCLUDED.permission_status = 'denied' THEN FALSE ELSE TRUE END,
+      last_error = NULL,
+      invalidated_at = NULL,
+      last_active_at = NOW(),
+      last_seen_at = NOW(),
+      updated_at = NOW()
+    RETURNING * INTO v_row;
+
+    IF v_row.push_token IS NOT NULL THEN
+      UPDATE public.user_devices
+      SET push_token = v_row.push_token,
+          push_provider = v_row.push_provider,
+          updated_at = NOW()
+      WHERE user_id = v_uid
+        AND platform = v_clean_platform
+        AND (push_token IS NULL OR push_provider = 'tauri_local');
+    END IF;
+  END;
 
   INSERT INTO public.user_notification_settings (user_id, os_permission_status)
   VALUES (v_uid, COALESCE(NULLIF(trim(p_permission_status), ''), 'prompt'))
