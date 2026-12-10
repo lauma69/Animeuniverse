@@ -234,7 +234,7 @@ jobs:
             mkdir -p src-tauri/icons
             cp public/icon-512.png src-tauri/icons/icon.png
           fi
-          if [ ! -d "src-tauri/gen/android" ]; then
+          if [ ! -f "src-tauri/gen/android/gradlew" ]; then
             npx tauri android init --ci
           fi
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -296,12 +296,24 @@ jobs:
           elif [ -f "src-tauri/android-bg/google-services.json" ]; then
             cp src-tauri/android-bg/google-services.json src-tauri/gen/android/app/google-services.json
             HAS_FCM=1
+          elif [ -f "app/google-services.json" ]; then
+            cp app/google-services.json src-tauri/gen/android/app/google-services.json
+            HAS_FCM=1
           fi
           if [ "${HAS_FCM}" = "1" ] && [ -d "${ANDROID_PKG_DIR}" ] && [ -f "src-tauri/android-bg/AnimeFirebaseMessagingService.kt" ]; then
             cp src-tauri/android-bg/AnimeFirebaseMessagingService.kt "${ANDROID_PKG_DIR}/AnimeFirebaseMessagingService.kt"
-            if ! grep -q "com.google.gms.google-services" src-tauri/gen/android/build.gradle.kts; then
-              sed -i 's/dependencies {/dependencies {\n        classpath("com.google.gms:google-services:4.4.2")/' src-tauri/gen/android/build.gradle.kts || true
-            fi
+            python3 -c '
+          from pathlib import Path
+          root_gradle = Path("src-tauri/gen/android/build.gradle.kts")
+          if root_gradle.exists():
+              gtxt = root_gradle.read_text(encoding="utf-8")
+              if "com.google.gms:google-services" not in gtxt:
+                  if "dependencies {" in gtxt:
+                      gtxt = gtxt.replace("dependencies {", "dependencies {\n        classpath(\"com.google.gms:google-services:4.4.2\")", 1)
+                  else:
+                      gtxt = "buildscript {\n    repositories {\n        google()\n        mavenCentral()\n    }\n    dependencies {\n        classpath(\"com.google.gms:google-services:4.4.2\")\n    }\n}\n" + gtxt
+                  root_gradle.write_text(gtxt, encoding="utf-8")
+          '
             if ! grep -q "firebase-messaging" src-tauri/gen/android/app/build.gradle.kts; then
               printf '\napply(plugin = "com.google.gms.google-services")\ndependencies {\n    implementation("com.google.firebase:firebase-messaging:24.0.3")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
             fi

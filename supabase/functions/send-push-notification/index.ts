@@ -113,23 +113,53 @@ function parsePushRequestPayload(rawBody: unknown): ParsedPushJob | null {
   if (
     obj.record &&
     typeof obj.record === "object" &&
-    (!obj.table || obj.table === "notifications")
+    (!obj.table || obj.table === "notifications" || obj.table === "user_notifications")
   ) {
     const eventType = String(obj.type ?? "INSERT").toUpperCase();
     if (eventType !== "INSERT") return null;
     const rec = obj.record as Record<string, unknown>;
+    const isLegacyTable = obj.table === "user_notifications" || Boolean(rec.recipient_user_id && !rec.user_id);
     const meta =
       rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
         ? (rec.metadata as Record<string, unknown>)
-        : {};
+        : isLegacyTable
+          ? {
+              screen: "community",
+              target_screen: "community",
+              anime_id: rec.anime_id ?? null,
+              comment_id: rec.comment_id ?? null,
+              thread_id: rec.thread_id ?? null,
+              reply_id: rec.reply_id ?? null,
+              message_id: rec.reply_id ?? rec.comment_id ?? null,
+            }
+          : {};
+    const rawType = String(rec.type ?? rec.notification_type ?? "message").trim().toLowerCase();
+    const mappedType =
+      rawType === "thread_reply"
+        ? "reply"
+        : rawType === "mention_comment" || rawType === "mention_reply"
+          ? "mention"
+          : rawType || "message";
+    const defaultTitle =
+      mappedType === "reply"
+        ? "Someone replied to you"
+        : mappedType === "mention"
+          ? "Someone mentioned you"
+          : "Anime Universe";
     return {
       source: "webhook",
-      notificationId: isValidUuid(rec.id) ? rec.id.trim() : null,
-      userId: isValidUuid(rec.user_id) ? rec.user_id.trim() : null,
+      notificationId: !isLegacyTable && isValidUuid(rec.id) ? rec.id.trim() : null,
+      userId: isValidUuid(rec.user_id)
+        ? rec.user_id.trim()
+        : isValidUuid(rec.recipient_user_id)
+          ? rec.recipient_user_id.trim()
+          : null,
       senderUserId: isValidUuid(rec.sender_user_id) ? rec.sender_user_id.trim() : null,
-      title: String(rec.title ?? "").trim(),
-      message: String(rec.message ?? "").trim(),
-      type: String(rec.type ?? "message").trim().toLowerCase() || "message",
+      title: String(rec.title ?? "").trim() || defaultTitle,
+      message:
+        String(rec.message ?? rec.preview_text ?? rec.message_preview ?? "").trim() ||
+        "Open Anime Universe to view this conversation.",
+      type: mappedType,
       metadata: meta,
       dedupeKey: typeof rec.dedupe_key === "string" ? rec.dedupe_key.trim() : null,
       forceResend: false,

@@ -34,9 +34,9 @@ This document covers the complete setup, deployment, and provider configuration 
 ## Step 2: Configure Native Push Providers (FCM, APNs, WNS)
 
 ### A. Android — Firebase Cloud Messaging (FCM HTTP v1)
-1. In the **Firebase Console**, open your project (or create one matching your Android package name in `src-tauri/tauri.conf.json`).
-2. Download `google-services.json` and place it in `src-tauri/gen/android/app/google-services.json`.
-3. Ensure `AnimeFirebaseMessagingService` is registered inside `AndroidManifest.xml`:
+1. In the **Firebase Console**, open your project (`animeunivere-2e3bf`, matching package name `com.animeuniverse.app` in `src-tauri/tauri.conf.json`).
+2. `google-services.json` is stored at `src-tauri/android-bg/google-services.json` (and `app/google-services.json`). During the GitHub Actions Android build (`.github/workflows/build-tauri.yml`), it is automatically copied into `src-tauri/gen/android/app/google-services.json`.
+3. `AnimeFirebaseMessagingService` (`src-tauri/android-bg/AnimeFirebaseMessagingService.kt`) is automatically copied and registered inside `AndroidManifest.xml` during the build:
    ```xml
    <service
        android:name=".AnimeFirebaseMessagingService"
@@ -47,10 +47,7 @@ This document covers the complete setup, deployment, and provider configuration 
    </service>
    ```
 4. In Firebase Console -> **Project Settings** -> **Service accounts** -> **Generate new private key**.
-5. Extract from the downloaded JSON:
-   - `project_id` -> `FCM_PROJECT_ID`
-   - `client_email` -> `FCM_CLIENT_EMAIL`
-   - `private_key` -> `FCM_PRIVATE_KEY`
+5. Save the entire downloaded JSON file content in **Supabase Dashboard -> Edge Functions -> Secrets** under `FIREBASE_SERVICE_ACCOUNT_JSON`.
 
 ### B. macOS — Apple Push Notification service (APNs HTTP/2)
 1. In the **Apple Developer Portal** -> **Certificates, Identifiers & Profiles**:

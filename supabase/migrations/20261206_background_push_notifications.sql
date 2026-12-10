@@ -385,49 +385,52 @@ BEGIN
     END;
 
     v_body := COALESCE(
-        NULLIF(btrim(NEW.preview_text), ''),
-        NULLIF(btrim(NEW.message_preview), ''),
+        NULLIF(btrim(COALESCE(NEW.preview_text, to_jsonb(NEW)->>'message_preview', '')), ''),
         'Open Anime Universe to view this conversation.'
     );
 
     v_dedupe := 'legacy:' || NEW.id::TEXT;
 
-    INSERT INTO public.notifications (
-        user_id,
-        sender_user_id,
-        title,
-        message,
-        type,
-        is_read,
-        metadata,
-        dedupe_key,
-        created_at
-    )
-    VALUES (
-        NEW.recipient_user_id,
-        NEW.sender_user_id,
-        v_title,
-        left(v_body, 280),
-        v_mapped_type,
-        COALESCE(NEW.is_read, false),
-        jsonb_build_object(
-            'screen', 'community',
-            'target_screen', 'community',
-            'legacy_notification_id', NEW.id,
-            'anime_id', NEW.anime_id,
-            'comment_id', NEW.comment_id,
-            'thread_id', NEW.thread_id,
-            'reply_id', NEW.reply_id,
-            'message_id', COALESCE(NEW.reply_id, NEW.comment_id),
-            'sender_user_id', NEW.sender_user_id,
-            'sender_name', v_sender_name,
-            'sender_avatar', v_sender_avatar
-        ),
-        v_dedupe,
-        COALESCE(NEW.created_at, now())
-    )
-    ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL
-    DO NOTHING;
+    BEGIN
+        INSERT INTO public.notifications (
+            user_id,
+            sender_user_id,
+            title,
+            message,
+            type,
+            is_read,
+            metadata,
+            dedupe_key,
+            created_at
+        )
+        VALUES (
+            NEW.recipient_user_id,
+            NEW.sender_user_id,
+            v_title,
+            left(v_body, 280),
+            v_mapped_type,
+            COALESCE(NEW.is_read, false),
+            jsonb_build_object(
+                'screen', 'community',
+                'target_screen', 'community',
+                'legacy_notification_id', NEW.id,
+                'anime_id', NEW.anime_id,
+                'comment_id', NEW.comment_id,
+                'thread_id', NEW.thread_id,
+                'reply_id', NEW.reply_id,
+                'message_id', COALESCE(NEW.reply_id, NEW.comment_id),
+                'sender_user_id', NEW.sender_user_id,
+                'sender_name', v_sender_name,
+                'sender_avatar', v_sender_avatar
+            ),
+            v_dedupe,
+            COALESCE(NEW.created_at, now())
+        )
+        ON CONFLICT DO NOTHING;
+    EXCEPTION WHEN OTHERS THEN
+        -- Never block Live Chat comments/replies if notification bridge encounters an error
+        NULL;
+    END;
 
     RETURN NEW;
 END;
