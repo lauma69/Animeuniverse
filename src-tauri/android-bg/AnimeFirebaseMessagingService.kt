@@ -153,6 +153,42 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     companion object {
+        fun ensureFirebaseInitialized(context: Context) {
+            runCatching {
+                val appCtx = context.applicationContext
+                if (com.google.firebase.FirebaseApp.getApps(appCtx).isEmpty()) {
+                    val options = com.google.firebase.FirebaseOptions.Builder()
+                        .setProjectId("animeunivere-2e3bf")
+                        .setApplicationId("1:163805381771:android:65e1b5aab667a6ea77c08e")
+                        .setApiKey("AIzaSyCN6B3zqZZ6OY80e2jpWjgWbna7FO5P4Ss")
+                        .setGcmSenderId("163805381771")
+                        .setStorageBucket("animeunivere-2e3bf.firebasestorage.app")
+                        .build()
+                    com.google.firebase.FirebaseApp.initializeApp(appCtx, options)
+                }
+            }
+        }
+
+        fun fetchAndSyncFcmToken(context: Context, onTokenResolved: ((String) -> Unit)? = null) {
+            val appCtx = context.applicationContext
+            ensureFirebaseInitialized(appCtx)
+            runCatching {
+                com.google.firebase.messaging.FirebaseMessaging.getInstance().token
+                    .addOnCompleteListener { task ->
+                        runCatching {
+                            if (task.isSuccessful) {
+                                val cleanToken = task.result?.trim().orEmpty()
+                                if (cleanToken.isNotEmpty()) {
+                                    persistPushToken(appCtx, cleanToken)
+                                    syncTokenToSupabaseInBackground(appCtx, cleanToken)
+                                    onTokenResolved?.invoke(cleanToken)
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+
         fun persistPushToken(context: Context, cleanToken: String) {
             runCatching {
                 val payload = JSONObject().apply {
@@ -191,7 +227,8 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
 
         /**
          * Syncs a refreshed FCM token straight to Supabase `register-device` in the background
-         * using the persisted session file (`notif_session.json`), with automatic JWT refresh on 401.
+         * using the persisted session file (`notif_session.json`), with automatic JWT refresh on 401
+         * and direct REST fallback to `public.user_devices` if the Edge Function fails.
          */
         fun syncTokenToSupabaseInBackground(context: Context, cleanToken: String) {
             Thread {
@@ -203,6 +240,7 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                     val anonKey = session.optString("anon_key").trim()
                     var accessToken = session.optString("access_token").trim()
                     val refreshToken = session.optString("refresh_token").trim()
+                    val userId = session.optString("user_id").trim()
                     if (supabaseUrl.isEmpty() || anonKey.isEmpty() || accessToken.isEmpty()) {
                         return@runCatching
                     }
@@ -221,15 +259,17 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                                 context,
                                 Manifest.permission.POST_NOTIFICATIONS
                             ) == PackageManager.PERMISSION_GRANTED)
+                    val permStatus = if (permGranted) "granted" else "denied"
+                    val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(80)
 
                     val body = JSONObject().apply {
                         put("device_id", deviceId)
                         put("platform", "android")
                         put("push_token", cleanToken)
                         put("push_provider", "fcm")
-                        put("permission_status", if (permGranted) "granted" else "denied")
-                        put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(80))
-                        put("app_version", "2.50.0")
+                        put("permission_status", permStatus)
+                        put("device_name", deviceName)
+                        put("app_version", "2.61.0")
                     }.toString()
 
                     var statusCode = postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
@@ -237,8 +277,22 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         val refreshed = refreshSupabaseAccessToken(supabaseUrl, anonKey, refreshToken, session, sessionFile)
                         if (!refreshed.isNullOrBlank()) {
                             accessToken = refreshed
-                            postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
+                            statusCode = postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
                         }
+                    }
+
+                    // Fallback directly to PostgREST user_devices upsert if register-device Edge Function didn't succeed
+                    if (statusCode !in 200..299 && userId.isNotEmpty()) {
+                        postDirectUserDeviceUpsert(
+                            supabaseUrl = supabaseUrl,
+                            anonKey = anonKey,
+                            accessToken = accessToken,
+                            userId = userId,
+                            deviceId = deviceId,
+                            pushToken = cleanToken,
+                            permissionStatus = permStatus,
+                            deviceName = deviceName
+                        )
                     }
                 }
             }.start()
@@ -262,6 +316,48 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             return try {
                 conn.outputStream.use { it.write(bodyJson.toByteArray(Charsets.UTF_8)) }
                 conn.responseCode
+            } catch (_: Throwable) {
+                0
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        private fun postDirectUserDeviceUpsert(
+            supabaseUrl: String,
+            anonKey: String,
+            accessToken: String,
+            userId: String,
+            deviceId: String,
+            pushToken: String,
+            permissionStatus: String,
+            deviceName: String
+        ): Int {
+            val conn = (URL("$supabaseUrl/rest/v1/user_devices?on_conflict=user_id,device_id").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Prefer", "resolution=merge-duplicates,return=minimal")
+                setRequestProperty("apikey", anonKey)
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            return try {
+                val rowJson = JSONObject().apply {
+                    put("user_id", userId)
+                    put("device_id", deviceId)
+                    put("platform", "android")
+                    put("push_token", pushToken)
+                    put("push_provider", "fcm")
+                    put("permission_status", permissionStatus)
+                    put("device_name", deviceName)
+                    put("is_active", permissionStatus == "granted")
+                }.toString()
+                conn.outputStream.use { it.write(rowJson.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } catch (_: Throwable) {
+                0
             } finally {
                 conn.disconnect()
             }

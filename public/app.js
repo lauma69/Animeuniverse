@@ -22327,12 +22327,22 @@ const NativeNotificationBridge = {
     if (typeof window !== 'undefined' && window.AnimeNativeBridge) {
       try {
         if (typeof window.AnimeNativeBridge.getPushToken === 'function') {
-          const bridgeToken = String(window.AnimeNativeBridge.getPushToken() || '').trim();
+          let bridgeToken = String(window.AnimeNativeBridge.getPushToken() || '').trim();
+          if (!bridgeToken && typeof window.AnimeNativeBridge.refreshPushToken === 'function') {
+            window.AnimeNativeBridge.refreshPushToken();
+            for (let i = 0; i < 10; i++) {
+              await new Promise((r) => setTimeout(r, 250));
+              bridgeToken = String(
+                window.AnimeNativeBridge.getPushToken() ||
+                state.deviceRegistration.push_token ||
+                ''
+              ).trim();
+              if (bridgeToken) break;
+            }
+          }
           if (bridgeToken) {
             state.deviceRegistration.push_token = bridgeToken;
             state.deviceRegistration.push_provider = 'fcm';
-          } else if (typeof window.AnimeNativeBridge.refreshPushToken === 'function') {
-            window.AnimeNativeBridge.refreshPushToken();
           }
         }
       } catch (_) {}
@@ -22585,8 +22595,8 @@ const NativeNotificationBridge = {
         renderApp();
         return;
       }
-      await this.registerDeviceWithBackend('granted');
     }
+    await this.registerDeviceWithBackend('granted');
 
     const title = 'Anime Universe • Notification Verified';
     const message = `Native & cloud notification system is active on ${String(state.deviceRegistration.platform || 'your device').toUpperCase()}.`;
@@ -22812,6 +22822,8 @@ const NativeNotificationBridge = {
   }
 };
 
+const NotificationPlatformBridge = NativeNotificationBridge;
+
 if (typeof window !== 'undefined') {
   window.__onAnimeNativePushToken = (token, provider = 'fcm') => {
     const clean = String(token || '').trim();
@@ -22819,12 +22831,12 @@ if (typeof window !== 'undefined') {
     state.deviceRegistration.push_token = clean;
     state.deviceRegistration.push_provider = String(provider || 'fcm');
     if (state.session?.userId) {
-      NotificationPlatformBridge.registerDeviceWithBackend().catch(() => {});
+      NativeNotificationBridge.registerDeviceWithBackend().catch(() => {});
     }
   };
   window.__onAnimeNativeNotifClick = (clickPayload) => {
     if (!clickPayload || typeof clickPayload !== 'object') return;
-    NotificationPlatformBridge.routeNotificationClickPayload(clickPayload).catch(() => {});
+    NativeNotificationBridge.routeNotificationClickPayload(clickPayload).catch(() => {});
   };
 }
 
@@ -22832,7 +22844,7 @@ if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
   navigator.serviceWorker.addEventListener('message', (event) => {
     if (event?.data?.type === 'AU_NOTIFICATION_CLICK') {
       const d = event.data.data || {};
-      NotificationPlatformBridge.routeNotificationClickPayload(d).catch(() => {});
+      NativeNotificationBridge.routeNotificationClickPayload(d).catch(() => {});
     }
   });
 }

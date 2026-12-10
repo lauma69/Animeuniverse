@@ -107,7 +107,20 @@ object PushTokenSyncManager {
 
     fun isFirebaseConfigured(context: Context): Boolean {
         return runCatching {
-            FirebaseApp.getApps(context.applicationContext).isNotEmpty()
+            val appCtx = context.applicationContext
+            if (FirebaseApp.getApps(appCtx).isEmpty()) {
+                FirebaseApp.initializeApp(appCtx) ?: run {
+                    val options = com.google.firebase.FirebaseOptions.Builder()
+                        .setProjectId("animeunivere-2e3bf")
+                        .setApplicationId("1:163805381771:android:65e1b5aab667a6ea77c08e")
+                        .setApiKey("AIzaSyCN6B3zqZZ6OY80e2jpWjgWbna7FO5P4Ss")
+                        .setGcmSenderId("163805381771")
+                        .setStorageBucket("animeunivere-2e3bf.firebasestorage.app")
+                        .build()
+                    FirebaseApp.initializeApp(appCtx, options)
+                }
+            }
+            FirebaseApp.getApps(appCtx).isNotEmpty()
         }.getOrDefault(false)
     }
 

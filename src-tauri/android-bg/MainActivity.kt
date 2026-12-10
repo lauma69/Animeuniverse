@@ -37,6 +37,7 @@ class MainActivity : TauriActivity() {
         // Create all notification channels immediately so Android Settings -> Notifications
         // lists every category cleanly on Android 8–16 without ever crashing startup.
         runCatching { AnimeNotifScheduler.ensureChannels(applicationContext) }
+        runCatching { AnimeFirebaseMessagingService.ensureFirebaseInitialized(applicationContext) }
         runCatching { captureNotificationClickIntent(intent) }
         runCatching {
             addOnNewIntentListener { newIntent ->
@@ -101,6 +102,7 @@ class MainActivity : TauriActivity() {
         // Immediately notify WebView if user just enabled/disabled notifications in Android Settings
         runCatching {
             AnimeNotifScheduler.ensureChannels(applicationContext)
+            refreshFcmPushTokenIfAvailable()
             val status = resolveCurrentOsPermissionStatus()
             val becameGranted = status == "granted" && lastReportedPermissionStatus != "granted"
             lastReportedPermissionStatus = status
@@ -498,47 +500,15 @@ class MainActivity : TauriActivity() {
 
     fun refreshFcmPushTokenIfAvailable() {
         runCatching {
-            val fcmClass = Class.forName("com.google.firebase.messaging.FirebaseMessaging")
-            val getInstanceMethod = fcmClass.getMethod("getInstance")
-            val fcmInstance = getInstanceMethod.invoke(null) ?: return
-            val getTokenMethod = fcmClass.getMethod("getToken")
-            val taskObj = getTokenMethod.invoke(fcmInstance) ?: return
-
-            val listenerClass = Class.forName("com.google.android.gms.tasks.OnCompleteListener")
-            val proxy = java.lang.reflect.Proxy.newProxyInstance(
-                listenerClass.classLoader,
-                arrayOf(listenerClass)
-            ) { _, method, args ->
-                if (method.name == "onComplete" && args != null && args.isNotEmpty()) {
-                    val completedTask = args[0]
-                    val isSuccessful = completedTask.javaClass.getMethod("isSuccessful").invoke(completedTask) as? Boolean ?: false
-                    if (isSuccessful) {
-                        val token = completedTask.javaClass.getMethod("getResult").invoke(completedTask) as? String
-                        val cleanToken = token?.trim().orEmpty()
-                        if (cleanToken.isNotEmpty()) {
-                            val tokenJson = JSONObject().apply {
-                                put("token", cleanToken)
-                                put("provider", "fcm")
-                                put("updated_at", System.currentTimeMillis())
-                            }
-                            File(applicationContext.filesDir, "device_push_token.json").writeText(tokenJson.toString())
-                            runCatching {
-                                AnimeFirebaseMessagingService.syncTokenToSupabaseInBackground(applicationContext, cleanToken)
-                            }
-                            val quotedToken = JSONObject.quote(cleanToken)
-                            runOnUiThread {
-                                activeWebView?.evaluateJavascript(
-                                    "window.__onAnimeNativePushToken && window.__onAnimeNativePushToken($quotedToken, 'fcm');",
-                                    null
-                                )
-                            }
-                        }
-                    }
+            AnimeFirebaseMessagingService.fetchAndSyncFcmToken(applicationContext) { cleanToken ->
+                val quotedToken = JSONObject.quote(cleanToken)
+                runOnUiThread {
+                    activeWebView?.evaluateJavascript(
+                        "window.__onAnimeNativePushToken && window.__onAnimeNativePushToken($quotedToken, 'fcm');",
+                        null
+                    )
                 }
-                null
             }
-            val addOnCompleteMethod = taskObj.javaClass.getMethod("addOnCompleteListener", listenerClass)
-            addOnCompleteMethod.invoke(taskObj, proxy)
         }
     }
 }
