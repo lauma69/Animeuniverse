@@ -335,6 +335,13 @@ class MainActivity : TauriActivity() {
             if (resolveCurrentOsPermissionStatus() == "granted") {
                 AnimeNotifScheduler.schedulePeriodic(applicationContext)
             }
+            val existingToken = readStoredPushToken()
+            if (existingToken.isNotEmpty()) {
+                runCatching {
+                    AnimeFirebaseMessagingService.syncTokenToSupabaseInBackground(applicationContext, existingToken)
+                }
+            }
+            refreshFcmPushTokenIfAvailable()
             true
         }.getOrDefault(false)
     }
@@ -515,6 +522,9 @@ class MainActivity : TauriActivity() {
                                 put("updated_at", System.currentTimeMillis())
                             }
                             File(applicationContext.filesDir, "device_push_token.json").writeText(tokenJson.toString())
+                            runCatching {
+                                AnimeFirebaseMessagingService.syncTokenToSupabaseInBackground(applicationContext, cleanToken)
+                            }
                             val quotedToken = JSONObject.quote(cleanToken)
                             runOnUiThread {
                                 activeWebView?.evaluateJavascript(

@@ -303,7 +303,7 @@ jobs:
               sed -i 's/dependencies {/dependencies {\n        classpath("com.google.gms:google-services:4.4.2")/' src-tauri/gen/android/build.gradle.kts || true
             fi
             if ! grep -q "firebase-messaging" src-tauri/gen/android/app/build.gradle.kts; then
-              printf '\napply(plugin = "com.google.gms.google-services")\ndependencies {\n    implementation("com.google.firebase:firebase-messaging-ktx:24.0.3")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
+              printf '\napply(plugin = "com.google.gms.google-services")\ndependencies {\n    implementation("com.google.firebase:firebase-messaging:24.0.3")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
             fi
           fi
           ANDROID_MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"

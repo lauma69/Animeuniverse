@@ -359,7 +359,7 @@ export function loadFirebaseCredentials(
   const projectId = (
     envLookup("FIREBASE_PROJECT_ID") ??
     envLookup("FCM_PROJECT_ID") ??
-    ""
+    "animeunivere-2e3bf"
   ).trim();
   const clientEmail = (
     envLookup("FIREBASE_CLIENT_EMAIL") ??

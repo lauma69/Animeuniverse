@@ -104,14 +104,30 @@ async function sendAndroidFcmPush(
   device: DeviceRow,
   payload: { notification_id: string; title: string; message: string; type: string; metadata: Record<string, unknown> }
 ): Promise<{ delivered: boolean; invalidToken?: boolean; providerResponse?: unknown; error?: string }> {
-  const projectId = Deno.env.get("FIREBASE_PROJECT_ID") ?? Deno.env.get("FCM_PROJECT_ID") ?? "";
-  const clientEmail = Deno.env.get("FIREBASE_CLIENT_EMAIL") ?? Deno.env.get("FCM_CLIENT_EMAIL") ?? "";
-  const privateKey = Deno.env.get("FIREBASE_PRIVATE_KEY") ?? Deno.env.get("FCM_PRIVATE_KEY") ?? "";
+  let projectId = (
+    Deno.env.get("FIREBASE_PROJECT_ID") ??
+    Deno.env.get("FCM_PROJECT_ID") ??
+    "animeunivere-2e3bf"
+  ).trim();
+  let clientEmail = (Deno.env.get("FIREBASE_CLIENT_EMAIL") ?? Deno.env.get("FCM_CLIENT_EMAIL") ?? "").trim();
+  let privateKey = (Deno.env.get("FIREBASE_PRIVATE_KEY") ?? Deno.env.get("FCM_PRIVATE_KEY") ?? "").trim();
+
+  const rawServiceAccountJson = (Deno.env.get("FIREBASE_SERVICE_ACCOUNT_JSON") ?? "").trim();
+  if (rawServiceAccountJson && (!clientEmail || !privateKey)) {
+    try {
+      const parsed = JSON.parse(rawServiceAccountJson) as Record<string, unknown>;
+      projectId = String(parsed.project_id ?? projectId).trim();
+      clientEmail = String(parsed.client_email ?? clientEmail).trim();
+      privateKey = String(parsed.private_key ?? privateKey).replace(/\\n/g, "\n").trim();
+    } catch {
+      // keep discrete env vars if JSON parse fails
+    }
+  }
 
   if (!projectId || !clientEmail || !privateKey) {
     return {
       delivered: false,
-      error: "FCM credentials not configured (FIREBASE_PROJECT_ID/FCM_PROJECT_ID, FIREBASE_CLIENT_EMAIL/FCM_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY/FCM_PRIVATE_KEY)",
+      error: "FCM credentials not configured (FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_PROJECT_ID/FIREBASE_CLIENT_EMAIL/FIREBASE_PRIVATE_KEY)",
     };
   }
 

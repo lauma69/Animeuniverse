@@ -2,9 +2,14 @@
   "name": "anime-universe",
   "version": "2.25.0",
   "private": true,
+  "type": "module",
   "description": "ANIME UNIVERSE — Native Tauri v2 shell for https://animeuniverse.pages.dev",
   "scripts": {
     "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.1",
+    "react-router-dom": "^6.28.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"

@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.60.0';
-import { createFeedChatController } from './feed-chat.js?v=2.60.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.61.0';
+import { createFeedChatController } from './feed-chat.js?v=2.61.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -63,6 +63,9 @@ export function createUnifiedFeed(bridge) {
   function switchSubTab(nextTab, opts = {}) {
     const normalized = nextTab === 'chat' ? 'chat' : 'reels';
     saveSubTab(normalized);
+    if (typeof bridge.onSubTabChange === 'function') {
+      bridge.onSubTabChange(activeSubTab);
+    }
     if (!mountedRoot) return;
 
     mountedRoot.classList.toggle('is-reels-mode', activeSubTab === 'reels');

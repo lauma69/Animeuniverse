@@ -3,7 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.60.0';
+import { createUnifiedFeed } from './feed.js?v=2.61.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.61.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -17752,6 +17753,9 @@ function getUnifiedFeedInstance() {
       renderCompactReplyQuoteHtml,
       resolveAuthorEffectiveDecorationId,
       hasFeedTagUnread: () => Math.max(0, Number(state.notifications.unreadFeedTagCount || 0)) > 0,
+      onSubTabChange: () => {
+        if (appRouterBridge) syncRouteFromAppRender(appRouterBridge);
+      },
       onFeedChatMentionOrReply: (msg) => {
         if (msg?.id) {
           if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
@@ -17792,6 +17796,8 @@ function openFeedChatNotification(messageId = null) {
   }
 }
 
+var appRouterBridge = null;
+
 function renderApp() {
   if (activeRatingSliderDragCount > 0) {
     deferredRenderAfterSliderDrag = true;
@@ -17802,6 +17808,10 @@ function renderApp() {
 
   if (state.tab === 'downloads') {
     state.tab = 'home';
+  }
+
+  if (appRouterBridge) {
+    syncRouteFromAppRender(appRouterBridge);
   }
 
   const liveDetailNotesEl = document.getElementById('inp-detail-notes');
@@ -20429,9 +20439,7 @@ function bindAppEvents() {
   const btnSettingsBack = document.getElementById('btn-settings-back');
   if (btnSettingsBack) {
     btnSettingsBack.onclick = () => {
-      if (state.settingsCategory) state.settingsCategory = null;
-      else state.tab = 'profile';
-      renderApp();
+      navigate(-1);
     };
   }
   document.querySelectorAll('[data-settings-cat]').forEach((el) => {
@@ -20540,8 +20548,7 @@ function bindAppEvents() {
   const btnDetailBack = document.getElementById('btn-detail-back');
   if (btnDetailBack) {
     btnDetailBack.onclick = () => {
-      state.tab = state.previousTab || 'home';
-      renderApp();
+      navigate(-1);
     };
   }
   const btnDetailSeasonOverrideToggle = document.getElementById('btn-detail-season-override-toggle');
@@ -21724,7 +21731,37 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Initial Boot & Automatic Background Sync Across All Platforms
+// Initial Boot, HashRouter & Tauri 2 Android Back Gesture Hook (useAndroidBack)
+appRouterBridge = {
+  state,
+  isTauri: isTauriAppEnvironment(),
+  renderApp,
+  showToast,
+  openAnimeDetail,
+  syncFirstTimeNotifPopupOverlayDOM,
+  disconnectDiscussion: () => DiscussionRealtimeManager.disconnect(),
+  getFeedSubTab: () => (unifiedFeedInstance ? unifiedFeedInstance.getActiveSubTab() : 'reels'),
+  setFeedSubTab: (sub) => {
+    const feed = getUnifiedFeedInstance();
+    if (sub === 'chat') {
+      feed.openChat();
+    } else {
+      feed.refreshReels({ switchToReels: true });
+    }
+  },
+  onEnterCommunityTab: (viewTab) => {
+    EmojiCacheManager.ensureMetadata(false);
+    refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+    if (viewTab === 'tagged' && state.session) {
+      loadUserNotifications(true);
+    } else if (viewTab === 'random') {
+      loadDailyRandomAnime(false);
+    } else if (viewTab === 'top') {
+      loadTopAnimeCatalog(false);
+    }
+  }
+};
+useAndroidBack(appRouterBridge);
 renderApp();
 fetchDiscoverCatalog();
 if (state.session) {
