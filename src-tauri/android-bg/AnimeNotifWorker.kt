@@ -138,6 +138,24 @@ object AnimeNotifScheduler {
             )
         }
     }
+
+    fun scheduleNextFastPoll(context: Context, delaySeconds: Long = 25L) {
+        runCatching {
+            ensureChannels(context)
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val req = OneTimeWorkRequestBuilder<AnimeNotifWorker>()
+                .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "${WORK_NAME}_fast_poll",
+                ExistingWorkPolicy.REPLACE,
+                req
+            )
+        }
+    }
 }
 
 class AnimeNotifBootReceiver : BroadcastReceiver() {
@@ -312,6 +330,9 @@ class AnimeNotifWorker(
             runCatching { seenFile.writeText(out.toString()) }
         }
 
+        runCatching {
+            AnimeNotifScheduler.scheduleNextFastPoll(applicationContext, 25L)
+        }
         return Result.success()
     }
 

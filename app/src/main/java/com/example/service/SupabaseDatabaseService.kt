@@ -201,6 +201,7 @@ class SupabaseDatabaseService {
         val cleanPerm = permissionStatus.trim().lowercase().ifBlank { "prompt" }
         val provider = if (cleanToken != null) "fcm" else "tauri_local"
 
+        var registered = false
         try {
             val edgePayload = JSONObject()
                 .put("device_id", deviceId.trim())
@@ -221,30 +222,66 @@ class SupabaseDatabaseService {
 
             client.newCall(edgeReq).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    return@withContext Result.success(Unit)
+                    registered = true
                 }
             }
         } catch (_: Exception) {
-            // Fall through to RPC fallback
+            // Fall through to RPC / direct PostgREST fallback
+        }
+
+        if (!registered) {
+            try {
+                val rpcPayload = JSONObject()
+                    .put("p_device_id", deviceId.trim())
+                    .put("p_platform", "android")
+                    .put("p_push_token", cleanToken ?: JSONObject.NULL)
+                    .put("p_push_provider", provider)
+                    .put("p_permission_status", cleanPerm)
+                    .put("p_device_name", deviceName.take(100))
+                    .put("p_app_version", appVersion.take(40))
+
+                val rpcReq = requestBuilder("/rest/v1/rpc/upsert_user_device", session.accessToken)
+                    .post(rpcPayload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(rpcReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        registered = true
+                    }
+                }
+            } catch (_: Exception) {}
         }
 
         try {
-            val rpcPayload = JSONObject()
-                .put("p_device_id", deviceId.trim())
-                .put("p_platform", "android")
-                .put("p_push_token", cleanToken ?: JSONObject.NULL)
-                .put("p_push_provider", provider)
-                .put("p_permission_status", cleanPerm)
-                .put("p_device_name", deviceName.take(100))
-                .put("p_app_version", appVersion.take(40))
-
-            val rpcReq = requestBuilder("/rest/v1/rpc/upsert_user_device", session.accessToken)
-                .post(rpcPayload.toString().toRequestBody("application/json".toMediaType()))
+            val upsertPayload = JSONObject()
+                .put("user_id", session.userId)
+                .put("device_id", deviceId.trim())
+                .put("platform", "android")
+                .put("permission_status", cleanPerm)
+                .put("is_active", cleanPerm == "granted")
+            if (cleanToken != null) {
+                upsertPayload.put("push_token", cleanToken)
+                upsertPayload.put("push_provider", "fcm")
+            }
+            val upsertReq = requestBuilder("/rest/v1/user_devices?on_conflict=user_id,device_id", session.accessToken)
+                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
+                .post(upsertPayload.toString().toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(rpcReq).execute().close()
+            client.newCall(upsertReq).execute().close()
+
+            if (cleanToken != null) {
+                val patchPayload = JSONObject()
+                    .put("push_token", cleanToken)
+                    .put("push_provider", "fcm")
+                    .put("is_active", cleanPerm == "granted")
+                val patchReq = requestBuilder("/rest/v1/user_devices?user_id=eq.${session.userId}&platform=eq.android", session.accessToken)
+                    .addHeader("Prefer", "return=minimal")
+                    .patch(patchPayload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(patchReq).execute().close()
+            }
             Result.success(Unit)
         } catch (e: Exception) {
-            Result.failure(e)
+            if (registered) Result.success(Unit) else Result.failure(e)
         }
     }
 

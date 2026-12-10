@@ -21986,13 +21986,27 @@ const NativeNotificationBridge = {
     try { localStorage.removeItem('au_os_notif_permission_v1'); } catch (_) {}
 
     // 1. Direct Android Kotlin @JavascriptInterface bridge (MainActivity.kt)
+    let androidBridgePerm = null;
     if (typeof window !== 'undefined' && window.AnimeNativeBridge && typeof window.AnimeNativeBridge.getPermissionStatus === 'function') {
       try {
-        const androidPerm = this.normalizePermissionValue(window.AnimeNativeBridge.getPermissionStatus());
-        if (androidPerm) {
-          state.deviceRegistration.platform = 'android';
-          return this.applyResolvedOsPermission(androidPerm);
+        state.deviceRegistration.platform = 'android';
+        if (typeof window.AnimeNativeBridge.getDeviceId === 'function') {
+          const nativeDid = String(window.AnimeNativeBridge.getDeviceId() || '').trim();
+          if (nativeDid) {
+            state.deviceRegistration.device_id = nativeDid;
+            try { localStorage.setItem('au_persistent_device_id_v1', nativeDid); } catch (_) {}
+          }
+        } else if (typeof window.AnimeNativeBridge.setDeviceId === 'function' && state.deviceRegistration.device_id) {
+          window.AnimeNativeBridge.setDeviceId(String(state.deviceRegistration.device_id));
         }
+        if (typeof window.AnimeNativeBridge.getPushToken === 'function') {
+          const nativeTok = String(window.AnimeNativeBridge.getPushToken() || '').trim();
+          if (nativeTok) {
+            state.deviceRegistration.push_token = nativeTok;
+            state.deviceRegistration.push_provider = 'fcm';
+          }
+        }
+        androidBridgePerm = this.normalizePermissionValue(window.AnimeNativeBridge.getPermissionStatus());
       } catch (_) {}
     }
 
@@ -22004,7 +22018,7 @@ const NativeNotificationBridge = {
       // 2. Custom Rust command:
       //    - On macOS: queries real UNUserNotificationCenter.getNotificationSettings
       //    - On Windows: queries real HKCU ToastEnabled & Notifications\Settings\com.animeuniverse.app\Enabled + user consent
-      //    - On Android: queries tauri-plugin-notification permission_state & device metadata
+      //    - On Android: queries tauri-plugin-notification permission_state & device metadata (including shared filesDir/device_id.txt & device_push_token.json)
       try {
         const status = await invoke('get_device_notification_status');
         if (status && typeof status === 'object') {
@@ -22016,12 +22030,23 @@ const NativeNotificationBridge = {
             detectedPlatform = String(status.platform).toLowerCase();
             state.deviceRegistration.platform = detectedPlatform;
           }
-          if (status.push_provider) state.deviceRegistration.push_provider = status.push_provider;
-          if (status.push_token) state.deviceRegistration.push_token = status.push_token;
+          if (status.push_provider && (!state.deviceRegistration.push_token || status.push_token)) {
+            state.deviceRegistration.push_provider = status.push_provider;
+          }
+          if (status.push_token) {
+            state.deviceRegistration.push_token = status.push_token;
+            if (detectedPlatform === 'android' || state.deviceRegistration.platform === 'android') {
+              state.deviceRegistration.push_provider = 'fcm';
+            }
+          }
           const p = this.normalizePermissionValue(status.os_permission_status);
           if (p) detectedPerm = p;
         }
       } catch (_) {}
+
+      if (androidBridgePerm) {
+        return this.applyResolvedOsPermission(androidBridgePerm);
+      }
 
       // On macOS and Windows, trust our native UNUserNotificationCenter / Windows Registry status directly.
       // Do NOT let desktop tauri-plugin-notification's is_permission_granted() override it with a false 'granted'.
@@ -22043,6 +22068,10 @@ const NativeNotificationBridge = {
       if (detectedPerm) {
         return this.applyResolvedOsPermission(detectedPerm);
       }
+    }
+
+    if (androidBridgePerm) {
+      return this.applyResolvedOsPermission(androidBridgePerm);
     }
 
     // 4. Standard Web Browser (outside Tauri WebView)
@@ -22319,18 +22348,26 @@ const NativeNotificationBridge = {
   async registerDeviceWithBackend(permissionOverride = null) {
     if (!state.session?.userId) return null;
     await this.detectActualOsPermission();
-    const deviceId = this.getOrCreateDeviceId();
+    let deviceId = this.getOrCreateDeviceId();
     const platform = state.deviceRegistration.platform || this.detectClientPlatform();
     const perm = String(permissionOverride || state.osNotifPermission || 'prompt').toLowerCase();
 
-    // Pull latest FCM push token directly from Android Kotlin bridge if available
+    // Pull latest FCM push token & shared device_id directly from Android Kotlin bridge if available
     if (typeof window !== 'undefined' && window.AnimeNativeBridge) {
       try {
+        if (typeof window.AnimeNativeBridge.getDeviceId === 'function') {
+          const bridgeDid = String(window.AnimeNativeBridge.getDeviceId() || '').trim();
+          if (bridgeDid) {
+            deviceId = bridgeDid;
+            state.deviceRegistration.device_id = bridgeDid;
+            try { localStorage.setItem('au_persistent_device_id_v1', bridgeDid); } catch (_) {}
+          }
+        }
         if (typeof window.AnimeNativeBridge.getPushToken === 'function') {
           let bridgeToken = String(window.AnimeNativeBridge.getPushToken() || '').trim();
           if (!bridgeToken && typeof window.AnimeNativeBridge.refreshPushToken === 'function') {
             window.AnimeNativeBridge.refreshPushToken();
-            for (let i = 0; i < 10; i++) {
+            for (let i = 0; i < 12; i++) {
               await new Promise((r) => setTimeout(r, 250));
               bridgeToken = String(
                 window.AnimeNativeBridge.getPushToken() ||
@@ -22348,6 +22385,21 @@ const NativeNotificationBridge = {
       } catch (_) {}
     }
 
+    // If JS still doesn't have a push_token locally, check if Supabase already has a non-null token row
+    // for this user & platform (e.g., synced directly by Kotlin background service) so we adopt it and NEVER overwrite it with null.
+    if (!state.deviceRegistration.push_token) {
+      try {
+        const existingTokenRows = await supabaseRequest(
+          `/rest/v1/user_devices?select=device_id,push_token,push_provider&user_id=eq.${encodeURIComponent(state.session.userId)}&platform=eq.${encodeURIComponent(platform)}&push_token=not.is.null&limit=1`,
+          'GET'
+        );
+        if (Array.isArray(existingTokenRows) && existingTokenRows[0]?.push_token) {
+          state.deviceRegistration.push_token = String(existingTokenRows[0].push_token).trim();
+          state.deviceRegistration.push_provider = existingTokenRows[0].push_provider || (platform === 'android' ? 'fcm' : 'tauri_local');
+        }
+      } catch (_) {}
+    }
+
     const pushToken = state.deviceRegistration.push_token || null;
     const defaultProvider =
       pushToken
@@ -22360,6 +22412,7 @@ const NativeNotificationBridge = {
     await this.syncLocalPrefsToNative();
 
     // 1. Try register-device Edge Function first
+    let edgeDevice = null;
     try {
       const resp = await this.invokeEdgeFunction('register-device', {
         device_id: deviceId,
@@ -22368,53 +22421,57 @@ const NativeNotificationBridge = {
         push_provider: pushProvider,
         permission_status: perm,
         device_name: `${platform.toUpperCase()} Client`,
-        app_version: '2.50.0'
+        app_version: '2.63.0'
       });
       if (resp?.device) {
+        edgeDevice = resp.device;
         state.deviceRegistration.is_active = Boolean(resp.device.is_active);
         state.deviceRegistration.registered_at = resp.device.updated_at || new Date().toISOString();
-        return resp.device;
+        if (resp.device.push_token && !state.deviceRegistration.push_token) {
+          state.deviceRegistration.push_token = resp.device.push_token;
+          state.deviceRegistration.push_provider = resp.device.push_provider || defaultProvider;
+        }
       }
     } catch (_) {}
 
-    // 2. Fallback to upsert_user_device RPC or direct RLS table upsert on public.user_devices
+    // 2. Always ensure public.user_devices is up to date via direct PostgREST upsert (without overwriting an existing DB push_token with null)
     try {
-      const rpcRow = await supabaseRequest('/rest/v1/rpc/upsert_user_device', 'POST', {
-        p_device_id: deviceId,
-        p_platform: platform,
-        p_push_token: pushToken,
-        p_push_provider: pushProvider,
-        p_permission_status: perm,
-        p_device_name: `${platform.toUpperCase()} Client`,
-        p_app_version: '2.1.0'
-      });
-      if (rpcRow) {
-        state.deviceRegistration.is_active = perm === 'granted';
-        state.deviceRegistration.registered_at = new Date().toISOString();
-        return rpcRow;
+      const upsertRow = {
+        user_id: state.session.userId,
+        device_id: deviceId,
+        platform,
+        permission_status: perm,
+        is_active: perm === 'granted',
+        last_seen_at: new Date().toISOString()
+      };
+      if (pushToken) {
+        upsertRow.push_token = pushToken;
+        upsertRow.push_provider = pushProvider;
       }
-    } catch (_) {
-      try {
+      await supabaseRequest(
+        '/rest/v1/user_devices?on_conflict=user_id,device_id',
+        'POST',
+        upsertRow,
+        'resolution=merge-duplicates,return=minimal'
+      );
+      if (pushToken && platform === 'android') {
         await supabaseRequest(
-          '/rest/v1/user_devices?on_conflict=user_id,device_id',
-          'POST',
+          `/rest/v1/user_devices?user_id=eq.${encodeURIComponent(state.session.userId)}&platform=eq.android`,
+          'PATCH',
           {
-            user_id: state.session.userId,
-            device_id: deviceId,
-            platform,
             push_token: pushToken,
-            push_provider: pushProvider,
+            push_provider: 'fcm',
             permission_status: perm,
             is_active: perm === 'granted',
             last_seen_at: new Date().toISOString()
-          },
-          'resolution=merge-duplicates,return=minimal'
-        );
-        state.deviceRegistration.is_active = perm === 'granted';
-        state.deviceRegistration.registered_at = new Date().toISOString();
-      } catch (_2) {}
-    }
-    return null;
+          }
+        ).catch(() => {});
+      }
+      state.deviceRegistration.is_active = perm === 'granted';
+      state.deviceRegistration.registered_at = new Date().toISOString();
+    } catch (_) {}
+
+    return edgeDevice;
   },
 
   async unregisterDeviceFromBackend() {
@@ -22460,14 +22517,16 @@ const NativeNotificationBridge = {
         }
       }
       const devRows = await supabaseRequest(
-        `/rest/v1/user_devices?select=*&user_id=eq.${encodeURIComponent(uid)}&device_id=eq.${encodeURIComponent(this.getOrCreateDeviceId())}&limit=1`,
+        `/rest/v1/user_devices?select=*&user_id=eq.${encodeURIComponent(uid)}&order=updated_at.desc&limit=5`,
         'GET'
       ).catch(() => []);
-      if (Array.isArray(devRows) && devRows[0]) {
-        state.deviceRegistration.is_active = Boolean(devRows[0].is_active);
-        state.deviceRegistration.registered_at = devRows[0].updated_at;
-        if (devRows[0].push_token && !state.deviceRegistration.push_token) {
-          state.deviceRegistration.push_token = devRows[0].push_token;
+      if (Array.isArray(devRows) && devRows.length > 0) {
+        const withToken = devRows.find((d) => d && d.push_token) || devRows[0];
+        state.deviceRegistration.is_active = Boolean(withToken.is_active);
+        state.deviceRegistration.registered_at = withToken.updated_at;
+        if (withToken.push_token && !state.deviceRegistration.push_token) {
+          state.deviceRegistration.push_token = withToken.push_token;
+          state.deviceRegistration.push_provider = withToken.push_provider || 'fcm';
         }
       }
       await this.syncLocalPrefsToNative();
@@ -22598,6 +22657,27 @@ const NativeNotificationBridge = {
     }
     await this.registerDeviceWithBackend('granted');
 
+    // Check Android FCM diagnostics so the user knows immediately if their installed APK binary is outdated
+    let fcmDiagnosticNote = '';
+    if (typeof window !== 'undefined' && window.AnimeNativeBridge) {
+      const hasGetPushToken = typeof window.AnimeNativeBridge.getPushToken === 'function';
+      const hasDiagnostics = typeof window.AnimeNativeBridge.getFcmDiagnostics === 'function';
+      if (!hasGetPushToken) {
+        fcmDiagnosticNote = '⚠️ Installed APK is an OLD build without FCM bridge. Install the newly built Anime-Universe-Android.apk from GitHub Releases.';
+      } else if (hasDiagnostics) {
+        try {
+          const diag = JSON.parse(window.AnimeNativeBridge.getFcmDiagnostics() || '{}');
+          if (diag.token && !state.deviceRegistration.push_token) {
+            state.deviceRegistration.push_token = diag.token;
+            state.deviceRegistration.push_provider = 'fcm';
+            await this.registerDeviceWithBackend('granted');
+          } else if (!diag.token && diag.last_error) {
+            fcmDiagnosticNote = `⚠️ FCM Token Error: ${diag.last_error}`;
+          }
+        } catch (_) {}
+      }
+    }
+
     const title = 'Anime Universe • Notification Verified';
     const message = `Native & cloud notification system is active on ${String(state.deviceRegistration.platform || 'your device').toUpperCase()}.`;
     const testId = `test_${Date.now()}`;
@@ -22652,7 +22732,13 @@ const NativeNotificationBridge = {
       refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
     }
 
-    showToast('OS notification delivered!');
+    if (fcmDiagnosticNote) {
+      showToast(fcmDiagnosticNote, true);
+    } else if (state.deviceRegistration.push_token) {
+      showToast('OS notification delivered! FCM push token synced.');
+    } else {
+      showToast('OS notification delivered!');
+    }
   },
 
   isCategoryEnabled(type) {

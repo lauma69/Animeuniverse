@@ -290,14 +290,14 @@ jobs:
             cp src-tauri/android-bg/MainActivity.kt "${ANDROID_PKG_DIR}/MainActivity.kt"
           fi
           HAS_FCM=0
-          if [ -n "${FIREBASE_GOOGLE_SERVICES_JSON:-}" ]; then
-            printf "%s" "${FIREBASE_GOOGLE_SERVICES_JSON}" > src-tauri/gen/android/app/google-services.json
-            HAS_FCM=1
-          elif [ -f "src-tauri/android-bg/google-services.json" ]; then
+          if [ -f "src-tauri/android-bg/google-services.json" ]; then
             cp src-tauri/android-bg/google-services.json src-tauri/gen/android/app/google-services.json
             HAS_FCM=1
           elif [ -f "app/google-services.json" ]; then
             cp app/google-services.json src-tauri/gen/android/app/google-services.json
+            HAS_FCM=1
+          elif [ -n "${FIREBASE_GOOGLE_SERVICES_JSON:-}" ]; then
+            printf "%s" "${FIREBASE_GOOGLE_SERVICES_JSON}" > src-tauri/gen/android/app/google-services.json
             HAS_FCM=1
           fi
           if [ "${HAS_FCM}" = "1" ] && [ -d "${ANDROID_PKG_DIR}" ] && [ -f "src-tauri/android-bg/AnimeFirebaseMessagingService.kt" ]; then
@@ -315,7 +315,7 @@ jobs:
                   root_gradle.write_text(gtxt, encoding="utf-8")
           '
             if ! grep -q "firebase-messaging" src-tauri/gen/android/app/build.gradle.kts; then
-              printf '\napply(plugin = "com.google.gms.google-services")\ndependencies {\n    implementation("com.google.firebase:firebase-messaging:24.0.3")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
+              printf '\napply(plugin = "com.google.gms.google-services")\ndependencies {\n    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))\n    implementation("com.google.firebase:firebase-common")\n    implementation("com.google.firebase:firebase-messaging")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
             fi
           fi
           ANDROID_MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
@@ -391,20 +391,30 @@ jobs:
           fi
 
           if [[ "$RAW_APK" == *"-unsigned.apk" ]]; then
-            keytool -genkeypair -v \
-              -keystore /tmp/release-key.jks \
-              -alias animeuniverse \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass animeuniverse123 -keypass animeuniverse123 \
-              -dname "CN=Anime Universe, OU=App, O=Anime Universe, L=Cloud, S=Web, C=US"
             "${BUILD_TOOLS}/zipalign" -f -p 4 "$RAW_APK" /tmp/aligned.apk
-            "${BUILD_TOOLS}/apksigner" sign \
-              --ks /tmp/release-key.jks \
-              --ks-key-alias animeuniverse \
-              --ks-pass pass:animeuniverse123 \
-              --key-pass pass:animeuniverse123 \
-              --out "$OUT_APK" \
-              /tmp/aligned.apk
+            if [ -f "my-upload-key.jks" ]; then
+              "${BUILD_TOOLS}/apksigner" sign \
+                --ks my-upload-key.jks \
+                --ks-key-alias upload \
+                --ks-pass pass:android \
+                --key-pass pass:android \
+                --out "$OUT_APK" \
+                /tmp/aligned.apk
+            else
+              keytool -genkeypair -v \
+                -keystore /tmp/release-key.jks \
+                -alias animeuniverse \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass animeuniverse123 -keypass animeuniverse123 \
+                -dname "CN=Anime Universe, OU=App, O=Anime Universe, L=Cloud, S=Web, C=US"
+              "${BUILD_TOOLS}/apksigner" sign \
+                --ks /tmp/release-key.jks \
+                --ks-key-alias animeuniverse \
+                --ks-pass pass:animeuniverse123 \
+                --key-pass pass:animeuniverse123 \
+                --out "$OUT_APK" \
+                /tmp/aligned.apk
+            fi
           else
             cp "$RAW_APK" "$OUT_APK"
           fi

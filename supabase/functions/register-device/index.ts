@@ -70,18 +70,20 @@ serve(async (req: Request) => {
     const deviceId = (body.device_id ?? "").trim();
     const platform = (body.platform ?? "").trim().toLowerCase();
     const permissionStatus = (body.permission_status ?? "prompt").trim().toLowerCase();
+    const incomingToken = body.push_token ? String(body.push_token).trim() : null;
     const defaultProvider =
-      platform === "android"
-        ? "fcm"
-        : platform === "macos"
-        ? "apns"
-        : platform === "windows"
-        ? "wns"
+      incomingToken
+        ? platform === "android"
+          ? "fcm"
+          : platform === "macos"
+          ? "apns"
+          : platform === "windows"
+          ? "wns"
+          : "webpush"
         : "tauri_local";
-    const pushProvider = (body.push_provider ?? defaultProvider).trim().toLowerCase();
-    const pushToken = body.push_token ? String(body.push_token).trim() : null;
+    const incomingProvider = (body.push_provider ?? defaultProvider).trim().toLowerCase();
     const deviceName = body.device_name ? String(body.device_name).trim().slice(0, 120) : null;
-    const appVersion = body.app_version ? String(body.app_version).trim().slice(0, 32) : "2.0.0";
+    const appVersion = body.app_version ? String(body.app_version).trim().slice(0, 32) : "2.62.0";
 
     // Input validation
     if (!deviceId || deviceId.length < 4 || deviceId.length > 255) {
@@ -105,24 +107,24 @@ serve(async (req: Request) => {
       );
     }
 
-    if (!VALID_PROVIDERS.has(pushProvider)) {
+    if (!VALID_PROVIDERS.has(incomingProvider)) {
       return new Response(
         JSON.stringify({ error: "Invalid push_provider: must be fcm, apns, wns, webpush, or tauri_local" }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    if (pushToken) {
-      if (pushToken.length > 2048) {
+    if (incomingToken) {
+      if (incomingToken.length > 2048) {
         return new Response(
           JSON.stringify({ error: "Invalid push_token: exceeds maximum length" }),
           { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }
-      if (pushProvider === "wns") {
+      if (incomingProvider === "wns") {
         let parsedWns: URL;
         try {
-          parsedWns = new URL(pushToken);
+          parsedWns = new URL(incomingToken);
         } catch {
           return new Response(
             JSON.stringify({ error: "Invalid WNS push_token: must be a valid URL" }),
@@ -138,7 +140,7 @@ serve(async (req: Request) => {
             { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
           );
         }
-      } else if (pushProvider === "apns" && !/^[a-fA-F0-9]{64,200}$/.test(pushToken)) {
+      } else if (incomingProvider === "apns" && !/^[a-fA-F0-9]{64,200}$/.test(incomingToken)) {
         return new Response(
           JSON.stringify({ error: "Invalid APNs push_token: must be a 64–200 character hex token" }),
           { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -148,46 +150,100 @@ serve(async (req: Request) => {
 
     const adminClient = createClient(supabaseUrl, supabaseServiceKey);
 
+    // Check if this user already has a push_token saved for this device_id or platform
+    // so a null-token heartbeat from the webview never erases an existing FCM token.
+    let effectiveToken: string | null = incomingToken;
+    let effectiveProvider: string = incomingToken ? (platform === "android" ? "fcm" : incomingProvider) : incomingProvider;
+
+    if (!effectiveToken) {
+      const { data: existingRows } = await adminClient
+        .from("user_devices")
+        .select("device_id, push_token, push_provider")
+        .eq("user_id", user.id)
+        .eq("platform", platform)
+        .not("push_token", "is", null)
+        .limit(5);
+
+      if (Array.isArray(existingRows) && existingRows.length > 0) {
+        const exactMatch = existingRows.find((r) => r.device_id === deviceId) ?? existingRows[0];
+        if (exactMatch?.push_token) {
+          effectiveToken = String(exactMatch.push_token).trim();
+          effectiveProvider =
+            platform === "android"
+              ? "fcm"
+              : String(exactMatch.push_provider || defaultProvider).trim();
+        }
+      }
+    }
+
     // If this push token was previously claimed by another user on the same device, detach it first
-    if (pushToken) {
+    if (effectiveToken) {
       await adminClient
         .from("user_devices")
         .update({ is_active: false, push_token: null, updated_at: new Date().toISOString() })
-        .eq("push_token", pushToken)
+        .eq("push_token", effectiveToken)
         .neq("user_id", user.id);
     }
 
     const isActive = permissionStatus === "granted";
     const nowIso = new Date().toISOString();
 
-    const { data: deviceRecord, error: upsertError } = await adminClient
+    const corePayload: Record<string, unknown> = {
+      user_id: user.id,
+      device_id: deviceId,
+      platform,
+      push_token: effectiveToken,
+      push_provider: effectiveProvider,
+      permission_status: permissionStatus,
+      is_active: isActive,
+      last_seen_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const extendedPayload: Record<string, unknown> = {
+      ...corePayload,
+      device_name: deviceName,
+      app_version: appVersion,
+    };
+
+    let { data: deviceRecord, error: upsertError } = await adminClient
       .from("user_devices")
-      .upsert(
-        {
-          user_id: user.id,
-          device_id: deviceId,
-          platform,
-          push_token: pushToken,
-          push_provider: pushProvider,
-          permission_status: permissionStatus,
-          device_name: deviceName,
-          app_version: appVersion,
-          is_active: isActive,
-          last_error: null,
-          invalidated_at: null,
-          last_seen_at: nowIso,
-          updated_at: nowIso,
-        },
-        { onConflict: "user_id,device_id" }
-      )
+      .upsert(extendedPayload, { onConflict: "user_id,device_id" })
       .select("*")
       .single();
+
+    // Fallback to strictly core columns if device_name or app_version columns are absent
+    if (upsertError) {
+      const retry = await adminClient
+        .from("user_devices")
+        .upsert(corePayload, { onConflict: "user_id,device_id" })
+        .select("*")
+        .single();
+      deviceRecord = retry.data;
+      upsertError = retry.error;
+    }
 
     if (upsertError) {
       return new Response(
         JSON.stringify({ error: "Failed to register device", details: upsertError.message }),
         { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
+    }
+
+    // Also upgrade any sibling row for the same user + platform that still has push_token = NULL
+    if (effectiveToken) {
+      await adminClient
+        .from("user_devices")
+        .update({
+          push_token: effectiveToken,
+          push_provider: effectiveProvider,
+          is_active: isActive,
+          permission_status: permissionStatus,
+          updated_at: nowIso,
+        })
+        .eq("user_id", user.id)
+        .eq("platform", platform)
+        .is("push_token", null);
     }
 
     // Ensure user_notification_settings row exists and reflects OS permission state

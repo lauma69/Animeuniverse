@@ -20,8 +20,8 @@ import java.net.URL
 /**
  * Production Firebase Cloud Messaging (FCM) service for Anime Universe Android APK.
  * - Persists new/refreshed FCM tokens to `filesDir/device_push_token.json` AND immediately
- *   syncs them to Supabase (`register-device`) using the persisted session even if the app
- *   is closed or backgrounded.
+ *   syncs them to Supabase (`register-device` + direct `user_devices` PostgREST upsert & patch)
+ *   using the persisted session even if the app is closed or backgrounded.
  * - Deduplicates against `seen_notifs.json` so background workers never double-notify.
  * - Preserves full deep-link routing extras (`anime_id`, `comment_id`, `thread_id`,
  *   `reply_id`, `screen`, `target_screen`, `subtab`, `message_id`) on tap.
@@ -153,9 +153,18 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     companion object {
-        fun ensureFirebaseInitialized(context: Context) {
-            runCatching {
+        @Volatile
+        var firebaseInitialized: Boolean = false
+
+        @Volatile
+        var lastFcmError: String = ""
+
+        fun ensureFirebaseInitialized(context: Context): Boolean {
+            return runCatching {
                 val appCtx = context.applicationContext
+                if (com.google.firebase.FirebaseApp.getApps(appCtx).isEmpty()) {
+                    runCatching { com.google.firebase.FirebaseApp.initializeApp(appCtx) }
+                }
                 if (com.google.firebase.FirebaseApp.getApps(appCtx).isEmpty()) {
                     val options = com.google.firebase.FirebaseOptions.Builder()
                         .setProjectId("animeunivere-2e3bf")
@@ -166,7 +175,12 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         .build()
                     com.google.firebase.FirebaseApp.initializeApp(appCtx, options)
                 }
-            }
+                val ok = com.google.firebase.FirebaseApp.getApps(appCtx).isNotEmpty()
+                firebaseInitialized = ok
+                ok
+            }.onFailure { err ->
+                lastFcmError = "init_error: ${err.javaClass.simpleName}: ${err.message}"
+            }.getOrDefault(false)
         }
 
         fun fetchAndSyncFcmToken(context: Context, onTokenResolved: ((String) -> Unit)? = null) {
@@ -179,13 +193,21 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                             if (task.isSuccessful) {
                                 val cleanToken = task.result?.trim().orEmpty()
                                 if (cleanToken.isNotEmpty()) {
+                                    lastFcmError = ""
                                     persistPushToken(appCtx, cleanToken)
                                     syncTokenToSupabaseInBackground(appCtx, cleanToken)
                                     onTokenResolved?.invoke(cleanToken)
+                                } else {
+                                    lastFcmError = "empty_token_returned"
                                 }
+                            } else {
+                                val ex = task.exception
+                                lastFcmError = "${ex?.javaClass?.simpleName ?: "TaskFailed"}: ${ex?.message ?: "unknown"}"
                             }
                         }
                     }
+            }.onFailure { err ->
+                lastFcmError = "get_token_error: ${err.javaClass.simpleName}: ${err.message}"
             }
         }
 
@@ -226,9 +248,10 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
         }
 
         /**
-         * Syncs a refreshed FCM token straight to Supabase `register-device` in the background
-         * using the persisted session file (`notif_session.json`), with automatic JWT refresh on 401
-         * and direct REST fallback to `public.user_devices` if the Edge Function fails.
+         * Syncs a refreshed FCM token straight to Supabase in the background
+         * using the persisted session file (`notif_session.json`), with automatic JWT refresh on 401,
+         * direct PostgREST upsert to `public.user_devices`, and a PATCH to upgrade any existing
+         * Android rows for this user that still have `push_token = NULL` or `push_provider = 'tauri_local'`.
          */
         fun syncTokenToSupabaseInBackground(context: Context, cleanToken: String) {
             Thread {
@@ -269,7 +292,7 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         put("push_provider", "fcm")
                         put("permission_status", permStatus)
                         put("device_name", deviceName)
-                        put("app_version", "2.61.0")
+                        put("app_version", "2.63.0")
                     }.toString()
 
                     var statusCode = postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
@@ -281,8 +304,10 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         }
                     }
 
-                    // Fallback directly to PostgREST user_devices upsert if register-device Edge Function didn't succeed
-                    if (statusCode !in 200..299 && userId.isNotEmpty()) {
+                    if (userId.isNotEmpty()) {
+                        // Always run direct PostgREST upsert & PATCH all Android rows for this user
+                        // so even if register-device Edge Function fails or JS used a different device_id,
+                        // every Android row for this user gets the real FCM token and push_provider='fcm'.
                         postDirectUserDeviceUpsert(
                             supabaseUrl = supabaseUrl,
                             anonKey = anonKey,
@@ -290,8 +315,15 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                             userId = userId,
                             deviceId = deviceId,
                             pushToken = cleanToken,
-                            permissionStatus = permStatus,
-                            deviceName = deviceName
+                            permissionStatus = permStatus
+                        )
+                        patchAllAndroidUserDevicesWithToken(
+                            supabaseUrl = supabaseUrl,
+                            anonKey = anonKey,
+                            accessToken = accessToken,
+                            userId = userId,
+                            pushToken = cleanToken,
+                            permissionStatus = permStatus
                         )
                     }
                 }
@@ -330,8 +362,7 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             userId: String,
             deviceId: String,
             pushToken: String,
-            permissionStatus: String,
-            deviceName: String
+            permissionStatus: String
         ): Int {
             val conn = (URL("$supabaseUrl/rest/v1/user_devices?on_conflict=user_id,device_id").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -351,10 +382,43 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                     put("push_token", pushToken)
                     put("push_provider", "fcm")
                     put("permission_status", permissionStatus)
-                    put("device_name", deviceName)
                     put("is_active", permissionStatus == "granted")
                 }.toString()
                 conn.outputStream.use { it.write(rowJson.toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+            } catch (_: Throwable) {
+                0
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        private fun patchAllAndroidUserDevicesWithToken(
+            supabaseUrl: String,
+            anonKey: String,
+            accessToken: String,
+            userId: String,
+            pushToken: String,
+            permissionStatus: String
+        ): Int {
+            val conn = (URL("$supabaseUrl/rest/v1/user_devices?user_id=eq.$userId&platform=eq.android").openConnection() as HttpURLConnection).apply {
+                requestMethod = "PATCH"
+                connectTimeout = 8000
+                readTimeout = 8000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Prefer", "return=minimal")
+                setRequestProperty("apikey", anonKey)
+                setRequestProperty("Authorization", "Bearer $accessToken")
+            }
+            return try {
+                val patchJson = JSONObject().apply {
+                    put("push_token", pushToken)
+                    put("push_provider", "fcm")
+                    put("permission_status", permissionStatus)
+                    put("is_active", permissionStatus == "granted")
+                }.toString()
+                conn.outputStream.use { it.write(patchJson.toByteArray(Charsets.UTF_8)) }
                 conn.responseCode
             } catch (_: Throwable) {
                 0

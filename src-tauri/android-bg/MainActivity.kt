@@ -120,6 +120,7 @@ class MainActivity : TauriActivity() {
         runCatching {
             if (resolveCurrentOsPermissionStatus() == "granted") {
                 AnimeNotifScheduler.schedulePeriodic(applicationContext)
+                AnimeNotifScheduler.scheduleNextFastPoll(applicationContext, 20L)
             }
         }
     }
@@ -488,6 +489,45 @@ class MainActivity : TauriActivity() {
         }.getOrDefault("")
     }
 
+    fun getSharedDeviceId(): String {
+        return runCatching {
+            val file = File(applicationContext.filesDir, "device_id.txt")
+            if (file.exists()) {
+                val existing = file.readText().trim()
+                if (existing.isNotEmpty()) return@runCatching existing
+            }
+            val aid = runCatching {
+                Settings.Secure.getString(applicationContext.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull()?.trim().orEmpty()
+            val generated = if (aid.isNotEmpty()) "and_$aid" else "and_${System.currentTimeMillis()}"
+            runCatching { file.writeText(generated) }
+            generated
+        }.getOrDefault("")
+    }
+
+    fun setSharedDeviceId(deviceId: String): Boolean {
+        val clean = deviceId.trim()
+        if (clean.isEmpty()) return false
+        return runCatching {
+            File(applicationContext.filesDir, "device_id.txt").writeText(clean)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun getFcmDiagnosticsJson(): String {
+        return runCatching {
+            val token = readStoredPushToken()
+            JSONObject().apply {
+                put("bridge_version", "2.63.0")
+                put("has_token", token.isNotEmpty())
+                put("token", token)
+                put("device_id", getSharedDeviceId())
+                put("firebase_init", AnimeFirebaseMessagingService.firebaseInitialized)
+                put("last_error", AnimeFirebaseMessagingService.lastFcmError)
+            }.toString()
+        }.getOrDefault("{\"bridge_version\":\"2.63.0\",\"has_token\":false}")
+    }
+
     fun consumePendingNotificationClickJson(): String {
         return runCatching {
             val file = File(applicationContext.filesDir, "pending_notif_click.json")
@@ -537,6 +577,21 @@ class AnimeAndroidNotifBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun refreshPushToken() {
         activity.refreshFcmPushTokenIfAvailable()
+    }
+
+    @JavascriptInterface
+    fun getDeviceId(): String {
+        return activity.getSharedDeviceId()
+    }
+
+    @JavascriptInterface
+    fun setDeviceId(deviceId: String): Boolean {
+        return activity.setSharedDeviceId(deviceId)
+    }
+
+    @JavascriptInterface
+    fun getFcmDiagnostics(): String {
+        return activity.getFcmDiagnosticsJson()
     }
 
     @JavascriptInterface
