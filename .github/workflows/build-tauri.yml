@@ -318,30 +318,23 @@ jobs:
               bucket = pinfo.get("storage_bucket", "")
               res_values = Path("src-tauri/gen/android/app/src/main/res/values")
               res_values.mkdir(parents=True, exist_ok=True)
-              xml = f"""<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="google_app_id" translatable="false">{app_id}</string>
-    <string name="gcm_defaultSenderId" translatable="false">{sender_id}</string>
-    <string name="default_web_client_id" translatable="false">{sender_id}</string>
-    <string name="google_api_key" translatable="false">{api_key}</string>
-    <string name="google_crash_reporting_api_key" translatable="false">{api_key}</string>
-    <string name="project_id" translatable="false">{project_id}</string>
-    <string name="google_storage_bucket" translatable="false">{bucket}</string>
-</resources>
-"""
-              (res_values / "google_services.xml").write_text(xml, encoding="utf-8")
-          root_gradle = Path("src-tauri/gen/android/build.gradle.kts")
-          if root_gradle.exists():
-              gtxt = root_gradle.read_text(encoding="utf-8")
-              if "com.google.gms:google-services" not in gtxt:
-                  if "dependencies {" in gtxt:
-                      gtxt = gtxt.replace("dependencies {", "dependencies {\n        classpath(\"com.google.gms:google-services:4.4.2\")", 1)
-                  else:
-                      gtxt = "buildscript {\n    repositories {\n        google()\n        mavenCentral()\n    }\n    dependencies {\n        classpath(\"com.google.gms:google-services:4.4.2\")\n    }\n}\n" + gtxt
-                  root_gradle.write_text(gtxt, encoding="utf-8")
+              xml_lines = [
+                  "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                  "<resources>",
+                  f"    <string name=\"google_app_id\" translatable=\"false\">{app_id}</string>",
+                  f"    <string name=\"gcm_defaultSenderId\" translatable=\"false\">{sender_id}</string>",
+                  f"    <string name=\"default_web_client_id\" translatable=\"false\">{sender_id}</string>",
+                  f"    <string name=\"google_api_key\" translatable=\"false\">{api_key}</string>",
+                  f"    <string name=\"google_crash_reporting_api_key\" translatable=\"false\">{api_key}</string>",
+                  f"    <string name=\"project_id\" translatable=\"false\">{project_id}</string>",
+                  f"    <string name=\"google_storage_bucket\" translatable=\"false\">{bucket}</string>",
+                  "</resources>",
+                  "",
+              ]
+              (res_values / "google_services.xml").write_text("\n".join(xml_lines), encoding="utf-8")
           '
             if ! grep -q "firebase-messaging" src-tauri/gen/android/app/build.gradle.kts; then
-              printf '\napply(plugin = "com.google.gms.google-services")\ndependencies {\n    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))\n    implementation("com.google.firebase:firebase-common")\n    implementation("com.google.firebase:firebase-messaging")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
+              printf '\ndependencies {\n    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))\n    implementation("com.google.firebase:firebase-common")\n    implementation("com.google.firebase:firebase-messaging")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
             fi
           fi
           ANDROID_MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"

@@ -99,8 +99,9 @@ class MainActivity : TauriActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Immediately notify WebView if user just enabled/disabled notifications in Android Settings
+        // Immediately notify WebView if background workers rotated the JWT or user changed OS notification settings
         runCatching {
+            notifyWebViewNativeSessionIfPresent()
             AnimeNotifScheduler.ensureChannels(applicationContext)
             refreshFcmPushTokenIfAvailable()
             val status = resolveCurrentOsPermissionStatus()
@@ -319,6 +320,28 @@ class MainActivity : TauriActivity() {
         }.getOrDefault(false)
     }
 
+    fun readAuthSessionFromFilesDir(): String {
+        return runCatching {
+            synchronized(AnimeNotifScheduler.SESSION_REFRESH_LOCK) {
+                val file = File(applicationContext.filesDir, "notif_session.json")
+                if (!file.exists()) return@synchronized ""
+                file.readText().trim()
+            }
+        }.getOrDefault("")
+    }
+
+    private fun notifyWebViewNativeSessionIfPresent() {
+        val raw = readAuthSessionFromFilesDir()
+        if (raw.isEmpty() || !raw.startsWith("{")) return
+        val jsonLiteral = JSONObject.quote(raw)
+        runOnUiThread {
+            activeWebView?.evaluateJavascript(
+                "window.__onAnimeNativeSessionSynced && window.__onAnimeNativeSessionSynced(JSON.parse($jsonLiteral));",
+                null
+            )
+        }
+    }
+
     fun writeAuthSessionToFilesDir(
         supabaseUrl: String,
         anonKey: String,
@@ -327,14 +350,35 @@ class MainActivity : TauriActivity() {
         userId: String
     ): Boolean {
         return runCatching {
-            val payload = JSONObject().apply {
-                put("supabase_url", supabaseUrl.trimEnd('/'))
-                put("anon_key", anonKey)
-                put("access_token", accessToken)
-                put("refresh_token", refreshToken)
-                put("user_id", userId)
+            var preservedNewerNative = false
+            synchronized(AnimeNotifScheduler.SESSION_REFRESH_LOCK) {
+                val sessionFile = File(applicationContext.filesDir, "notif_session.json")
+                if (sessionFile.exists()) {
+                    val existing = runCatching { JSONObject(sessionFile.readText()) }.getOrNull()
+                    if (existing != null && existing.optString("user_id").trim() == userId.trim()) {
+                        val existingExp = AnimeNotifScheduler.extractJwtExp(existing.optString("access_token"))
+                        val incomingExp = AnimeNotifScheduler.extractJwtExp(accessToken)
+                        // Never overwrite a strictly newer JWT rotated by background workers with a stale WebView JWT!
+                        if (existingExp > incomingExp && existing.optString("access_token").isNotBlank()) {
+                            preservedNewerNative = true
+                        }
+                    }
+                }
+                if (!preservedNewerNative) {
+                    val payload = JSONObject().apply {
+                        put("supabase_url", supabaseUrl.trimEnd('/'))
+                        put("anon_key", anonKey)
+                        put("access_token", accessToken)
+                        put("refresh_token", refreshToken)
+                        put("user_id", userId)
+                        put("updated_at", System.currentTimeMillis())
+                    }
+                    sessionFile.writeText(payload.toString())
+                }
             }
-            File(applicationContext.filesDir, "notif_session.json").writeText(payload.toString())
+            if (preservedNewerNative) {
+                notifyWebViewNativeSessionIfPresent()
+            }
             if (resolveCurrentOsPermissionStatus() == "granted") {
                 AnimeNotifScheduler.schedulePeriodic(applicationContext)
             }
@@ -351,8 +395,10 @@ class MainActivity : TauriActivity() {
 
     fun clearAuthSessionInFilesDir(): Boolean {
         return runCatching {
-            val file = File(applicationContext.filesDir, "notif_session.json")
-            if (file.exists()) file.delete()
+            synchronized(AnimeNotifScheduler.SESSION_REFRESH_LOCK) {
+                val file = File(applicationContext.filesDir, "notif_session.json")
+                if (file.exists()) file.delete()
+            }
             true
         }.getOrDefault(false)
     }
@@ -618,6 +664,11 @@ class AnimeAndroidNotifBridge(private val activity: MainActivity) {
         userId: String
     ): Boolean {
         return activity.writeAuthSessionToFilesDir(supabaseUrl, anonKey, accessToken, refreshToken, userId)
+    }
+
+    @JavascriptInterface
+    fun getAuthSession(): String {
+        return activity.readAuthSessionFromFilesDir()
     }
 
     @JavascriptInterface

@@ -13,7 +13,7 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.61.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.66.0';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -556,10 +556,15 @@ export function createFeedChatController(bridge) {
       state.hasMore = Boolean(res?.has_more);
       state.error = '';
     } catch (err) {
+      const rawMsg = String(err?.message || '');
+      const isJwtErr = /invalid jwt|jwt expired|session expired|unauthorized|401/i.test(rawMsg);
+      const friendlyMsg = isJwtErr
+        ? 'Your session expired. Tap Retry or sign in again to reconnect to Feed Chat.'
+        : (rawMsg || 'Unable to load Feed Chat messages.');
       if (initial) {
-        state.error = err?.message || 'Unable to load Feed Chat messages.';
+        state.error = friendlyMsg;
       } else {
-        bridge.showToast(err?.message || 'Could not load older messages.', true);
+        bridge.showToast(isJwtErr ? friendlyMsg : (rawMsg || 'Could not load older messages.'), true);
       }
     } finally {
       state.loadingInitial = false;
@@ -629,7 +634,10 @@ export function createFeedChatController(bridge) {
       ws = socket;
       const topic = 'realtime:public:feed_chat_global';
 
+      let lastSentToken = token;
       socket.onopen = () => {
+        const freshToken = bridge.getSession()?.accessToken || token;
+        lastSentToken = freshToken;
         state.wsStatus = 'connected';
         syncConnectionPill();
         socket.send(JSON.stringify({
@@ -645,19 +653,29 @@ export function createFeedChatController(bridge) {
                 { event: 'UPDATE', schema: 'public', table: 'profiles' }
               ]
             },
-            access_token: token
+            access_token: freshToken
           },
           ref: String(wsRefCounter++)
         }));
         socket.send(JSON.stringify({
           topic,
           event: 'access_token',
-          payload: { access_token: token },
+          payload: { access_token: freshToken },
           ref: String(wsRefCounter++)
         }));
 
         wsHeartbeat = setInterval(() => {
           if (socket.readyState === 1) {
+            const latestToken = bridge.getSession()?.accessToken;
+            if (latestToken && latestToken !== lastSentToken) {
+              lastSentToken = latestToken;
+              socket.send(JSON.stringify({
+                topic,
+                event: 'access_token',
+                payload: { access_token: latestToken },
+                ref: String(wsRefCounter++)
+              }));
+            }
             socket.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(wsRefCounter++) }));
           }
         }, 25000);

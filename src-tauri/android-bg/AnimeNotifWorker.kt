@@ -33,6 +33,20 @@ object AnimeNotifScheduler {
     const val CHANNEL_ID = "anime_community_alerts"
     const val CHANNEL_REMINDERS_ID = "anime_reminders"
     const val CHANNEL_UPDATES_ID = "anime_updates"
+    val SESSION_REFRESH_LOCK = Any()
+
+    fun extractJwtExp(jwt: String?): Long {
+        if (jwt.isNullOrBlank()) return 0L
+        return runCatching {
+            val parts = jwt.trim().split(".")
+            if (parts.size < 2) return@runCatching 0L
+            val decoded = android.util.Base64.decode(
+                parts[1],
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP
+            )
+            JSONObject(String(decoded, Charsets.UTF_8)).optLong("exp", 0L)
+        }.getOrDefault(0L)
+    }
 
     fun ensureChannel(context: Context) {
         ensureChannels(context)
@@ -222,13 +236,32 @@ class AnimeNotifWorker(
         var (code, body) = httpGet(primaryEndpoint, anonKey, accessToken)
 
         if (code == 401 && refreshToken.isNotBlank()) {
-            val refreshed = refreshAccessToken(supabaseUrl, anonKey, refreshToken)
+            val refreshed = synchronized(AnimeNotifScheduler.SESSION_REFRESH_LOCK) {
+                // Re-read notif_session.json inside lock in case WebView or FCM service already rotated the token
+                val latestCfg = runCatching { JSONObject(sessionFile.readText()) }.getOrNull()
+                val latestAccess = latestCfg?.optString("access_token").orEmpty().trim()
+                val latestRefresh = latestCfg?.optString("refresh_token").orEmpty().trim()
+                val nowSec = System.currentTimeMillis() / 1000L
+                if (latestAccess.isNotBlank() &&
+                    latestAccess != accessToken &&
+                    AnimeNotifScheduler.extractJwtExp(latestAccess) > nowSec + 30L
+                ) {
+                    latestAccess to latestRefresh
+                } else {
+                    val tokenToUse = latestRefresh.ifBlank { refreshToken }
+                    val nextPair = refreshAccessToken(supabaseUrl, anonKey, tokenToUse)
+                    if (nextPair != null && latestCfg != null) {
+                        latestCfg.put("access_token", nextPair.first)
+                        if (nextPair.second.isNotBlank()) latestCfg.put("refresh_token", nextPair.second)
+                        latestCfg.put("updated_at", System.currentTimeMillis())
+                        runCatching { sessionFile.writeText(latestCfg.toString()) }
+                    }
+                    nextPair
+                }
+            }
             if (refreshed != null) {
                 accessToken = refreshed.first
                 if (refreshed.second.isNotBlank()) refreshToken = refreshed.second
-                cfg.put("access_token", accessToken)
-                cfg.put("refresh_token", refreshToken)
-                runCatching { sessionFile.writeText(cfg.toString()) }
                 val retry = httpGet(primaryEndpoint, anonKey, accessToken)
                 code = retry.first
                 body = retry.second

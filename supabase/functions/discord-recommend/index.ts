@@ -22,6 +22,262 @@ const FIELDS = `id idMal format episodes duration status seasonYear averageScore
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
+const SNOWFLAKE_RE = /^[0-9]{15,22}$/;
+
+interface DiscordMemberSummary {
+  id: string;
+  guild_id: string;
+  username: string;
+  display_name: string;
+  global_name: string;
+  nick: string;
+  avatar_url: string;
+  bot: boolean;
+}
+
+interface RequestedDiscordTarget {
+  id: string;
+  guild_id: string;
+  query: string;
+  username: string;
+  display_name: string;
+}
+
+function buildDiscordAvatarUrl(userObj: any, memberAvatarHash: unknown, guildId: string): string {
+  const uid = String(userObj?.id || "").trim();
+  if (!SNOWFLAKE_RE.test(uid)) return "";
+  const mHash = String(memberAvatarHash || "").trim();
+  if (mHash && guildId) {
+    const ext = mHash.startsWith("a_") ? "gif" : "png";
+    return `https://cdn.discordapp.com/guilds/${guildId}/users/${uid}/avatars/${mHash}.${ext}?size=64`;
+  }
+  const uHash = String(userObj?.avatar || "").trim();
+  if (uHash) {
+    const ext = uHash.startsWith("a_") ? "gif" : "png";
+    return `https://cdn.discordapp.com/avatars/${uid}/${uHash}.${ext}?size=64`;
+  }
+  try {
+    const idx = Number((BigInt(uid) >> 22n) % 6n);
+    return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
+  } catch {
+    return "https://cdn.discordapp.com/embed/avatars/0.png";
+  }
+}
+
+function normalizeDiscordMember(raw: any, guildId: string): DiscordMemberSummary | null {
+  const u = raw?.user;
+  const id = String(u?.id || "").trim();
+  if (!SNOWFLAKE_RE.test(id)) return null;
+  const username = String(u?.username || "").trim();
+  const globalName = String(u?.global_name || "").trim();
+  const nick = String(raw?.nick || "").trim();
+  const displayName = nick || globalName || username || id;
+  return {
+    id,
+    guild_id: String(guildId || "").trim(),
+    username,
+    display_name: displayName,
+    global_name: globalName,
+    nick,
+    avatar_url: buildDiscordAvatarUrl(u, raw?.avatar, guildId),
+    bot: Boolean(u?.bot),
+  };
+}
+
+async function discordBotGet(path: string, botToken: string): Promise<{ ok: boolean; status: number; data: any }> {
+  try {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 5000);
+    const r = await fetch(`${DISCORD_API}${path}`, {
+      method: "GET",
+      headers: { Authorization: `Bot ${botToken}`, Accept: "application/json" },
+      signal: ac.signal,
+    });
+    clearTimeout(t);
+    const data = await r.json().catch(() => null);
+    return { ok: r.ok, status: r.status, data };
+  } catch {
+    return { ok: false, status: 0, data: null };
+  }
+}
+
+function scoreMemberMatch(member: DiscordMemberSummary, rawQuery: string): number {
+  const q = String(rawQuery || "").trim().replace(/^@+/, "").toLowerCase();
+  if (!q) return 1;
+  if (member.id === q) return 110;
+  const uname = member.username.toLowerCase();
+  const nick = member.nick.toLowerCase();
+  const gname = member.global_name.toLowerCase();
+  const dname = member.display_name.toLowerCase();
+
+  if (uname === q) return 100;
+  if (nick === q || gname === q || dname === q) return 95;
+  if (uname.startsWith(q)) return 82;
+  if (nick.startsWith(q) || gname.startsWith(q) || dname.startsWith(q)) return 76;
+  if (uname.includes(q)) return 58;
+  if (nick.includes(q) || gname.includes(q) || dname.includes(q)) return 52;
+  return 0;
+}
+
+async function searchGuildMembers(
+  guildId: string,
+  rawQuery: string,
+  botToken: string,
+  limit = 10
+): Promise<{ members: DiscordMemberSummary[]; intentMissing: boolean }> {
+  const q = String(rawQuery || "").trim().replace(/^@+/, "").slice(0, 32);
+  if (SNOWFLAKE_RE.test(q)) {
+    const direct = await discordBotGet(`/guilds/${guildId}/members/${q}`, botToken);
+    if (direct.ok && direct.data) {
+      const m = normalizeDiscordMember(direct.data, guildId);
+      return { members: m ? [m] : [], intentMissing: false };
+    }
+    if (direct.status === 403) return { members: [], intentMissing: true };
+    return { members: [], intentMissing: false };
+  }
+
+  let intentMissing = false;
+  const collected = new Map<string, DiscordMemberSummary>();
+
+  if (q.length > 0) {
+    const searchRes = await discordBotGet(
+      `/guilds/${guildId}/members/search?query=${encodeURIComponent(q)}&limit=${Math.min(25, Math.max(10, limit))}`,
+      botToken
+    );
+    if (searchRes.status === 403) {
+      intentMissing = true;
+    } else if (searchRes.ok && Array.isArray(searchRes.data)) {
+      for (const row of searchRes.data) {
+        const m = normalizeDiscordMember(row, guildId);
+        if (m && !m.bot) collected.set(m.id, m);
+      }
+    }
+  }
+
+  // Fallback to listing members when query is empty (user just typed "@") or when
+  // Discord's prefix-only /members/search returned no matches (e.g. substring search).
+  if (collected.size === 0 && !intentMissing) {
+    const listLimit = q.length > 0 ? 100 : Math.min(30, Math.max(15, limit));
+    const listRes = await discordBotGet(`/guilds/${guildId}/members?limit=${listLimit}`, botToken);
+    if (listRes.status === 403) {
+      intentMissing = true;
+    } else if (listRes.ok && Array.isArray(listRes.data)) {
+      for (const row of listRes.data) {
+        const m = normalizeDiscordMember(row, guildId);
+        if (!m || m.bot) continue;
+        if (!q || scoreMemberMatch(m, q) > 0) {
+          collected.set(m.id, m);
+        }
+      }
+    }
+  }
+
+  const ranked = Array.from(collected.values())
+    .sort((a, b) => {
+      const diff = scoreMemberMatch(b, q) - scoreMemberMatch(a, q);
+      if (diff !== 0) return diff;
+      return a.display_name.localeCompare(b.display_name);
+    })
+    .slice(0, limit);
+
+  return { members: ranked, intentMissing };
+}
+
+function normalizeRequestedTargets(body: any): RequestedDiscordTarget[] {
+  const rawList: unknown[] = [];
+  if (Array.isArray(body?.target_discord_users)) {
+    rawList.push(...body.target_discord_users);
+  }
+  if (body?.target_discord_user) {
+    rawList.push(body.target_discord_user);
+  }
+
+  const out: RequestedDiscordTarget[] = [];
+  const seen = new Set<string>();
+
+  for (const item of rawList) {
+    if (out.length >= 5) break;
+    let id = "";
+    let guild_id = "";
+    let query = "";
+    let username = "";
+    let display_name = "";
+
+    if (typeof item === "string") {
+      const cleaned = item.trim().replace(/^<@!?([0-9]{15,22})>$/, "$1").replace(/^@+/, "").trim();
+      if (!cleaned) continue;
+      if (SNOWFLAKE_RE.test(cleaned)) id = cleaned;
+      else query = cleaned;
+    } else if (item && typeof item === "object") {
+      const o = item as Record<string, unknown>;
+      const rawId = String(o.id || o.discord_user_id || "").trim().replace(/^<@!?([0-9]{15,22})>$/, "$1");
+      if (SNOWFLAKE_RE.test(rawId)) id = rawId;
+      guild_id = String(o.guild_id || "").trim();
+      username = String(o.username || "").trim().replace(/^@+/, "");
+      display_name = String(o.display_name || o.label || "").trim().replace(/^@+/, "");
+      query = String(o.query || username || display_name || "").trim().replace(/^@+/, "");
+      if (!id && SNOWFLAKE_RE.test(query)) {
+        id = query;
+      }
+    }
+
+    if (!id && !query) continue;
+    const key = id ? `id:${id}` : `q:${query.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id, guild_id, query: query.slice(0, 48), username: username.slice(0, 48), display_name: display_name.slice(0, 48) });
+  }
+
+  return out;
+}
+
+async function resolveDiscordMemberInGuild(
+  guildId: string,
+  target: RequestedDiscordTarget,
+  botToken: string,
+  isSingleGuild: boolean
+): Promise<{ member: DiscordMemberSummary | null; intentMissing: boolean }> {
+  const candidateId = SNOWFLAKE_RE.test(target.id)
+    ? target.id
+    : SNOWFLAKE_RE.test(target.query)
+    ? target.query
+    : "";
+
+  if (candidateId) {
+    const direct = await discordBotGet(`/guilds/${guildId}/members/${candidateId}`, botToken);
+    if (direct.ok && direct.data) {
+      const m = normalizeDiscordMember(direct.data, guildId);
+      if (m) return { member: m, intentMissing: false };
+    }
+    if (direct.status === 404) {
+      return { member: null, intentMissing: false };
+    }
+    // If Server Members Intent is disabled (403) or transient failure, still allow direct mention by validated snowflake ID
+    if (isSingleGuild || target.guild_id === guildId) {
+      return {
+        member: {
+          id: candidateId,
+          guild_id: guildId,
+          username: target.username || candidateId,
+          display_name: target.display_name || target.username || candidateId,
+          global_name: "",
+          nick: "",
+          avatar_url: "",
+          bot: false,
+        },
+        intentMissing: false,
+      };
+    }
+    return { member: null, intentMissing: direct.status === 403 };
+  }
+
+  const searchTerm = target.username || target.query || target.display_name;
+  if (!searchTerm) return { member: null, intentMissing: false };
+  const res = await searchGuildMembers(guildId, searchTerm, botToken, 10);
+  if (res.intentMissing) return { member: null, intentMissing: true };
+  return { member: res.members[0] || null, intentMissing: false };
+}
+
 const cleanUrl = (raw: unknown) => {
   const s = String(raw || "").trim().replace(/^http:\/\//i, "https://");
   return /^https:\/\/[^\s]+$/i.test(s) ? s : "";
@@ -256,25 +512,76 @@ serve(async (req: Request) => {
   const { data: { user }, error: authErr } = await userClient.auth.getUser();
   if (authErr || !user?.id) return json({ error: "Invalid or expired session." }, 401);
 
+  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+  const guildId = String(body?.guild_id || body?.guildId || "").trim();
+
+  if (String(body?.action || "").trim() === "search_members") {
+    const query = String(body?.query || "").trim().replace(/^@+/, "").slice(0, 32);
+    const limit = Math.max(1, Math.min(20, Number(body?.limit || 10) || 10));
+    let q = admin.from("discord_server_configs").select("guild_id,channel_id,role_id").not("channel_id", "is", null);
+    if (guildId) q = q.eq("guild_id", guildId);
+    const { data: cfgRows, error: cfgErr } = await q;
+    if (cfgErr) return json({ ok: false, members: [], error: "Unable to read Discord server config." }, 500);
+
+    const validConfigs = (cfgRows || []).filter((c: any) => SNOWFLAKE_RE.test(String(c.guild_id || "")) && SNOWFLAKE_RE.test(String(c.channel_id || "")));
+    if (!validConfigs.length) {
+      return json({ ok: false, members: [], error: "No Discord server completed /setup yet." });
+    }
+
+    const merged = new Map<string, DiscordMemberSummary>();
+    let intentMissing = false;
+    await Promise.all(
+      validConfigs.slice(0, 5).map(async (cfg: any) => {
+        const res = await searchGuildMembers(String(cfg.guild_id), query, botToken, limit);
+        if (res.intentMissing) intentMissing = true;
+        for (const m of res.members) {
+          if (!merged.has(m.id)) merged.set(m.id, m);
+        }
+      })
+    );
+
+    const members = Array.from(merged.values())
+      .sort((a, b) => {
+        const diff = scoreMemberMatch(b, query) - scoreMemberMatch(a, query);
+        if (diff !== 0) return diff;
+        return a.display_name.localeCompare(b.display_name);
+      })
+      .slice(0, limit)
+      .map(({ bot: _bot, ...rest }) => rest);
+
+    return json({
+      ok: !intentMissing || members.length > 0,
+      members,
+      intent_missing: intentMissing && members.length === 0,
+      error: intentMissing && members.length === 0
+        ? "Enable Server Members Intent in Discord Developer Portal for your bot to search server members."
+        : undefined,
+    });
+  }
+
   const animeId = Number(body?.anime_id || body?.animeId || 0);
   const clientTitle = String(body?.anime_title || body?.animeTitle || "").trim();
-  const guildId = String(body?.guild_id || body?.guildId || "").trim();
   const hex = String(body?.accent_color || body?.accentColor || "").trim().replace(/^#/, "");
   const embedColor = /^[0-9a-fA-F]{6}$/.test(hex) ? parseInt(hex, 16) : DEFAULT_COLOR;
   const info = body?.anime_info && typeof body.anime_info === "object" ? body.anime_info : {};
+  const requestedTargets = normalizeRequestedTargets(body);
+  const isUserTagMode = requestedTargets.length > 0;
 
   if (!Number.isFinite(animeId) || animeId <= 0) return json({ error: "Valid anime_id required." }, 400);
 
-  const dedupeKey = `${user.id}:${animeId}`;
+  const targetDedupePart = isUserTagMode
+    ? requestedTargets.map((t) => t.id || t.query.toLowerCase()).sort().join(",")
+    : "role";
+  const dedupeKey = `${user.id}:${animeId}:${targetDedupePart}`;
   const now = Date.now();
   const prev = recentSent.get(dedupeKey) || 0;
   if (now - prev < 12_000) return json({ error: `Please wait ${Math.ceil((12_000 - (now - prev)) / 1000)}s.` }, 429);
 
-  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
   const [profRes, cfgRes, commNotesRes, userAnimeRes, dbAnimeRes, ani] = await Promise.all([
     admin.from("profiles").select("username").eq("id", user.id).maybeSingle(),
     (() => {
-      let q = admin.from("discord_server_configs").select("guild_id,channel_id,role_id").not("channel_id", "is", null).not("role_id", "is", null);
+      let q = admin.from("discord_server_configs").select("guild_id,channel_id,role_id").not("channel_id", "is", null);
+      if (!isUserTagMode) q = q.not("role_id", "is", null);
       return guildId ? q.eq("guild_id", guildId) : q;
     })(),
     admin
@@ -296,7 +603,11 @@ serve(async (req: Request) => {
   ]);
   if (cfgRes.error) return json({ error: "Unable to read Discord server config." }, 500);
 
-  const configs = (cfgRes.data || []).filter((c: any) => /^[0-9]{15,22}$/.test(String(c.channel_id || "")) && /^[0-9]{15,22}$/.test(String(c.role_id || "")));
+  const configs = (cfgRes.data || []).filter((c: any) => {
+    const validChan = SNOWFLAKE_RE.test(String(c.channel_id || ""));
+    if (!validChan) return false;
+    return isUserTagMode ? true : SNOWFLAKE_RE.test(String(c.role_id || ""));
+  });
   if (!configs.length) return json({ error: "No Discord server completed /setup yet." }, 404);
 
   const username = String(profRes.data?.username || user.user_metadata?.username || user.email?.split("@")[0] || "Member")
@@ -379,16 +690,46 @@ serve(async (req: Request) => {
 
   recentSent.set(dedupeKey, now);
   let delivered = 0;
+  let anyIntentMissing = false;
+  const allDeliveredLabels = new Set<string>();
   const errors: string[] = [];
 
   for (const cfg of configs) {
     try {
+      let messageContent = `By: ${username} <@&${cfg.role_id}>`;
+      let allowedMentions: Record<string, unknown> = { parse: [], roles: [String(cfg.role_id)] };
+
+      if (isUserTagMode) {
+        const resolvedMap = new Map<string, DiscordMemberSummary>();
+        for (const target of requestedTargets) {
+          const resolved = await resolveDiscordMemberInGuild(
+            String(cfg.guild_id),
+            target,
+            botToken,
+            configs.length === 1
+          );
+          if (resolved.intentMissing) anyIntentMissing = true;
+          if (resolved.member && !resolvedMap.has(resolved.member.id)) {
+            resolvedMap.set(resolved.member.id, resolved.member);
+          }
+        }
+
+        const matchedMembers = Array.from(resolvedMap.values()).slice(0, 5);
+        if (!matchedMembers.length) {
+          continue;
+        }
+        const mentionTags = matchedMembers.map((m) => `<@${m.id}>`).join(" ");
+        messageContent = `By: ${username} ${mentionTags}`;
+        allowedMentions = { parse: [], users: matchedMembers.map((m) => m.id) };
+        matchedMembers.forEach((m) => allDeliveredLabels.add(m.display_name || m.username || m.id));
+      }
+
       const r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
         method: "POST",
         headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
-          content: `By: ${username} <@&${cfg.role_id}>`,
-          allowed_mentions: { parse: [], roles: [String(cfg.role_id)] },
+          content: messageContent,
+          allowed_mentions: allowedMentions,
           embeds: [embed],
           components: [{ type: 1, components: buttons }],
         }),
@@ -406,6 +747,17 @@ serve(async (req: Request) => {
 
   if (!delivered) {
     recentSent.delete(dedupeKey);
+    if (isUserTagMode && anyIntentMissing) {
+      return json({
+        error: "Enable 'Server Members Intent' in Discord Developer Portal for your bot (or tag using @DiscordUserID) to tag server members by username.",
+      }, 403);
+    }
+    if (isUserTagMode && !errors.length) {
+      const wanted = requestedTargets.map((t) => `@${t.username || t.query || t.id}`).join(", ");
+      return json({
+        error: `Could not find Discord member ${wanted} in the configured server.`,
+      }, 404);
+    }
     return json({ error: errors[0] || "Failed to post to Discord." }, 502);
   }
   return json({
@@ -413,6 +765,8 @@ serve(async (req: Request) => {
     username,
     anime_id: animeId,
     delivered_servers: delivered,
+    tagged_mode: isUserTagMode ? "users" : "role",
+    tagged_users: Array.from(allDeliveredLabels),
     rating_source: ratingInfo.source,
     rating_display: ratingInfo.displayText,
     rating_value: ratingInfo.rating5,

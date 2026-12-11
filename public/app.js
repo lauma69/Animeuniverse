@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.61.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.61.0';
+import { createUnifiedFeed } from './feed.js?v=2.66.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.66.0';
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -1219,6 +1219,7 @@ const state = {
     error: '',
     draft: '',
     commentTags: [], // [{ id, username, avatar_key }]
+    discordMentionTargets: [], // [{ id, guild_id, username, display_name }]
     activeReplyTarget: null, // { messageId, senderName, previewText, stickerCode, targetUserId, sourceType, rootCommentId }
     replyDraft: '',
     replyTags: [],
@@ -1229,6 +1230,7 @@ const state = {
     editingReplyThreadId: null,
     editingReplyDraft: '',
     mentionSuggestions: [],
+    mentionMode: 'app', // 'app' | 'discord'
     mentionActiveScope: null, // 'comment' | 'edit_comment'
     mentionActiveStart: -1,
     mentionActiveEnd: -1,
@@ -2376,52 +2378,212 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
   }
 }
 
-// Refresh JWT Access Token if expired or on 401
-let isRefreshingToken = false;
-async function refreshSessionTokenIfNeeded(force = false) {
-  if (!state.session || !state.session.refreshToken || isRefreshingToken) return false;
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (!force && state.session.expiresAt && state.session.expiresAt > nowSec + 90) {
-    return true;
-  }
-  isRefreshingToken = true;
+// Decode JWT expiration timestamp (seconds since epoch) without external libraries
+function decodeJwtExp(jwt) {
   try {
-    const resp = await fetchViaSupabaseTransport(
-      '/auth/v1/token?grant_type=refresh_token',
-      'POST',
-      { refresh_token: state.session.refreshToken },
-      '',
-      ''
-    );
-    if (!resp.ok) return false;
-    const data = await resp.json();
-    if (data.access_token) {
-      saveSession({
-        ...state.session,
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || state.session.refreshToken,
-        expiresAt: Math.floor(Date.now() / 1000) + (data.expires_in || 3600)
-      });
-      return true;
-    }
-    return false;
+    const clean = String(jwt || '').trim();
+    if (!clean || clean.split('.').length < 2) return 0;
+    const b64 = clean.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const jsonStr = atob(b64 + pad);
+    const payload = JSON.parse(jsonStr);
+    return Number(payload?.exp || 0) || 0;
   } catch (_) {
-    return false;
-  } finally {
-    isRefreshingToken = false;
+    return 0;
   }
 }
 
-// Supabase Request Helper (with automatic token refresh on 401 & proxy fallback)
+// Adopt any newer access/refresh token rotated in the background by Android Kotlin or Desktop Tauri workers
+function applyNativeRotatedSessionIfNewer(nativeObj) {
+  if (!nativeObj || typeof nativeObj !== 'object' || !state.session?.userId) return false;
+  const nativeUid = String(nativeObj.user_id || nativeObj.userId || '').trim();
+  const nativeAccess = String(nativeObj.access_token || nativeObj.accessToken || '').trim();
+  const nativeRefresh = String(nativeObj.refresh_token || nativeObj.refreshToken || '').trim();
+  if (!nativeAccess || (nativeUid && nativeUid !== state.session.userId)) return false;
+
+  const currentExp = decodeJwtExp(state.session.accessToken);
+  const nativeExp = decodeJwtExp(nativeAccess);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const shouldAdopt =
+    nativeExp > currentExp ||
+    (currentExp <= nowSec + 30 && nativeAccess !== state.session.accessToken && nativeExp > nowSec + 30);
+
+  if (!shouldAdopt) return false;
+
+  const updatedSession = {
+    ...state.session,
+    accessToken: nativeAccess,
+    refreshToken: nativeRefresh || state.session.refreshToken,
+    expiresAt: nativeExp || Math.floor(Date.now() / 1000) + 3600
+  };
+  state.session = updatedSession;
+  try {
+    localStorage.setItem('anime_universe_session', JSON.stringify(updatedSession));
+    localStorage.setItem('auralog_session', JSON.stringify(updatedSession));
+  } catch (_) {}
+  return true;
+}
+
+async function adoptFresherNativeSession() {
+  if (!state.session?.userId) return false;
+  let adopted = false;
+  try {
+    if (typeof window !== 'undefined' && window.AnimeNativeBridge && typeof window.AnimeNativeBridge.getAuthSession === 'function') {
+      const raw = String(window.AnimeNativeBridge.getAuthSession() || '').trim();
+      if (raw.startsWith('{')) {
+        if (applyNativeRotatedSessionIfNewer(JSON.parse(raw))) {
+          adopted = true;
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (!adopted && typeof NativeNotificationBridge !== 'undefined') {
+    try {
+      const invoke = NativeNotificationBridge.getTauriInvoke();
+      if (invoke) {
+        const nativeCfg = await invoke('get_notification_auth').catch(() => null);
+        if (nativeCfg && applyNativeRotatedSessionIfNewer(nativeCfg)) {
+          adopted = true;
+        }
+      }
+    } catch (_) {}
+  }
+  return adopted;
+}
+
+let sessionExpiryToastShownAt = 0;
+function handleDeadSessionRecovery() {
+  if (!state.session) return;
+  const now = Date.now();
+  saveSession(null);
+  state.authMode = 'signin';
+  if (now - sessionExpiryToastShownAt > 8000) {
+    sessionExpiryToastShownAt = now;
+    showToast('Your session expired. Please sign in again to continue.', true);
+  }
+  renderApp();
+}
+
+// Refresh JWT Access Token if expired or on 401 (deduplicated via shared promise so concurrent callers never race!)
+let refreshTokenPromise = null;
+async function refreshSessionTokenIfNeeded(force = false) {
+  if (!state.session) return false;
+
+  // Always check if native background workers rotated the single-use refresh token first
+  await adoptFresherNativeSession();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jwtExp = decodeJwtExp(state.session.accessToken);
+  const effectiveExp = jwtExp > 0 ? jwtExp : Number(state.session.expiresAt || 0);
+
+  if (!force && effectiveExp > nowSec + 90) {
+    return true;
+  }
+  if (!state.session.refreshToken) {
+    if (effectiveExp > 0 && effectiveExp <= nowSec) {
+      handleDeadSessionRecovery();
+    }
+    return false;
+  }
+
+  // Share the in-flight refresh promise so parallel requests (Chat, Community, Discord) wait instead of sending a stale JWT
+  if (refreshTokenPromise) {
+    return await refreshTokenPromise;
+  }
+
+  refreshTokenPromise = (async () => {
+    try {
+      // Re-check native bridge once more before consuming the refresh token
+      const adoptedPre = await adoptFresherNativeSession();
+      const postAdoptExp = decodeJwtExp(state.session?.accessToken);
+      if (adoptedPre && postAdoptExp > Math.floor(Date.now() / 1000) + 60) {
+        return true;
+      }
+
+      const resp = await fetchViaSupabaseTransport(
+        '/auth/v1/token?grant_type=refresh_token',
+        'POST',
+        { refresh_token: state.session.refreshToken },
+        '',
+        ''
+      );
+      const rawText = await resp.text().catch(() => '');
+      let data = {};
+      try { data = JSON.parse(rawText); } catch (_) {}
+
+      if (resp.ok && data.access_token) {
+        const nextExp = decodeJwtExp(data.access_token) || (Math.floor(Date.now() / 1000) + (data.expires_in || 3600));
+        saveSession({
+          ...state.session,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || state.session.refreshToken,
+          expiresAt: nextExp
+        });
+        return true;
+      }
+
+      // If Supabase rejected the refresh token (already rotated or revoked), check native storage one last time
+      if (resp.status === 400 || resp.status === 401) {
+        const adoptedPost = await adoptFresherNativeSession();
+        const recoveredExp = decodeJwtExp(state.session?.accessToken);
+        if (adoptedPost && recoveredExp > Math.floor(Date.now() / 1000) + 30) {
+          return true;
+        }
+        const errCode = String(data?.error || data?.error_code || '').toLowerCase();
+        const errDesc = String(data?.error_description || data?.msg || data?.message || '').toLowerCase();
+        if (
+          errCode.includes('invalid_grant') ||
+          errCode.includes('refresh_token') ||
+          errDesc.includes('already used') ||
+          errDesc.includes('invalid refresh token') ||
+          errDesc.includes('refresh token not found') ||
+          errDesc.includes('not found')
+        ) {
+          handleDeadSessionRecovery();
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      refreshTokenPromise = null;
+    }
+  })();
+
+  return await refreshTokenPromise;
+}
+
+function isPublicReadableEndpoint(path, method) {
+  if (String(method || 'GET').toUpperCase() !== 'GET') return false;
+  const p = String(path || '');
+  return (
+    p.startsWith('/rest/v1/community_notes') ||
+    p.startsWith('/rest/v1/community_members') ||
+    p.startsWith('/rest/v1/community_note_likes') ||
+    p.startsWith('/rest/v1/profiles') ||
+    p.startsWith('/rest/v1/anime') ||
+    p.startsWith('/rest/v1/feed_reels')
+  );
+}
+
+// Supabase Request Helper (with automatic token refresh on 401, public anon fallback & proxy fallback)
 async function supabaseRequest(path, method = 'GET', body = undefined, prefer = '', allowRetry = true) {
-  await refreshSessionTokenIfNeeded(false);
+  if (state.session) {
+    await refreshSessionTokenIfNeeded(false);
+  }
   const accessToken = state.session?.accessToken || '';
-  const resp = await fetchViaSupabaseTransport(path, method, body, accessToken, prefer);
+  let resp = await fetchViaSupabaseTransport(path, method, body, accessToken, prefer);
   if (resp.status === 401 && allowRetry && state.session?.refreshToken) {
     const ok = await refreshSessionTokenIfNeeded(true);
     if (ok) {
       return supabaseRequest(path, method, body, prefer, false);
     }
+  }
+  // If a user's JWT is expired/invalid on a public read-only table (e.g. Community Feed),
+  // fall back to anon key so Community Feed still renders cleanly instead of appearing empty.
+  if (resp.status === 401 && accessToken && isPublicReadableEndpoint(path, method)) {
+    resp = await fetchViaSupabaseTransport(path, method, body, '', prefer);
   }
   const text = await resp.text();
   let data = {};
@@ -3607,11 +3769,173 @@ function groupCommunityReviewsByAnime(reviews) {
   return groups;
 }
 
-const DISCORD_RECOMMEND_SLASH_COMMAND_REGEX = /^\/(recommend|recommended|recommendation|recommed|recomend)$/i;
+const DISCORD_RECOMMEND_EXACT_COMMANDS = new Set([
+  'rec',
+  'recom',
+  'recm',
+  'recmd',
+  'recmnd',
+  'recomd',
+  'recomnd',
+  'recomend',
+  'recommed',
+  'recommend',
+  'reccomend',
+  'recommand',
+  'reccommend',
+  'recommond',
+  'recomond',
+  'recommned',
+  'recomed',
+  'recmded',
+  'recommended',
+  'recomended',
+  'reccomended',
+  'recommanded',
+  'reccommended',
+  'recommendation',
+  'recomendation',
+  'reccomendation',
+  'recommandation',
+  'recommedation',
+  'reccommendation',
+  'recommondation',
+  'recomondation',
+  'recommenation',
+  'recomedation',
+  'recommendations',
+  'recomendations',
+  'reccomendations',
+  'recommandations',
+  'recommedations',
+  'reccommendations'
+]);
+
+function levenshteinDistance(a, b) {
+  const s = String(a || '');
+  const t = String(b || '');
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  const prev = new Array(t.length + 1);
+  const curr = new Array(t.length + 1);
+  for (let j = 0; j <= t.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= s.length; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= t.length; j += 1) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= t.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[t.length];
+}
+
+function isDiscordRecommendCommandWord(rawWord) {
+  const w = String(rawWord || '').trim().toLowerCase();
+  if (!w) return false;
+  if (DISCORD_RECOMMEND_EXACT_COMMANDS.has(w)) return true;
+  if (!w.startsWith('rec') || w.length < 5 || w.length > 20) return false;
+  // Require 'm' or 'n' so unrelated /record, /recover, /recipe never match
+  if (!/[mn]/.test(w)) return false;
+  if (levenshteinDistance(w, 'recommend') <= 2) return true;
+  if (levenshteinDistance(w, 'recommended') <= 2) return true;
+  if (levenshteinDistance(w, 'recommendation') <= 3) return true;
+  if (levenshteinDistance(w, 'recommendations') <= 3) return true;
+  return false;
+}
+
+function parseDiscordRecommendSlashCommand(rawText) {
+  if (typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('/')) return null;
+
+  const headMatch = trimmed.match(/^\/([A-Za-z]+)(?:\s+([\s\S]*))?$/);
+  if (!headMatch) return null;
+
+  const cmdWord = headMatch[1];
+  if (!isDiscordRecommendCommandWord(cmdWord)) return null;
+
+  const rest = String(headMatch[2] || '').trim();
+  if (!rest) {
+    return {
+      isCommand: true,
+      command: `/${cmdWord}`,
+      mode: 'role',
+      incomplete: false,
+      targets: []
+    };
+  }
+
+  // Only treat extra arguments as Discord user-tag mode when they begin with @ or <@id>
+  if (!/^(?:@|<@!?[0-9]{15,22}>)/.test(rest)) return null;
+
+  // Normalize Discord <@123456789012345678> mentions into @123456789012345678 so all targets split uniformly on @
+  const normalizedRest = rest.replace(/<@!?([0-9]{15,22})>/g, '@$1');
+  const rawSegments = normalizedRest
+    .split('@')
+    .slice(1)
+    .map((seg) => seg.trim().replace(/[,;]+$/g, '').trim())
+    .filter(Boolean);
+
+  if (rawSegments.length === 0) {
+    return {
+      isCommand: true,
+      command: `/${cmdWord}`,
+      mode: 'users',
+      incomplete: true,
+      targets: []
+    };
+  }
+
+  const seen = new Set();
+  const targets = [];
+  for (const seg of rawSegments) {
+    if (targets.length >= 5) break;
+    const clean = seg.replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const isSnowflake = /^[0-9]{15,22}$/.test(clean);
+    targets.push({
+      id: isSnowflake ? clean : '',
+      query: clean
+    });
+  }
+
+  return {
+    isCommand: true,
+    command: `/${cmdWord}`,
+    mode: targets.length > 0 ? 'users' : 'role',
+    incomplete: targets.length === 0,
+    targets
+  };
+}
+
+function detectDiscordRecommendMentionQuery(text, cursorPos) {
+  const safeText = String(text || '');
+  const pos = Math.max(0, Math.min(safeText.length, Number(cursorPos || 0)));
+  const before = safeText.slice(0, pos);
+  const cmdMatch = before.match(/^\s*\/([A-Za-z]+)\s+/);
+  if (!cmdMatch || !isDiscordRecommendCommandWord(cmdMatch[1])) return null;
+
+  const afterCmdIdx = cmdMatch[0].length;
+  const tail = before.slice(afterCmdIdx);
+  const lastAtInTail = tail.lastIndexOf('@');
+  if (lastAtInTail < 0) return null;
+
+  const query = tail.slice(lastAtInTail + 1);
+  if (query.length > 32 || /[\r\n]/.test(query)) return null;
+  return {
+    query: query.trimStart(),
+    start: afterCmdIdx + lastAtInTail,
+    end: pos
+  };
+}
 
 function isDiscordRecommendSlashCommand(rawText) {
-  if (typeof rawText !== 'string') return false;
-  return DISCORD_RECOMMEND_SLASH_COMMAND_REGEX.test(rawText.trim());
+  return Boolean(parseDiscordRecommendSlashCommand(rawText));
 }
 
 function resolveCommunityTemplateGroupForAnime(animeId, options = {}) {
@@ -5657,9 +5981,52 @@ function resolveInAppAnimeRatingAndNote(animeId, grp = null) {
   return { rating, note };
 }
 
-async function executeDiscordRecommendationSlashCommand(activeAnime, commandText = '/recommend') {
+async function executeDiscordRecommendationSlashCommand(
+  activeAnime,
+  commandText = '/recommend',
+  parsedCmdOverride = null,
+  selectedDiscordTargets = []
+) {
   if (!state.session || !activeAnime) return;
   const cleanCommandText = String(commandText || '/recommend').trim() || '/recommend';
+  const parsedCmd = parsedCmdOverride || parseDiscordRecommendSlashCommand(cleanCommandText);
+  if (parsedCmd?.incomplete) {
+    const msg = 'Type a Discord username after @ (e.g. /recomend @username) or send /recomend alone to tag the role.';
+    state.discussion.error = msg;
+    state.discussion.success = '';
+    showToast(msg, true);
+    renderApp();
+    return;
+  }
+
+  const pickedList = Array.isArray(selectedDiscordTargets) ? selectedDiscordTargets : [];
+  const targetDiscordUsers = (parsedCmd?.mode === 'users' ? parsedCmd.targets : []).map((t) => {
+    const qLower = String(t.query || '').trim().toLowerCase();
+    const matchedPick = pickedList.find((p) => {
+      if (!p) return false;
+      const pUser = String(p.username || '').trim().toLowerCase();
+      const pDisp = String(p.display_name || '').trim().toLowerCase();
+      return (
+        (t.id && p.id === t.id) ||
+        (pUser && pUser === qLower) ||
+        (pDisp && pDisp === qLower)
+      );
+    });
+    if (matchedPick) {
+      return {
+        id: String(matchedPick.id || t.id || ''),
+        guild_id: String(matchedPick.guild_id || ''),
+        username: String(matchedPick.username || t.query || ''),
+        display_name: String(matchedPick.display_name || matchedPick.username || t.query || ''),
+        query: String(t.query || matchedPick.username || '')
+      };
+    }
+    return {
+      id: String(t.id || ''),
+      query: String(t.query || '')
+    };
+  });
+
   state.discussion.submitting = true;
   state.discussion.error = '';
   state.discussion.success = '';
@@ -5726,7 +6093,12 @@ async function executeDiscordRecommendationSlashCommand(activeAnime, commandText
         []
     };
 
-    await supabaseRequest('/functions/v1/discord-recommend', 'POST', {
+    await refreshSessionTokenIfNeeded(false);
+    if (!state.session?.accessToken) {
+      throw new Error('Your session expired. Please sign in again to share recommendations to Discord.');
+    }
+
+    const recRes = await supabaseRequest('/functions/v1/discord-recommend', 'POST', {
       anime_id: aid,
       anime_title: resolvedTitle,
       anime_cover: grp.anime_cover_image || activeAnime?.coverImage || '',
@@ -5740,7 +6112,8 @@ async function executeDiscordRecommendationSlashCommand(activeAnime, commandText
       user_rating10: inAppRating !== null ? inAppRating : 0,
       has_personal_note: Boolean(inAppReviewNote),
       user_review_note: inAppReviewNote,
-      anime_info: animeInfo
+      anime_info: animeInfo,
+      target_discord_users: targetDiscordUsers
     });
 
     // Also record the user's slash command message in the active Live Chat so it shows immediately
@@ -5771,10 +6144,19 @@ async function executeDiscordRecommendationSlashCommand(activeAnime, commandText
       // Discord post already succeeded even if live chat echo fails transiently
     }
 
-    state.discussion.success = 'Recommendation shared to Discord!';
-    showToast('Recommendation shared to Discord!');
+    const taggedUsers = Array.isArray(recRes?.tagged_users) ? recRes.tagged_users.filter(Boolean) : [];
+    const successMsg =
+      recRes?.tagged_mode === 'users' && taggedUsers.length > 0
+        ? `Recommendation sent to Discord for ${taggedUsers.map((n) => `@${n}`).join(', ')}!`
+        : 'Recommendation shared to Discord!';
+    state.discussion.success = successMsg;
+    showToast(successMsg);
   } catch (err) {
-    const msg = String(err?.message || 'Failed to publish recommendation to Discord.');
+    const rawMsg = String(err?.message || 'Failed to publish recommendation to Discord.');
+    const msg =
+      err?.status === 401 || /invalid jwt|expired session|jwt/i.test(rawMsg)
+        ? 'Your session expired. Please sign in again to share recommendations to Discord.'
+        : rawMsg;
     state.discussion.error = msg;
     showToast(msg, true);
   } finally {
@@ -10132,6 +10514,7 @@ async function openAnimeDetail(animeId) {
     error: '',
     draft: '',
     commentTags: [],
+    discordMentionTargets: [],
     activeReplyTarget: null,
     replyDraft: '',
     replyTags: [],
@@ -10142,6 +10525,7 @@ async function openAnimeDetail(animeId) {
     editingReplyThreadId: null,
     editingReplyDraft: '',
     mentionSuggestions: [],
+    mentionMode: 'app',
     mentionActiveScope: null,
     contextMenu: null
   };
@@ -11755,6 +12139,116 @@ async function loadAnimeDiscussion(animeId, reset = true) {
   }
 }
 
+const discordMemberSearchCache = new Map();
+
+function updateDiscordMentionDropdownDom(scope, members, options = {}) {
+  const box = document.getElementById(`mention-dropdown-${scope}`);
+  if (!box) return;
+  const { loading = false, emptyText = '', intentMissing = false } = options;
+  const list = Array.isArray(members) ? members : [];
+
+  if (!loading && list.length === 0 && !emptyText) {
+    box.classList.remove('open');
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+
+  box.classList.add('open');
+  box.style.display = 'flex';
+
+  const headerHtml = `<div class="m-dropdown-header"><span>Discord Server Members</span><span>Tag in recommendation chat</span></div>`;
+  let bodyHtml = '';
+  if (loading && list.length === 0) {
+    bodyHtml = `<div class="m-empty-hint">Searching Discord server members...</div>`;
+  } else if (list.length === 0) {
+    const hint = intentMissing
+      ? 'Enable Server Members Intent in Discord Developer Portal to browse members, or type @DiscordUserID.'
+      : emptyText || 'No matching Discord member found in the server.';
+    bodyHtml = `<div class="m-empty-hint">${escapeHtml(hint)}</div>`;
+  } else {
+    bodyHtml = list
+      .map((m) => {
+        const displayName = String(m.display_name || m.username || m.id || 'Discord User');
+        const uname = String(m.username || displayName);
+        const showSub = uname.toLowerCase() !== displayName.toLowerCase();
+        const initial = escapeHtml((displayName[0] || 'D').toUpperCase());
+        const avatarHtml = m.avatar_url
+          ? `<img class="m-discord-avatar" src="${escapeHtml(m.avatar_url)}" alt="${escapeHtml(displayName)}" loading="lazy" onerror="this.style.display='none'" />`
+          : `<span class="m-discord-avatar-fallback">${initial}</span>`;
+        return `
+          <button
+            type="button"
+            class="m-opt"
+            data-pick-discord-id="${escapeHtml(m.id || '')}"
+            data-pick-discord-guild="${escapeHtml(m.guild_id || '')}"
+            data-pick-discord-username="${escapeHtml(uname)}"
+            data-pick-discord-display="${escapeHtml(displayName)}"
+            data-pick-discord-scope="${escapeHtml(scope)}"
+          >
+            ${avatarHtml}
+            <span class="m-discord-meta">
+              <span class="m-name">${escapeHtml(displayName)}</span>
+              ${showSub ? `<span class="m-discord-sub">@${escapeHtml(uname)}</span>` : ''}
+            </span>
+            <span class="m-discord-pill">Discord</span>
+          </button>`;
+      })
+      .join('');
+  }
+
+  box.innerHTML = `${headerHtml}${bodyHtml}`;
+  box.querySelectorAll('[data-pick-discord-id]').forEach((btn) => {
+    btn.onmousedown = (e) => {
+      e.preventDefault();
+      applySelectedDiscordMention(btn.getAttribute('data-pick-discord-scope'), {
+        id: btn.getAttribute('data-pick-discord-id') || '',
+        guild_id: btn.getAttribute('data-pick-discord-guild') || '',
+        username: btn.getAttribute('data-pick-discord-username') || '',
+        display_name: btn.getAttribute('data-pick-discord-display') || ''
+      });
+    };
+  });
+}
+
+function applySelectedDiscordMention(scope, memberObj) {
+  const el = document.getElementById('inp-discussion-comment');
+  if (!el || !memberObj) return;
+  const start = state.discussion.mentionActiveStart;
+  const end = state.discussion.mentionActiveEnd;
+  if (start < 0 || end < start) return;
+
+  const insertHandle = String(memberObj.username || memberObj.display_name || memberObj.id || '').trim();
+  if (!insertHandle) return;
+
+  const before = el.value.slice(0, start);
+  const after = el.value.slice(end);
+  const needsSpace = after.length === 0 || !after.startsWith(' ');
+  const inserted = `@${insertHandle}${needsSpace ? ' ' : ''}`;
+  const nextText = `${before}${inserted}${after}`;
+  const nextCursor = before.length + inserted.length;
+
+  el.value = nextText;
+  state.discussion.draft = nextText;
+
+  const existing = Array.isArray(state.discussion.discordMentionTargets) ? state.discussion.discordMentionTargets : [];
+  if (memberObj.id && !existing.some((t) => t.id === memberObj.id)) {
+    state.discussion.discordMentionTargets = [...existing, memberObj].slice(0, 5);
+  }
+  state.discussion.mentionSuggestions = [];
+  state.discussion.mentionActiveScope = null;
+  state.discussion.mentionMode = 'app';
+  updateMentionDropdownDom(scope, []);
+
+  setTimeout(() => {
+    const nextEl = document.getElementById('inp-discussion-comment');
+    if (nextEl) {
+      nextEl.focus();
+      nextEl.setSelectionRange(nextCursor, nextCursor);
+    }
+  }, 15);
+}
+
 function updateMentionDropdownDom(scope, suggestions) {
   const box = document.getElementById(`mention-dropdown-${scope}`);
   if (!box) return;
@@ -11895,7 +12389,64 @@ function handleDiscussionInputMentionCheck(scope, inputEl) {
   updateMentionCounterDom(scope, text);
 
   if (!state.session) return;
-  const active = detectActiveMentionQuery(text, inputEl.selectionStart ?? text.length);
+  const cursorPos = inputEl.selectionStart ?? text.length;
+
+  // When typing /recomend @... or /recommendation @... in Live Chat, search Discord server members!
+  if (scope === 'comment') {
+    const discordActive = detectDiscordRecommendMentionQuery(text, cursorPos);
+    if (discordActive) {
+      state.discussion.mentionMode = 'discord';
+      state.discussion.mentionActiveScope = scope;
+      state.discussion.mentionActiveStart = discordActive.start;
+      state.discussion.mentionActiveEnd = discordActive.end;
+
+      const cacheKey = discordActive.query.toLowerCase();
+      const cached = discordMemberSearchCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < 30_000) {
+        state.discussion.mentionSuggestions = cached.members;
+        updateDiscordMentionDropdownDom(scope, cached.members, {
+          intentMissing: cached.intentMissing,
+          emptyText: cached.emptyText
+        });
+        return;
+      }
+
+      updateDiscordMentionDropdownDom(scope, [], { loading: true });
+      clearTimeout(mentionSearchTimer);
+      const seq = ++mentionSearchSeq;
+      mentionSearchTimer = setTimeout(async () => {
+        try {
+          await refreshSessionTokenIfNeeded(false);
+          const res = await supabaseRequest('/functions/v1/discord-recommend', 'POST', {
+            action: 'search_members',
+            query: discordActive.query,
+            limit: 10
+          });
+          if (seq !== mentionSearchSeq) return;
+          const members = Array.isArray(res?.members) ? res.members : [];
+          const intentMissing = Boolean(res?.intent_missing);
+          const emptyText = res?.error || (members.length === 0 ? 'No matching Discord member found in the server.' : '');
+          discordMemberSearchCache.set(cacheKey, {
+            at: Date.now(),
+            members,
+            intentMissing,
+            emptyText
+          });
+          state.discussion.mentionSuggestions = members;
+          updateDiscordMentionDropdownDom(scope, members, { intentMissing, emptyText });
+        } catch (err) {
+          if (seq !== mentionSearchSeq) return;
+          updateDiscordMentionDropdownDom(scope, [], {
+            emptyText: err?.message || 'Unable to load Discord server members right now.'
+          });
+        }
+      }, 140);
+      return;
+    }
+  }
+
+  state.discussion.mentionMode = 'app';
+  const active = detectActiveMentionQuery(text, cursorPos);
   if (!active) {
     state.discussion.mentionSuggestions = [];
     state.discussion.mentionActiveScope = null;
@@ -12114,13 +12665,26 @@ async function postAnimeComment() {
     renderApp();
     return;
   }
-  if (isDiscordRecommendSlashCommand(body)) {
+  const discordCmd = parseDiscordRecommendSlashCommand(body);
+  if (discordCmd) {
+    if (discordCmd.incomplete) {
+      state.discussion.error = 'Type a Discord username after @ (e.g. /recomend @username) or send /recomend alone to tag the role.';
+      state.discussion.success = '';
+      renderApp();
+      return;
+    }
+    const pickedDiscordTargets = [...(state.discussion.discordMentionTargets || [])];
     const inp = document.getElementById('inp-discussion-comment');
     if (inp) inp.value = '';
     state.discussion.draft = '';
     state.discussion.commentTags = [];
+    state.discussion.discordMentionTargets = [];
+    state.discussion.mentionSuggestions = [];
+    state.discussion.mentionActiveScope = null;
+    state.discussion.mentionMode = 'app';
     state.discussion.activeReplyTarget = null;
-    await executeDiscordRecommendationSlashCommand(activeAnime, body);
+    updateMentionDropdownDom('comment', []);
+    await executeDiscordRecommendationSlashCommand(activeAnime, body, discordCmd, pickedDiscordTargets);
     return;
   }
   const check = validateContentMentions(body, taggedIds.length);
@@ -23299,15 +23863,21 @@ function reconcileNotificationsOnReturn(force = false) {
   const now = Date.now();
   if (!force && now - lastNotifReconcileAt < 2500) return;
   lastNotifReconcileAt = now;
-  NativeNotificationBridge.syncAuthToTauri(state.session);
-  NativeNotificationBridge.syncLocalPrefsToNative();
-  NativeNotificationBridge.consumePendingNotificationClick();
-  if (force) {
-    NotificationRealtimeManager.forceReconnect();
-  } else {
-    NotificationRealtimeManager.ensureConnected();
-  }
-  refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+  adoptFresherNativeSession()
+    .then(() => refreshSessionTokenIfNeeded(false))
+    .then(() => {
+      if (!state.session) return;
+      NativeNotificationBridge.syncAuthToTauri(state.session);
+      NativeNotificationBridge.syncLocalPrefsToNative();
+      NativeNotificationBridge.consumePendingNotificationClick();
+      if (force) {
+        NotificationRealtimeManager.forceReconnect();
+      } else {
+        NotificationRealtimeManager.ensureConnected();
+      }
+      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+    })
+    .catch(() => {});
 }
 
 // Gentle background sync every 30s + fast notification unread reconcile every 15s
@@ -23339,11 +23909,17 @@ setInterval(() => {
 }, 30000);
 
 if (state.session) {
-  NativeNotificationBridge.syncAuthToTauri(state.session);
-  NativeNotificationBridge.ensurePermissionSilently();
-  NotificationRealtimeManager.ensureConnected();
-  refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
-  getUnifiedFeedInstance().syncAuthSession();
+  adoptFresherNativeSession()
+    .then(() => refreshSessionTokenIfNeeded(false))
+    .then(() => {
+      if (!state.session) return;
+      NativeNotificationBridge.syncAuthToTauri(state.session);
+      NativeNotificationBridge.ensurePermissionSilently();
+      NotificationRealtimeManager.ensureConnected();
+      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+      getUnifiedFeedInstance().syncAuthSession();
+    })
+    .catch(() => {});
 } else {
   NativeNotificationBridge.detectActualOsPermission();
 }
@@ -23390,6 +23966,16 @@ function handleNativePermissionStateSync(perm) {
 if (typeof window !== 'undefined') {
   window.__onAnimeNativeNotifPermChanged = (statusStr) => {
     handleNativePermissionStateSync(statusStr);
+  };
+  window.__onAnimeNativeSessionSynced = (nativeSessionObj) => {
+    try {
+      if (applyNativeRotatedSessionIfNewer(nativeSessionObj)) {
+        NotificationRealtimeManager.forceReconnect();
+        if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
+          unifiedFeedInstance.syncAuthSession();
+        }
+      }
+    } catch (_) {}
   };
 }
 

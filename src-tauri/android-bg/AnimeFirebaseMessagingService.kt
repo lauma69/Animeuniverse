@@ -483,33 +483,48 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             sessionJson: JSONObject,
             sessionFile: File
         ): String? {
-            val conn = (URL("$supabaseUrl/auth/v1/token?grant_type=refresh_token").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 8000
-                readTimeout = 8000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("apikey", anonKey)
-            }
-            return try {
-                val reqBody = JSONObject().put("refresh_token", refreshToken).toString()
-                conn.outputStream.use { it.write(reqBody.toByteArray(Charsets.UTF_8)) }
-                if (conn.responseCode in 200..299) {
-                    val respText = conn.inputStream.bufferedReader().use { it.readText() }
-                    val parsed = JSONObject(respText)
-                    val nextAccess = parsed.optString("access_token").trim()
-                    val nextRefresh = parsed.optString("refresh_token").trim()
-                    if (nextAccess.isNotEmpty()) {
-                        sessionJson.put("access_token", nextAccess)
-                        if (nextRefresh.isNotEmpty()) sessionJson.put("refresh_token", nextRefresh)
-                        runCatching { sessionFile.writeText(sessionJson.toString()) }
-                        nextAccess
+            return synchronized(AnimeNotifScheduler.SESSION_REFRESH_LOCK) {
+                val currentAccess = sessionJson.optString("access_token").trim()
+                val latestJson = runCatching { JSONObject(sessionFile.readText()) }.getOrDefault(sessionJson)
+                val latestAccess = latestJson.optString("access_token").trim()
+                val latestRefresh = latestJson.optString("refresh_token").trim().ifEmpty { refreshToken }
+                val nowSec = System.currentTimeMillis() / 1000L
+                if (latestAccess.isNotEmpty() &&
+                    latestAccess != currentAccess &&
+                    AnimeNotifScheduler.extractJwtExp(latestAccess) > nowSec + 30L
+                ) {
+                    return@synchronized latestAccess
+                }
+
+                val conn = (URL("$supabaseUrl/auth/v1/token?grant_type=refresh_token").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("apikey", anonKey)
+                }
+                try {
+                    val reqBody = JSONObject().put("refresh_token", latestRefresh).toString()
+                    conn.outputStream.use { it.write(reqBody.toByteArray(Charsets.UTF_8)) }
+                    if (conn.responseCode in 200..299) {
+                        val respText = conn.inputStream.bufferedReader().use { it.readText() }
+                        val parsed = JSONObject(respText)
+                        val nextAccess = parsed.optString("access_token").trim()
+                        val nextRefresh = parsed.optString("refresh_token").trim()
+                        if (nextAccess.isNotEmpty()) {
+                            latestJson.put("access_token", nextAccess)
+                            if (nextRefresh.isNotEmpty()) latestJson.put("refresh_token", nextRefresh)
+                            latestJson.put("updated_at", System.currentTimeMillis())
+                            runCatching { sessionFile.writeText(latestJson.toString()) }
+                            nextAccess
+                        } else null
                     } else null
-                } else null
-            } catch (_: Throwable) {
-                null
-            } finally {
-                conn.disconnect()
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    conn.disconnect()
+                }
             }
         }
     }

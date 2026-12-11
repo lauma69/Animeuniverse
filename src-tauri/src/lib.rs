@@ -464,6 +464,13 @@ fn write_seen_ids(app: &AppHandle, ids: &HashSet<String>) {
 }
 
 #[tauri::command]
+fn get_notification_auth(app: AppHandle) -> Option<NotifSessionConfig> {
+    let path = session_file_path(&app)?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<NotifSessionConfig>(&raw).ok()
+}
+
+#[tauri::command]
 fn sync_notification_auth(
     app: AppHandle,
     supabase_url: String,
@@ -1144,6 +1151,7 @@ pub fn run() {
 
     builder
         .invoke_handler(tauri::generate_handler![
+            get_notification_auth,
             sync_notification_auth,
             clear_notification_auth,
             mark_seen_notification_ids,
