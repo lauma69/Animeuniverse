@@ -158,7 +158,7 @@ class MainActivityUiRobolectricTest {
         composeTestRule.onNodeWithTag("settings_category_account").assertIsDisplayed()
         composeTestRule.onNodeWithTag("settings_category_appearance").assertIsDisplayed()
         composeTestRule.onNodeWithTag("settings_category_preferences").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("settings_category_about").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_category_about").assertDoesNotExist()
 
         // Privacy, Cloud Sync, PFP, and expanded sections are absent on root
         composeTestRule.onNodeWithText("PRIVACY").assertDoesNotExist()

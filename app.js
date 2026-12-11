@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.72.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.72.0';
+import { createUnifiedFeed } from './feed.js?v=2.73.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.73.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,7 +15,7 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.72.0';
+} from './anime-taste.js?v=2.73.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -1120,9 +1120,14 @@ const state = {
 
   // Settings -> Account Change Password State
   showChangePasswordForm: false,
+  changePasswordMode: 'password', // 'password' | 'otp'
   changeCurrentPassword: '',
   changeNewPassword: '',
   changeConfirmPassword: '',
+  changeOtpCode: '',
+  changeOtpTargetEmail: '',
+  changeOtpInfo: '',
+  changeOtpSending: false,
   showChangeCurrentPassword: false,
   showChangeNewPassword: false,
   showChangeConfirmPassword: false,
@@ -13261,6 +13266,92 @@ async function patchUserNotificationsRead(queryFilter, readAtIso) {
   }
 }
 
+function extractLegacyNotificationId(row) {
+  if (!row || typeof row !== 'object') return '';
+  if (row.legacy_notification_id != null && String(row.legacy_notification_id).trim()) {
+    return String(row.legacy_notification_id).trim();
+  }
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  if (meta.legacy_notification_id != null && String(meta.legacy_notification_id).trim()) {
+    return String(meta.legacy_notification_id).trim();
+  }
+  const dedupeKey = String(row.dedupe_key || '').trim();
+  if (dedupeKey.startsWith('legacy:')) {
+    return dedupeKey.slice('legacy:'.length).trim();
+  }
+  return '';
+}
+
+function isLegacyBridgedModernRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (extractLegacyNotificationId(row)) return true;
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const screen = String(meta.screen || meta.target_screen || '').trim().toLowerCase();
+  const subtab = String(meta.subtab || '').trim().toLowerCase();
+  // Community anime comment/reply/mention rows are served authoritatively with full title,
+  // cover poster, and sender frame via user_notifications (get_user_notifications RPC).
+  if (screen !== 'feed' && subtab !== 'chat' && Number(meta.anime_id || 0) > 0 && (meta.comment_id || meta.reply_id)) {
+    return true;
+  }
+  return false;
+}
+
+function buildNotificationDedupKey(item) {
+  if (!item || typeof item !== 'object') return '';
+  const isFeed =
+    item.target_screen === 'feed' ||
+    item.target_subtab === 'chat' ||
+    item.metadata?.screen === 'feed' ||
+    item.metadata?.target_screen === 'feed' ||
+    item.metadata?.subtab === 'chat';
+  if (isFeed) {
+    const mid = String(item.message_id || item.comment_id || item.id || '').trim();
+    return mid ? `feed:${mid}` : '';
+  }
+  const aid = Number(item.anime_id || 0);
+  const rid = String(item.reply_id || '').trim();
+  const cid = String(item.comment_id || '').trim();
+  if (aid > 0 && (rid || cid)) {
+    return `comm:${aid}:${rid || cid}`;
+  }
+  return '';
+}
+
+function notificationRichnessScore(item) {
+  let score = 0;
+  if (item?.anime_cover_image) score += 4;
+  if (item?.anime_title && !/^Anime #\d+$/i.test(String(item.anime_title).trim())) score += 3;
+  if (item?.sender_avatar_key && item.sender_avatar_key !== 'avatar_1') score += 1;
+  if (!item?.modern_id) score += 2;
+  return score;
+}
+
+function deduplicateNotificationItems(items) {
+  const byId = new Set();
+  const byContentKey = new Map();
+  const ordered = [];
+  for (const item of items) {
+    if (!item) continue;
+    const idKey = String(item.id || '').trim();
+    if (idKey && byId.has(idKey)) continue;
+    const contentKey = buildNotificationDedupKey(item);
+    if (contentKey && byContentKey.has(contentKey)) {
+      const existingIdx = byContentKey.get(contentKey);
+      const existing = ordered[existingIdx];
+      if (notificationRichnessScore(item) > notificationRichnessScore(existing)) {
+        ordered[existingIdx] = item;
+      }
+      if (idKey) byId.add(idKey);
+      continue;
+    }
+    if (idKey) byId.add(idKey);
+    const nextIdx = ordered.length;
+    ordered.push(item);
+    if (contentKey) byContentKey.set(contentKey, nextIdx);
+  }
+  return ordered;
+}
+
 // Authoritative unread query: recipient_user_id = authenticated user ID AND is_read = false
 async function fetchAuthoritativeUnreadSnapshot() {
   const uid = state.session?.userId;
@@ -13268,23 +13359,18 @@ async function fetchAuthoritativeUnreadSnapshot() {
     return { unreadIds: new Set(), unreadCount: 0, unreadCountByAnime: new Map(), rowsById: new Map() };
   }
   const fetchModernUnread = async () => {
-    try {
-      const rows = await supabaseRequest(
-        `/rest/v1/notifications?select=id,legacy_notification_id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
-        'GET'
-      );
-      return Array.isArray(rows) ? rows : [];
-    } catch (_) {
+    const queries = [
+      `/rest/v1/notifications?select=id,legacy_notification_id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
+      `/rest/v1/notifications?select=id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
+      `/rest/v1/notifications?select=id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`
+    ];
+    for (const q of queries) {
       try {
-        const rows = await supabaseRequest(
-          `/rest/v1/notifications?select=id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
-          'GET'
-        );
-        return Array.isArray(rows) ? rows : [];
-      } catch (_2) {
-        return [];
-      }
+        const rows = await supabaseRequest(q, 'GET');
+        if (Array.isArray(rows)) return rows;
+      } catch (_) {}
     }
+    return [];
   };
   const [legacyRows, modernRows] = await Promise.all([
     supabaseRequest(
@@ -13323,8 +13409,9 @@ async function fetchAuthoritativeUnreadSnapshot() {
   }
   if (Array.isArray(modernRows)) {
     modernRows.forEach((row) => {
-      const legacyId = row?.legacy_notification_id != null ? String(row.legacy_notification_id).trim() : '';
-      if (legacyId && seenLegacyIds.has(legacyId)) return;
+      // Skip bridged mirrors of user_notifications so unread counts are never doubled or stale
+      const legacyId = extractLegacyNotificationId(row);
+      if ((legacyId && seenLegacyIds.has(legacyId)) || isLegacyBridgedModernRow(row)) return;
       const id = String(row?.id || '').trim();
       if (!id) return;
       const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
@@ -13504,10 +13591,11 @@ async function markAnimeDiscussionSeen(animeId) {
 
 function normalizeModernNotificationRow(row) {
   const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const legId = extractLegacyNotificationId(row);
   return {
     id: String(row.id),
     modern_id: String(row.id),
-    legacy_notification_id: row.legacy_notification_id != null ? String(row.legacy_notification_id) : null,
+    legacy_notification_id: legId || null,
     title: row.title || 'Anime Universe',
     message: row.message || '',
     preview_text: row.message || '',
@@ -13571,22 +13659,22 @@ async function loadUserNotifications(reset = true) {
     const modernIncoming = Array.isArray(modernRows)
       ? modernRows
           .filter((r) => {
-            const legId = r?.legacy_notification_id != null ? String(r.legacy_notification_id) : '';
+            if (isLegacyBridgedModernRow(r)) return false;
+            const legId = extractLegacyNotificationId(r);
             return !legId || !legacyIds.has(legId);
           })
           .map(normalizeModernNotificationRow)
       : [];
 
-    const mergedIncoming = [...legacyIncoming, ...modernIncoming].sort(
-      (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    const mergedIncoming = deduplicateNotificationItems(
+      [...legacyIncoming, ...modernIncoming].sort(
+        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+      )
     );
 
     state.notifications.items = reset
       ? mergedIncoming
-      : [
-          ...state.notifications.items,
-          ...mergedIncoming.filter((n) => !state.notifications.items.some((old) => String(old.id) === String(n.id)))
-        ];
+      : deduplicateNotificationItems([...state.notifications.items, ...mergedIncoming]);
     if (snap) {
       if (NotificationSyncState.applyAuthoritativeUnreadIds(snap.unreadIds, startGen)) {
         state.notifications.unreadCount = NotificationSyncState.unreadCount;
@@ -13657,6 +13745,11 @@ async function markNotificationRead(notificationId) {
     await Promise.allSettled([
       supabaseRequest(
         `/rest/v1/notifications?id=eq.${encodeURIComponent(notificationId)}&user_id=eq.${encodeURIComponent(uid)}`,
+        'PATCH',
+        { is_read: true, read_at: readAtIso }
+      ),
+      supabaseRequest(
+        `/rest/v1/notifications?dedupe_key=eq.${encodeURIComponent(`legacy:${notificationId}`)}&user_id=eq.${encodeURIComponent(uid)}`,
         'PATCH',
         { is_read: true, read_at: readAtIso }
       ),
@@ -13749,6 +13842,10 @@ async function deleteUserNotification(notificationId) {
     await Promise.allSettled([
       supabaseRequest(
         `/rest/v1/notifications?id=eq.${encodeURIComponent(notificationId)}&user_id=eq.${encodeURIComponent(uid)}`,
+        'DELETE'
+      ),
+      supabaseRequest(
+        `/rest/v1/notifications?dedupe_key=eq.${encodeURIComponent(`legacy:${notificationId}`)}&user_id=eq.${encodeURIComponent(uid)}`,
         'DELETE'
       ),
       target?.legacy_notification_id
@@ -15707,7 +15804,7 @@ function renderProfileScreen() {
 // ============================================================================
 
 function renderSettingsScreen() {
-  const cat = state.settingsCategory;
+  const cat = state.settingsCategory === 'ABOUT' ? null : state.settingsCategory;
   const ns = state.notificationSettings || {};
   const dr = state.deviceRegistration || {};
   const osPerm = String(state.osNotifPermission || ns.os_permission_status || 'prompt').toLowerCase();
@@ -15742,8 +15839,7 @@ function renderSettingsScreen() {
                   title: 'Appearance',
                   sub: `${state.prefs.themeMode === 'DARK' ? 'Dark' : state.prefs.themeMode === 'LIGHT' ? 'Light' : 'System'} • ${getActiveAccentDisplayInfo().label}`
                 },
-                { id: 'PREFERENCES', title: 'Preferences', sub: `Title Language (${state.prefs.titleLanguage})` },
-                { id: 'ABOUT', title: 'About', sub: 'Anime Universe v2.4.0 • Architecture & Credits' }
+                { id: 'PREFERENCES', title: 'Preferences', sub: `Title Language (${state.prefs.titleLanguage})` }
               ]
                 .map(
                   (row) => `
@@ -16112,61 +16208,139 @@ function renderSettingsScreen() {
 
                     ${
                       state.showChangePasswordForm
-                        ? `
-                          <div class="settings-password-panel">
-                            <div class="micro-label" style="color:var(--accent-primary);">SECURITY • UPDATE PASSWORD</div>
-                            <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-                              Verify your current password and choose a new password (at least 8 characters).
+                        ? state.changePasswordMode === 'otp'
+                          ? `
+                            <div class="settings-password-panel">
+                              <div class="micro-label" style="color:var(--accent-primary);">SECURITY • RESET PASSWORD VIA OTP</div>
+                              <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+                                Enter the verification code sent to <strong>${escapeHtml(maskEmailAddress(state.changeOtpTargetEmail || state.session.email || ''))}</strong> and set your new password (at least 8 characters).
+                              </div>
+                              ${
+                                state.changeOtpInfo
+                                  ? `<div style="font-size:12.5px;color:#4ADE80;font-weight:600;">${escapeHtml(state.changeOtpInfo)}</div>`
+                                  : ''
+                              }
+                              ${
+                                state.changePasswordError
+                                  ? `<div style="color:var(--error);font-size:12.5px;font-weight:600;">${escapeHtml(state.changePasswordError)}</div>`
+                                  : ''
+                              }
+
+                              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                                <label class="auth-field-label" for="inp-change-otp-code" style="margin:0;">Verification Code (OTP)</label>
+                                <button type="button" class="auth-forgot-btn" id="btn-settings-resend-otp" style="font-size:12px;" ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}>
+                                  ${state.changeOtpSending ? 'Sending...' : 'Resend OTP'}
+                                </button>
+                              </div>
+                              <input
+                                type="text"
+                                inputmode="numeric"
+                                autocomplete="one-time-code"
+                                id="inp-change-otp-code"
+                                class="app-input"
+                                value="${escapeHtml(state.changeOtpCode || '')}"
+                                placeholder="Enter 6–8 digit OTP code"
+                                maxlength="8"
+                              />
+
+                              <label class="auth-field-label" for="inp-change-new-pass">New Password (8+ characters)</label>
+                              ${renderZeroFlashPasswordField({
+                                id: 'inp-change-new-pass',
+                                value: state.changeNewPassword,
+                                placeholder: 'Enter new password',
+                                visible: state.showChangeNewPassword,
+                                toggleBtnId: 'btn-toggle-change-new-pass',
+                                hasLeftIcon: true,
+                                autocomplete: 'new-password'
+                              })}
+
+                              <label class="auth-field-label" for="inp-change-confirm-pass">Confirm New Password</label>
+                              ${renderZeroFlashPasswordField({
+                                id: 'inp-change-confirm-pass',
+                                value: state.changeConfirmPassword,
+                                placeholder: 'Re-enter new password',
+                                visible: state.showChangeConfirmPassword,
+                                toggleBtnId: 'btn-toggle-change-confirm-pass',
+                                hasLeftIcon: true,
+                                autocomplete: 'new-password'
+                              })}
+
+                              <div style="display:flex;gap:10px;margin-top:4px;flex-wrap:wrap;">
+                                <button type="button" class="btn-primary" id="btn-submit-change-password-otp" style="flex:1;min-width:180px;height:44px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                  ${state.changePasswordLoading ? 'VERIFYING...' : 'VERIFY OTP & SET PASSWORD'}
+                                </button>
+                                <button type="button" class="btn-secondary" id="btn-cancel-change-password" style="height:44px;padding:0 18px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                  Cancel
+                                </button>
+                              </div>
+
+                              <div style="display:flex;justify-content:flex-start;margin-top:2px;">
+                                <button type="button" class="auth-forgot-btn" id="btn-back-to-current-password" style="font-size:12.5px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                  Use current password instead
+                                </button>
+                              </div>
                             </div>
-                            ${
-                              state.changePasswordError
-                                ? `<div style="color:var(--error);font-size:12.5px;font-weight:600;">${escapeHtml(state.changePasswordError)}</div>`
-                                : ''
-                            }
+                          `
+                          : `
+                            <div class="settings-password-panel">
+                              <div class="micro-label" style="color:var(--accent-primary);">SECURITY • UPDATE PASSWORD</div>
+                              <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+                                Verify your current password and choose a new password (at least 8 characters).
+                              </div>
+                              ${
+                                state.changePasswordError
+                                  ? `<div style="color:var(--error);font-size:12.5px;font-weight:600;">${escapeHtml(state.changePasswordError)}</div>`
+                                  : ''
+                              }
 
-                            <label class="auth-field-label" for="inp-change-current-pass">Current Password</label>
-                            ${renderZeroFlashPasswordField({
-                              id: 'inp-change-current-pass',
-                              value: state.changeCurrentPassword,
-                              placeholder: 'Enter current password',
-                              visible: state.showChangeCurrentPassword,
-                              toggleBtnId: 'btn-toggle-change-current-pass',
-                              hasLeftIcon: true,
-                              autocomplete: 'current-password'
-                            })}
+                              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                                <label class="auth-field-label" for="inp-change-current-pass" style="margin:0;">Current Password</label>
+                                <button type="button" class="auth-forgot-btn" id="btn-settings-forgot-password" style="font-size:12px;" ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}>
+                                  ${state.changeOtpSending ? 'Sending OTP...' : 'Forgot Password?'}
+                                </button>
+                              </div>
+                              ${renderZeroFlashPasswordField({
+                                id: 'inp-change-current-pass',
+                                value: state.changeCurrentPassword,
+                                placeholder: 'Enter current password',
+                                visible: state.showChangeCurrentPassword,
+                                toggleBtnId: 'btn-toggle-change-current-pass',
+                                hasLeftIcon: true,
+                                autocomplete: 'current-password'
+                              })}
 
-                            <label class="auth-field-label" for="inp-change-new-pass">New Password (8+ characters)</label>
-                            ${renderZeroFlashPasswordField({
-                              id: 'inp-change-new-pass',
-                              value: state.changeNewPassword,
-                              placeholder: 'Enter new password',
-                              visible: state.showChangeNewPassword,
-                              toggleBtnId: 'btn-toggle-change-new-pass',
-                              hasLeftIcon: true,
-                              autocomplete: 'new-password'
-                            })}
+                              <label class="auth-field-label" for="inp-change-new-pass">New Password (8+ characters)</label>
+                              ${renderZeroFlashPasswordField({
+                                id: 'inp-change-new-pass',
+                                value: state.changeNewPassword,
+                                placeholder: 'Enter new password',
+                                visible: state.showChangeNewPassword,
+                                toggleBtnId: 'btn-toggle-change-new-pass',
+                                hasLeftIcon: true,
+                                autocomplete: 'new-password'
+                              })}
 
-                            <label class="auth-field-label" for="inp-change-confirm-pass">Confirm New Password</label>
-                            ${renderZeroFlashPasswordField({
-                              id: 'inp-change-confirm-pass',
-                              value: state.changeConfirmPassword,
-                              placeholder: 'Re-enter new password',
-                              visible: state.showChangeConfirmPassword,
-                              toggleBtnId: 'btn-toggle-change-confirm-pass',
-                              hasLeftIcon: true,
-                              autocomplete: 'new-password'
-                            })}
+                              <label class="auth-field-label" for="inp-change-confirm-pass">Confirm New Password</label>
+                              ${renderZeroFlashPasswordField({
+                                id: 'inp-change-confirm-pass',
+                                value: state.changeConfirmPassword,
+                                placeholder: 'Re-enter new password',
+                                visible: state.showChangeConfirmPassword,
+                                toggleBtnId: 'btn-toggle-change-confirm-pass',
+                                hasLeftIcon: true,
+                                autocomplete: 'new-password'
+                              })}
 
-                            <div style="display:flex;gap:10px;margin-top:4px;flex-wrap:wrap;">
-                              <button type="button" class="btn-primary" id="btn-submit-change-password" style="flex:1;min-width:160px;height:44px;" ${state.changePasswordLoading ? 'disabled' : ''}>
-                                ${state.changePasswordLoading ? 'UPDATING...' : 'UPDATE PASSWORD'}
-                              </button>
-                              <button type="button" class="btn-secondary" id="btn-cancel-change-password" style="height:44px;padding:0 18px;" ${state.changePasswordLoading ? 'disabled' : ''}>
-                                Cancel
-                              </button>
+                              <div style="display:flex;gap:10px;margin-top:4px;flex-wrap:wrap;">
+                                <button type="button" class="btn-primary" id="btn-submit-change-password" style="flex:1;min-width:160px;height:44px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                  ${state.changePasswordLoading ? 'UPDATING...' : 'UPDATE PASSWORD'}
+                                </button>
+                                <button type="button" class="btn-secondary" id="btn-cancel-change-password" style="height:44px;padding:0 18px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                  Cancel
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        `
+                          `
                         : ''
                     }
                   `
@@ -16178,14 +16352,7 @@ function renderSettingsScreen() {
               }
             </div>
           `
-          : `
-            <div class="app-card" style="display:flex;flex-direction:column;gap:10px;">
-              <div class="serif-heading" style="font-size:24px;">Anime Universe v2.4.0</div>
-              <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.55;">
-                Designed with the Obsidian &amp; Champagne Gold editorial aesthetic. Powered by AniList GraphQL &amp; Supabase Cloud Vault.
-              </p>
-            </div>
-          `
+          : ''
       }
     </div>
   `;
@@ -21680,15 +21847,53 @@ function bindAppEvents() {
     };
   }
 
-  // Settings -> Account: Change Password bindings
+  // Settings -> Account: Change Password & Forgot Password (OTP) bindings
   const resetChangePasswordDraft = () => {
+    state.changePasswordMode = 'password';
     state.changeCurrentPassword = '';
     state.changeNewPassword = '';
     state.changeConfirmPassword = '';
+    state.changeOtpCode = '';
+    state.changeOtpTargetEmail = '';
+    state.changeOtpInfo = '';
+    state.changeOtpSending = false;
     state.showChangeCurrentPassword = false;
     state.showChangeNewPassword = false;
     state.showChangeConfirmPassword = false;
     state.changePasswordError = '';
+  };
+  const resolveSignedInAccountEmail = async () => {
+    let targetEmail = String(state.session?.email || '').trim().toLowerCase();
+    if (!targetEmail) {
+      const userInfo = await supabaseRequest('/auth/v1/user', 'GET');
+      targetEmail = String(userInfo?.email || '').trim().toLowerCase();
+    }
+    if (!targetEmail) {
+      throw new Error('Unable to verify your account email right now.');
+    }
+    return targetEmail;
+  };
+  const sendSettingsRecoveryOtp = async () => {
+    if (!state.session || state.changeOtpSending || state.changePasswordLoading) return;
+    state.changeOtpSending = true;
+    state.changePasswordError = '';
+    state.changeOtpInfo = '';
+    renderApp();
+    try {
+      const targetEmail = await resolveSignedInAccountEmail();
+      await supabaseRequest('/auth/v1/recover', 'POST', { email: targetEmail });
+      state.changeOtpTargetEmail = targetEmail;
+      state.changePasswordMode = 'otp';
+      state.changeOtpCode = '';
+      state.changeCurrentPassword = '';
+      state.changeOtpInfo = `OTP code sent to ${maskEmailAddress(targetEmail)}. Check your inbox.`;
+      showToast('Password reset OTP sent to your email.');
+    } catch (err) {
+      state.changePasswordError = err?.message || 'Unable to send OTP right now.';
+    } finally {
+      state.changeOtpSending = false;
+      renderApp();
+    }
   };
   const btnToggleChangePw = document.getElementById('btn-toggle-change-password');
   if (btnToggleChangePw) {
@@ -21705,6 +21910,33 @@ function bindAppEvents() {
       state.showChangePasswordForm = false;
       resetChangePasswordDraft();
       renderApp();
+    };
+  }
+  const btnSettingsForgotPw = document.getElementById('btn-settings-forgot-password');
+  if (btnSettingsForgotPw) {
+    btnSettingsForgotPw.onclick = () => sendSettingsRecoveryOtp();
+  }
+  const btnSettingsResendOtp = document.getElementById('btn-settings-resend-otp');
+  if (btnSettingsResendOtp) {
+    btnSettingsResendOtp.onclick = () => sendSettingsRecoveryOtp();
+  }
+  const btnBackToCurrentPw = document.getElementById('btn-back-to-current-password');
+  if (btnBackToCurrentPw) {
+    btnBackToCurrentPw.onclick = () => {
+      state.changePasswordMode = 'password';
+      state.changeOtpCode = '';
+      state.changeOtpInfo = '';
+      state.changePasswordError = '';
+      renderApp();
+    };
+  }
+  const inpChangeOtpCode = document.getElementById('inp-change-otp-code');
+  if (inpChangeOtpCode) {
+    inpChangeOtpCode.oninput = (e) => {
+      const clean = e.target.value.replace(/\D/g, '').slice(0, 8);
+      state.changeOtpCode = clean;
+      if (e.target.value !== clean) e.target.value = clean;
+      state.changePasswordError = '';
     };
   }
   const inpChangeCurrent = document.getElementById('inp-change-current-pass');
@@ -21728,7 +21960,10 @@ function bindAppEvents() {
       state.changePasswordError = '';
     };
     inpChangeConfirm.onkeydown = (e) => {
-      if (e.key === 'Enter') document.getElementById('btn-submit-change-password')?.click();
+      if (e.key === 'Enter') {
+        const submitId = state.changePasswordMode === 'otp' ? 'btn-submit-change-password-otp' : 'btn-submit-change-password';
+        document.getElementById(submitId)?.click();
+      }
     };
   }
   const btnToggleChangeCurrEye = document.getElementById('btn-toggle-change-current-pass');
@@ -21750,6 +21985,89 @@ function bindAppEvents() {
     btnToggleChangeConfirmEye.onclick = () => {
       state.showChangeConfirmPassword = !state.showChangeConfirmPassword;
       renderApp();
+    };
+  }
+  const btnSubmitChangePwOtp = document.getElementById('btn-submit-change-password-otp');
+  if (btnSubmitChangePwOtp) {
+    btnSubmitChangePwOtp.onclick = async () => {
+      if (!state.session || state.changePasswordLoading) return;
+      const cleanOtp = String(state.changeOtpCode || '').replace(/\D/g, '');
+      const next = String(state.changeNewPassword || '');
+      const conf = String(state.changeConfirmPassword || '');
+      if (cleanOtp.length < 6) {
+        state.changePasswordError = 'Enter the verification code sent to your email.';
+        renderApp();
+        return;
+      }
+      if (next.length < 8) {
+        state.changePasswordError = 'New password must be at least 8 characters.';
+        renderApp();
+        return;
+      }
+      if (next !== conf) {
+        state.changePasswordError = 'New passwords do not match.';
+        renderApp();
+        return;
+      }
+
+      state.changePasswordLoading = true;
+      state.changePasswordError = '';
+      state.changePasswordSuccess = '';
+      renderApp();
+
+      try {
+        const targetEmail = state.changeOtpTargetEmail || (await resolveSignedInAccountEmail());
+        const verifyResp = await fetchViaSupabaseTransport(
+          '/auth/v1/verify',
+          'POST',
+          { email: targetEmail, token: cleanOtp, type: 'recovery' },
+          '',
+          ''
+        );
+        const verifyText = await verifyResp.text().catch(() => '');
+        let verifyData = {};
+        try { verifyData = JSON.parse(verifyText); } catch (_) {}
+        if (!verifyResp.ok || !verifyData.access_token) {
+          throw new Error(verifyData?.msg || verifyData?.error_description || 'Invalid or expired OTP code.');
+        }
+
+        const updateResp = await fetchViaSupabaseTransport(
+          '/auth/v1/user',
+          'PUT',
+          { password: next },
+          verifyData.access_token,
+          ''
+        );
+        const updateText = await updateResp.text().catch(() => '');
+        let updateData = {};
+        try { updateData = JSON.parse(updateText); } catch (_) {}
+        if (!updateResp.ok) {
+          const msg = updateData?.msg || updateData?.error_description || updateData?.message || 'Unable to update password right now.';
+          throw new Error(msg);
+        }
+
+        const nextExp = decodeJwtExp(verifyData.access_token) || (Math.floor(Date.now() / 1000) + (verifyData.expires_in || 3600));
+        saveSession(
+          {
+            ...state.session,
+            accessToken: verifyData.access_token,
+            refreshToken: verifyData.refresh_token || state.session.refreshToken,
+            expiresAt: nextExp,
+            email: targetEmail
+          },
+          { skipHydrate: true }
+        );
+
+        state.showChangePasswordForm = false;
+        resetChangePasswordDraft();
+        state.changePasswordSuccess = 'Password updated successfully.';
+        showToast('Password updated successfully.');
+      } catch (err) {
+        state.changePasswordError = err?.message || 'Unable to reset password right now.';
+      } finally {
+        state.changePasswordLoading = false;
+        renderApp();
+      }
     };
   }
   const btnSubmitChangePw = document.getElementById('btn-submit-change-password');
@@ -21786,14 +22104,7 @@ function bindAppEvents() {
       renderApp();
 
       try {
-        let targetEmail = String(state.session.email || '').trim().toLowerCase();
-        if (!targetEmail) {
-          const userInfo = await supabaseRequest('/auth/v1/user', 'GET');
-          targetEmail = String(userInfo?.email || '').trim().toLowerCase();
-        }
-        if (!targetEmail) {
-          throw new Error('Unable to verify your account email right now.');
-        }
+        const targetEmail = await resolveSignedInAccountEmail();
 
         // Verify current password before allowing password update
         const verifyResp = await fetchViaSupabaseTransport(
@@ -24410,8 +24721,9 @@ const NotificationRealtimeManager = {
 
           if (data.table === 'notifications') {
             if (evType === 'INSERT' && rec && rec.user_id === uid) {
-              // Skip if this row is simply a bridge mirror of a legacy notification we already handled
-              if (rec.legacy_notification_id && NativeNotificationBridge.knownUnreadIds.has(String(rec.legacy_notification_id))) {
+              // Skip if this row is a bridge mirror of a user_notifications community tag/reply
+              const bridgedLegId = extractLegacyNotificationId(rec);
+              if (isLegacyBridgedModernRow(rec) || (bridgedLegId && NativeNotificationBridge.knownUnreadIds.has(bridgedLegId))) {
                 return;
               }
               const normalized = normalizeModernNotificationRow(rec);
@@ -24425,10 +24737,8 @@ const NotificationRealtimeManager = {
                 state.notifications.unreadFeedTagIds.add(normalized.id);
                 state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
               }
-              if (!state.notifications.items.some((item) => String(item.id) === normalized.id)) {
-                state.notifications.items = [normalized, ...state.notifications.items];
-                state.notifications.totalCount = Math.max(state.notifications.totalCount || 0, state.notifications.items.length);
-              }
+              state.notifications.items = deduplicateNotificationItems([normalized, ...state.notifications.items]);
+              state.notifications.totalCount = Math.max(state.notifications.totalCount || 0, state.notifications.items.length);
               updateCommunityRedDotsInPlace();
               if (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged')) {
                 renderApp();

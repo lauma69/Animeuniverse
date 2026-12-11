@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.72.0';
+const CACHE_NAME = 'anime-universe-pwa-v2.73.0';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const STATIC_ASSETS = [
   '/',

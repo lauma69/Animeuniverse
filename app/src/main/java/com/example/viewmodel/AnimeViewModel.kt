@@ -411,6 +411,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isChangingPassword = MutableStateFlow(false)
     val isChangingPassword = _isChangingPassword.asStateFlow()
 
+    private val _isSendingPasswordOtp = MutableStateFlow(false)
+    val isSendingPasswordOtp = _isSendingPasswordOtp.asStateFlow()
+
+    private val _changePasswordOtpInfo = MutableStateFlow<String?>(null)
+    val changePasswordOtpInfo = _changePasswordOtpInfo.asStateFlow()
+
     private val _changePasswordError = MutableStateFlow<String?>(null)
     val changePasswordError = _changePasswordError.asStateFlow()
 
@@ -1818,6 +1824,123 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearChangePasswordError() {
         _changePasswordError.value = null
+    }
+
+    fun clearChangePasswordState() {
+        _changePasswordError.value = null
+        _changePasswordOtpInfo.value = null
+    }
+
+    fun sendSettingsPasswordResetOtp(onSent: () -> Unit = {}) {
+        val session = _authSession.value
+        if (session == null) {
+            _changePasswordError.value = "No active account session found."
+            return
+        }
+        if (_isSendingPasswordOtp.value || _isChangingPassword.value) return
+        viewModelScope.launch {
+            _isSendingPasswordOtp.value = true
+            _changePasswordError.value = null
+            _changePasswordOtpInfo.value = null
+
+            val emailRes = supabaseAuth.resolveSessionEmail(session)
+            if (emailRes.isFailure) {
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    emailRes.exceptionOrNull(),
+                    "Unable to verify your account email right now."
+                )
+                _isSendingPasswordOtp.value = false
+                return@launch
+            }
+
+            val targetEmail = emailRes.getOrThrow()
+            supabaseAuth.sendPasswordReset(targetEmail).onSuccess {
+                val masked = ErrorSanitizer.maskEmail(targetEmail).ifBlank { "your email" }
+                _changePasswordOtpInfo.value = "OTP code sent to $masked. Check your inbox."
+                _userMessage.value = "Password reset OTP sent to your email."
+                onSent()
+            }.onFailure { err ->
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    err,
+                    "Unable to send OTP right now."
+                )
+            }
+            _isSendingPasswordOtp.value = false
+        }
+    }
+
+    fun resetPasswordViaSettingsOtp(
+        otpCode: String,
+        newPassword: String,
+        confirmPassword: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        val session = _authSession.value
+        if (session == null) {
+            _changePasswordError.value = "No active account session found."
+            return
+        }
+        val cleanOtp = otpCode.filter { it.isDigit() }
+        if (cleanOtp.length !in 6..8) {
+            _changePasswordError.value = "Enter the 6–8 digit verification code from your email."
+            return
+        }
+        if (newPassword.length < 8) {
+            _changePasswordError.value = "New password must be at least 8 characters."
+            return
+        }
+        if (newPassword != confirmPassword) {
+            _changePasswordError.value = "New passwords do not match."
+            return
+        }
+        viewModelScope.launch {
+            _isChangingPassword.value = true
+            _changePasswordError.value = null
+
+            val emailRes = supabaseAuth.resolveSessionEmail(session)
+            if (emailRes.isFailure) {
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    emailRes.exceptionOrNull(),
+                    "Unable to verify your account email right now."
+                )
+                _isChangingPassword.value = false
+                return@launch
+            }
+            val targetEmail = emailRes.getOrThrow()
+
+            val verifyRes = supabaseAuth.verifyEmailOtp(
+                email = targetEmail,
+                otpCode = cleanOtp,
+                type = "recovery"
+            )
+            if (verifyRes.isFailure) {
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    verifyRes.exceptionOrNull(),
+                    "Invalid or expired OTP code."
+                )
+                _isChangingPassword.value = false
+                return@launch
+            }
+
+            val recoveredSession = verifyRes.getOrThrow()
+            val updateRes = supabaseAuth.updatePassword(recoveredSession, newPassword)
+            if (updateRes.isFailure) {
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    updateRes.exceptionOrNull(),
+                    "Unable to update password right now."
+                )
+                _isChangingPassword.value = false
+                return@launch
+            }
+
+            supabaseAuth.saveSession(recoveredSession)
+            _authSession.value = recoveredSession
+            _isChangingPassword.value = false
+            _changePasswordError.value = null
+            _changePasswordOtpInfo.value = null
+            _userMessage.value = "Password updated successfully."
+            onSuccess()
+        }
     }
 
     fun changePassword(

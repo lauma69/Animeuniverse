@@ -543,7 +543,7 @@ class SupabaseDiscussionService {
                 }
                 val obj = JSONObject(body)
                 val arr = obj.optJSONArray("notifications") ?: JSONArray()
-                val items = buildList {
+                val rawItems = buildList {
                     for (i in 0 until arr.length()) {
                         val n = arr.getJSONObject(i)
                         add(
@@ -571,6 +571,31 @@ class SupabaseDiscussionService {
                         )
                     }
                 }
+                val deduped = ArrayList<UserNotificationItem>(rawItems.size)
+                val indexByContentKey = HashMap<String, Int>()
+                val seenIds = HashSet<String>()
+                fun richness(item: UserNotificationItem): Int {
+                    var score = 0
+                    if (item.animeCoverImage.isNotBlank()) score += 4
+                    if (item.animeTitle.isNotBlank() && !item.animeTitle.startsWith("Anime #")) score += 3
+                    if (item.senderAvatarKey != "avatar_1") score += 1
+                    return score
+                }
+                for (item in rawItems) {
+                    if (item.id.isNotBlank() && !seenIds.add(item.id)) continue
+                    val targetRef = item.replyId?.takeIf { it.isNotBlank() } ?: item.commentId.takeIf { it.isNotBlank() }
+                    val contentKey = if (item.animeId > 0 && targetRef != null) "${item.animeId}:$targetRef" else null
+                    if (contentKey != null && indexByContentKey.containsKey(contentKey)) {
+                        val existingIdx = indexByContentKey.getValue(contentKey)
+                        if (richness(item) > richness(deduped[existingIdx])) {
+                            deduped[existingIdx] = item
+                        }
+                    } else {
+                        if (contentKey != null) indexByContentKey[contentKey] = deduped.size
+                        deduped.add(item)
+                    }
+                }
+                val items = deduped
                 val exactSnap = fetchAuthoritativeUnreadSnapshot(session).getOrNull()
                 Result.success(
                     NotificationsPage(

@@ -381,14 +381,11 @@ class SupabaseAuthService(context: Context) {
         }
     }
 
-    suspend fun verifyPassword(session: AuthSession, password: String): Result<AuthSession> = withContext(Dispatchers.IO) {
+    suspend fun resolveSessionEmail(session: AuthSession): Result<String> = withContext(Dispatchers.IO) {
         if (!AppConfig.isSupabaseConfigured) {
             return@withContext Result.failure(
                 IllegalStateException("Cloud account service is currently unavailable.")
             )
-        }
-        if (password.isBlank()) {
-            return@withContext Result.failure(Exception("Enter your password to verify."))
         }
         try {
             var targetEmail = session.email.trim()
@@ -406,8 +403,30 @@ class SupabaseAuthService(context: Context) {
                 }
             }
             if (targetEmail.isBlank()) {
+                Result.failure(Exception("Unable to verify your account email right now."))
+            } else {
+                Result.success(targetEmail)
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(ErrorSanitizer.sanitize(e, "Unable to verify your account email right now.")))
+        }
+    }
+
+    suspend fun verifyPassword(session: AuthSession, password: String): Result<AuthSession> = withContext(Dispatchers.IO) {
+        if (!AppConfig.isSupabaseConfigured) {
+            return@withContext Result.failure(
+                IllegalStateException("Cloud account service is currently unavailable.")
+            )
+        }
+        if (password.isBlank()) {
+            return@withContext Result.failure(Exception("Enter your password to verify."))
+        }
+        try {
+            val emailRes = resolveSessionEmail(session)
+            if (emailRes.isFailure) {
                 return@withContext Result.failure(Exception("Unable to verify account credentials right now."))
             }
+            val targetEmail = emailRes.getOrThrow()
 
             val payload = JSONObject()
                 .put("email", targetEmail)

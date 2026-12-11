@@ -137,8 +137,7 @@ enum class SettingsCategory(
 ) {
     ACCOUNT("Account", Icons.Filled.Person, "settings_category_account"),
     APPEARANCE("Appearance", Icons.Filled.Palette, "settings_category_appearance"),
-    PREFERENCES("Preferences", Icons.Filled.Tune, "settings_category_preferences"),
-    ABOUT("About", Icons.Filled.Info, "settings_category_about")
+    PREFERENCES("Preferences", Icons.Filled.Tune, "settings_category_preferences")
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -156,10 +155,9 @@ fun SettingsScreen(
     val isDeletingAccount by viewModel.isDeletingAccount.collectAsState()
     val deleteAccountError by viewModel.deleteAccountError.collectAsState()
     val isChangingPassword by viewModel.isChangingPassword.collectAsState()
+    val isSendingPasswordOtp by viewModel.isSendingPasswordOtp.collectAsState()
+    val changePasswordOtpInfo by viewModel.changePasswordOtpInfo.collectAsState()
     val changePasswordError by viewModel.changePasswordError.collectAsState()
-    val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsState()
-    val storageStats by viewModel.storageStats.collectAsState()
-    val isStorageStatsLoading by viewModel.isStorageStatsLoading.collectAsState()
     val decorationDisplayMode by viewModel.commentDecorationDisplayMode.collectAsState()
 
     val activeFrame = remember(profile?.avatarKey) { BuiltInAvatarFrame.fromRawKey(profile?.avatarKey) }
@@ -179,9 +177,9 @@ fun SettingsScreen(
     var selectedCategory by rememberSaveable { mutableStateOf<SettingsCategory?>(null) }
     var showAvatarFramesDialog by remember { mutableStateOf(false) }
     var showCommentDecorationsDialog by remember { mutableStateOf(false) }
-    var showPrivacyPolicyDialog by remember { mutableStateOf(false) }
-    var showTermsDialog by remember { mutableStateOf(false) }
     var showChangePasswordDialog by remember { mutableStateOf(false) }
+    var isOtpPasswordResetMode by remember { mutableStateOf(false) }
+    var changeOtpCodeInput by remember { mutableStateOf("") }
     var currentPasswordInput by remember { mutableStateOf("") }
     var newPasswordInput by remember { mutableStateOf("") }
     var confirmPasswordInput by remember { mutableStateOf("") }
@@ -299,14 +297,6 @@ fun SettingsScreen(
                                                 onClick = { selectedCategory = SettingsCategory.PREFERENCES },
                                                 modifier = Modifier.testTag(SettingsCategory.PREFERENCES.testTag)
                                             )
-                                            HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.45f), thickness = 1.dp)
-                                            SettingsCategoryRow(
-                                                icon = SettingsCategory.ABOUT.icon,
-                                                title = SettingsCategory.ABOUT.title,
-                                                subtitle = "v${AppConfig.APP_VERSION}",
-                                                onClick = { selectedCategory = SettingsCategory.ABOUT },
-                                                modifier = Modifier.testTag(SettingsCategory.ABOUT.testTag)
-                                            )
                                         }
                                     }
                                 }
@@ -365,13 +355,15 @@ fun SettingsScreen(
                                     item {
                                         OutlinedButton(
                                             onClick = {
+                                                isOtpPasswordResetMode = false
+                                                changeOtpCodeInput = ""
                                                 currentPasswordInput = ""
                                                 newPasswordInput = ""
                                                 confirmPasswordInput = ""
                                                 currentPasswordVisible = false
                                                 newPasswordVisible = false
                                                 confirmPasswordVisible = false
-                                                viewModel.clearChangePasswordError()
+                                                viewModel.clearChangePasswordState()
                                                 showChangePasswordDialog = true
                                             },
                                             shape = CircleShape,
@@ -556,163 +548,22 @@ fun SettingsScreen(
                                 }
                             }
                         }
-
-                        SettingsCategory.ABOUT -> {
-                            LaunchedEffect(profile?.id) {
-                                if (profile != null) {
-                                    viewModel.refreshStorageStats()
-                                }
-                            }
-                            LazyColumn(
-                                contentPadding = PaddingValues(
-                                    start = AppSpacing.md,
-                                    end = AppSpacing.md,
-                                    top = AppSpacing.xs,
-                                    bottom = 56.dp
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                item {
-                                    SettingsSectionCard(title = "About", icon = Icons.Filled.Info) {
-                                        Text(
-                                            text = "${AppConfig.APP_NAME} v${AppConfig.APP_VERSION}",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = colors.textPrimary
-                                        )
-                                        Spacer(modifier = Modifier.height(AppSpacing.sm))
-                                        AppSecondaryButton(
-                                            text = if (isCheckingUpdate) "Checking for Updates..." else "Check for Updates",
-                                            leadingIcon = Icons.Filled.Download,
-                                            enabled = !isCheckingUpdate,
-                                            onClick = { viewModel.checkForUpdates(manual = true) },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("settings_check_updates_button")
-                                        )
-                                        Spacer(modifier = Modifier.height(AppSpacing.xs))
-                                        Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)) {
-                                            TextButton(onClick = { showPrivacyPolicyDialog = true }) {
-                                                Text("Privacy Policy", color = colors.accentPrimary)
-                                            }
-                                            TextButton(onClick = { showTermsDialog = true }) {
-                                                Text("Community Guidelines", color = colors.accentPrimary)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (profile != null) {
-                                    item {
-                                        SettingsSectionCard(title = "Cloud Storage & 500 MB Quota Monitor", icon = Icons.Filled.Tune) {
-                                            val stats = storageStats ?: DatabaseStorageStats()
-                                            val pctFloat = (stats.usagePercent.toFloat() / 100f).coerceIn(0.01f, 1f)
-                                            val barColor = when {
-                                                stats.usagePercent >= 85.0 -> colors.error
-                                                stats.usagePercent >= 60.0 -> colors.warning
-                                                else -> colors.accentPrimary
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = "${DatabaseStorageStats.formatBytes(stats.totalBytes)} / 500.00 MB",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = colors.textPrimary
-                                                )
-                                                Text(
-                                                    text = "${"%.2f".format(stats.usagePercent)}% Used",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = barColor
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.height(8.dp))
-                                            LinearProgressIndicator(
-                                                progress = { pctFloat },
-                                                color = barColor,
-                                                trackColor = colors.borderSubtle,
-                                                modifier = Modifier.fillMaxWidth().height(8.dp)
-                                            )
-                                            stats.warningBannerText?.let { warning ->
-                                                Spacer(modifier = Modifier.height(8.dp))
-                                                Surface(
-                                                    shape = RoundedCornerShape(12.dp),
-                                                    color = barColor.copy(alpha = 0.14f),
-                                                    border = BorderStroke(1.dp, barColor.copy(alpha = 0.5f)),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                ) {
-                                                    Text(
-                                                        text = warning,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = barColor,
-                                                        modifier = Modifier.padding(10.dp)
-                                                    )
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.height(10.dp))
-                                            Text(
-                                                text = "Avg per User: ${DatabaseStorageStats.formatBytes(stats.bytesPerUser)} • Avg per Review: ${DatabaseStorageStats.formatBytes(stats.bytesPerReview)}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.textSecondary
-                                            )
-                                            Text(
-                                                text = "Estimated Remaining Capacity: ~${stats.estimatedRemainingUsers} additional users",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.accentPrimary
-                                            )
-                                            if (stats.tables.isNotEmpty()) {
-                                                Spacer(modifier = Modifier.height(10.dp))
-                                                HorizontalDivider(color = colors.borderSubtle, thickness = 1.dp)
-                                                Spacer(modifier = Modifier.height(8.dp))
-                                                stats.tables.take(6).forEach { tbl ->
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                                        horizontalArrangement = Arrangement.SpaceBetween
-                                                    ) {
-                                                        Text(
-                                                            text = "${tbl.tableName} (${tbl.rowCount} rows)",
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            color = colors.textSecondary
-                                                        )
-                                                        Text(
-                                                            text = DatabaseStorageStats.formatBytes(tbl.totalBytes),
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                            fontWeight = FontWeight.Medium,
-                                                            color = colors.textPrimary
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.height(8.dp))
-                                            AppSecondaryButton(
-                                                text = if (isStorageStatsLoading) "Refreshing Storage Metrics..." else "Refresh Storage Diagnostics",
-                                                enabled = !isStorageStatsLoading,
-                                                onClick = { viewModel.refreshStorageStats() },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
         }
     }
 
-    // Change Password Dialog
+    // Change Password / Forgot Password (OTP) Dialog
     if (showChangePasswordDialog && profile != null) {
         AlertDialog(
-            onDismissRequest = { if (!isChangingPassword) showChangePasswordDialog = false },
+            onDismissRequest = { if (!isChangingPassword && !isSendingPasswordOtp) showChangePasswordDialog = false },
             shape = RoundedCornerShape(AppRadius.xl),
             containerColor = colors.backgroundSecondary,
             modifier = Modifier.testTag("change_password_dialog"),
             title = {
                 Text(
-                    text = "Change Password",
+                    text = if (isOtpPasswordResetMode) "Reset Password via OTP" else "Change Password",
                     fontFamily = CormorantSerifFamily,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -721,45 +572,134 @@ fun SettingsScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Verify your current password and enter a new password (at least 8 characters).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary
-                    )
-                    OutlinedTextField(
-                        value = currentPasswordInput,
-                        onValueChange = {
-                            currentPasswordInput = it
-                            viewModel.clearChangePasswordError()
-                        },
-                        label = { Text("Current Password") },
-                        singleLine = true,
-                        isError = !changePasswordError.isNullOrBlank(),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            autoCorrectEnabled = false
-                        ),
-                        visualTransformation = if (currentPasswordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { currentPasswordVisible = !currentPasswordVisible },
-                                modifier = Modifier.size(48.dp)
+                    if (isOtpPasswordResetMode) {
+                        val maskedEmail = ErrorSanitizer.maskEmail(profile!!.email).ifBlank { "your email" }
+                        Text(
+                            text = "Enter the verification code sent to $maskedEmail and choose a new password (at least 8 characters).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        if (!changePasswordOtpInfo.isNullOrBlank()) {
+                            Text(
+                                text = changePasswordOtpInfo!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.accentPrimary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        OutlinedTextField(
+                            value = changeOtpCodeInput,
+                            onValueChange = { raw ->
+                                changeOtpCodeInput = raw.filter { it.isDigit() }.take(8)
+                                viewModel.clearChangePasswordError()
+                            },
+                            label = { Text("Verification Code (OTP)") },
+                            singleLine = true,
+                            isError = !changePasswordError.isNullOrBlank(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                autoCorrectEnabled = false
+                            ),
+                            shape = RoundedCornerShape(AppRadius.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("change_password_otp_input")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                enabled = !isSendingPasswordOtp && !isChangingPassword,
+                                onClick = {
+                                    isOtpPasswordResetMode = false
+                                    changeOtpCodeInput = ""
+                                    viewModel.clearChangePasswordState()
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                             ) {
-                                Icon(
-                                    imageVector = if (currentPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                    contentDescription = if (currentPasswordVisible) "Hide current password" else "Show current password"
+                                Text("Use current password", fontSize = 12.sp, color = colors.textSecondary)
+                            }
+                            TextButton(
+                                enabled = !isSendingPasswordOtp && !isChangingPassword,
+                                onClick = { viewModel.sendSettingsPasswordResetOtp() },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("resend_password_otp_button")
+                            ) {
+                                Text(
+                                    text = if (isSendingPasswordOtp) "Sending..." else "Resend OTP",
+                                    fontSize = 12.sp,
+                                    color = colors.accentPrimary,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
-                        },
-                        shape = RoundedCornerShape(AppRadius.md),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("change_current_password_input")
-                    )
+                        }
+                    } else {
+                        Text(
+                            text = "Verify your current password and enter a new password (at least 8 characters).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                        OutlinedTextField(
+                            value = currentPasswordInput,
+                            onValueChange = {
+                                currentPasswordInput = it
+                                viewModel.clearChangePasswordError()
+                            },
+                            label = { Text("Current Password") },
+                            singleLine = true,
+                            isError = !changePasswordError.isNullOrBlank(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false
+                            ),
+                            visualTransformation = if (currentPasswordVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { currentPasswordVisible = !currentPasswordVisible },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (currentPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (currentPasswordVisible) "Hide current password" else "Show current password"
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(AppRadius.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("change_current_password_input")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                enabled = !isSendingPasswordOtp && !isChangingPassword,
+                                onClick = {
+                                    viewModel.sendSettingsPasswordResetOtp {
+                                        isOtpPasswordResetMode = true
+                                        changeOtpCodeInput = ""
+                                        currentPasswordInput = ""
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("settings_forgot_password_button")
+                            ) {
+                                Text(
+                                    text = if (isSendingPasswordOtp) "Sending OTP..." else "Forgot Password?",
+                                    fontSize = 12.5.sp,
+                                    color = colors.accentPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = newPasswordInput,
                         onValueChange = {
@@ -840,19 +780,36 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !isChangingPassword,
+                    enabled = !isChangingPassword && !isSendingPasswordOtp,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accentPrimary,
                         contentColor = colors.onAccentPrimary
                     ),
                     onClick = {
-                        viewModel.changePassword(
-                            currentPassword = currentPasswordInput,
-                            newPassword = newPasswordInput,
-                            confirmPassword = confirmPasswordInput
-                        ) {
-                            showChangePasswordDialog = false
+                        if (isOtpPasswordResetMode) {
+                            viewModel.resetPasswordViaSettingsOtp(
+                                otpCode = changeOtpCodeInput,
+                                newPassword = newPasswordInput,
+                                confirmPassword = confirmPasswordInput
+                            ) {
+                                showChangePasswordDialog = false
+                                isOtpPasswordResetMode = false
+                                changeOtpCodeInput = ""
+                                newPasswordInput = ""
+                                confirmPasswordInput = ""
+                            }
+                        } else {
+                            viewModel.changePassword(
+                                currentPassword = currentPasswordInput,
+                                newPassword = newPasswordInput,
+                                confirmPassword = confirmPasswordInput
+                            ) {
+                                showChangePasswordDialog = false
+                                currentPasswordInput = ""
+                                newPasswordInput = ""
+                                confirmPasswordInput = ""
+                            }
                         }
                     },
                     modifier = Modifier.testTag("confirm_change_password_button")
@@ -860,13 +817,16 @@ fun SettingsScreen(
                     if (isChangingPassword) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onAccentPrimary)
                     } else {
-                        Text("Update Password", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (isOtpPasswordResetMode) "Verify & Set Password" else "Update Password",
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             },
             dismissButton = {
                 TextButton(
-                    enabled = !isChangingPassword,
+                    enabled = !isChangingPassword && !isSendingPasswordOtp,
                     onClick = { showChangePasswordDialog = false }
                 ) {
                     Text("Cancel", color = colors.textSecondary)
@@ -975,41 +935,7 @@ fun SettingsScreen(
         )
     }
 
-    if (showPrivacyPolicyDialog) {
-        AlertDialog(
-            onDismissRequest = { showPrivacyPolicyDialog = false },
-            shape = RoundedCornerShape(AppRadius.xl),
-            containerColor = colors.backgroundSecondary,
-            title = { Text("Privacy Policy", fontWeight = FontWeight.Bold, color = colors.textPrimary) },
-            text = {
-                Text(
-                    "Your watchlist, ratings, and collections are stored securely under your account.",
-                    color = colors.textSecondary
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showPrivacyPolicyDialog = false }) { Text("Close", color = colors.accentPrimary) }
-            }
-        )
-    }
 
-    if (showTermsDialog) {
-        AlertDialog(
-            onDismissRequest = { showTermsDialog = false },
-            shape = RoundedCornerShape(AppRadius.xl),
-            containerColor = colors.backgroundSecondary,
-            title = { Text("Community Guidelines", fontWeight = FontWeight.Bold, color = colors.textPrimary) },
-            text = {
-                Text(
-                    "Metadata tracking and community reviews only.",
-                    color = colors.textSecondary
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showTermsDialog = false }) { Text("Close", color = colors.accentPrimary) }
-            }
-        )
-    }
 
     if (showAvatarFramesDialog) {
         AvatarFramesDialog(
