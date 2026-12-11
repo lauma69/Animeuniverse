@@ -5,11 +5,6 @@ import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -73,6 +68,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -86,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.local.AnimeEntity
+import com.example.model.CommunityReview
 import com.example.model.WatchStatus
 import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
@@ -93,6 +90,7 @@ import com.example.ui.theme.MicroUpperLabel
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -101,6 +99,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -117,6 +116,36 @@ private val TasteGold = Color(0xFFD4B98C)
 private val TasteViolet = Color(0xFFB8A4FF)
 private val TasteCoral = Color(0xFFFFA896)
 private val TasteEase = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+/**
+ * Strictly the 18 official AniList anime genres.
+ * Filters out all AniList MediaTags / subgenres (e.g. "Male Protagonist", "Shounen", "Isekai")
+ * so the chart stays crisp, accurate, and never explodes to 90+ tags.
+ */
+private val OfficialGenreCanonicalMap = mapOf(
+    "action" to "Action",
+    "adventure" to "Adventure",
+    "comedy" to "Comedy",
+    "drama" to "Drama",
+    "ecchi" to "Ecchi",
+    "fantasy" to "Fantasy",
+    "horror" to "Horror",
+    "mahou shoujo" to "Mahou Shoujo",
+    "magical girl" to "Mahou Shoujo",
+    "mecha" to "Mecha",
+    "music" to "Music",
+    "mystery" to "Mystery",
+    "psychological" to "Psychological",
+    "romance" to "Romance",
+    "sci-fi" to "Sci-Fi",
+    "sci fi" to "Sci-Fi",
+    "science fiction" to "Sci-Fi",
+    "slice of life" to "Slice of Life",
+    "slice-of-life" to "Slice of Life",
+    "sports" to "Sports",
+    "supernatural" to "Supernatural",
+    "thriller" to "Thriller"
+)
 
 private val CanonicalGenreColors = mapOf(
     "Fantasy" to Color(0xFFB8A4FF),
@@ -162,7 +191,8 @@ private val DistinctPalettePool = listOf(
 
 private val CountWords = listOf(
     "Zero", "One", "Two", "Three", "Four", "Five", "Six",
-    "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"
+    "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve",
+    "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen"
 )
 
 data class TasteGenreEntry(
@@ -195,7 +225,8 @@ data class ComputedAnimeTaste(
     val totalAnalyzedSeries: Int,
     val hasRealTaste: Boolean,
     val excludedIds: Set<Int>,
-    val excludedTitles: Set<String>
+    val excludedTitles: Set<String>,
+    val signature: String = ""
 )
 
 private data class TasteRecPageResult(
@@ -206,6 +237,96 @@ private data class TasteRecPageResult(
     val failed: Boolean
 )
 
+private data class CachedTasteRecSession(
+    val items: List<TasteRecommendationItem>,
+    val seenIds: Set<Int>,
+    val nextPage: Int,
+    val nextStage: Int,
+    val hasMore: Boolean
+)
+
+private object TasteMemoCache {
+    @Volatile
+    private var lastSignature: String? = null
+
+    @Volatile
+    private var lastResult: ComputedAnimeTaste? = null
+
+    @Synchronized
+    fun get(signature: String): ComputedAnimeTaste? {
+        return if (lastSignature == signature) lastResult else null
+    }
+
+    @Synchronized
+    fun put(signature: String, result: ComputedAnimeTaste) {
+        lastSignature = signature
+        lastResult = result
+    }
+}
+
+private object TasteRecommendationSessionCache {
+    private val sessions = ConcurrentHashMap<String, CachedTasteRecSession>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
+    fun get(signature: String): CachedTasteRecSession? =
+        if (signature.isEmpty()) null else sessions[signature]
+
+    fun put(signature: String, session: CachedTasteRecSession) {
+        if (signature.isEmpty()) return
+        if (sessions.size > 6 && !sessions.containsKey(signature)) {
+            sessions.clear()
+        }
+        sessions[signature] = session
+    }
+
+    suspend fun prefetchIfNeeded(taste: ComputedAnimeTaste) {
+        if (!taste.hasRealTaste || taste.signature.isEmpty()) return
+        if (sessions.containsKey(taste.signature)) return
+
+        val existing = inFlight[taste.signature]
+        if (existing != null) {
+            existing.await()
+            return
+        }
+
+        val deferred = CompletableDeferred<Unit>()
+        val race = inFlight.putIfAbsent(taste.signature, deferred)
+        if (race != null) {
+            race.await()
+            return
+        }
+
+        try {
+            val seen = HashSet<Int>()
+            val res = fetchAniListTasteRecommendationsPage(
+                taste = taste,
+                startPage = 1,
+                startStage = 1,
+                seenIds = seen
+            )
+            if (!res.failed || res.items.isNotEmpty()) {
+                put(
+                    taste.signature,
+                    CachedTasteRecSession(
+                        items = res.items,
+                        seenIds = seen.toSet(),
+                        nextPage = res.nextPage,
+                        nextStage = res.nextStage,
+                        hasMore = res.hasMore
+                    )
+                )
+            }
+        } finally {
+            inFlight.remove(taste.signature)
+            deferred.complete(Unit)
+        }
+    }
+}
+
+suspend fun prefetchAnimeTasteRecommendations(taste: ComputedAnimeTaste) {
+    TasteRecommendationSessionCache.prefetchIfNeeded(taste)
+}
+
 private fun normalizeTitleKey(raw: String?): String =
     raw.orEmpty()
         .lowercase()
@@ -214,33 +335,107 @@ private fun normalizeTitleKey(raw: String?): String =
         .trim()
 
 private fun normalizeGenreLabel(raw: String): String {
-    val trimmed = raw.trim()
+    val trimmed = raw.trim().lowercase()
     if (trimmed.isEmpty()) return ""
-    return when (trimmed.lowercase()) {
-        "slice of life", "slice-of-life" -> "Slice of Life"
-        "sci-fi", "sci fi", "science fiction" -> "Sci-Fi"
-        "mahou shoujo" -> "Mahou Shoujo"
-        "hentai", "erotica", "adult", "donghua" -> ""
-        else -> trimmed
-    }
+    return OfficialGenreCanonicalMap[trimmed].orEmpty()
 }
 
+private fun parseOfficialGenres(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    val result = LinkedHashSet<String>()
+    raw.split(',', '|').forEach { part ->
+        val norm = normalizeGenreLabel(part)
+        if (norm.isNotEmpty()) result.add(norm)
+    }
+    return result.toList()
+}
+
+private fun parseOfficialGenreList(rawList: List<String>): List<String> {
+    if (rawList.isEmpty()) return emptyList()
+    val result = LinkedHashSet<String>()
+    rawList.forEach { entry ->
+        if (entry.contains(',') || entry.contains('|')) {
+            entry.split(',', '|').forEach { part ->
+                val norm = normalizeGenreLabel(part)
+                if (norm.isNotEmpty()) result.add(norm)
+            }
+        } else {
+            val norm = normalizeGenreLabel(entry)
+            if (norm.isNotEmpty()) result.add(norm)
+        }
+    }
+    return result.toList()
+}
+
+private fun buildTasteInputSignature(
+    watchlist: List<AnimeEntity>,
+    ownReviews: List<CommunityReview>,
+    currentUserId: String?
+): String {
+    val sb = StringBuilder(watchlist.size * 24 + ownReviews.size * 24 + 32)
+    sb.append(currentUserId.orEmpty()).append('#')
+    for (item in watchlist) {
+        sb.append(item.id).append(':')
+            .append(item.watchStatusEnum.ordinal).append(':')
+            .append(if (item.isWatched) '1' else '0').append(':')
+            .append(item.watchedEpisodeCount).append(':')
+            .append(item.userScore ?: 0).append(':')
+            .append(item.genres.length).append(';')
+    }
+    sb.append('|')
+    for (rev in ownReviews) {
+        sb.append(rev.animeId).append(':')
+            .append(rev.status.ordinal).append(':')
+            .append(((rev.rating ?: 0.0) * 10.0).roundToInt()).append(':')
+            .append(rev.episodeProgress).append(':')
+            .append(rev.genres.size).append(';')
+    }
+    return sb.toString()
+}
+
+private class MergedAnimeSignal(
+    val animeId: Int,
+    var isCompleted: Boolean = false,
+    var isWatching: Boolean = false,
+    var isDropped: Boolean = false,
+    var isOnHold: Boolean = false,
+    var hasReviewNote: Boolean = false,
+    var rating5: Double? = null,
+    var displayTitle: String = "",
+    val genres: LinkedHashSet<String> = LinkedHashSet()
+)
+
 /**
- * Computes ONLY the user's real Anime Taste profile from 4 behavioral inputs:
- *  1. RATED     (0..100 scale mapped to 0..5★, highest weight)
+ * Computes ONLY the user's real My Anime Taste profile from merged behavioral signals
+ * (watchlist entries + the user's own ratings/reviews, deduplicated by anime ID) across
+ * strictly the 18 official anime genres:
+ *  1. RATED     (0..5★ scale, highest weight)
  *  2. FINISHED  (high positive weight)
  *  3. WATCHING  (medium positive weight)
  *  4. DROPPED   (negative weight)
  *
- * NEVER fabricates or falls back to fake genres or fake counts.
+ * Signature-memoized for instant repeat renders. NEVER fabricates fake genres or counts.
  */
-fun computeAnimeTaste(watchlist: List<AnimeEntity>): ComputedAnimeTaste {
-    val scoreMap = LinkedHashMap<String, Double>()
-    val bestRefTitleMap = HashMap<String, Pair<Double, String>>()
+fun computeAnimeTaste(
+    watchlist: List<AnimeEntity>,
+    communityReviews: List<CommunityReview> = emptyList(),
+    currentUserId: String? = null
+): ComputedAnimeTaste {
+    val ownReviews = if (!currentUserId.isNullOrBlank() && communityReviews.isNotEmpty()) {
+        communityReviews.filter { it.userId == currentUserId }
+    } else {
+        emptyList()
+    }
+
+    val signature = buildTasteInputSignature(watchlist, ownReviews, currentUserId)
+    TasteMemoCache.get(signature)?.let { return it }
+
+    val merged = LinkedHashMap<Int, MergedAnimeSignal>()
     val excludedIds = HashSet<Int>()
     val excludedTitles = HashSet<String>()
-    var behavioralCount = 0
+    var syntheticKey = -1
 
+    // 1. Ingest watchlist signals
     for (item in watchlist) {
         val ws = item.watchStatusEnum
         val isCompleted = ws == WatchStatus.COMPLETED || item.isWatched
@@ -258,42 +453,94 @@ fun computeAnimeTaste(watchlist: List<AnimeEntity>): ComputedAnimeTaste {
             }
         }
 
-        if (!isCompleted && !isWatching && !isDropped && !isRated) continue
-        behavioralCount += 1
-
-        val genres = item.genres
-            .split(',', '|')
-            .map { normalizeGenreLabel(it) }
-            .filter { it.isNotEmpty() }
-            .distinct()
-        if (genres.isEmpty()) continue
-
-        var delta = 0.0
+        val key = if (item.id > 0) item.id else syntheticKey--
+        val entry = merged.getOrPut(key) { MergedAnimeSignal(animeId = item.id) }
+        if (isCompleted) entry.isCompleted = true
+        if (isWatching) entry.isWatching = true
+        if (isDropped) entry.isDropped = true
+        if (isOnHold) entry.isOnHold = true
         if (isRated) {
-            // userScore is 0..100 (100 = 5.0★, 50 = 2.5★)
-            val stars5 = if (rawScore > 5) rawScore / 20.0 else rawScore.toDouble()
-            delta += ((stars5 - 2.5) / 2.5) * 4.5
+            // userScore is 0..100 (100 = 5.0★)
+            val stars5 = (if (rawScore > 5) rawScore / 20.0 else rawScore.toDouble()).coerceIn(0.5, 5.0)
+            entry.rating5 = stars5
         }
-        if (isCompleted) delta += 2.4
-        else if (isWatching) delta += 1.5
-        else if (isDropped) delta -= 2.6
-
-        val displayTitle = item.titleEnglish?.takeIf { it.isNotBlank() }
+        val title = item.titleEnglish?.takeIf { it.isNotBlank() }
             ?: item.titleRomaji.takeIf { it.isNotBlank() }
             ?: ""
-        val refStrength = (if (isRated) rawScore / 5.0 else 0.0) +
+        if (entry.displayTitle.isEmpty() && title.isNotEmpty()) {
+            entry.displayTitle = title
+        }
+        entry.genres.addAll(parseOfficialGenres(item.genres))
+    }
+
+    // 2. Merge the user's own reviews/ratings deduplicated by animeId
+    for (rev in ownReviews) {
+        val rawRating = rev.rating ?: 0.0
+        val isRated = rawRating > 0.0
+        val isCompleted = rev.status == WatchStatus.COMPLETED
+        val isDropped = rev.status == WatchStatus.DROPPED
+        val isWatching = rev.status == WatchStatus.WATCHING || (!isCompleted && !isDropped && rev.episodeProgress > 0)
+        val isOnHold = rev.status == WatchStatus.ON_HOLD
+        val hasNote = rev.reviewNotes.isNotBlank()
+
+        if (rev.animeId > 0) excludedIds.add(rev.animeId)
+        val nk = normalizeTitleKey(rev.animeTitle)
+        if (nk.isNotEmpty()) excludedTitles.add(nk)
+
+        val key = if (rev.animeId > 0) rev.animeId else syntheticKey--
+        val entry = merged.getOrPut(key) { MergedAnimeSignal(animeId = rev.animeId) }
+        if (isCompleted) entry.isCompleted = true
+        if (isWatching) entry.isWatching = true
+        if (isDropped) entry.isDropped = true
+        if (isOnHold) entry.isOnHold = true
+        if (hasNote) entry.hasReviewNote = true
+        if (isRated && entry.rating5 == null) {
+            val stars5 = (if (rawRating > 5.0) rawRating / 2.0 else rawRating).coerceIn(0.5, 5.0)
+            entry.rating5 = stars5
+        }
+        if (entry.displayTitle.isEmpty() && rev.animeTitle.isNotBlank()) {
+            entry.displayTitle = rev.animeTitle
+        }
+        entry.genres.addAll(parseOfficialGenreList(rev.genres))
+    }
+
+    val scoreMap = LinkedHashMap<String, Double>()
+    val bestRefTitleMap = HashMap<String, Pair<Double, String>>()
+    var behavioralCount = 0
+
+    for (entry in merged.values) {
+        val isRated = entry.rating5 != null
+        val hasSignal = entry.isCompleted || entry.isWatching || entry.isDropped || isRated || entry.hasReviewNote
+        if (!hasSignal) continue
+
+        behavioralCount += 1
+        if (entry.genres.isEmpty()) continue
+
+        var delta = 0.0
+        entry.rating5?.let { stars5 ->
+            delta += ((stars5 - 2.5) / 2.5) * 4.5
+        }
+        when {
+            entry.isCompleted -> delta += 2.4
+            entry.isWatching -> delta += 1.5
+            entry.isDropped -> delta -= 2.6
+            entry.hasReviewNote && !isRated -> delta += 1.2
+        }
+
+        val refStrength = (entry.rating5?.times(4.0) ?: 0.0) +
             when {
-                isCompleted -> 6.0
-                isWatching -> 3.0
+                entry.isCompleted -> 6.0
+                entry.isWatching -> 3.0
+                entry.hasReviewNote -> 2.0
                 else -> 0.0
             }
 
-        for (g in genres) {
+        for (g in entry.genres) {
             scoreMap[g] = (scoreMap[g] ?: 0.0) + delta
-            if (!isDropped && displayTitle.isNotEmpty()) {
+            if (!entry.isDropped && entry.displayTitle.isNotEmpty()) {
                 val existing = bestRefTitleMap[g]
                 if (existing == null || refStrength > existing.first) {
-                    bestRefTitleMap[g] = refStrength to displayTitle
+                    bestRefTitleMap[g] = refStrength to entry.displayTitle
                 }
             }
         }
@@ -335,13 +582,16 @@ fun computeAnimeTaste(watchlist: List<AnimeEntity>): ComputedAnimeTaste {
         emptyList()
     }
 
-    return ComputedAnimeTaste(
+    val result = ComputedAnimeTaste(
         genres = finalGenres,
         totalAnalyzedSeries = behavioralCount,
         hasRealTaste = finalGenres.isNotEmpty(),
         excludedIds = excludedIds,
-        excludedTitles = excludedTitles
+        excludedTitles = excludedTitles,
+        signature = signature
     )
+    TasteMemoCache.put(signature, result)
+    return result
 }
 
 private suspend fun fetchAniListTasteRecommendationsPage(
@@ -598,9 +848,9 @@ fun AnimeTasteTriggerCard(
         "No data yet"
     }
     val subtitleText = if (taste.hasRealTaste) {
-        "Based on ${taste.totalAnalyzedSeries} anime in your history"
+        "Based on ${taste.totalAnalyzedSeries} anime"
     } else {
-        "Watch or rate anime to build your real taste chart"
+        "Watch or rate anime to build your taste chart"
     }
 
     Surface(
@@ -636,7 +886,7 @@ fun AnimeTasteTriggerCard(
                             .background(TasteGold)
                     )
                     Text(
-                        text = "ANIME TASTE",
+                        text = "MY ANIME TASTE",
                         style = MicroUpperLabel.copy(fontSize = 9.sp, letterSpacing = 2.2.sp),
                         color = TasteGold
                     )
@@ -685,7 +935,7 @@ fun AnimeTasteTriggerCard(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = "Your Taste Spiral",
+                        text = "My Anime Taste",
                         fontFamily = CormorantSerifFamily,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -726,7 +976,7 @@ fun AnimeTasteTriggerCard(
 
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = "Open Anime Taste",
+                    contentDescription = "Open My Anime Taste",
                     tint = TasteGold,
                     modifier = Modifier.size(22.dp)
                 )
@@ -776,8 +1026,8 @@ private fun MiniTasteSpiralChartCanvas(
             val frac = (g.value.coerceIn(6, 100) / 100f)
             val valSweep = max(0.28f, frac * maxSweep)
 
-            val trackPath = buildArchimedeanPath(cx, cy, rStart, drop, startAngle, maxSweep, 48)
-            val barPath = buildArchimedeanPath(cx, cy, rStart, drop * frac, startAngle, valSweep, 48)
+            val trackPath = buildArchimedeanPath(cx, cy, rStart, drop, startAngle, maxSweep, 28)
+            val barPath = buildArchimedeanPath(cx, cy, rStart, drop * frac, startAngle, valSweep, 28)
             drawPath(
                 path = trackPath,
                 color = Color.White.copy(alpha = 0.08f),
@@ -833,15 +1083,39 @@ fun AnimeTasteFullScreenDialog(
 
         val scope = rememberCoroutineScope()
         val gridState = rememberLazyGridState()
-        var focusedGenre by remember { mutableStateOf<String?>(null) }
+        var focusedGenre by remember(taste.signature) { mutableStateOf<String?>(null) }
 
-        val recommendations = remember(taste) { mutableStateListOf<TasteRecommendationItem>() }
-        val seenIds = remember(taste) { HashSet<Int>() }
-        var nextPage by remember(taste) { mutableIntStateOf(1) }
-        var nextStage by remember(taste) { mutableIntStateOf(1) }
-        var hasMore by remember(taste) { mutableStateOf(taste.hasRealTaste) }
-        var isLoadingMore by remember(taste) { mutableStateOf(false) }
-        var loadFailed by remember(taste) { mutableStateOf(false) }
+        val initialCache = remember(taste.signature) {
+            TasteRecommendationSessionCache.get(taste.signature)
+        }
+        val recommendations = remember(taste.signature) {
+            mutableStateListOf<TasteRecommendationItem>().apply {
+                if (initialCache != null) addAll(initialCache.items)
+            }
+        }
+        val seenIds = remember(taste.signature) {
+            HashSet<Int>().apply {
+                if (initialCache != null) addAll(initialCache.seenIds)
+            }
+        }
+        var nextPage by remember(taste.signature) { mutableIntStateOf(initialCache?.nextPage ?: 1) }
+        var nextStage by remember(taste.signature) { mutableIntStateOf(initialCache?.nextStage ?: 1) }
+        var hasMore by remember(taste.signature) { mutableStateOf(initialCache?.hasMore ?: taste.hasRealTaste) }
+        var isLoadingMore by remember(taste.signature) { mutableStateOf(false) }
+        var loadFailed by remember(taste.signature) { mutableStateOf(false) }
+
+        fun persistSessionCache() {
+            TasteRecommendationSessionCache.put(
+                taste.signature,
+                CachedTasteRecSession(
+                    items = recommendations.toList(),
+                    seenIds = seenIds.toSet(),
+                    nextPage = nextPage,
+                    nextStage = nextStage,
+                    hasMore = hasMore
+                )
+            )
+        }
 
         fun triggerLoadNextPage() {
             if (!taste.hasRealTaste || isLoadingMore || !hasMore) return
@@ -862,12 +1136,29 @@ fun AnimeTasteFullScreenDialog(
                 hasMore = res.hasMore
                 loadFailed = res.failed
                 isLoadingMore = false
+                persistSessionCache()
             }
         }
 
-        LaunchedEffect(taste) {
-            if (taste.hasRealTaste) {
-                triggerLoadNextPage()
+        // Instant hydration if prefetch already completed, or await in-flight prefetch without duplicate calls
+        LaunchedEffect(taste.signature) {
+            if (taste.hasRealTaste && recommendations.isEmpty()) {
+                isLoadingMore = true
+                TasteRecommendationSessionCache.prefetchIfNeeded(taste)
+                val hydrated = TasteRecommendationSessionCache.get(taste.signature)
+                if (hydrated != null && hydrated.items.isNotEmpty()) {
+                    recommendations.clear()
+                    recommendations.addAll(hydrated.items)
+                    seenIds.clear()
+                    seenIds.addAll(hydrated.seenIds)
+                    nextPage = hydrated.nextPage
+                    nextStage = hydrated.nextStage
+                    hasMore = hydrated.hasMore
+                    isLoadingMore = false
+                } else {
+                    isLoadingMore = false
+                    triggerLoadNextPage()
+                }
             }
         }
 
@@ -886,40 +1177,16 @@ fun AnimeTasteFullScreenDialog(
             }
         }
 
-        val masterTimeline = remember { Animatable(0f) }
-        LaunchedEffect(taste) {
-            masterTimeline.snapTo(0f)
-            masterTimeline.animateTo(
-                targetValue = 3.0f,
-                animationSpec = tween(durationMillis = 2600, easing = LinearEasing)
+        // Fast, GPU-friendly 560ms opening sweep (no sluggish multi-second waits or infinite 60fps redraws)
+        val sweepAnim = remember(taste.signature) { Animatable(0f) }
+        LaunchedEffect(taste.signature) {
+            sweepAnim.snapTo(0f)
+            sweepAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 560, easing = TasteEase)
             )
         }
-
-        val infinite = rememberInfiniteTransition(label = "taste_atmosphere")
-        val ambientPulse by infinite.animateFloat(
-            initialValue = 0.72f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 7000, easing = TasteEase),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "ambient_pulse"
-        )
-        val particleShift by infinite.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 16000, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "particle_drift"
-        )
-
-        val t = masterTimeline.value
-        val headerAlpha = ((t - 0.04f) / 0.5f).coerceIn(0f, 1f)
-        val chartAlpha = ((t - 0.18f) / 0.65f).coerceIn(0f, 1f)
-        val listAlpha = ((t - 1.15f) / 0.5f).coerceIn(0f, 1f)
-        val secAlpha = ((t - 1.35f) / 0.5f).coerceIn(0f, 1f)
+        val sweep = sweepAnim.value
 
         val countWord = CountWords.getOrElse(taste.genres.size) { taste.genres.size.toString() }
         val genreNoun = if (taste.genres.size == 1) "genre" else "genres"
@@ -931,44 +1198,18 @@ fun AnimeTasteFullScreenDialog(
                 .background(TasteBg)
                 .testTag("anime_taste_screen")
         ) {
-            // Ambient glows + 22 drifting particles backdrop
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(TasteViolet.copy(alpha = 0.14f * ambientPulse), Color.Transparent),
-                        center = Offset(size.width * 0.22f, size.height * 0.16f),
-                        radius = size.maxDimension * 0.48f
-                    ),
-                    radius = size.maxDimension * 0.48f,
-                    center = Offset(size.width * 0.22f, size.height * 0.16f)
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(TasteCoral.copy(alpha = 0.11f * ambientPulse), Color.Transparent),
-                        center = Offset(size.width * 0.82f, size.height * 0.72f),
-                        radius = size.maxDimension * 0.45f
-                    ),
-                    radius = size.maxDimension * 0.45f,
-                    center = Offset(size.width * 0.82f, size.height * 0.72f)
-                )
-
-                for (i in 0 until 22) {
-                    val xFrac = ((i * 37 + 11) % 94 + 3) / 100f
-                    val phase = (particleShift + i * 0.045f) % 1f
-                    val yFrac = 1.04f - phase * 1.1f
-                    val alpha = when {
-                        phase < 0.12f -> phase / 0.12f
-                        phase > 0.85f -> (1f - phase) / 0.15f
-                        else -> 1f
-                    } * 0.34f
-                    val col = DistinctPalettePool[i % DistinctPalettePool.size]
-                    drawCircle(
-                        color = col.copy(alpha = alpha.coerceIn(0f, 0.4f)),
-                        radius = (1.2f + (i % 3) * 0.45f).dp.toPx(),
-                        center = Offset(size.width * xFrac, size.height * yFrac)
+            // Static lightweight ambient backdrop (zero per-frame recomposition cost)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(TasteViolet.copy(alpha = 0.12f), Color.Transparent),
+                            center = Offset(180f, 220f),
+                            radius = 780f
+                        )
                     )
-                }
-            }
+            )
 
             LazyVerticalGrid(
                 state = gridState,
@@ -983,7 +1224,7 @@ fun AnimeTasteFullScreenDialog(
             ) {
                 // [A] Minimal Header
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Column(modifier = Modifier.alpha(headerAlpha)) {
+                    Column {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1022,7 +1263,7 @@ fun AnimeTasteFullScreenDialog(
                                             .background(TasteGold)
                                     )
                                     Text(
-                                        text = "ANIME TASTE",
+                                        text = "MY ANIME TASTE",
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium,
                                         letterSpacing = 1.4.sp,
@@ -1101,7 +1342,7 @@ fun AnimeTasteFullScreenDialog(
                                     color = TasteSnow
                                 )
                                 Text(
-                                    text = "Watch, finish, or rate anime in your library and your real genre spiral chart and infinite recommendations will appear here.",
+                                    text = "Watch, finish, or rate anime and your genre spiral chart and personalized recommendations will appear here.",
                                     fontSize = 13.5.sp,
                                     lineHeight = 20.sp,
                                     color = TasteSoft,
@@ -1111,7 +1352,7 @@ fun AnimeTasteFullScreenDialog(
                         }
                     }
                 } else {
-                    // [B] True Archimedean Spiral Bar Chart + All Genres Listed in Chart
+                    // [B] True Archimedean Spiral Bar Chart + All Official Genres Listed
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -1121,15 +1362,13 @@ fun AnimeTasteFullScreenDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .widthIn(max = 560.dp)
-                                    .aspectRatio(1.02f)
-                                    .alpha(chartAlpha),
+                                    .aspectRatio(1.02f),
                                 contentAlignment = Alignment.Center
                             ) {
                                 FullSpiralBarChartCanvas(
                                     genres = taste.genres,
                                     focusedGenre = focusedGenre,
-                                    timelineSec = t,
-                                    glowPulse = ambientPulse,
+                                    sweepProgress = sweep,
                                     modifier = Modifier.fillMaxSize()
                                 )
                             }
@@ -1139,9 +1378,7 @@ fun AnimeTasteFullScreenDialog(
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(listAlpha)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 taste.genres.forEach { g ->
                                     val isSelected = focusedGenre == g.name
@@ -1193,7 +1430,6 @@ fun AnimeTasteFullScreenDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 8.dp)
-                                .alpha(secAlpha)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1228,22 +1464,11 @@ fun AnimeTasteFullScreenDialog(
                     }
 
                     // [D] Infinite-Scroll Explore-Sized 2:3 Real-Poster Recommendation Cards
-                    itemsIndexed(recommendations, key = { _, rec -> rec.anilistId }) { idx, rec ->
-                        val cardProgress = if (idx < 8) {
-                            TasteEase.transform(((t - (1.25f + idx * 0.06f)) / 0.45f).coerceIn(0f, 1f))
-                        } else {
-                            1f
-                        }
-                        val ringProgress = if (idx < 8) {
-                            TasteEase.transform(((t - (1.45f + idx * 0.06f)) / 0.55f).coerceIn(0f, 1f))
-                        } else {
-                            1f
-                        }
+                    itemsIndexed(recommendations, key = { _, rec -> rec.anilistId }) { _, rec ->
                         ExploreSizedTasteRecommendationCard(
                             item = rec,
                             posterUrl = rec.coverImage,
-                            cardAlpha = cardProgress,
-                            ringProgress = ringProgress,
+                            ringProgress = sweep,
                             onClick = {
                                 onDismiss()
                                 onSelectAnime(rec.anilistId)
@@ -1251,7 +1476,7 @@ fun AnimeTasteFullScreenDialog(
                         )
                     }
 
-                    // Infinite-scroll loading / retry sentinel (NO "Computed on-device" or "Live" footer)
+                    // Infinite-scroll loading / retry sentinel
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Box(
                             modifier = Modifier
@@ -1303,19 +1528,60 @@ fun AnimeTasteFullScreenDialog(
     }
 }
 
+private class SpiralChartPaints(
+    val tickPaint: Paint,
+    val namePaint: Paint,
+    val pctPaint: Paint,
+    val hubPctPaint: Paint,
+    val hubNamePaint: Paint
+)
+
 @Composable
 private fun FullSpiralBarChartCanvas(
     genres: List<TasteGenreEntry>,
     focusedGenre: String?,
-    timelineSec: Float,
-    glowPulse: Float,
+    sweepProgress: Float,
     modifier: Modifier = Modifier
 ) {
+    val density = LocalDensity.current
+    val n = genres.size.coerceAtLeast(1)
+
+    // Pre-allocate Paint objects once outside Canvas draw loop for smooth 60fps rendering
+    val paints = remember(density, n) {
+        val sansNormal = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        val sansBold = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        with(density) {
+            SpiralChartPaints(
+                tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    textSize = 9.sp.toPx()
+                    color = TasteSoft.copy(alpha = 0.48f).toArgb()
+                    typeface = sansNormal
+                },
+                namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    textSize = (if (n > 10) 8.5.sp else 10.sp).toPx()
+                    typeface = sansBold
+                },
+                pctPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    textSize = (if (n > 10) 8.sp else 9.sp).toPx()
+                    typeface = sansBold
+                },
+                hubPctPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = sansBold
+                    textAlign = Paint.Align.CENTER
+                },
+                hubNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = TasteSoft.toArgb()
+                    typeface = sansNormal
+                    textAlign = Paint.Align.CENTER
+                }
+            )
+        }
+    }
+
     Canvas(modifier = modifier) {
         val cx = size.width / 2f
         val cy = size.height / 2f
         val minDim = size.minDimension
-        val n = genres.size.coerceAtLeast(1)
         val rOuter = minDim * 0.405f
         val rInner = minDim * when {
             n > 14 -> 0.115f
@@ -1328,62 +1594,55 @@ private fun FullSpiralBarChartCanvas(
         val startAngle = -(PI / 2.0).toFloat()
         val maxSweep = (PI * 1.66).toFloat()
 
-        // Soft bloom behind the spiral chart
+        // Soft ambient glow behind the spiral chart
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    TasteViolet.copy(alpha = 0.18f * glowPulse),
-                    TasteCoral.copy(alpha = 0.08f * glowPulse),
+                    TasteViolet.copy(alpha = 0.15f),
+                    TasteCoral.copy(alpha = 0.06f),
                     Color.Transparent
                 ),
                 center = Offset(cx, cy),
-                radius = rOuter * 1.16f
+                radius = rOuter * 1.14f
             ),
-            radius = rOuter * 1.16f,
+            radius = rOuter * 1.14f,
             center = Offset(cx, cy)
         )
 
-        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 9.sp.toPx()
-            color = TasteSoft.copy(alpha = 0.45f).toArgb()
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        }
-
         // Radial scale ticks at 0%, 25%, 50%, 75%, 100%
-        listOf(0f to "0%", 0.25f to "25%", 0.5f to "50%", 0.75f to "75%", 1f to "100%").forEach { (frac, label) ->
+        val ticks = arrayOf(0f to "0%", 0.25f to "25%", 0.5f to "50%", 0.75f to "75%", 1f to "100%")
+        val tickInner = rInner - 6.dp.toPx()
+        val tickOuter = rOuter + 10.dp.toPx()
+        val labelRadius = rOuter + 20.dp.toPx()
+        val textOffsetY = 3.dp.toPx()
+        for ((frac, label) in ticks) {
             val a = startAngle + frac * maxSweep
             val cosA = cos(a)
             val sinA = sin(a)
             drawLine(
                 color = Color.White.copy(alpha = if (frac == 0f) 0.16f else 0.06f),
-                start = Offset(cx + (rInner - 6.dp.toPx()) * cosA, cy + (rInner - 6.dp.toPx()) * sinA),
-                end = Offset(cx + (rOuter + 10.dp.toPx()) * cosA, cy + (rOuter + 10.dp.toPx()) * sinA),
+                start = Offset(cx + tickInner * cosA, cy + tickInner * sinA),
+                end = Offset(cx + tickOuter * cosA, cy + tickOuter * sinA),
                 strokeWidth = if (frac == 0f) 1.1.dp.toPx() else 0.8.dp.toPx()
             )
-            val lx = cx + (rOuter + 20.dp.toPx()) * cosA
-            val ly = cy + (rOuter + 20.dp.toPx()) * sinA + 3.dp.toPx()
-            val w = tickPaint.measureText(label)
+            val lx = cx + labelRadius * cosA
+            val ly = cy + labelRadius * sinA + textOffsetY
+            val w = paints.tickPaint.measureText(label)
             val tx = when {
                 cosA > 0.22f -> lx
                 cosA < -0.22f -> lx - w
                 else -> lx - w / 2f
             }
             drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawText(label, tx, ly, tickPaint)
+                canvas.nativeCanvas.drawText(label, tx, ly, paints.tickPaint)
             }
         }
 
-        val namePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = (if (n > 10) 8.5.sp else 10.sp).toPx()
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        }
-        val pctPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = (if (n > 10) 8.sp else 9.sp).toPx()
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        }
-
-        val staggerStep = min(0.08f, 0.8f / n)
         val showInlineLabels = trackStep >= 10.dp.toPx()
+        val labelAlpha = ((sweepProgress - 0.35f) / 0.65f).coerceIn(0f, 1f)
+        val dotRadius = (barWidth * 0.23f).coerceAtLeast(2.dp.toPx())
+        val padLeft = 10.dp.toPx()
+        val minLeft = 4.dp.toPx()
 
         genres.forEachIndexed { idx, g ->
             val rStart = rOuter - idx * trackStep
@@ -1394,21 +1653,19 @@ private fun FullSpiralBarChartCanvas(
                 else -> 0.18f
             }
 
-            // Full-scale background spiral track groove
-            val trackPath = buildArchimedeanPath(cx, cy, rStart, spiralDrop, startAngle, maxSweep, 100)
+            // Full-scale background spiral track groove (40 vertices max for 60fps smoothness)
+            val trackPath = buildArchimedeanPath(cx, cy, rStart, spiralDrop, startAngle, maxSweep, 40)
             drawPath(
                 path = trackPath,
-                color = Color.White.copy(alpha = 0.05f * dimFactor),
+                color = Color.White.copy(alpha = 0.055f * dimFactor),
                 style = Stroke(width = barWidth, cap = StrokeCap.Round)
             )
 
             // Animated colored spiral chart bar
-            val barProgress = TasteEase.transform(
-                ((timelineSec - (0.25f + idx * staggerStep)) / 1.05f).coerceIn(0f, 1f)
-            )
-            val drawnFrac = valueFrac * barProgress
+            val drawnFrac = valueFrac * sweepProgress
             if (drawnFrac > 0.01f) {
                 val valSweep = drawnFrac * maxSweep
+                val barSteps = max(16, (40 * drawnFrac).roundToInt())
                 val barPath = buildArchimedeanPath(
                     cx = cx,
                     cy = cy,
@@ -1416,12 +1673,7 @@ private fun FullSpiralBarChartCanvas(
                     spiralDrop = spiralDrop * drawnFrac,
                     startAngle = startAngle,
                     sweepAngle = valSweep,
-                    steps = max(36, (100 * drawnFrac).roundToInt())
-                )
-                drawPath(
-                    path = barPath,
-                    color = g.color.copy(alpha = 0.22f * dimFactor),
-                    style = Stroke(width = barWidth + 4.dp.toPx(), cap = StrokeCap.Round)
+                    steps = barSteps
                 )
                 drawPath(
                     path = barPath,
@@ -1433,28 +1685,25 @@ private fun FullSpiralBarChartCanvas(
                 val endR = max(8f, rStart - spiralDrop * drawnFrac)
                 drawCircle(
                     color = TasteSnow.copy(alpha = 0.92f * dimFactor),
-                    radius = (barWidth * 0.23f).coerceAtLeast(2.dp.toPx()),
+                    radius = dotRadius,
                     center = Offset(cx + endR * cos(endAngle), cy + endR * sin(endAngle))
                 )
             }
 
             // Aligned axis label to the left of the 12 o'clock origin
-            if (showInlineLabels) {
-                val labelAlpha = TasteEase.transform(
-                    ((timelineSec - (0.85f + idx * staggerStep)) / 0.45f).coerceIn(0f, 1f)
-                ) * dimFactor
-                if (labelAlpha > 0.02f) {
-                    val nameStr = g.name
-                    val pctStr = " ${g.value}%"
-                    namePaint.color = g.color.copy(alpha = labelAlpha).toArgb()
-                    pctPaint.color = TasteGold.copy(alpha = labelAlpha).toArgb()
-                    val totalW = namePaint.measureText(nameStr) + pctPaint.measureText(pctStr)
-                    val xStart = (cx - 10.dp.toPx() - totalW).coerceAtLeast(4.dp.toPx())
-                    val yBase = cy - rStart + 3.dp.toPx()
-                    drawIntoCanvas { canvas ->
-                        canvas.nativeCanvas.drawText(nameStr, xStart, yBase, namePaint)
-                        canvas.nativeCanvas.drawText(pctStr, xStart + namePaint.measureText(nameStr), yBase, pctPaint)
-                    }
+            if (showInlineLabels && labelAlpha > 0.02f) {
+                val effectiveAlpha = labelAlpha * dimFactor
+                val nameStr = g.name
+                val pctStr = " ${g.value}%"
+                paints.namePaint.color = g.color.copy(alpha = effectiveAlpha).toArgb()
+                paints.pctPaint.color = TasteGold.copy(alpha = effectiveAlpha).toArgb()
+                val nameW = paints.namePaint.measureText(nameStr)
+                val totalW = nameW + paints.pctPaint.measureText(pctStr)
+                val xStart = (cx - padLeft - totalW).coerceAtLeast(minLeft)
+                val yBase = cy - rStart + textOffsetY
+                drawIntoCanvas { canvas ->
+                    canvas.nativeCanvas.drawText(nameStr, xStart, yBase, paints.namePaint)
+                    canvas.nativeCanvas.drawText(pctStr, xStart + nameW, yBase, paints.pctPaint)
                 }
             }
         }
@@ -1479,26 +1728,17 @@ private fun FullSpiralBarChartCanvas(
         )
 
         if (activeGenre != null) {
-            val hubPctPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = (hubRadius * 0.48f).coerceIn(14.sp.toPx(), 23.sp.toPx())
-                color = activeGenre.color.toArgb()
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                textAlign = Paint.Align.CENTER
-            }
-            val hubNamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = (hubRadius * 0.21f).coerceIn(8.5.sp.toPx(), 11.sp.toPx())
-                color = TasteSoft.toArgb()
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-                textAlign = Paint.Align.CENTER
-            }
+            paints.hubPctPaint.textSize = (hubRadius * 0.48f).coerceIn(14.sp.toPx(), 23.sp.toPx())
+            paints.hubPctPaint.color = activeGenre.color.toArgb()
+            paints.hubNamePaint.textSize = (hubRadius * 0.21f).coerceIn(8.5.sp.toPx(), 11.sp.toPx())
             val shortName = if (activeGenre.name.length > 13) {
                 activeGenre.name.take(12) + "…"
             } else {
                 activeGenre.name
             }
             drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.drawText("${activeGenre.value}%", cx, cy + 2.dp.toPx(), hubPctPaint)
-                canvas.nativeCanvas.drawText(shortName, cx, cy + 16.dp.toPx(), hubNamePaint)
+                canvas.nativeCanvas.drawText("${activeGenre.value}%", cx, cy + 2.dp.toPx(), paints.hubPctPaint)
+                canvas.nativeCanvas.drawText(shortName, cx, cy + 16.dp.toPx(), paints.hubNamePaint)
             }
         }
     }
@@ -1509,7 +1749,6 @@ private fun FullSpiralBarChartCanvas(
 private fun ExploreSizedTasteRecommendationCard(
     item: TasteRecommendationItem,
     posterUrl: String?,
-    cardAlpha: Float,
     ringProgress: Float,
     onClick: () -> Unit
 ) {
@@ -1519,7 +1758,6 @@ private fun ExploreSizedTasteRecommendationCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .alpha(cardAlpha)
             .pointerHoverIcon(PointerIcon.Hand)
     ) {
         Surface(
@@ -1555,7 +1793,7 @@ private fun ExploreSizedTasteRecommendationCard(
                         )
                 )
 
-                // Floating top-right animated match% ring badge
+                // Floating top-right match% ring badge
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)

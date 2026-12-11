@@ -1,9 +1,55 @@
 // ============================================================================
-// ANIME UNIVERSE — ANIME TASTE ENGINE, SPIRAL BAR CHART & INFINITE RECS
-// 100% real behavioral taste profile (Rated, Finished, Watching, Dropped),
-// true Archimedean spiral bar chart plotting all detected genres, and
-// infinite-scroll live AniList recommendations in Explore-sized 2:3 cards.
+// ANIME UNIVERSE — MY ANIME TASTE ENGINE, SPIRAL CHART & INFINITE RECS
+// 100% real behavioral taste (Rated, Finished, Watching, Dropped) merging
+// watch history + own reviews, strictly filtered to the 18 official anime
+// genres, with instant signature-memoized calculation & background prefetch.
 // ============================================================================
+
+const OFFICIAL_ANIME_GENRES = [
+  'Action',
+  'Adventure',
+  'Comedy',
+  'Drama',
+  'Ecchi',
+  'Fantasy',
+  'Horror',
+  'Mahou Shoujo',
+  'Mecha',
+  'Music',
+  'Mystery',
+  'Psychological',
+  'Romance',
+  'Sci-Fi',
+  'Slice of Life',
+  'Sports',
+  'Supernatural',
+  'Thriller'
+];
+
+const OFFICIAL_GENRE_CANONICAL_MAP = new Map([
+  ['action', 'Action'],
+  ['adventure', 'Adventure'],
+  ['comedy', 'Comedy'],
+  ['drama', 'Drama'],
+  ['ecchi', 'Ecchi'],
+  ['fantasy', 'Fantasy'],
+  ['horror', 'Horror'],
+  ['mahou shoujo', 'Mahou Shoujo'],
+  ['magical girl', 'Mahou Shoujo'],
+  ['mecha', 'Mecha'],
+  ['music', 'Music'],
+  ['mystery', 'Mystery'],
+  ['psychological', 'Psychological'],
+  ['romance', 'Romance'],
+  ['sci-fi', 'Sci-Fi'],
+  ['sci fi', 'Sci-Fi'],
+  ['science fiction', 'Sci-Fi'],
+  ['slice of life', 'Slice of Life'],
+  ['slice-of-life', 'Slice of Life'],
+  ['sports', 'Sports'],
+  ['supernatural', 'Supernatural'],
+  ['thriller', 'Thriller']
+]);
 
 const CANONICAL_GENRE_COLORS = {
   Fantasy: '#B8A4FF',
@@ -26,27 +72,6 @@ const CANONICAL_GENRE_COLORS = {
   Ecchi: '#F5C49E'
 };
 
-const DISTINCT_PALETTE_POOL = [
-  '#B8A4FF', // violet
-  '#FFA896', // coral
-  '#E5D2AC', // warm gold
-  '#9FE5B8', // mint green
-  '#C4B0FF', // lavender
-  '#FFBCA8', // peach
-  '#F0E0B8', // cream
-  '#8FD8FF', // sky ice
-  '#FF94A8', // rose coral
-  '#9EE8E0', // aqua mist
-  '#D5A6FF', // orchid
-  '#B4EA9C', // spring sage
-  '#FFB88C', // apricot
-  '#F7C9E8', // blush quartz
-  '#9BB8FF', // periwinkle
-  '#F29EB8', // berry silk
-  '#FFC4DC', // sakura
-  '#F5C49E'  // amber cream
-];
-
 const COUNT_WORDS = [
   'Zero',
   'One',
@@ -60,16 +85,31 @@ const COUNT_WORDS = [
   'Nine',
   'Ten',
   'Eleven',
-  'Twelve'
+  'Twelve',
+  'Thirteen',
+  'Fourteen',
+  'Fifteen',
+  'Sixteen',
+  'Seventeen',
+  'Eighteen'
 ];
 
 // ============================================================================
-// REAL ANILIST GENRE CACHE (for vault items missing local genres — NEVER faked)
+// INSTANT MEMORY + LOCALSTORAGE CACHES (GENRES, PROFILE MEMO, PREFETCHED RECS)
 // ============================================================================
 
-const GENRE_CACHE_STORAGE_KEY = 'au_taste_genre_cache_v1';
+const GENRE_CACHE_STORAGE_KEY = 'au_taste_genre_cache_v2';
 const vaultGenreCache = new Map();
 let genreHydrationInFlight = null;
+
+// Signature-keyed profile memoization so re-renders cost 0ms
+let lastProfileSignature = '';
+let lastComputedProfile = null;
+
+// Prefetched infinite-scroll recommendation session cache (keyed by profile.signature)
+const REC_SESSION_TTL_MS = 15 * 60 * 1000;
+const recSessionCache = new Map();
+const recPrefetchInFlight = new Map();
 
 function loadVaultGenreCache() {
   if (typeof localStorage === 'undefined') return;
@@ -81,7 +121,8 @@ function loadVaultGenreCache() {
       for (const [k, v] of Object.entries(parsed)) {
         const id = Number(k);
         if (id > 0 && Array.isArray(v) && v.length > 0) {
-          vaultGenreCache.set(id, v.map(String));
+          const clean = v.map(normalizeOfficialGenre).filter(Boolean);
+          if (clean.length > 0) vaultGenreCache.set(id, clean);
         }
       }
     }
@@ -118,31 +159,27 @@ function normalizeTitleKey(str) {
     .trim();
 }
 
-function normalizeGenreName(raw) {
-  const cleaned = String(raw || '').trim();
+/**
+ * Strictly maps raw genre strings to one of the 18 official anime genres.
+ * Drops subgenre/theme MediaTags (e.g. "Male Protagonist", "Shounen", "Isekai")
+ * so the chart NEVER explodes to 94 tags.
+ */
+function normalizeOfficialGenre(raw) {
+  const cleaned = String(raw || '').trim().toLowerCase();
   if (!cleaned) return '';
-  const low = cleaned.toLowerCase();
-  if (low === 'slice of life' || low === 'slice-of-life') return 'Slice of Life';
-  if (low === 'sci-fi' || low === 'sci fi' || low === 'science fiction') return 'Sci-Fi';
-  if (low === 'mahou shoujo') return 'Mahou Shoujo';
-  if (low === 'hentai' || low === 'erotica' || low === 'adult' || low === 'donghua') return '';
-  return cleaned;
+  return OFFICIAL_GENRE_CANONICAL_MAP.get(cleaned) || '';
 }
 
-function extractEntryGenres(entry, knownById = null) {
-  if (!entry) return [];
-  let raw = entry.genres;
-  const animeId = Number(entry.animeId || entry.id || 0);
-  if ((!Array.isArray(raw) || raw.length === 0) && typeof raw !== 'string') {
-    if (animeId > 0 && vaultGenreCache.has(animeId)) {
+function extractOfficialGenres(rawGenres, animeId, knownById) {
+  let raw = rawGenres;
+  const hasRaw =
+    (Array.isArray(raw) && raw.length > 0) ||
+    (typeof raw === 'string' && raw.trim().length > 0);
+
+  if (!hasRaw && animeId > 0) {
+    if (vaultGenreCache.has(animeId)) {
       raw = vaultGenreCache.get(animeId);
-    } else if (animeId > 0 && knownById && knownById.has(animeId)) {
-      raw = knownById.get(animeId);
-    }
-  } else if (typeof raw === 'string' && !raw.trim()) {
-    if (animeId > 0 && vaultGenreCache.has(animeId)) {
-      raw = vaultGenreCache.get(animeId);
-    } else if (animeId > 0 && knownById && knownById.has(animeId)) {
+    } else if (knownById && knownById.has(animeId)) {
       raw = knownById.get(animeId);
     }
   }
@@ -153,43 +190,38 @@ function extractEntryGenres(entry, knownById = null) {
   } else if (typeof raw === 'string' && raw.trim()) {
     arr = raw.split(/[,|]/);
   }
+
   const seen = new Set();
   const out = [];
   for (const g of arr) {
-    const norm = normalizeGenreName(g);
+    const norm = normalizeOfficialGenre(g);
     if (norm && !seen.has(norm)) {
       seen.add(norm);
       out.push(norm);
     }
   }
+
+  // If raw only had subgenre tags (0 official genres), fall back to cached official AniList genres
+  if (out.length === 0 && animeId > 0 && vaultGenreCache.has(animeId)) {
+    for (const g of vaultGenreCache.get(animeId)) {
+      const norm = normalizeOfficialGenre(g);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+  }
+
   return out;
 }
 
-function pickDistinctGenreColor(genreName, usedColors, fallbackIdx = 0) {
-  const canonical = CANONICAL_GENRE_COLORS[genreName];
-  if (canonical && !usedColors.has(canonical)) {
-    usedColors.add(canonical);
-    return canonical;
-  }
-  for (const hex of DISTINCT_PALETTE_POOL) {
-    if (!usedColors.has(hex)) {
-      usedColors.add(hex);
-      return hex;
-    }
-  }
-  return DISTINCT_PALETTE_POOL[fallbackIdx % DISTINCT_PALETTE_POOL.length];
-}
-
 /**
- * Fetches real AniList genres for any behavioral vault items missing genres locally.
- * Returns true if new genre data was loaded (caller should re-render the Taste view).
+ * Fetches official AniList genres for any behavioral entries lacking official genres locally.
  */
 export async function hydrateMissingVaultGenres(ids = []) {
   const missing = [...new Set(ids.map(Number).filter((id) => id > 0 && !vaultGenreCache.has(id)))].slice(0, 50);
   if (missing.length === 0) return false;
-  if (genreHydrationInFlight) {
-    return genreHydrationInFlight;
-  }
+  if (genreHydrationInFlight) return genreHydrationInFlight;
 
   genreHydrationInFlight = (async () => {
     try {
@@ -214,13 +246,19 @@ export async function hydrateMissingVaultGenres(ids = []) {
       let changed = false;
       for (const m of media) {
         const id = Number(m?.id || 0);
-        const gs = Array.isArray(m?.genres) ? m.genres.filter(Boolean) : [];
+        const gs = Array.isArray(m?.genres)
+          ? m.genres.map(normalizeOfficialGenre).filter(Boolean)
+          : [];
         if (id > 0 && gs.length > 0) {
           vaultGenreCache.set(id, gs);
           changed = true;
         }
       }
-      if (changed) saveVaultGenreCache();
+      if (changed) {
+        saveVaultGenreCache();
+        lastProfileSignature = '';
+        lastComputedProfile = null;
+      }
       return changed;
     } catch (_) {
       return false;
@@ -232,18 +270,58 @@ export async function hydrateMissingVaultGenres(ids = []) {
   return genreHydrationInFlight;
 }
 
+function buildInputSignature(vault, communityReviews, currentUserId) {
+  const vList = Array.isArray(vault) ? vault : [];
+  const cList = Array.isArray(communityReviews) ? communityReviews : [];
+  const uid = String(currentUserId || '');
+  let vHash = 0;
+  for (let i = 0; i < vList.length; i++) {
+    const it = vList[i];
+    if (!it) continue;
+    const id = Number(it.animeId || it.id || 0);
+    const r = Math.round(Number(it.rating10 ?? it.rating ?? 0) * 10);
+    const ep = Number(it.watchedEpisodeCount || 0);
+    const st = String(it.status || '').charCodeAt(0) || 0;
+    const gc = Array.isArray(it.genres) ? it.genres.length : 0;
+    vHash = ((vHash * 31) ^ (id * 17 + r * 7 + ep * 3 + st + gc)) | 0;
+  }
+  let cCount = 0;
+  let cHash = 0;
+  if (uid) {
+    for (let i = 0; i < cList.length; i++) {
+      const r = cList[i];
+      if (!r || String(r.user_id || r.userId || '') !== uid) continue;
+      cCount += 1;
+      const id = Number(r.anime_id || r.animeId || 0);
+      const rt = Math.round(Number(r.rating || 0) * 10);
+      cHash = ((cHash * 31) ^ (id * 13 + rt * 5)) | 0;
+    }
+  }
+  return `${vList.length}:${vHash}|${uid}:${cCount}:${cHash}|gc:${vaultGenreCache.size}`;
+}
+
 /**
- * Computes ONLY the user's real Anime Taste profile from 4 behavioral inputs:
- *  1. RATED     (highest weight — supports 0.1–5.0 star scale & legacy 1–10 scale)
- *  2. FINISHED  (high positive weight)
- *  3. WATCHING  (medium positive weight)
- *  4. DROPPED   (negative weight)
+ * Computes ONLY the user's real Anime Taste profile by merging:
+ *  - Watchlist entries (Rated, Finished, Watching, Dropped)
+ *  - User's own community ratings/reviews (deduplicated by anime ID)
  *
- * NEVER fakes or fabricates genres. If there is no real behavioral data yet,
- * returns genres: [] and hasRealTaste: false.
+ * Strictly uses the 18 official anime genres and memoizes by input signature
+ * so calculation is instantaneous (< 1ms fresh, 0ms cached).
  */
-export function computeAnimeTasteProfile(vault, knownCatalog = null) {
+export function computeAnimeTasteProfile(
+  vault,
+  knownCatalog = null,
+  communityReviews = null,
+  currentUserId = null
+) {
+  const signature = buildInputSignature(vault, communityReviews, currentUserId);
+  if (lastComputedProfile && lastProfileSignature === signature) {
+    return lastComputedProfile;
+  }
+
   const list = Array.isArray(vault) ? vault : [];
+  const cList = Array.isArray(communityReviews) ? communityReviews : [];
+  const uid = String(currentUserId || '');
 
   const knownById = new Map();
   if (Array.isArray(knownCatalog)) {
@@ -255,90 +333,154 @@ export function computeAnimeTasteProfile(vault, knownCatalog = null) {
     }
   }
 
+  // Merge user's vault + own community reviews into one deduplicated map per anime
+  const mergedEntries = new Map();
+  let syntheticIdx = 0;
+
+  for (const item of list) {
+    if (!item) continue;
+    const animeId = Number(item.animeId || item.id || 0);
+    const key = animeId > 0 ? `id:${animeId}` : `syn:${++syntheticIdx}`;
+    const status = String(item.status || '').toLowerCase();
+    const rawRating = Number(item.rating10 ?? item.rating ?? 0);
+    const watchedEps = Number(item.watchedEpisodeCount || 0);
+
+    const isCompleted = status === 'completed' || Boolean(item.isWatched);
+    const isDropped = status === 'dropped';
+    const isWatching =
+      status === 'watching' || (!isCompleted && !isDropped && watchedEps > 0);
+    const isRated = Number.isFinite(rawRating) && rawRating > 0;
+    const isOnHold = status === 'on_hold';
+
+    const titles = [item.titleEnglish, item.titleRomaji, item.titleNative, item.title].filter(Boolean);
+    const displayTitle = item.titleEnglish || item.titleRomaji || item.title || '';
+    const genres = extractOfficialGenres(item.genres, animeId, knownById);
+
+    mergedEntries.set(key, {
+      animeId,
+      isCompleted,
+      isDropped,
+      isWatching,
+      isOnHold,
+      isRated,
+      rawRating: isRated ? rawRating : 0,
+      titles,
+      displayTitle,
+      genres
+    });
+  }
+
+  // Merge user's own community reviews/ratings seamlessly (deduplicated by animeId)
+  if (uid && cList.length > 0) {
+    for (const rev of cList) {
+      if (!rev || String(rev.user_id || rev.userId || '') !== uid) continue;
+      const animeId = Number(rev.anime_id || rev.animeId || 0);
+      if (animeId <= 0) continue;
+      const key = `id:${animeId}`;
+      const revRating = Number(rev.rating || 0);
+      const revRated = Number.isFinite(revRating) && revRating > 0;
+      const revHasNotes = Boolean(String(rev.review_notes || rev.reviewNotes || '').trim());
+      if (!revRated && !revHasNotes) continue;
+
+      const revGenres = extractOfficialGenres(rev.genres, animeId, knownById);
+      const revTitle = String(rev.anime_title || rev.animeTitle || '').trim();
+      const existing = mergedEntries.get(key);
+
+      if (existing) {
+        if (!existing.isRated && revRated) {
+          existing.isRated = true;
+          existing.rawRating = revRating;
+        }
+        if (existing.genres.length === 0 && revGenres.length > 0) {
+          existing.genres = revGenres;
+        } else if (revGenres.length > 0) {
+          const set = new Set(existing.genres);
+          for (const g of revGenres) {
+            if (!set.has(g)) {
+              set.add(g);
+              existing.genres.push(g);
+            }
+          }
+        }
+        if (revTitle) {
+          existing.titles.push(revTitle);
+          if (!existing.displayTitle) existing.displayTitle = revTitle;
+        }
+      } else {
+        mergedEntries.set(key, {
+          animeId,
+          isCompleted: true, // reviewing/rating an anime indicates watched engagement
+          isDropped: false,
+          isWatching: false,
+          isOnHold: false,
+          isRated: revRated,
+          rawRating: revRated ? revRating : 0,
+          titles: revTitle ? [revTitle] : [],
+          displayTitle: revTitle,
+          genres: revGenres
+        });
+      }
+    }
+  }
+
   const genreScores = new Map();
   const excludedIds = new Set();
   const excludedTitles = new Set();
   const missingGenreIds = [];
   let behavioralCount = 0;
 
-  for (const item of list) {
-    if (!item) continue;
-    const status = String(item.status || '').toLowerCase();
-    const rawRating = Number(item.rating10 ?? item.rating ?? 0);
-    const watchedEps = Number(item.watchedEpisodeCount || 0);
-    const animeId = Number(item.animeId || item.id || 0);
+  for (const entry of mergedEntries.values()) {
+    const hasSignal =
+      entry.isCompleted || entry.isWatching || entry.isDropped || entry.isRated;
 
-    const isCompleted = status === 'completed' || Boolean(item.isWatched);
-    const isDropped = status === 'dropped';
-    const isWatching =
-      status === 'watching' ||
-      (!isCompleted && !isDropped && watchedEps > 0);
-    const isRated = Number.isFinite(rawRating) && rawRating > 0;
-    const isOnHold = status === 'on_hold';
-
-    // Strictly exclude watched, watching, dropped, on-hold, or rated titles from recommendations
-    if (isCompleted || isWatching || isDropped || isOnHold || isRated) {
-      if (animeId > 0) excludedIds.add(animeId);
-      const tCandidates = [
-        item.titleEnglish,
-        item.titleRomaji,
-        item.titleNative,
-        item.title
-      ];
-      for (const t of tCandidates) {
+    if (hasSignal || entry.isOnHold) {
+      if (entry.animeId > 0) excludedIds.add(entry.animeId);
+      for (const t of entry.titles) {
         const nk = normalizeTitleKey(t);
         if (nk) excludedTitles.add(nk);
       }
     }
 
-    if (!isCompleted && !isWatching && !isDropped && !isRated) {
-      continue;
-    }
+    if (!hasSignal) continue;
     behavioralCount += 1;
 
-    const genres = extractEntryGenres(item, knownById);
-    if (genres.length === 0) {
-      if (animeId > 0) missingGenreIds.push(animeId);
+    if (entry.genres.length === 0) {
+      if (entry.animeId > 0) missingGenreIds.push(entry.animeId);
       continue;
     }
 
-    // Normalize ratings to 5-star scale (app stores 0.1..5.0; support legacy >5 out of 10 too)
     let delta = 0;
-    if (isRated) {
-      const stars5 = rawRating > 5 ? rawRating / 2.0 : rawRating;
+    if (entry.isRated) {
+      const stars5 = entry.rawRating > 5 ? entry.rawRating / 2.0 : entry.rawRating;
       delta += ((stars5 - 2.5) / 2.5) * 4.5;
     }
-    if (isCompleted) {
+    if (entry.isCompleted) {
       delta += 2.4;
-    } else if (isWatching) {
+    } else if (entry.isWatching) {
       delta += 1.5;
-    } else if (isDropped) {
+    } else if (entry.isDropped) {
       delta -= 2.6;
     }
 
-    const displayTitle = item.titleEnglish || item.titleRomaji || item.title || '';
     const refStrength =
-      (isRated ? (rawRating > 5 ? rawRating : rawRating * 2) * 2 : 0) +
-      (isCompleted ? 6 : isWatching ? 3 : 0);
+      (entry.isRated ? (entry.rawRating > 5 ? entry.rawRating : entry.rawRating * 2) * 2 : 0) +
+      (entry.isCompleted ? 6 : entry.isWatching ? 3 : 0);
 
-    for (const g of genres) {
+    for (const g of entry.genres) {
       const rec = genreScores.get(g) || {
         score: 0,
-        posCount: 0,
         bestRefTitle: '',
         bestRefStrength: -1
       };
       rec.score += delta;
-      if (delta > 0) rec.posCount += 1;
-      if (!isDropped && displayTitle && refStrength > rec.bestRefStrength) {
+      if (!entry.isDropped && entry.displayTitle && refStrength > rec.bestRefStrength) {
         rec.bestRefStrength = refStrength;
-        rec.bestRefTitle = displayTitle;
+        rec.bestRefTitle = entry.displayTitle;
       }
       genreScores.set(g, rec);
     }
   }
 
-  // Strictly positive real genres only — NO fake defaults, NO arbitrary cap
   const positiveEntries = Array.from(genreScores.entries())
     .filter(([, data]) => data.score > 0.05)
     .sort((a, b) => b[1].score - a[1].score);
@@ -347,34 +489,25 @@ export function computeAnimeTasteProfile(vault, knownCatalog = null) {
   if (positiveEntries.length > 0) {
     const maxRaw = positiveEntries[0][1].score;
     const topCeiling = Math.min(96, Math.round(80 + Math.min(16, maxRaw * 1.15)));
-    const usedColors = new Set();
 
-    const assigned = positiveEntries.map(([name, data]) => {
+    computedGenres = positiveEntries.map(([name, data]) => {
       const ratio = maxRaw > 0 ? data.score / maxRaw : 0;
-      const pct = Math.round(Math.min(98, Math.max(6, Math.pow(ratio, 0.78) * topCeiling)));
-      return { name, value: pct, bestRefTitle: data.bestRefTitle };
+      const pct = Math.round(Math.min(98, Math.max(8, Math.pow(ratio, 0.78) * topCeiling)));
+      return {
+        name,
+        value: pct,
+        color: CANONICAL_GENRE_COLORS[name] || '#D4B98C',
+        bestRefTitle: data.bestRefTitle
+      };
     });
-
-    const colorMap = new Map();
-    for (const g of assigned) {
-      if (CANONICAL_GENRE_COLORS[g.name] && !usedColors.has(CANONICAL_GENRE_COLORS[g.name])) {
-        usedColors.add(CANONICAL_GENRE_COLORS[g.name]);
-        colorMap.set(g.name, CANONICAL_GENRE_COLORS[g.name]);
-      }
-    }
-    computedGenres = assigned.map((g, idx) => ({
-      name: g.name,
-      value: g.value,
-      color: colorMap.get(g.name) || pickDistinctGenreColor(g.name, usedColors, idx),
-      bestRefTitle: g.bestRefTitle
-    }));
   }
 
   const genreColorMap = new Map(computedGenres.map((g) => [g.name, g.color]));
   const genreValueMap = new Map(computedGenres.map((g) => [g.name, g.value]));
   const genreRefMap = new Map(computedGenres.map((g) => [g.name, g.bestRefTitle || '']));
 
-  return {
+  const result = {
+    signature,
     genres: computedGenres,
     totalAnalyzedSeries: behavioralCount,
     hasRealTaste: computedGenres.length > 0,
@@ -385,22 +518,26 @@ export function computeAnimeTasteProfile(vault, knownCatalog = null) {
     genreValueMap,
     genreRefMap
   };
+
+  lastProfileSignature = signature;
+  lastComputedProfile = result;
+  return result;
 }
 
 // ============================================================================
-// INFINITE-SCROLL REAL ANILIST RECOMMENDATIONS ENGINE
+// INFINITE-SCROLL ANILIST RECOMMENDATIONS + BACKGROUND PREFETCH CACHE
 // ============================================================================
 
 const WHY_PHRASES_PAIR = [
   'Weaves <em>{g1}</em> and <em>{g2}</em> into the exact rhythm you gravitate toward.',
   'Pairs <em>{g1}</em> with <em>{g2}</em> — echoing what stood out in {ref}.',
-  'Built around <em>{g1}</em> and <em>{g2}</em>, matching your strongest watch signals.',
+  'Built around <em>{g1}</em> and <em>{g2}</em>, matching your strongest signals.',
   'Channels the <em>{g1}</em> pull of {ref} with a rich streak of <em>{g2}</em>.'
 ];
 
 const WHY_PHRASES_SINGLE = [
   'Leans deeply into <em>{g1}</em> — aligned with the craft you liked in {ref}.',
-  'A standout <em>{g1}</em> series tailored to your highest-rated shelf.',
+  'A standout <em>{g1}</em> series tailored to your highest-rated picks.',
   'Brings fresh <em>{g1}</em> atmosphere without repeating anything you have watched.'
 ];
 
@@ -411,9 +548,7 @@ function buildHumanWhyHtml(animeId, matchedGenres, profile) {
   const seed = Math.abs(Number(animeId || 0));
 
   if (g1 && g2) {
-    const pool = refTitle
-      ? WHY_PHRASES_PAIR
-      : [WHY_PHRASES_PAIR[0], WHY_PHRASES_PAIR[2]];
+    const pool = refTitle ? WHY_PHRASES_PAIR : [WHY_PHRASES_PAIR[0], WHY_PHRASES_PAIR[2]];
     const tpl = pool[seed % pool.length];
     return tpl
       .replace('{g1}', escapeTasteHtml(g1))
@@ -421,9 +556,7 @@ function buildHumanWhyHtml(animeId, matchedGenres, profile) {
       .replace('{ref}', escapeTasteHtml(refTitle));
   }
   if (g1) {
-    const pool = refTitle
-      ? WHY_PHRASES_SINGLE
-      : [WHY_PHRASES_SINGLE[1], WHY_PHRASES_SINGLE[2]];
+    const pool = refTitle ? WHY_PHRASES_SINGLE : [WHY_PHRASES_SINGLE[1], WHY_PHRASES_SINGLE[2]];
     const tpl = pool[seed % pool.length];
     return tpl
       .replace('{g1}', escapeTasteHtml(g1))
@@ -440,7 +573,7 @@ function scoreMediaAgainstTaste(media, profile) {
     media?.title?.native ||
     'Untitled';
   const rawGenres = Array.isArray(media?.genres)
-    ? media.genres.map(normalizeGenreName).filter(Boolean)
+    ? media.genres.map(normalizeOfficialGenre).filter(Boolean)
     : [];
 
   let weightedSum = 0;
@@ -494,10 +627,69 @@ function scoreMediaAgainstTaste(media, profile) {
 }
 
 /**
- * Fetches the next page of real AniList recommendations tailored to the user's
- * real taste genres, strictly excluding everything in their watch history and
- * already-rendered items. Transitions across stages for true infinite scroll.
+ * Returns cached prefetched recommendations session for this taste signature if fresh.
  */
+export function getCachedTasteRecommendations(profile) {
+  if (!profile || !profile.signature) return null;
+  const entry = recSessionCache.get(profile.signature);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > REC_SESSION_TTL_MS) {
+    recSessionCache.delete(profile.signature);
+    return null;
+  }
+  return entry;
+}
+
+/**
+ * Silently prefetches page 1 of recommendations while the user is on Profile,
+ * so opening "My Anime Taste" renders posters instantaneously with zero wait.
+ */
+export function prefetchAnimeTasteRecommendations(profile) {
+  if (!profile || !profile.hasRealTaste || !profile.signature) return Promise.resolve(null);
+  const existing = getCachedTasteRecommendations(profile);
+  if (existing && existing.items.length > 0) return Promise.resolve(existing);
+  if (recPrefetchInFlight.has(profile.signature)) {
+    return recPrefetchInFlight.get(profile.signature);
+  }
+
+  const seenIds = new Set();
+  const promise = fetchAnimeTasteRecommendationsPage(profile, { page: 1, stage: 1, seenIds })
+    .then((res) => {
+      if (res.items.length > 0) {
+        const session = {
+          ts: Date.now(),
+          items: res.items,
+          nextPage: res.nextPage,
+          nextStage: res.nextStage,
+          hasMore: res.hasMore,
+          seenIds
+        };
+        recSessionCache.set(profile.signature, session);
+        return session;
+      }
+      return null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      recPrefetchInFlight.delete(profile.signature);
+    });
+
+  recPrefetchInFlight.set(profile.signature, promise);
+  return promise;
+}
+
+export function updateCachedTasteRecommendations(profile, items, nextPage, nextStage, hasMore, seenIds) {
+  if (!profile || !profile.signature) return;
+  recSessionCache.set(profile.signature, {
+    ts: Date.now(),
+    items,
+    nextPage,
+    nextStage,
+    hasMore,
+    seenIds
+  });
+}
+
 export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
   if (!profile || !profile.hasRealTaste || profile.genres.length === 0) {
     return { items: [], nextPage: 1, nextStage: 1, hasMore: false, error: null };
@@ -548,7 +740,6 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
   let attempts = 0;
   let hasMore = true;
 
-  // Fetch up to 2 AniList pages per scroll tick if heavy watch-history filtering empties a batch
   while (collected.length < 12 && attempts < 2 && hasMore) {
     attempts += 1;
     const variables = {
@@ -623,12 +814,10 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
 }
 
 // ============================================================================
-// TRUE SPIRAL CHART GEOMETRY — CONCENTRIC ARCHIMEDEAN SPIRAL BAR CHART
-// Bold curved spiral ribbons on dedicated spiral tracks (NOT thin spaghetti lines)
-// with radial 0–100% scale rings, aligned axis labels & interactive center hub.
+// LIGHTWEIGHT 60FPS SPIRAL BAR CHART SVG (ZERO GPU DROP-SHADOWS / ZERO BLUR)
 // ============================================================================
 
-function buildArchimedeanBarPath(cx, cy, rStart, spiralDrop, startAngle, sweepAngle, steps = 120) {
+function buildArchimedeanBarPath(cx, cy, rStart, spiralDrop, startAngle, sweepAngle, steps = 44) {
   const pts = [];
   for (let s = 0; s <= steps; s++) {
     const t = s / steps;
@@ -641,10 +830,6 @@ function buildArchimedeanBarPath(cx, cy, rStart, spiralDrop, startAngle, sweepAn
   return pts.join(' ');
 }
 
-/**
- * Compact mini spiral bar chart badge used inside the Profile screen "Anime Taste" card.
- * Never draws fake genre data when genres is empty.
- */
 export function renderAnimeTasteMiniSpiralSvg(genres) {
   const list = Array.isArray(genres) ? genres.slice(0, 6) : [];
   const cx = 44;
@@ -673,9 +858,9 @@ export function renderAnimeTasteMiniSpiralSvg(genres) {
     .map((g, i) => {
       const rStart = rOuter - i * step;
       const drop = step * 0.45;
-      const bgD = buildArchimedeanBarPath(cx, cy, rStart, drop, startAngle, maxSweep, 48);
-      const valSweep = Math.max(0.28, (Math.max(6, Math.min(100, g.value)) / 100) * maxSweep);
-      const fgD = buildArchimedeanBarPath(cx, cy, rStart, drop * (valSweep / maxSweep), startAngle, valSweep, 48);
+      const bgD = buildArchimedeanBarPath(cx, cy, rStart, drop, startAngle, maxSweep, 28);
+      const valSweep = Math.max(0.28, (Math.max(8, Math.min(100, g.value)) / 100) * maxSweep);
+      const fgD = buildArchimedeanBarPath(cx, cy, rStart, drop * (valSweep / maxSweep), startAngle, valSweep, 28);
       return `
         <path d="${bgD}" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="${barW.toFixed(1)}" stroke-linecap="round"/>
         <path d="${fgD}" fill="none" stroke="${g.color}" stroke-width="${barW.toFixed(1)}" stroke-linecap="round" opacity="0.96"/>
@@ -691,25 +876,18 @@ export function renderAnimeTasteMiniSpiralSvg(genres) {
   `;
 }
 
-/**
- * Renders the true Archimedean Spiral Bar Chart SVG plotting EVERY real genre.
- * Each genre occupies its own thick curved spiral ribbon track sweeping clockwise
- * from 12 o'clock proportionally to its exact %, with radial scale guides, aligned
- * genre labels on the axis, and an interactive center stat readout.
- */
 function renderFullSpiralChartSvg(genres) {
   const CX = 320;
   const CY = 320;
   const n = genres.length;
   const R_OUTER = 256;
-  const R_INNER = n > 14 ? 62 : n > 10 ? 74 : 88;
+  const R_INNER = n > 14 ? 64 : n > 10 ? 76 : 90;
   const trackStep = (R_OUTER - R_INNER) / Math.max(n, 1);
-  const barWidth = Math.min(20, Math.max(6.8, trackStep * 0.64));
-  const spiralDrop = Math.min(trackStep * 0.56, 14);
-  const START_ANGLE = -Math.PI / 2; // 12 o'clock
-  const MAX_SWEEP = Math.PI * 1.66; // ~300° spiral sweep, leaving a clean 60° label axis wedge
+  const barWidth = Math.min(19, Math.max(7.2, trackStep * 0.64));
+  const spiralDrop = Math.min(trackStep * 0.54, 13);
+  const START_ANGLE = -Math.PI / 2;
+  const MAX_SWEEP = Math.PI * 1.66;
 
-  // Radial scale ticks at 0%, 25%, 50%, 75%, 100%
   const scaleMarks = [
     { frac: 0, label: '0%' },
     { frac: 0.25, label: '25%' },
@@ -743,10 +921,10 @@ function renderFullSpiralChartSvg(genres) {
   const barsHtml = genres
     .map((g, i) => {
       const rStart = R_OUTER - i * trackStep;
-      const valueFrac = Math.max(0.06, Math.min(1, g.value / 100));
+      const valueFrac = Math.max(0.08, Math.min(1, g.value / 100));
       const valSweep = valueFrac * MAX_SWEEP;
 
-      const trackD = buildArchimedeanBarPath(CX, CY, rStart, spiralDrop, START_ANGLE, MAX_SWEEP, 128);
+      const trackD = buildArchimedeanBarPath(CX, CY, rStart, spiralDrop, START_ANGLE, MAX_SWEEP, 44);
       const barD = buildArchimedeanBarPath(
         CX,
         CY,
@@ -754,7 +932,7 @@ function renderFullSpiralChartSvg(genres) {
         spiralDrop * valueFrac,
         START_ANGLE,
         valSweep,
-        Math.max(48, Math.round(128 * valueFrac))
+        Math.max(20, Math.round(44 * valueFrac))
       );
 
       const endAngle = START_ANGLE + valSweep;
@@ -762,14 +940,12 @@ function renderFullSpiralChartSvg(genres) {
       const tipX = CX + endR * Math.cos(endAngle);
       const tipY = CY + endR * Math.sin(endAngle);
 
-      // Clean horizontal label aligned immediately left of the 12 o'clock bar origin
       const labelX = CX - 12;
       const labelY = CY - rStart + 3.5;
-      const showInlineLabel = trackStep >= 11.5;
+      const showInlineLabel = trackStep >= 11.2;
 
-      const staggerStep = Math.min(0.085, 0.9 / Math.max(n, 1));
-      const barDelay = (0.35 + i * staggerStep).toFixed(2);
-      const labelDelay = (0.95 + i * staggerStep).toFixed(2);
+      const barDelay = (0.06 + i * 0.032).toFixed(2);
+      const labelDelay = (0.22 + i * 0.025).toFixed(2);
 
       const inlineLabelHtml = showInlineLabel
         ? `
@@ -797,7 +973,7 @@ function renderFullSpiralChartSvg(genres) {
             class="au-taste-spiral-track"
             d="${trackD}"
             fill="none"
-            stroke="rgba(255,255,255,0.048)"
+            stroke="rgba(255,255,255,0.05)"
             stroke-width="${barWidth.toFixed(1)}"
             stroke-linecap="round"
           />
@@ -809,13 +985,13 @@ function renderFullSpiralChartSvg(genres) {
             stroke-width="${barWidth.toFixed(1)}"
             stroke-linecap="round"
             pathLength="1"
-            style="animation-delay:${barDelay}s;filter:drop-shadow(0 0 8px ${g.color}66);"
+            style="animation-delay:${barDelay}s;"
           />
           <circle
             class="au-taste-tip-node"
             cx="${tipX.toFixed(1)}"
             cy="${tipY.toFixed(1)}"
-            r="${Math.max(2.4, barWidth * 0.24).toFixed(1)}"
+            r="${Math.max(2.3, barWidth * 0.23).toFixed(1)}"
             fill="#F4F4FA"
             style="animation-delay:${labelDelay}s;"
           />
@@ -825,14 +1001,14 @@ function renderFullSpiralChartSvg(genres) {
     })
     .join('');
 
-  const hubRadius = Math.max(38, R_INNER - 18);
+  const hubRadius = Math.max(38, R_INNER - 16);
 
   return `
     <svg
       class="au-taste-chart-svg"
       viewBox="-24 -12 688 664"
       role="img"
-      aria-label="Anime taste spiral chart with ${n} genres"
+      aria-label="My Anime Taste spiral chart with ${n} genres"
     >
       <defs>
         <radialGradient id="auTasteHubBg" cx="50%" cy="50%" r="50%">
@@ -864,10 +1040,6 @@ function renderFullSpiralChartSvg(genres) {
   `;
 }
 
-/**
- * Renders a single Explore-sized 2:3 anime recommendation poster card.
- * Reused both on initial render and on every infinite-scroll page append.
- */
 export function renderTasteRecommendationCardHtml(rec, delaySec = 0) {
   const ringColor = rec.match >= 88 ? '#B8A4FF' : '#FFA896';
   const radius = 17;
@@ -875,7 +1047,6 @@ export function renderTasteRecommendationCardHtml(rec, delaySec = 0) {
   const dashOffset = (circumference * (1 - rec.match / 100)).toFixed(2);
   const hasPoster = Boolean(rec.coverImage);
   const cardDelay = Number(delaySec || 0).toFixed(2);
-  const ringDelay = (Number(delaySec || 0) + 0.25).toFixed(2);
 
   const tagsHtml = (rec.tags || [])
     .map(
@@ -913,7 +1084,7 @@ export function renderTasteRecommendationCardHtml(rec, delaySec = 0) {
                 r="${radius}"
                 stroke="${ringColor}"
                 stroke-dasharray="${circumference.toFixed(2)}"
-                style="--dash-total:${circumference.toFixed(2)};--dash-target:${dashOffset};animation-delay:${ringDelay}s;"
+                stroke-dashoffset="${dashOffset}"
               />
             </svg>
             <span class="au-taste-match-num">${rec.match}<em>%</em></span>
@@ -932,49 +1103,17 @@ export function renderTasteRecommendationCardHtml(rec, delaySec = 0) {
   `;
 }
 
-function renderFloatingParticlesHtml() {
-  const seeds = [
-    { x: 6, s: 2, d: 18, del: 0, o: 0.45, c: '#B8A4FF' },
-    { x: 12, s: 1.5, d: 22, del: 3.1, o: 0.35, c: '#F4F4FA' },
-    { x: 18, s: 2.2, d: 19, del: 6.4, o: 0.4, c: '#D4B98C' },
-    { x: 24, s: 1.4, d: 24, del: 1.8, o: 0.3, c: '#FFA896' },
-    { x: 30, s: 1.8, d: 21, del: 9.2, o: 0.42, c: '#9FE5B8' },
-    { x: 35, s: 2.3, d: 17, del: 4.5, o: 0.38, c: '#C4B0FF' },
-    { x: 41, s: 1.5, d: 25, del: 7.7, o: 0.32, c: '#F4F4FA' },
-    { x: 47, s: 2, d: 20, del: 2.3, o: 0.45, c: '#D4B98C' },
-    { x: 52, s: 1.6, d: 23, del: 11.0, o: 0.34, c: '#B8A4FF' },
-    { x: 58, s: 2.4, d: 18.5, del: 5.2, o: 0.4, c: '#FFBCA8' },
-    { x: 63, s: 1.5, d: 26, del: 0.9, o: 0.3, c: '#F0E0B8' },
-    { x: 68, s: 2.1, d: 19.5, del: 8.4, o: 0.42, c: '#9FE5B8' },
-    { x: 74, s: 1.4, d: 22.5, del: 3.8, o: 0.36, c: '#F4F4FA' },
-    { x: 79, s: 2, d: 17.5, del: 10.1, o: 0.44, c: '#B8A4FF' },
-    { x: 84, s: 1.7, d: 21.5, del: 6.0, o: 0.35, c: '#FFA896' },
-    { x: 89, s: 2.2, d: 24.5, del: 1.4, o: 0.38, c: '#D4B98C' },
-    { x: 94, s: 1.5, d: 19, del: 7.2, o: 0.34, c: '#C4B0FF' },
-    { x: 9, s: 1.8, d: 27, del: 12.6, o: 0.28, c: '#F0E0B8' },
-    { x: 27, s: 2, d: 23.5, del: 14.2, o: 0.36, c: '#B8A4FF' },
-    { x: 45, s: 1.6, d: 20.5, del: 13.1, o: 0.33, c: '#FFA896' },
-    { x: 66, s: 1.9, d: 25.5, del: 15.0, o: 0.35, c: '#E5D2AC' },
-    { x: 86, s: 1.5, d: 18, del: 11.8, o: 0.32, c: '#9FE5B8' }
-  ];
-
-  return seeds
-    .map(
-      (p) =>
-        `<span class="au-taste-particle" style="left:${p.x}%;width:${p.s}px;height:${p.s}px;background:${p.c};--p-op:${p.o};animation-duration:${p.d}s;animation-delay:-${p.del}s;"></span>`
-    )
-    .join('');
-}
-
 /**
- * Renders the Anime Taste screen:
- *  - Only real behavioral taste (never fake genre charts)
- *  - True Archimedean spiral bar chart + interactive all-genre pill strip
- *  - Explore-sized infinite-scroll recommendation grid
- *  - Zero "Computed on-device" or "Live" footer copy
+ * Renders the "My Anime Taste" screen with instant cached cards, crisp 60fps
+ * spiral bar chart, and zero mention of "library", "community", or "live".
  */
-export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
-  const profile = computeAnimeTasteProfile(vault, knownCatalog);
+export function renderAnimeTasteScreenHtml(
+  vault,
+  knownCatalog = null,
+  communityReviews = null,
+  currentUserId = null
+) {
+  const profile = computeAnimeTasteProfile(vault, knownCatalog, communityReviews, currentUserId);
   const { genres, hasRealTaste, missingGenreIds } = profile;
   const genreCount = genres.length;
   const countWord = COUNT_WORDS[genreCount] || String(genreCount);
@@ -984,11 +1123,8 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
   if (!hasRealTaste) {
     const isSyncingGenres = missingGenreIds.length > 0;
     return `
-      <section class="au-taste-page" aria-label="Anime Taste" data-taste-empty="true">
+      <section class="au-taste-page" aria-label="My Anime Taste" data-taste-empty="true">
         <div class="au-taste-ambient" aria-hidden="true"></div>
-        <div class="au-taste-grain" aria-hidden="true"></div>
-        <div class="au-taste-particles" aria-hidden="true">${renderFloatingParticlesHtml()}</div>
-
         <div class="au-taste-frame">
           <header class="au-taste-top">
             <div class="au-taste-top-row">
@@ -1006,12 +1142,12 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
                 </button>
                 <div class="au-taste-mark">
                   <span class="au-taste-mark-dot" aria-hidden="true"></span>
-                  <span>Anime Taste</span>
+                  <span>My Anime Taste</span>
                 </div>
               </div>
             </div>
             <h1 class="au-taste-headline">
-              ${isSyncingGenres ? 'Reading your <em>real taste</em>…' : 'Your taste chart is <em>waiting</em>.'}
+              ${isSyncingGenres ? 'Preparing your <em>taste chart</em>…' : 'Your taste chart is <em>waiting</em>.'}
             </h1>
           </header>
 
@@ -1019,15 +1155,20 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
             ${
               isSyncingGenres
                 ? `<div class="au-taste-spinner" aria-hidden="true"></div>
-                   <p class="au-taste-empty-copy">Loading genre details for the anime in your library.</p>`
+                   <p class="au-taste-empty-copy">Loading genre details for your anime.</p>`
                 : `<p class="au-taste-empty-title">No taste data yet</p>
-                   <p class="au-taste-empty-copy">Watch, finish, or rate anime in your library and your real genre spiral and personalized recommendations will appear here.</p>`
+                   <p class="au-taste-empty-copy">Watch, finish, or rate anime and your genre spiral and personalized recommendations will appear here.</p>`
             }
           </div>
         </div>
       </section>
     `;
   }
+
+  const cachedRecs = getCachedTasteRecommendations(profile);
+  const initialCardsHtml = cachedRecs && cachedRecs.items.length > 0
+    ? cachedRecs.items.map((rec, i) => renderTasteRecommendationCardHtml(rec, Math.min(i * 0.025, 0.2))).join('')
+    : '';
 
   const allGenresListHtml = genres
     .map(
@@ -1040,7 +1181,7 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
           data-taste-chip-color="${g.color}"
           style="--chip-col:${g.color};border-color:${g.color}40;background:${g.color}16;"
         >
-          <span class="au-taste-genre-chip-dot" style="background:${g.color};box-shadow:0 0 8px ${g.color};"></span>
+          <span class="au-taste-genre-chip-dot" style="background:${g.color};"></span>
           <span class="au-taste-genre-chip-name">${escapeTasteHtml(g.name)}</span>
           <span class="au-taste-genre-chip-pct">${g.value}%</span>
         </button>
@@ -1049,10 +1190,8 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
     .join('');
 
   return `
-    <section class="au-taste-page" aria-label="Anime Taste" data-taste-active="true">
+    <section class="au-taste-page" aria-label="My Anime Taste" data-taste-active="true">
       <div class="au-taste-ambient" aria-hidden="true"></div>
-      <div class="au-taste-grain" aria-hidden="true"></div>
-      <div class="au-taste-particles" aria-hidden="true">${renderFloatingParticlesHtml()}</div>
 
       <div class="au-taste-frame">
         <header class="au-taste-top">
@@ -1071,7 +1210,7 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
               </button>
               <div class="au-taste-mark">
                 <span class="au-taste-mark-dot" aria-hidden="true"></span>
-                <span>Anime Taste</span>
+                <span>My Anime Taste</span>
               </div>
             </div>
             <div class="au-taste-top-sub">
@@ -1086,7 +1225,6 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
         <div class="au-taste-chart-section">
           <div class="au-taste-chart-wrap" id="au-taste-chart-wrap">
             <div class="au-taste-chart-glow" aria-hidden="true"></div>
-            <div class="au-taste-chart-shimmer" aria-hidden="true"></div>
             ${renderFullSpiralChartSvg(genres)}
           </div>
           <div class="au-taste-chart-genre-list" role="list" aria-label="All genres in spiral chart">
@@ -1099,14 +1237,17 @@ export function renderAnimeTasteScreenHtml(vault, knownCatalog = null) {
             <span>Recommendations</span>
             <span class="au-taste-sec-rule" aria-hidden="true"></span>
           </div>
-          <p class="au-taste-sec-intro">Fresh picks matched to your taste — nothing from your watch history.</p>
+          <p class="au-taste-sec-intro">Fresh picks matched to your taste — nothing you have already watched.</p>
         </div>
 
-        <div class="poster-grid au-taste-poster-grid" id="au-taste-poster-grid"></div>
+        <div class="poster-grid au-taste-poster-grid" id="au-taste-poster-grid">${initialCardsHtml}</div>
 
         <div class="au-taste-infinite-sentinel" id="au-taste-infinite-sentinel" aria-live="polite">
-          <div class="au-taste-spinner" aria-hidden="true"></div>
-          <span class="au-taste-sentinel-label">Loading recommendations…</span>
+          ${
+            initialCardsHtml
+              ? ''
+              : '<div class="au-taste-spinner" aria-hidden="true"></div><span class="au-taste-sentinel-label">Loading recommendations…</span>'
+          }
         </div>
       </div>
     </section>

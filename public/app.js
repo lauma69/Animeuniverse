@@ -3,16 +3,19 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.71.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.71.0';
+import { createUnifiedFeed } from './feed.js?v=2.72.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.72.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
+  getCachedTasteRecommendations,
   hydrateMissingVaultGenres,
+  prefetchAnimeTasteRecommendations,
   renderAnimeTasteMiniSpiralSvg,
   renderAnimeTasteScreenHtml,
-  renderTasteRecommendationCardHtml
-} from './anime-taste.js?v=2.71.0';
+  renderTasteRecommendationCardHtml,
+  updateCachedTasteRecommendations
+} from './anime-taste.js?v=2.72.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -15628,25 +15631,30 @@ function renderProfileScreen() {
       })()}
 
       ${(() => {
-        const tastePreview = computeAnimeTasteProfile(state.vault, state.discover);
+        const tastePreview = computeAnimeTasteProfile(
+          state.vault,
+          state.discover,
+          state.communityReviews,
+          state.session?.userId
+        );
         const topPreviewGenres = tastePreview.genres.slice(0, 3);
         const countLabel = tastePreview.hasRealTaste
           ? `${tastePreview.genres.length} ${tastePreview.genres.length === 1 ? 'genre' : 'genres'}`
           : 'No data yet';
         const subtitleText = tastePreview.hasRealTaste
-          ? `Based on ${tastePreview.totalAnalyzedSeries} anime in your history`
-          : 'Watch or rate anime to build your real taste chart';
+          ? `Based on ${tastePreview.totalAnalyzedSeries} anime`
+          : 'Watch or rate anime to build your taste chart';
         return `
           <button
             type="button"
             id="btn-open-anime-taste"
             class="app-card clickable profile-taste-trigger-card"
-            aria-label="Open Anime Taste profile"
+            aria-label="Open My Anime Taste"
           >
             <div class="profile-taste-trigger-top">
               <span class="profile-taste-label-wrap">
                 <span class="profile-taste-gold-dot" aria-hidden="true"></span>
-                <span class="micro-label" style="color:#D4B98C;letter-spacing:2px;">ANIME TASTE</span>
+                <span class="micro-label" style="color:#D4B98C;letter-spacing:2px;">MY ANIME TASTE</span>
               </span>
               <span class="profile-taste-live-pill">
                 <span>${escapeHtml(countLabel)}</span>
@@ -15657,7 +15665,7 @@ function renderProfileScreen() {
                 ${renderAnimeTasteMiniSpiralSvg(tastePreview.genres)}
               </div>
               <div class="profile-taste-trigger-copy">
-                <div class="serif-heading" style="font-size:22px;line-height:1.15;">Your Taste Spiral</div>
+                <div class="serif-heading" style="font-size:22px;line-height:1.15;">My Anime Taste</div>
                 <div style="font-size:12.5px;color:var(--text-secondary);margin-top:3px;line-height:1.4;">
                   ${escapeHtml(subtitleText)}
                 </div>
@@ -18812,7 +18820,7 @@ function renderApp() {
   else if (state.tab === 'notifications') screenHtml = renderNotificationsScreen();
   else if (state.tab === 'downloads') screenHtml = renderDownloadsScreen();
   else if (state.tab === 'profile') screenHtml = renderProfileScreen();
-  else if (state.tab === 'taste') screenHtml = renderAnimeTasteScreenHtml(state.vault, state.discover);
+  else if (state.tab === 'taste') screenHtml = renderAnimeTasteScreenHtml(state.vault, state.discover, state.communityReviews, state.session?.userId);
   else if (state.tab === 'settings') screenHtml = renderSettingsScreen();
   else if (state.tab === 'detail') screenHtml = renderAnimeDetailScreen();
 
@@ -21306,11 +21314,20 @@ function bindAppEvents() {
       window.scrollTo(0, 0);
       renderApp();
     };
-    const previewProfile = computeAnimeTasteProfile(state.vault, state.discover);
+    const previewProfile = computeAnimeTasteProfile(
+      state.vault,
+      state.discover,
+      state.communityReviews,
+      state.session?.userId
+    );
     if (previewProfile.missingGenreIds.length > 0) {
       hydrateMissingVaultGenres(previewProfile.missingGenreIds).then((changed) => {
         if (changed && (state.tab === 'profile' || state.tab === 'taste')) renderApp();
       });
+    }
+    // Silently warm page 1 of recommendations while on Profile so opening My Anime Taste is instant
+    if (previewProfile.hasRealTaste) {
+      prefetchAnimeTasteRecommendations(previewProfile);
     }
   }
   const tasteBackBtn = document.getElementById('btn-taste-back');
@@ -21321,7 +21338,12 @@ function bindAppEvents() {
   }
   const tastePageEl = document.querySelector('.au-taste-page');
   if (tastePageEl) {
-    const activeProfile = computeAnimeTasteProfile(state.vault, state.discover);
+    const activeProfile = computeAnimeTasteProfile(
+      state.vault,
+      state.discover,
+      state.communityReviews,
+      state.session?.userId
+    );
     if (activeProfile.missingGenreIds.length > 0) {
       hydrateMissingVaultGenres(activeProfile.missingGenreIds).then((changed) => {
         if (changed && state.tab === 'taste') renderApp();
@@ -21386,15 +21408,19 @@ function bindAppEvents() {
         };
       });
 
-      // Infinite-scroll real AniList recommendations loader
+      // Infinite-scroll real AniList recommendations loader (instant resume from prefetch cache)
       const gridEl = document.getElementById('au-taste-poster-grid');
       const sentinelEl = document.getElementById('au-taste-infinite-sentinel');
       if (gridEl && sentinelEl) {
         const sessionId = ++tasteInfiniteSessionId;
-        const cursor = { page: 1, stage: 1, seenIds: new Set() };
+        const cached = getCachedTasteRecommendations(activeProfile);
+        const allLoadedItems = cached ? [...cached.items] : [];
+        const cursor = cached
+          ? { page: cached.nextPage, stage: cached.nextStage, seenIds: new Set(cached.seenIds) }
+          : { page: 1, stage: 1, seenIds: new Set() };
         let loading = false;
-        let hasMore = true;
-        let renderedCount = 0;
+        let hasMore = cached ? cached.hasMore : true;
+        let renderedCount = gridEl.children.length;
 
         const bindCardEl = (card) => {
           const openRec = () => {
@@ -21409,6 +21435,9 @@ function bindAppEvents() {
             }
           };
         };
+
+        // Bind any pre-rendered cached cards immediately
+        Array.from(gridEl.querySelectorAll('[data-taste-open-anime]')).forEach(bindCardEl);
 
         const setSentinelState = (mode) => {
           if (sessionId !== tasteInfiniteSessionId || !sentinelEl.isConnected) return;
@@ -21440,9 +21469,17 @@ function bindAppEvents() {
           hasMore = res.hasMore;
 
           if (res.items.length > 0) {
-            const isFirstBatch = renderedCount === 0;
+            allLoadedItems.push(...res.items);
+            updateCachedTasteRecommendations(
+              activeProfile,
+              allLoadedItems,
+              cursor.page,
+              cursor.stage,
+              hasMore,
+              cursor.seenIds
+            );
             const html = res.items
-              .map((rec, i) => renderTasteRecommendationCardHtml(rec, isFirstBatch ? Math.min(i * 0.05, 0.55) : Math.min(i * 0.03, 0.3)))
+              .map((rec, i) => renderTasteRecommendationCardHtml(rec, Math.min(i * 0.02, 0.18)))
               .join('');
             const tempWrap = document.createElement('div');
             tempWrap.innerHTML = html;
@@ -21497,7 +21534,9 @@ function bindAppEvents() {
           window.removeEventListener('scroll', onWindowScroll);
         };
 
-        loadNextTasteBatch();
+        if (renderedCount === 0) {
+          loadNextTasteBatch();
+        }
       }
     }
   }

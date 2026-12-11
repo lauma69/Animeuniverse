@@ -8193,49 +8193,15 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   padding: calc(env(safe-area-inset-top, 0px) + 28px) 20px calc(env(safe-area-inset-bottom, 0px) + 52px);
 }
 
-/* Depth Layer 1: Slow-moving radial ambient glows (14s breathing loop) */
 .au-taste-ambient {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 0;
   background:
-    radial-gradient(circle at 22% 16%, rgba(184, 164, 255, 0.14), transparent 46%),
-    radial-gradient(circle at 82% 72%, rgba(255, 168, 150, 0.11), transparent 48%),
-    radial-gradient(circle at 52% 42%, rgba(212, 185, 140, 0.06), transparent 54%);
-  animation: auTasteAmbient 14s ease-in-out infinite alternate;
-}
-
-/* Depth Layer 2: Film grain overlay (SVG turbulence ~4% opacity, mix-blend overlay) */
-.au-taste-grain {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 2;
-  opacity: 0.04;
-  mix-blend-mode: overlay;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  background-size: 180px 180px;
-}
-
-/* Depth Layer 3: 22 floating particles drifting upward */
-.au-taste-particles {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  overflow: hidden;
-  z-index: 1;
-}
-
-.au-taste-particle {
-  position: absolute;
-  bottom: -16px;
-  border-radius: 50%;
-  opacity: 0;
-  will-change: transform, opacity;
-  animation-name: auTasteDrift;
-  animation-timing-function: linear;
-  animation-iteration-count: infinite;
+    radial-gradient(circle at 22% 16%, rgba(184, 164, 255, 0.13), transparent 46%),
+    radial-gradient(circle at 82% 72%, rgba(255, 168, 150, 0.10), transparent 48%),
+    radial-gradient(circle at 52% 42%, rgba(212, 185, 140, 0.05), transparent 54%);
 }
 
 .au-taste-frame {
@@ -8243,9 +8209,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   z-index: 3;
   max-width: 1120px;
   margin: 0 auto;
-  opacity: 0;
-  transform: translateY(20px);
-  animation: auTasteFrameIn 0.95s var(--t-ease) 0s forwards;
+  animation: auTasteFrameIn 0.32s var(--t-ease) forwards;
 }
 
 /* [A] Minimal Header */
@@ -8258,10 +8222,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
-  opacity: 0;
-  transform: translateY(8px);
-  animation: auTasteFadeUp 0.8s var(--t-ease) 0.1s forwards;
+  margin-bottom: 12px;
 }
 
 .au-taste-mark-group {
@@ -8338,21 +8299,16 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   line-height: 1.18;
   letter-spacing: -0.025em;
   color: var(--t-snow);
-  opacity: 0;
-  transform: translateY(10px);
-  animation: auTasteFadeUp 0.9s var(--t-ease) 0.15s forwards;
 }
 
 .au-taste-headline em {
   font-family: 'Fraunces', Georgia, serif;
   font-style: italic;
   font-weight: 400;
-  background: linear-gradient(110deg, #D4B98C 0%, #B8A4FF 45%, #FFA896 75%, #D4B98C 100%);
-  background-size: 220% auto;
+  background: linear-gradient(110deg, #D4B98C 0%, #B8A4FF 50%, #FFA896 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: auTasteGradShift 7s ease-in-out infinite;
 }
 
 /* [B] Spiral Chart Centerpiece + All Genres in Chart */
@@ -8360,7 +8316,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin: 8px auto 34px;
+  margin: 8px auto 30px;
 }
 
 .au-taste-chart-wrap {
@@ -8371,57 +8327,21 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   display: flex;
   align-items: center;
   justify-content: center;
-  opacity: 0;
-  transform: scale(0.93);
-  filter: blur(10px);
-  animation: auTasteChartEnter 1.4s var(--t-ease) 0.35s forwards;
   overflow: visible;
 }
 
-/* Depth Layer 4: Soft glow bloom behind the spiral chart */
 .au-taste-chart-glow {
   position: absolute;
-  width: 66%;
-  height: 66%;
+  width: 68%;
+  height: 68%;
   border-radius: 50%;
   pointer-events: none;
   background: radial-gradient(
     circle,
-    rgba(184, 164, 255, 0.22) 0%,
-    rgba(255, 168, 150, 0.1) 42%,
-    rgba(212, 185, 140, 0.05) 64%,
-    transparent 76%
+    rgba(184, 164, 255, 0.16) 0%,
+    rgba(255, 168, 150, 0.07) 44%,
+    transparent 74%
   );
-  filter: blur(28px);
-  opacity: 0;
-  animation: auTasteChartGlow 8s ease-in-out 0.5s infinite;
-}
-
-/* Subtle diagonal shimmer sweep across the chart */
-.au-taste-chart-shimmer {
-  position: absolute;
-  inset: 6%;
-  border-radius: 50%;
-  pointer-events: none;
-  overflow: hidden;
-  z-index: 2;
-}
-
-.au-taste-chart-shimmer::after {
-  content: '';
-  position: absolute;
-  top: -30%;
-  left: -90%;
-  width: 48%;
-  height: 160%;
-  transform: rotate(26deg);
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(244, 244, 250, 0.08) 50%,
-    transparent 100%
-  );
-  animation: auTasteChartShimmer 6s var(--t-ease) 2.4s infinite;
 }
 
 .au-taste-chart-svg {
@@ -8435,7 +8355,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 }
 
 .au-taste-spiral-group {
-  transition: opacity 0.28s var(--t-ease);
+  transition: opacity 0.2s ease;
 }
 
 .au-taste-chart-wrap.has-focus .au-taste-spiral-group {
@@ -8449,7 +8369,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 .au-taste-spiral-bar {
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
-  animation: auTasteDrawArc 1.35s var(--t-ease) forwards;
+  animation: auTasteDrawArc 0.65s var(--t-ease) forwards;
 }
 
 .au-taste-spiral-track {
@@ -8521,9 +8441,6 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   justify-content: center;
   gap: 8px;
   margin-top: 4px;
-  opacity: 0;
-  transform: translateY(8px);
-  animation: auTasteFadeUp 0.75s var(--t-ease) 1.95s forwards;
 }
 
 .au-taste-genre-chip {
@@ -8538,14 +8455,13 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: transform 0.22s var(--t-ease), box-shadow 0.22s var(--t-ease), border-color 0.22s ease;
+  transition: transform 0.18s var(--t-ease), border-color 0.18s ease;
 }
 
 .au-taste-genre-chip:hover,
 .au-taste-genre-chip.is-active {
   transform: translateY(-1px);
   border-color: var(--chip-col, #D4B98C);
-  box-shadow: 0 0 18px rgba(184, 164, 255, 0.18);
 }
 
 .au-taste-genre-chip-dot {
@@ -8581,9 +8497,6 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   letter-spacing: 0.16em;
   text-transform: uppercase;
   color: var(--t-gold);
-  opacity: 0;
-  transform: translateY(10px);
-  animation: auTasteFadeUp 0.7s var(--t-ease) 2.5s forwards;
 }
 
 .au-taste-sec-rule {
@@ -8597,9 +8510,6 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   font-size: 13px;
   line-height: 1.45;
   color: var(--t-mute);
-  opacity: 0;
-  transform: translateY(8px);
-  animation: auTasteFadeUp 0.7s var(--t-ease) 2.6s forwards;
 }
 
 /* [D] Explore-Sized Recommendation Poster Grid */
@@ -8609,30 +8519,29 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 
 .au-taste-poster-card {
   opacity: 0;
-  transform: translateY(20px);
-  animation: auTasteRecIn 0.75s var(--t-ease) forwards;
+  transform: translateY(10px);
+  animation: auTasteRecIn 0.32s var(--t-ease) forwards;
   cursor: pointer;
 }
 
 .au-taste-poster-frame {
   background: linear-gradient(150deg, #16162A 0%, #0E0E18 55%, #1A1632 100%) !important;
   border-color: rgba(255, 255, 255, 0.1) !important;
-  transition: transform 0.35s var(--t-ease), border-color 0.35s var(--t-ease), box-shadow 0.35s var(--t-ease);
+  transition: transform 0.24s var(--t-ease), border-color 0.24s ease;
 }
 
 .au-taste-poster-card:hover .au-taste-poster-frame,
 .au-taste-poster-card:focus-visible .au-taste-poster-frame {
   border-color: rgba(184, 164, 255, 0.55) !important;
-  box-shadow: 0 16px 34px rgba(0, 0, 0, 0.55), 0 0 28px rgba(184, 164, 255, 0.18);
 }
 
 .au-taste-poster-frame.is-loading::before {
   content: '';
   position: absolute;
   inset: 0;
-  background: linear-gradient(110deg, transparent 25%, rgba(184, 164, 255, 0.1) 50%, transparent 75%);
+  background: linear-gradient(110deg, transparent 25%, rgba(184, 164, 255, 0.09) 50%, transparent 75%);
   background-size: 220% 100%;
-  animation: auTasteGradShift 1.8s ease-in-out infinite;
+  animation: auTasteGradShift 1.6s ease-in-out infinite;
 }
 
 .au-taste-poster-img {
@@ -8641,26 +8550,19 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   object-fit: cover;
   display: block;
   opacity: 0;
-  transition: opacity 0.4s ease, transform 0.55s var(--t-ease);
+  transition: opacity 0.25s ease;
 }
 
 .au-taste-poster-img.is-loaded {
   opacity: 1;
 }
 
-.au-taste-poster-card:hover .au-taste-poster-img.is-loaded {
-  transform: scale(1.03);
-}
-
 .au-taste-match-overlay {
   width: 46px !important;
   height: 46px !important;
   border-radius: 50%;
-  background: rgba(6, 6, 14, 0.78);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  background: rgba(6, 6, 14, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .au-taste-poster-meta {
@@ -8733,8 +8635,6 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   fill: none;
   stroke-width: 3;
   stroke-linecap: round;
-  stroke-dashoffset: var(--dash-total);
-  animation: auTasteMatchDraw 1.05s var(--t-ease) forwards;
 }
 
 .au-taste-match-num {

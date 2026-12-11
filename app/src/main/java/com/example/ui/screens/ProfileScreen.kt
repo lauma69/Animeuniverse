@@ -104,6 +104,7 @@ import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.ui.widgets.ResilientPosterImage
 import com.example.ui.widgets.RoundAvatarCarousel
 import com.example.ui.widgets.computeAnimeTaste
+import com.example.ui.widgets.prefetchAnimeTasteRecommendations
 import com.example.viewmodel.AnimeViewModel
 
 @Composable
@@ -132,7 +133,14 @@ fun ProfileScreen(
     var showCommentDecorationsDialog by remember { mutableStateOf(false) }
     var showLeaveCommunityConfirm by remember { mutableStateOf(false) }
     var showAnimeTasteDialog by remember { mutableStateOf(false) }
-    val animeTaste = remember(watchlist) { computeAnimeTaste(watchlist) }
+    val animeTaste = remember(watchlist, communityReviews, profile?.id) {
+        computeAnimeTaste(watchlist, communityReviews, profile?.id)
+    }
+    androidx.compose.runtime.LaunchedEffect(animeTaste.signature) {
+        if (animeTaste.hasRealTaste) {
+            prefetchAnimeTasteRecommendations(animeTaste)
+        }
+    }
 
     var draftAvatarKey by remember(profile?.avatarKey) {
         mutableStateOf(BuiltInAvatar.fromKey(profile?.avatarKey).key)
