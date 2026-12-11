@@ -119,11 +119,30 @@ function scoreMemberMatch(member: DiscordMemberSummary, rawQuery: string): numbe
   return 0;
 }
 
+function normalizeDiscordUserOnly(u: any, guildId: string): DiscordMemberSummary | null {
+  const id = String(u?.id || "").trim();
+  if (!SNOWFLAKE_RE.test(id)) return null;
+  const username = String(u?.username || "").trim();
+  const globalName = String(u?.global_name || "").trim();
+  const displayName = globalName || username || id;
+  return {
+    id,
+    guild_id: String(guildId || "").trim(),
+    username,
+    display_name: displayName,
+    global_name: globalName,
+    nick: "",
+    avatar_url: buildDiscordAvatarUrl(u, "", guildId),
+    bot: Boolean(u?.bot),
+  };
+}
+
 async function searchGuildMembers(
   guildId: string,
   rawQuery: string,
   botToken: string,
-  limit = 10
+  limit = 10,
+  channelId = ""
 ): Promise<{ members: DiscordMemberSummary[]; intentMissing: boolean }> {
   const q = String(rawQuery || "").trim().replace(/^@+/, "").slice(0, 32);
   if (SNOWFLAKE_RE.test(q)) {
@@ -136,6 +155,7 @@ async function searchGuildMembers(
     return { members: [], intentMissing: false };
   }
 
+  let searchWorked = false;
   let intentMissing = false;
   const collected = new Map<string, DiscordMemberSummary>();
 
@@ -147,6 +167,7 @@ async function searchGuildMembers(
     if (searchRes.status === 403) {
       intentMissing = true;
     } else if (searchRes.ok && Array.isArray(searchRes.data)) {
+      searchWorked = true;
       for (const row of searchRes.data) {
         const m = normalizeDiscordMember(row, guildId);
         if (m && !m.bot) collected.set(m.id, m);
@@ -154,13 +175,14 @@ async function searchGuildMembers(
     }
   }
 
-  // Fallback to listing members when query is empty (user just typed "@") or when
+  // Fallback to listing guild members when query is empty (user just typed "@") or when
   // Discord's prefix-only /members/search returned no matches (e.g. substring search).
   if (collected.size === 0 && !intentMissing) {
     const listLimit = q.length > 0 ? 100 : Math.min(30, Math.max(15, limit));
     const listRes = await discordBotGet(`/guilds/${guildId}/members?limit=${listLimit}`, botToken);
     if (listRes.status === 403) {
-      intentMissing = true;
+      // Only flag intentMissing if /members/search didn't already succeed
+      if (!searchWorked) intentMissing = true;
     } else if (listRes.ok && Array.isArray(listRes.data)) {
       for (const row of listRes.data) {
         const m = normalizeDiscordMember(row, guildId);
@@ -169,6 +191,27 @@ async function searchGuildMembers(
           collected.set(m.id, m);
         }
       }
+    }
+  }
+
+  // Secondary fallback: read recent message authors & mentions from the configured channel
+  // (works even when Server Members Intent is disabled in Discord Developer Portal).
+  if (collected.size === 0 && SNOWFLAKE_RE.test(channelId)) {
+    const msgsRes = await discordBotGet(`/channels/${channelId}/messages?limit=50`, botToken);
+    if (msgsRes.ok && Array.isArray(msgsRes.data)) {
+      for (const msg of msgsRes.data) {
+        const candidates: any[] = [];
+        if (msg?.author) candidates.push(msg.author);
+        if (Array.isArray(msg?.mentions)) candidates.push(...msg.mentions);
+        for (const u of candidates) {
+          const m = normalizeDiscordUserOnly(u, guildId);
+          if (!m || m.bot || collected.has(m.id)) continue;
+          if (!q || scoreMemberMatch(m, q) > 0) {
+            collected.set(m.id, m);
+          }
+        }
+      }
+      if (collected.size > 0) intentMissing = false;
     }
   }
 
@@ -235,7 +278,8 @@ async function resolveDiscordMemberInGuild(
   guildId: string,
   target: RequestedDiscordTarget,
   botToken: string,
-  isSingleGuild: boolean
+  isSingleGuild: boolean,
+  channelId = ""
 ): Promise<{ member: DiscordMemberSummary | null; intentMissing: boolean }> {
   const candidateId = SNOWFLAKE_RE.test(target.id)
     ? target.id
@@ -273,7 +317,7 @@ async function resolveDiscordMemberInGuild(
 
   const searchTerm = target.username || target.query || target.display_name;
   if (!searchTerm) return { member: null, intentMissing: false };
-  const res = await searchGuildMembers(guildId, searchTerm, botToken, 10);
+  const res = await searchGuildMembers(guildId, searchTerm, botToken, 10, channelId);
   if (res.intentMissing) return { member: null, intentMissing: true };
   return { member: res.members[0] || null, intentMissing: false };
 }
@@ -515,7 +559,7 @@ serve(async (req: Request) => {
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
   const guildId = String(body?.guild_id || body?.guildId || "").trim();
 
-  if (String(body?.action || "").trim() === "search_members") {
+  if (String(body?.action || "").trim().toLowerCase() === "search_members") {
     const query = String(body?.query || "").trim().replace(/^@+/, "").slice(0, 32);
     const limit = Math.max(1, Math.min(20, Number(body?.limit || 10) || 10));
     let q = admin.from("discord_server_configs").select("guild_id,channel_id,role_id").not("channel_id", "is", null);
@@ -532,7 +576,7 @@ serve(async (req: Request) => {
     let intentMissing = false;
     await Promise.all(
       validConfigs.slice(0, 5).map(async (cfg: any) => {
-        const res = await searchGuildMembers(String(cfg.guild_id), query, botToken, limit);
+        const res = await searchGuildMembers(String(cfg.guild_id), query, botToken, limit, String(cfg.channel_id || ""));
         if (res.intentMissing) intentMissing = true;
         for (const m of res.members) {
           if (!merged.has(m.id)) merged.set(m.id, m);
@@ -706,7 +750,8 @@ serve(async (req: Request) => {
             String(cfg.guild_id),
             target,
             botToken,
-            configs.length === 1
+            configs.length === 1,
+            String(cfg.channel_id || "")
           );
           if (resolved.intentMissing) anyIntentMissing = true;
           if (resolved.member && !resolvedMap.has(resolved.member.id)) {

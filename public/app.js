@@ -12436,8 +12436,12 @@ function handleDiscussionInputMentionCheck(scope, inputEl) {
           updateDiscordMentionDropdownDom(scope, members, { intentMissing, emptyText });
         } catch (err) {
           if (seq !== mentionSearchSeq) return;
+          const rawErr = String(err?.message || '');
+          const friendlyErr = /valid anime_id required/i.test(rawErr)
+            ? "Redeploy the updated 'discord-recommend' Edge Function in Supabase to load Discord server members."
+            : (rawErr || 'Unable to load Discord server members right now.');
           updateDiscordMentionDropdownDom(scope, [], {
-            emptyText: err?.message || 'Unable to load Discord server members right now.'
+            emptyText: friendlyErr
           });
         }
       }, 140);
