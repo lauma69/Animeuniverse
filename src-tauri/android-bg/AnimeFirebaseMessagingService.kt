@@ -295,9 +295,13 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         put("app_version", "2.63.0")
                     }.toString()
 
+                    var didRefreshThisRun = false
                     var statusCode = postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
-                    if (statusCode == 401 && refreshToken.isNotEmpty()) {
+                    val jwtExpNow = AnimeNotifScheduler.extractJwtExp(accessToken)
+                    val nowSecCheck = System.currentTimeMillis() / 1000L
+                    if (statusCode == 401 && refreshToken.isNotEmpty() && (jwtExpNow == 0L || jwtExpNow <= nowSecCheck + 60L)) {
                         val refreshed = refreshSupabaseAccessToken(supabaseUrl, anonKey, refreshToken, session, sessionFile)
+                        didRefreshThisRun = true
                         if (!refreshed.isNullOrBlank()) {
                             accessToken = refreshed
                             statusCode = postRegisterDevice(supabaseUrl, anonKey, accessToken, body)
@@ -312,10 +316,10 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                         put("p_push_provider", "fcm")
                         put("p_permission_status", permStatus)
                         put("p_device_name", deviceName)
-                        put("p_app_version", "2.64.0")
+                        put("p_app_version", "2.67.0")
                     }.toString()
-                    var rpcStatus = postRpcUpsertUserDevice(supabaseUrl, anonKey, accessToken, rpcBody)
-                    if ((statusCode == 401 || rpcStatus == 401) && refreshToken.isNotEmpty()) {
+                    val rpcStatus = postRpcUpsertUserDevice(supabaseUrl, anonKey, accessToken, rpcBody)
+                    if (rpcStatus == 401 && !didRefreshThisRun && refreshToken.isNotEmpty()) {
                         val refreshed = refreshSupabaseAccessToken(supabaseUrl, anonKey, refreshToken, session, sessionFile)
                         if (!refreshed.isNullOrBlank()) {
                             accessToken = refreshed
@@ -517,6 +521,7 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
                             if (nextRefresh.isNotEmpty()) latestJson.put("refresh_token", nextRefresh)
                             latestJson.put("updated_at", System.currentTimeMillis())
                             runCatching { sessionFile.writeText(latestJson.toString()) }
+                            MainActivity.notifyActiveWebViewOfRotatedSession()
                             nextAccess
                         } else null
                     } else null

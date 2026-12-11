@@ -72,6 +72,9 @@ export function computeHashForState(state, getFeedSubTab = null) {
   if (tab === 'profile') {
     return '#/profile';
   }
+  if (tab === 'taste') {
+    return '#/taste';
+  }
   if (tab === 'settings') {
     const cat = String(state.settingsCategory || '').trim().toLowerCase();
     return cat ? `#/settings/${cat}` : '#/settings';
@@ -141,6 +144,9 @@ export function applyHashRouteToApp(rawHash, bridge = activeRouterBridge) {
     } else if (head === 'profile') {
       state.settingsCategory = null;
       state.tab = 'profile';
+    } else if (head === 'taste') {
+      state.settingsCategory = null;
+      state.tab = 'taste';
     } else if (head === 'settings') {
       state.tab = 'settings';
       state.settingsCategory = sub ? sub.toUpperCase() : null;
@@ -246,7 +252,7 @@ export function navigate(to, options = {}) {
             } catch (_) {}
             return;
           }
-          if (st.tab === 'settings') {
+          if (st.tab === 'settings' || st.tab === 'taste') {
             applyHashRouteToApp('#/profile', activeRouterBridge);
             try {
               window.history.replaceState({ auHash: '#/profile', depth: 0 }, '', '#/profile');

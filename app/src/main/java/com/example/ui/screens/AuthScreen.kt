@@ -740,13 +740,32 @@ fun AuthScreen(
                                 .fillMaxWidth()
                                 .testTag("forgot_password_code_input")
                         )
+                        var resetPasswordVisible by remember { mutableStateOf(false) }
                         OutlinedTextField(
                             value = resetNewPassword,
                             onValueChange = { resetNewPassword = it },
-                            label = { Text("New Password (min 6 chars)") },
+                            label = { Text("New Password (min 8 chars)") },
                             singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            visualTransformation = if (resetPasswordVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                autoCorrectEnabled = false
+                            ),
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { resetPasswordVisible = !resetPasswordVisible },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (resetPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = if (resetPasswordVisible) "Hide password" else "Show password"
+                                    )
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("forgot_password_new_password_input")
@@ -1275,7 +1294,10 @@ private fun ObsidianLabeledField(
                             color = IvoryText
                         ),
                         cursorBrush = SolidColor(ChampagneGold),
-                        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = keyboardType,
+                            autoCorrectEnabled = !isPassword
+                        ),
                         visualTransformation = if (isPassword && !passwordVisible) {
                             PasswordVisualTransformation()
                         } else {

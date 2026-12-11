@@ -13,6 +13,8 @@ import com.example.util.ErrorSanitizer
 import com.example.util.SecureStorageCodec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -431,42 +433,72 @@ class SupabaseAuthService(context: Context) {
         }
     }
 
+    private val refreshMutex = Mutex()
+
     suspend fun refreshSessionIfNeeded(current: AuthSession): Result<AuthSession> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis() / 1000L
-        if (current.expiresAtEpochSec > now + 60L) {
+        if (current.expiresAtEpochSec > now + 300L) {
             return@withContext Result.success(current)
         }
         if (current.refreshToken.isBlank() || !AppConfig.isSupabaseConfigured) {
             return@withContext Result.success(current)
         }
-        try {
-            val payload = JSONObject().put("refresh_token", current.refreshToken)
-            val request = Request.Builder()
-                .url("${AppConfig.supabaseUrl}/auth/v1/token?grant_type=refresh_token")
-                .addHeader("apikey", AppConfig.supabaseAnonKey)
-                .addHeader("Content-Type", "application/json")
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    if (response.code == 400 || response.code == 401) {
-                        return@withContext Result.failure(Exception("Your session expired. Please sign in again."))
-                    }
-                    return@withContext Result.success(current)
+        refreshMutex.withLock {
+            val lockNow = System.currentTimeMillis() / 1000L
+            // Re-read persisted session inside the mutex so concurrent callers never reuse an already-rotated single-use refresh token
+            val latestSaved = getSavedSession()
+            if (latestSaved != null && latestSaved.userId == current.userId) {
+                if (latestSaved.expiresAtEpochSec > lockNow + 300L ||
+                    (latestSaved.accessToken != current.accessToken && latestSaved.expiresAtEpochSec > lockNow + 60L)
+                ) {
+                    return@withLock Result.success(latestSaved)
                 }
-                val json = JSONObject(body)
-                val parsed = parseSession(json, current.email)
-                val refreshed = parsed.copy(
-                    pendingUsername = parsed.pendingUsername.ifBlank { current.pendingUsername },
-                    pendingAvatarKey = parsed.pendingAvatarKey.ifBlank { current.pendingAvatarKey }
-                )
-                saveSession(refreshed)
-                Result.success(refreshed)
             }
-        } catch (_: Exception) {
-            Result.success(current)
+            val effectiveSession = if (latestSaved != null && latestSaved.userId == current.userId && latestSaved.refreshToken.isNotBlank()) {
+                latestSaved
+            } else {
+                current
+            }
+
+            try {
+                val payload = JSONObject().put("refresh_token", effectiveSession.refreshToken)
+                val request = Request.Builder()
+                    .url("${AppConfig.supabaseUrl}/auth/v1/token?grant_type=refresh_token")
+                    .addHeader("apikey", AppConfig.supabaseAnonKey)
+                    .addHeader("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        if (response.code == 400 || response.code == 401) {
+                            val lowerBody = body.lowercase()
+                            val isRevoked = lowerBody.contains("invalid_grant") ||
+                                lowerBody.contains("refresh_token_not_found") ||
+                                lowerBody.contains("refresh_token_already_used") ||
+                                lowerBody.contains("already used") ||
+                                lowerBody.contains("invalid refresh token") ||
+                                lowerBody.contains("refresh token not found") ||
+                                lowerBody.contains("session_not_found")
+                            if (isRevoked) {
+                                return@withLock Result.failure(Exception("Your session expired. Please sign in again."))
+                            }
+                        }
+                        return@withLock Result.success(effectiveSession)
+                    }
+                    val json = JSONObject(body)
+                    val parsed = parseSession(json, effectiveSession.email)
+                    val refreshed = parsed.copy(
+                        pendingUsername = parsed.pendingUsername.ifBlank { effectiveSession.pendingUsername },
+                        pendingAvatarKey = parsed.pendingAvatarKey.ifBlank { effectiveSession.pendingAvatarKey }
+                    )
+                    saveSession(refreshed)
+                    Result.success(refreshed)
+                }
+            } catch (_: Exception) {
+                Result.success(effectiveSession)
+            }
         }
     }
 

@@ -3,8 +3,19 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.66.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.66.0';
+import { createUnifiedFeed } from './feed.js?v=2.71.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.71.0';
+import {
+  computeAnimeTasteProfile,
+  fetchAnimeTasteRecommendationsPage,
+  hydrateMissingVaultGenres,
+  renderAnimeTasteMiniSpiralSvg,
+  renderAnimeTasteScreenHtml,
+  renderTasteRecommendationCardHtml
+} from './anime-taste.js?v=2.71.0';
+
+let tasteInfiniteCleanup = null;
+let tasteInfiniteSessionId = 0;
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -896,6 +907,7 @@ const SVG_ICONS = {
   shield: `<svg viewBox="0 0 24 24" fill="currentColor" style="width:14px;height:14px;color:var(--success);"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z"/></svg>`,
   key: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>`,
   eye: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>`,
+  eyeOff: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46A11.804 11.804 0 0 0 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78 3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>`,
   heartFilled: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>`,
   heartOutline: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3 4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55l-.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0 3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5 3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"/></svg>`,
   download: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>`,
@@ -1091,6 +1103,7 @@ const state = {
   password: '',
   confirmPassword: '',
   showPassword: false,
+  showResetPassword: false,
   pendingVerifyEmail: '',
   pendingVerifyPassword: '',
   signupOtpCode: '',
@@ -1101,6 +1114,18 @@ const state = {
   authError: '',
   authInfo: '',
   loading: false,
+
+  // Settings -> Account Change Password State
+  showChangePasswordForm: false,
+  changeCurrentPassword: '',
+  changeNewPassword: '',
+  changeConfirmPassword: '',
+  showChangeCurrentPassword: false,
+  showChangeNewPassword: false,
+  showChangeConfirmPassword: false,
+  changePasswordLoading: false,
+  changePasswordError: '',
+  changePasswordSuccess: '',
 
   // Profile State (Isolated to active user or active guest)
   profile: readScopedProfile(initialSession, initialGuestMode, initialGuestId),
@@ -1730,24 +1755,32 @@ function hydrateActiveIdentityState() {
 let pendingGuestMigrationItems = [];
 let pendingGuestMigrationGuestId = null;
 
-function saveSession(session) {
+function saveSession(session, options = {}) {
+  const skipHydrate = Boolean(options && options.skipHydrate);
   if (session && session.userId) {
     const prevUserId = state.session?.userId || null;
+    const isSameUser = Boolean(prevUserId && prevUserId === session.userId);
     // Never automatically migrate guest session items into an authenticated user's account
     pendingGuestMigrationItems = [];
     pendingGuestMigrationGuestId = null;
-    if (prevUserId && prevUserId !== session.userId) {
+    if (prevUserId && !isSameUser) {
       clearActiveUserMemoryState();
     }
     state.session = session;
-    localStorage.setItem('anime_universe_session', JSON.stringify(session));
-    localStorage.setItem('auralog_session', JSON.stringify(session));
+    try {
+      localStorage.setItem('anime_universe_session', JSON.stringify(session));
+      localStorage.setItem('auralog_session', JSON.stringify(session));
+      localStorage.removeItem('anime_universe_guest');
+    } catch (_) {}
     state.isGuestMode = false;
-    localStorage.removeItem('anime_universe_guest');
-    hydrateActiveIdentityState();
+    if (!(skipHydrate && isSameUser)) {
+      hydrateActiveIdentityState();
+    }
     if (typeof NativeNotificationBridge !== 'undefined') {
       NativeNotificationBridge.syncAuthToTauri(session);
-      NativeNotificationBridge.ensurePermissionSilently();
+      if (!(skipHydrate && isSameUser)) {
+        NativeNotificationBridge.ensurePermissionSilently();
+      }
     }
     if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
       unifiedFeedInstance.syncAuthSession();
@@ -1755,9 +1788,11 @@ function saveSession(session) {
   } else {
     state.session = null;
     state.isGuestMode = false;
-    localStorage.removeItem('anime_universe_session');
-    localStorage.removeItem('auralog_session');
-    localStorage.removeItem('anime_universe_guest');
+    try {
+      localStorage.removeItem('anime_universe_session');
+      localStorage.removeItem('auralog_session');
+      localStorage.removeItem('anime_universe_guest');
+    } catch (_) {}
     if (typeof NotificationRealtimeManager !== 'undefined') NotificationRealtimeManager.disconnect();
     if (typeof NotificationSyncState !== 'undefined') NotificationSyncState.reset();
     if (typeof NativeNotificationBridge !== 'undefined') NativeNotificationBridge.clearAuthInTauri();
@@ -1791,6 +1826,81 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function renderZeroFlashPasswordField({
+  id,
+  value = '',
+  placeholder = '••••••••',
+  visible = false,
+  toggleBtnId = '',
+  hasLeftIcon = true,
+  autocomplete = 'current-password'
+}) {
+  const strVal = String(value || '');
+  const leftCls = hasLeftIcon ? 'with-left-icon' : '';
+  const rightCls = toggleBtnId ? 'with-right-icon' : '';
+  const stealthCls = visible ? '' : 'pw-stealth-input';
+  return `
+    <div class="auth-input-wrap ${visible ? '' : 'pw-stealth-wrap'}">
+      ${hasLeftIcon ? `<span class="auth-input-icon">${SVG_ICONS.key}</span>` : ''}
+      ${
+        !visible
+          ? `<div class="pw-stealth-mask ${leftCls} ${rightCls}" data-stealth-mask-for="${escapeHtml(id)}" aria-hidden="true">${'•'.repeat(strVal.length)}</div>`
+          : ''
+      }
+      <input
+        id="${escapeHtml(id)}"
+        class="auth-input ${leftCls} ${rightCls} ${stealthCls}"
+        type="${visible ? 'text' : 'password'}"
+        autocomplete="${escapeHtml(autocomplete)}"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        ${!visible ? 'data-stealth-password="1"' : ''}
+        placeholder="${escapeHtml(placeholder)}"
+        value="${escapeHtml(strVal)}"
+      />
+      ${
+        toggleBtnId
+          ? `<button type="button" class="auth-eye-btn" id="${escapeHtml(toggleBtnId)}" title="${visible ? 'Hide Password' : 'Show Password'}" aria-label="${visible ? 'Hide Password' : 'Show Password'}">
+              ${visible ? SVG_ICONS.eyeOff : SVG_ICONS.eye}
+            </button>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function syncStealthPasswordMask(inputEl) {
+  if (!inputEl || !inputEl.id) return;
+  const mask = document.querySelector(`[data-stealth-mask-for="${inputEl.id}"]`);
+  if (!mask) return;
+  mask.textContent = '•'.repeat(String(inputEl.value || '').length);
+  mask.scrollLeft = inputEl.scrollLeft || 0;
+}
+
+if (typeof document !== 'undefined' && !window.__auStealthPasswordListenersBound) {
+  window.__auStealthPasswordListenersBound = true;
+  document.addEventListener('input', (e) => {
+    if (e.target && e.target.dataset && e.target.dataset.stealthPassword === '1') {
+      syncStealthPasswordMask(e.target);
+    }
+  });
+  document.addEventListener('keyup', (e) => {
+    if (e.target && e.target.dataset && e.target.dataset.stealthPassword === '1') {
+      syncStealthPasswordMask(e.target);
+    }
+  });
+  document.addEventListener(
+    'scroll',
+    (e) => {
+      if (e.target && e.target.dataset && e.target.dataset.stealthPassword === '1') {
+        syncStealthPasswordMask(e.target);
+      }
+    },
+    true
+  );
 }
 
 function sanitizeHttpUrl(url, fallback = '') {
@@ -2393,40 +2503,63 @@ function decodeJwtExp(jwt) {
   }
 }
 
-// Adopt any newer access/refresh token rotated in the background by Android Kotlin or Desktop Tauri workers
-function applyNativeRotatedSessionIfNewer(nativeObj) {
-  if (!nativeObj || typeof nativeObj !== 'object' || !state.session?.userId) return false;
-  const nativeUid = String(nativeObj.user_id || nativeObj.userId || '').trim();
-  const nativeAccess = String(nativeObj.access_token || nativeObj.accessToken || '').trim();
-  const nativeRefresh = String(nativeObj.refresh_token || nativeObj.refreshToken || '').trim();
-  if (!nativeAccess || (nativeUid && nativeUid !== state.session.userId)) return false;
+// Adopt any newer access/refresh token rotated by another tab (localStorage) or native worker
+function applyRotatedSessionIfNewer(candidateObj, persistToLocalStorage = true) {
+  if (!candidateObj || typeof candidateObj !== 'object' || !state.session?.userId) return false;
+  const candidateUid = String(candidateObj.user_id || candidateObj.userId || '').trim();
+  const candidateAccess = String(candidateObj.access_token || candidateObj.accessToken || '').trim();
+  const candidateRefresh = String(candidateObj.refresh_token || candidateObj.refreshToken || '').trim();
+  if (!candidateAccess || (candidateUid && candidateUid !== state.session.userId)) return false;
 
   const currentExp = decodeJwtExp(state.session.accessToken);
-  const nativeExp = decodeJwtExp(nativeAccess);
+  const candidateExp = decodeJwtExp(candidateAccess);
   const nowSec = Math.floor(Date.now() / 1000);
+  const tokenChanged =
+    candidateAccess !== state.session.accessToken ||
+    (candidateRefresh && candidateRefresh !== state.session.refreshToken);
   const shouldAdopt =
-    nativeExp > currentExp ||
-    (currentExp <= nowSec + 30 && nativeAccess !== state.session.accessToken && nativeExp > nowSec + 30);
+    candidateExp > currentExp ||
+    (candidateExp === currentExp && tokenChanged && candidateExp > nowSec + 30) ||
+    (currentExp <= nowSec + 30 && tokenChanged && candidateExp > nowSec + 30);
 
   if (!shouldAdopt) return false;
 
   const updatedSession = {
     ...state.session,
-    accessToken: nativeAccess,
-    refreshToken: nativeRefresh || state.session.refreshToken,
-    expiresAt: nativeExp || Math.floor(Date.now() / 1000) + 3600
+    accessToken: candidateAccess,
+    refreshToken: candidateRefresh || state.session.refreshToken,
+    expiresAt: candidateExp || Math.floor(Date.now() / 1000) + 3600
   };
   state.session = updatedSession;
-  try {
-    localStorage.setItem('anime_universe_session', JSON.stringify(updatedSession));
-    localStorage.setItem('auralog_session', JSON.stringify(updatedSession));
-  } catch (_) {}
+  if (persistToLocalStorage) {
+    try {
+      localStorage.setItem('anime_universe_session', JSON.stringify(updatedSession));
+      localStorage.setItem('auralog_session', JSON.stringify(updatedSession));
+    } catch (_) {}
+  }
   return true;
+}
+
+function applyNativeRotatedSessionIfNewer(nativeObj) {
+  return applyRotatedSessionIfNewer(nativeObj, true);
+}
+
+// Re-read localStorage so multi-tab / multi-window sessions never reuse an already-rotated refresh token
+function adoptFresherLocalStorageSession() {
+  if (!state.session?.userId) return false;
+  try {
+    const raw = localStorage.getItem('anime_universe_session') || localStorage.getItem('auralog_session');
+    if (!raw || !raw.trim().startsWith('{')) return false;
+    const stored = JSON.parse(raw);
+    return applyRotatedSessionIfNewer(stored, false);
+  } catch (_) {
+    return false;
+  }
 }
 
 async function adoptFresherNativeSession() {
   if (!state.session?.userId) return false;
-  let adopted = false;
+  let adopted = adoptFresherLocalStorageSession();
   try {
     if (typeof window !== 'undefined' && window.AnimeNativeBridge && typeof window.AnimeNativeBridge.getAuthSession === 'function') {
       const raw = String(window.AnimeNativeBridge.getAuthSession() || '').trim();
@@ -2452,6 +2585,18 @@ async function adoptFresherNativeSession() {
   return adopted;
 }
 
+// Serialize Supabase refresh_token rotation across all open browser tabs using the Web Locks API
+async function runWithCrossTabRefreshLock(taskFn) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    try {
+      return await navigator.locks.request('au_supabase_token_refresh_v1', async () => taskFn());
+    } catch (_) {
+      return await taskFn();
+    }
+  }
+  return await taskFn();
+}
+
 let sessionExpiryToastShownAt = 0;
 function handleDeadSessionRecovery() {
   if (!state.session) return;
@@ -2465,19 +2610,26 @@ function handleDeadSessionRecovery() {
   renderApp();
 }
 
-// Refresh JWT Access Token if expired or on 401 (deduplicated via shared promise so concurrent callers never race!)
+// Refresh JWT Access Token proactively (10m before expiry) or on 401
+// Deduplicated both within this tab (refreshTokenPromise) and across tabs (navigator.locks)
 let refreshTokenPromise = null;
 async function refreshSessionTokenIfNeeded(force = false) {
   if (!state.session) return false;
 
-  // Always check if native background workers rotated the single-use refresh token first
+  const tokenBeforeAdopt = state.session.accessToken;
+
+  // Always check if another tab or native background worker rotated the single-use refresh token first
   await adoptFresherNativeSession();
 
   const nowSec = Math.floor(Date.now() / 1000);
   const jwtExp = decodeJwtExp(state.session.accessToken);
   const effectiveExp = jwtExp > 0 ? jwtExp : Number(state.session.expiresAt || 0);
 
-  if (!force && effectiveExp > nowSec + 90) {
+  // If force was requested after a 401, but adopting a fresher token already gave us a newer valid JWT, skip refresh!
+  if (force && state.session.accessToken !== tokenBeforeAdopt && effectiveExp > nowSec + 60) {
+    return true;
+  }
+  if (!force && effectiveExp > nowSec + 600) {
     return true;
   }
   if (!state.session.refreshToken) {
@@ -2487,18 +2639,30 @@ async function refreshSessionTokenIfNeeded(force = false) {
     return false;
   }
 
-  // Share the in-flight refresh promise so parallel requests (Chat, Community, Discord) wait instead of sending a stale JWT
+  // Share the in-flight refresh promise so parallel requests (Chat, Community, Discord) wait instead of racing
   if (refreshTokenPromise) {
     return await refreshTokenPromise;
   }
 
-  refreshTokenPromise = (async () => {
+  refreshTokenPromise = runWithCrossTabRefreshLock(async () => {
     try {
-      // Re-check native bridge once more before consuming the refresh token
+      if (!state.session) return false;
+      const preLockAccess = state.session.accessToken;
+
+      // Re-check localStorage and native bridge inside the cross-tab lock before consuming the single-use refresh token
       const adoptedPre = await adoptFresherNativeSession();
       const postAdoptExp = decodeJwtExp(state.session?.accessToken);
-      if (adoptedPre && postAdoptExp > Math.floor(Date.now() / 1000) + 60) {
+      const postNowSec = Math.floor(Date.now() / 1000);
+      if (
+        (adoptedPre && postAdoptExp > postNowSec + 60) ||
+        (!force && postAdoptExp > postNowSec + 600) ||
+        (force && state.session.accessToken !== preLockAccess && postAdoptExp > postNowSec + 60)
+      ) {
         return true;
+      }
+
+      if (!state.session?.refreshToken) {
+        return false;
       }
 
       const resp = await fetchViaSupabaseTransport(
@@ -2514,32 +2678,48 @@ async function refreshSessionTokenIfNeeded(force = false) {
 
       if (resp.ok && data.access_token) {
         const nextExp = decodeJwtExp(data.access_token) || (Math.floor(Date.now() / 1000) + (data.expires_in || 3600));
-        saveSession({
-          ...state.session,
-          accessToken: data.access_token,
-          refreshToken: data.refresh_token || state.session.refreshToken,
-          expiresAt: nextExp
-        });
+        saveSession(
+          {
+            ...state.session,
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || state.session.refreshToken,
+            expiresAt: nextExp
+          },
+          { skipHydrate: true }
+        );
         return true;
       }
 
-      // If Supabase rejected the refresh token (already rotated or revoked), check native storage one last time
+      // If Supabase rejected the refresh token, another tab or Android/Desktop worker may have rotated it moments ago.
+      // Check immediately, and if not found yet, wait briefly for in-flight native writes to settle before deciding.
       if (resp.status === 400 || resp.status === 401) {
-        const adoptedPost = await adoptFresherNativeSession();
-        const recoveredExp = decodeJwtExp(state.session?.accessToken);
-        if (adoptedPost && recoveredExp > Math.floor(Date.now() / 1000) + 30) {
+        const tryRecoverFromPeers = async () => {
+          const recovered = await adoptFresherNativeSession();
+          const recoveredExp = decodeJwtExp(state.session?.accessToken);
+          return recovered && recoveredExp > Math.floor(Date.now() / 1000) + 30;
+        };
+
+        if (await tryRecoverFromPeers()) {
           return true;
         }
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        if (await tryRecoverFromPeers()) {
+          return true;
+        }
+
         const errCode = String(data?.error || data?.error_code || '').toLowerCase();
         const errDesc = String(data?.error_description || data?.msg || data?.message || '').toLowerCase();
-        if (
-          errCode.includes('invalid_grant') ||
-          errCode.includes('refresh_token') ||
+        const isDefinitiveRevokedRefresh =
+          errCode === 'invalid_grant' ||
+          errCode.includes('refresh_token_not_found') ||
+          errCode.includes('refresh_token_already_used') ||
+          errCode.includes('session_not_found') ||
           errDesc.includes('already used') ||
           errDesc.includes('invalid refresh token') ||
           errDesc.includes('refresh token not found') ||
-          errDesc.includes('not found')
-        ) {
+          errDesc.includes('session from session_id claim in jwt does not exist');
+
+        if (isDefinitiveRevokedRefresh) {
           handleDeadSessionRecovery();
         }
       }
@@ -2549,7 +2729,7 @@ async function refreshSessionTokenIfNeeded(force = false) {
     } finally {
       refreshTokenPromise = null;
     }
-  })();
+  });
 
   return await refreshTokenPromise;
 }
@@ -15447,22 +15627,58 @@ function renderProfileScreen() {
         `;
       })()}
 
-      <div class="app-card" style="background:linear-gradient(135deg,var(--accent-soft),var(--card-bg));border-color:var(--accent-border);margin-bottom:16px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <span class="micro-label" style="color:var(--accent-primary);letter-spacing:2px;">COMMUNITY STATUS</span>
-          <span class="sentiment-pill soft worth">${state.session ? 'Active' : 'Local Preview'}</span>
-        </div>
-        <div class="serif-heading" style="font-size:22px;margin-bottom:4px;">
-          ${state.session ? 'Verified Lounge Member' : 'Local Device Vault'}
-        </div>
-        <p style="font-size:13px;color:var(--text-secondary);line-height:1.5;">
-          ${
-            state.session
-              ? 'Your profile showcase and frames sync automatically across Android, Web, and PC.'
-              : 'Sign in anytime from Settings to sync your library and join the community.'
-          }
-        </p>
-      </div>
+      ${(() => {
+        const tastePreview = computeAnimeTasteProfile(state.vault, state.discover);
+        const topPreviewGenres = tastePreview.genres.slice(0, 3);
+        const countLabel = tastePreview.hasRealTaste
+          ? `${tastePreview.genres.length} ${tastePreview.genres.length === 1 ? 'genre' : 'genres'}`
+          : 'No data yet';
+        const subtitleText = tastePreview.hasRealTaste
+          ? `Based on ${tastePreview.totalAnalyzedSeries} anime in your history`
+          : 'Watch or rate anime to build your real taste chart';
+        return `
+          <button
+            type="button"
+            id="btn-open-anime-taste"
+            class="app-card clickable profile-taste-trigger-card"
+            aria-label="Open Anime Taste profile"
+          >
+            <div class="profile-taste-trigger-top">
+              <span class="profile-taste-label-wrap">
+                <span class="profile-taste-gold-dot" aria-hidden="true"></span>
+                <span class="micro-label" style="color:#D4B98C;letter-spacing:2px;">ANIME TASTE</span>
+              </span>
+              <span class="profile-taste-live-pill">
+                <span>${escapeHtml(countLabel)}</span>
+              </span>
+            </div>
+            <div class="profile-taste-trigger-main">
+              <div class="profile-taste-mini-wrap">
+                ${renderAnimeTasteMiniSpiralSvg(tastePreview.genres)}
+              </div>
+              <div class="profile-taste-trigger-copy">
+                <div class="serif-heading" style="font-size:22px;line-height:1.15;">Your Taste Spiral</div>
+                <div style="font-size:12.5px;color:var(--text-secondary);margin-top:3px;line-height:1.4;">
+                  ${escapeHtml(subtitleText)}
+                </div>
+                ${
+                  topPreviewGenres.length > 0
+                    ? `<div class="profile-taste-genre-chips">
+                        ${topPreviewGenres
+                          .map(
+                            (g) =>
+                              `<span class="profile-taste-genre-chip" style="background:${g.color}22;color:${g.color};">● ${escapeHtml(g.name)} ${g.value}%</span>`
+                          )
+                          .join('')}
+                      </div>`
+                    : ''
+                }
+              </div>
+              <span style="color:#D4B98C;font-size:22px;line-height:1;flex-shrink:0;">›</span>
+            </div>
+          </button>
+        `;
+      })()}
 
       ${
         favorites.length > 0
@@ -15863,11 +16079,88 @@ function renderSettingsScreen() {
               ${
                 state.session
                   ? `
-                    <div class="serif-heading" style="font-size:22px;">Signed in as ${escapeHtml(state.profile.username)}</div>
-                    <p style="font-size:13px;color:var(--text-secondary);">Real-time cross-platform cloud sync is active automatically.</p>
-                    <div style="display:flex;gap:10px;flex-wrap:wrap;">
-                      <button class="btn-secondary" id="btn-signout">Sign Out</button>
+                    <div>
+                      <div class="serif-heading" style="font-size:22px;">Signed in as ${escapeHtml(state.profile.username)}</div>
+                      ${
+                        state.session.email
+                          ? `<div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">${escapeHtml(maskEmailAddress(state.session.email))}</div>`
+                          : ''
+                      }
                     </div>
+                    <p style="font-size:13px;color:var(--text-secondary);margin:0;">Real-time cross-platform cloud sync is active automatically.</p>
+
+                    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                      <button type="button" class="btn-secondary" id="btn-toggle-change-password">
+                        ${state.showChangePasswordForm ? 'Cancel Password Change' : 'Change Password'}
+                      </button>
+                      <button type="button" class="btn-secondary" id="btn-signout">Sign Out</button>
+                    </div>
+
+                    ${
+                      state.changePasswordSuccess && !state.showChangePasswordForm
+                        ? `<div style="font-size:13px;color:#4ADE80;font-weight:600;">${escapeHtml(state.changePasswordSuccess)}</div>`
+                        : ''
+                    }
+
+                    ${
+                      state.showChangePasswordForm
+                        ? `
+                          <div class="settings-password-panel">
+                            <div class="micro-label" style="color:var(--accent-primary);">SECURITY • UPDATE PASSWORD</div>
+                            <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+                              Verify your current password and choose a new password (at least 8 characters).
+                            </div>
+                            ${
+                              state.changePasswordError
+                                ? `<div style="color:var(--error);font-size:12.5px;font-weight:600;">${escapeHtml(state.changePasswordError)}</div>`
+                                : ''
+                            }
+
+                            <label class="auth-field-label" for="inp-change-current-pass">Current Password</label>
+                            ${renderZeroFlashPasswordField({
+                              id: 'inp-change-current-pass',
+                              value: state.changeCurrentPassword,
+                              placeholder: 'Enter current password',
+                              visible: state.showChangeCurrentPassword,
+                              toggleBtnId: 'btn-toggle-change-current-pass',
+                              hasLeftIcon: true,
+                              autocomplete: 'current-password'
+                            })}
+
+                            <label class="auth-field-label" for="inp-change-new-pass">New Password (8+ characters)</label>
+                            ${renderZeroFlashPasswordField({
+                              id: 'inp-change-new-pass',
+                              value: state.changeNewPassword,
+                              placeholder: 'Enter new password',
+                              visible: state.showChangeNewPassword,
+                              toggleBtnId: 'btn-toggle-change-new-pass',
+                              hasLeftIcon: true,
+                              autocomplete: 'new-password'
+                            })}
+
+                            <label class="auth-field-label" for="inp-change-confirm-pass">Confirm New Password</label>
+                            ${renderZeroFlashPasswordField({
+                              id: 'inp-change-confirm-pass',
+                              value: state.changeConfirmPassword,
+                              placeholder: 'Re-enter new password',
+                              visible: state.showChangeConfirmPassword,
+                              toggleBtnId: 'btn-toggle-change-confirm-pass',
+                              hasLeftIcon: true,
+                              autocomplete: 'new-password'
+                            })}
+
+                            <div style="display:flex;gap:10px;margin-top:4px;flex-wrap:wrap;">
+                              <button type="button" class="btn-primary" id="btn-submit-change-password" style="flex:1;min-width:160px;height:44px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                ${state.changePasswordLoading ? 'UPDATING...' : 'UPDATE PASSWORD'}
+                              </button>
+                              <button type="button" class="btn-secondary" id="btn-cancel-change-password" style="height:44px;padding:0 18px;" ${state.changePasswordLoading ? 'disabled' : ''}>
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        `
+                        : ''
+                    }
                   `
                   : `
                     <div class="serif-heading" style="font-size:22px;">Local Preview Mode</div>
@@ -16744,7 +17037,15 @@ function renderAuthScreen() {
                 <input id="inp-reset-otp" class="auth-input tabular-num" type="text" inputmode="numeric" maxlength="8" placeholder="ex-12345678" value="${escapeHtml(state.resetOtpCode)}" style="letter-spacing:3px;font-weight:700;" />
 
                 <label class="auth-field-label">New Password (8+ characters)</label>
-                <input id="inp-reset-new-pass" class="auth-input" type="password" placeholder="••••••••" value="${escapeHtml(state.resetNewPassword)}" />
+                ${renderZeroFlashPasswordField({
+                  id: 'inp-reset-new-pass',
+                  value: state.resetNewPassword,
+                  placeholder: '••••••••',
+                  visible: state.showResetPassword,
+                  toggleBtnId: 'btn-toggle-reset-pass',
+                  hasLeftIcon: true,
+                  autocomplete: 'new-password'
+                })}
 
                 <button class="btn-primary" id="btn-confirm-reset-otp" style="width:100%;margin-top:4px;" ${state.loading ? 'disabled' : ''}>
                   ${state.loading ? 'UPDATING...' : 'VERIFY & UPDATE PASSWORD'}
@@ -16803,22 +17104,29 @@ function renderAuthScreen() {
                 </div>
 
                 <label class="auth-field-label">Password</label>
-                <div class="auth-input-wrap">
-                  <span class="auth-input-icon">${SVG_ICONS.key}</span>
-                  <input id="inp-pass" class="auth-input with-left-icon with-right-icon" type="${state.showPassword ? 'text' : 'password'}" placeholder="••••••••" value="${escapeHtml(state.password)}" />
-                  <button type="button" class="auth-eye-btn" id="btn-toggle-pass" title="Toggle Password Visibility">
-                    ${SVG_ICONS.eye}
-                  </button>
-                </div>
+                ${renderZeroFlashPasswordField({
+                  id: 'inp-pass',
+                  value: state.password,
+                  placeholder: '••••••••',
+                  visible: state.showPassword,
+                  toggleBtnId: 'btn-toggle-pass',
+                  hasLeftIcon: true,
+                  autocomplete: isSignup ? 'new-password' : 'current-password'
+                })}
 
                 ${
                   isSignup
                     ? `
                       <label class="auth-field-label">Confirm Password</label>
-                      <div class="auth-input-wrap">
-                        <span class="auth-input-icon">${SVG_ICONS.key}</span>
-                        <input id="inp-confirm-pass" class="auth-input with-left-icon" type="${state.showPassword ? 'text' : 'password'}" placeholder="Re-enter password" value="${escapeHtml(state.confirmPassword)}" />
-                      </div>
+                      ${renderZeroFlashPasswordField({
+                        id: 'inp-confirm-pass',
+                        value: state.confirmPassword,
+                        placeholder: 'Re-enter password',
+                        visible: state.showPassword,
+                        toggleBtnId: 'btn-toggle-confirm-pass',
+                        hasLeftIcon: true,
+                        autocomplete: 'new-password'
+                      })}
                     `
                     : `
                       <div class="auth-forgot-row">
@@ -18504,6 +18812,7 @@ function renderApp() {
   else if (state.tab === 'notifications') screenHtml = renderNotificationsScreen();
   else if (state.tab === 'downloads') screenHtml = renderDownloadsScreen();
   else if (state.tab === 'profile') screenHtml = renderProfileScreen();
+  else if (state.tab === 'taste') screenHtml = renderAnimeTasteScreenHtml(state.vault, state.discover);
   else if (state.tab === 'settings') screenHtml = renderSettingsScreen();
   else if (state.tab === 'detail') screenHtml = renderAnimeDetailScreen();
 
@@ -18523,7 +18832,7 @@ function renderApp() {
         ${sidebarTabs
           .map(
             (t) => `
-            <button class="sidebar-item ${state.tab === t.id ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
+            <button class="sidebar-item ${state.tab === t.id || (t.id === 'profile' && state.tab === 'taste') ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
               ${t.icon}
               <span>${t.title}</span>
               ${t.showRedDot ? `<span class="nav-red-dot inline" aria-label="${t.id === 'feed' ? 'You were tagged in Feed Chat' : 'Unseen discussion messages'}"></span>` : ''}
@@ -18547,7 +18856,7 @@ function renderApp() {
         ${sidebarTabs
           .map(
             (t) => `
-            <button class="rail-item ${state.tab === t.id ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
+            <button class="rail-item ${state.tab === t.id || (t.id === 'profile' && state.tab === 'taste') ? 'active' : ''} ${t.id === 'feed' && t.showRedDot ? 'has-feed-tag-dot' : ''}" data-nav="${t.id}">
               <span class="nav-icon-badge-wrap">
                 ${t.icon}
                 ${t.showRedDot ? `<span class="nav-red-dot" aria-label="${t.id === 'feed' ? 'You were tagged in Feed Chat' : 'Unseen discussion messages'}"></span>` : ''}
@@ -18560,13 +18869,13 @@ function renderApp() {
       </aside>
 
       <!-- Main Content Stage -->
-      <main class="universe-stage ${state.tab === 'feed' ? 'is-feed-stage' : ''}">
+      <main class="universe-stage ${state.tab === 'feed' ? 'is-feed-stage' : state.tab === 'taste' ? 'is-taste-stage' : ''}">
         ${screenHtml}
       </main>
 
       <!-- MidnightBottomNavigationBar (<600px, Capsule Tabs) -->
       ${
-        state.tab !== 'detail' && state.tab !== 'profile' && state.tab !== 'settings' && state.tab !== 'downloads'
+        state.tab !== 'detail' && state.tab !== 'profile' && state.tab !== 'taste' && state.tab !== 'settings' && state.tab !== 'downloads'
           ? `
             <div class="midnight-bottom-dock-wrap">
               <nav class="midnight-bottom-dock">
@@ -18669,6 +18978,20 @@ function bindAuthEvents() {
   if (btnTogglePass) {
     btnTogglePass.onclick = () => {
       state.showPassword = !state.showPassword;
+      renderApp();
+    };
+  }
+  const btnToggleConfirmPass = document.getElementById('btn-toggle-confirm-pass');
+  if (btnToggleConfirmPass) {
+    btnToggleConfirmPass.onclick = () => {
+      state.showPassword = !state.showPassword;
+      renderApp();
+    };
+  }
+  const btnToggleResetPass = document.getElementById('btn-toggle-reset-pass');
+  if (btnToggleResetPass) {
+    btnToggleResetPass.onclick = () => {
+      state.showResetPassword = !state.showResetPassword;
       renderApp();
     };
   }
@@ -20972,6 +21295,212 @@ function bindAppEvents() {
   if (openAv) openAv.onclick = () => { state.showAvatarModal = true; renderApp(); };
   const openCustomProf = document.getElementById('btn-open-custom-profile');
   if (openCustomProf) openCustomProf.onclick = () => { state.showCustomProfileModal = true; renderApp(); };
+  if (typeof tasteInfiniteCleanup === 'function') {
+    tasteInfiniteCleanup();
+    tasteInfiniteCleanup = null;
+  }
+  const openAnimeTasteBtn = document.getElementById('btn-open-anime-taste');
+  if (openAnimeTasteBtn) {
+    openAnimeTasteBtn.onclick = () => {
+      state.tab = 'taste';
+      window.scrollTo(0, 0);
+      renderApp();
+    };
+    const previewProfile = computeAnimeTasteProfile(state.vault, state.discover);
+    if (previewProfile.missingGenreIds.length > 0) {
+      hydrateMissingVaultGenres(previewProfile.missingGenreIds).then((changed) => {
+        if (changed && (state.tab === 'profile' || state.tab === 'taste')) renderApp();
+      });
+    }
+  }
+  const tasteBackBtn = document.getElementById('btn-taste-back');
+  if (tasteBackBtn) {
+    tasteBackBtn.onclick = () => {
+      navigate(-1);
+    };
+  }
+  const tastePageEl = document.querySelector('.au-taste-page');
+  if (tastePageEl) {
+    const activeProfile = computeAnimeTasteProfile(state.vault, state.discover);
+    if (activeProfile.missingGenreIds.length > 0) {
+      hydrateMissingVaultGenres(activeProfile.missingGenreIds).then((changed) => {
+        if (changed && state.tab === 'taste') renderApp();
+      });
+    }
+
+    if (tastePageEl.getAttribute('data-taste-active') === 'true' && activeProfile.hasRealTaste) {
+      const chartWrap = document.getElementById('au-taste-chart-wrap');
+      const hubPct = document.getElementById('au-taste-hub-pct');
+      const hubName = document.getElementById('au-taste-hub-name');
+      const chips = Array.from(tastePageEl.querySelectorAll('[data-taste-chip-genre]'));
+      const spiralGroups = Array.from(tastePageEl.querySelectorAll('[data-taste-spiral-genre]'));
+      const defaultGenre = activeProfile.genres[0] || null;
+      let lockedGenre = null;
+
+      const updateHub = (genreName) => {
+        if (!hubPct || !hubName) return;
+        const target =
+          (genreName && activeProfile.genres.find((g) => g.name === genreName)) || defaultGenre;
+        if (!target) return;
+        hubPct.textContent = `${target.value}%`;
+        hubPct.setAttribute('fill', target.color);
+        hubName.textContent = target.name;
+      };
+
+      const applySpiralFocus = (genreName) => {
+        if (!chartWrap) return;
+        updateHub(genreName);
+        if (!genreName) {
+          chartWrap.classList.remove('has-focus');
+          spiralGroups.forEach((g) => g.classList.remove('is-focused'));
+          chips.forEach((c) => c.classList.remove('is-active'));
+          return;
+        }
+        chartWrap.classList.add('has-focus');
+        spiralGroups.forEach((g) => {
+          g.classList.toggle('is-focused', g.getAttribute('data-taste-spiral-genre') === genreName);
+        });
+        chips.forEach((c) => {
+          c.classList.toggle('is-active', c.getAttribute('data-taste-chip-genre') === genreName);
+        });
+      };
+
+      chips.forEach((chip) => {
+        const gName = chip.getAttribute('data-taste-chip-genre');
+        chip.onmouseenter = () => { if (!lockedGenre) applySpiralFocus(gName); };
+        chip.onmouseleave = () => { if (!lockedGenre) applySpiralFocus(null); };
+        chip.onclick = () => {
+          lockedGenre = lockedGenre === gName ? null : gName;
+          applySpiralFocus(lockedGenre);
+        };
+      });
+
+      spiralGroups.forEach((grp) => {
+        const gName = grp.getAttribute('data-taste-spiral-genre');
+        grp.style.cursor = 'pointer';
+        grp.onmouseenter = () => { if (!lockedGenre) applySpiralFocus(gName); };
+        grp.onmouseleave = () => { if (!lockedGenre) applySpiralFocus(null); };
+        grp.onclick = () => {
+          lockedGenre = lockedGenre === gName ? null : gName;
+          applySpiralFocus(lockedGenre);
+        };
+      });
+
+      // Infinite-scroll real AniList recommendations loader
+      const gridEl = document.getElementById('au-taste-poster-grid');
+      const sentinelEl = document.getElementById('au-taste-infinite-sentinel');
+      if (gridEl && sentinelEl) {
+        const sessionId = ++tasteInfiniteSessionId;
+        const cursor = { page: 1, stage: 1, seenIds: new Set() };
+        let loading = false;
+        let hasMore = true;
+        let renderedCount = 0;
+
+        const bindCardEl = (card) => {
+          const openRec = () => {
+            const aid = Number(card.getAttribute('data-taste-open-anime') || 0);
+            if (aid > 0) openAnimeDetail(aid);
+          };
+          card.onclick = openRec;
+          card.onkeydown = (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              openRec();
+            }
+          };
+        };
+
+        const setSentinelState = (mode) => {
+          if (sessionId !== tasteInfiniteSessionId || !sentinelEl.isConnected) return;
+          if (mode === 'loading') {
+            sentinelEl.innerHTML =
+              '<div class="au-taste-spinner" aria-hidden="true"></div><span class="au-taste-sentinel-label">Loading more recommendations…</span>';
+          } else if (mode === 'error') {
+            sentinelEl.innerHTML =
+              '<button type="button" class="au-taste-retry-btn" id="btn-taste-retry-more">Load more recommendations</button>';
+            const retryBtn = document.getElementById('btn-taste-retry-more');
+            if (retryBtn) retryBtn.onclick = () => loadNextTasteBatch();
+          } else if (mode === 'done') {
+            sentinelEl.innerHTML = '';
+            sentinelEl.style.minHeight = '16px';
+          } else {
+            sentinelEl.innerHTML = '';
+          }
+        };
+
+        const loadNextTasteBatch = async () => {
+          if (loading || !hasMore || sessionId !== tasteInfiniteSessionId || !gridEl.isConnected) return;
+          loading = true;
+          setSentinelState('loading');
+          const res = await fetchAnimeTasteRecommendationsPage(activeProfile, cursor);
+          if (sessionId !== tasteInfiniteSessionId || !gridEl.isConnected) return;
+
+          cursor.page = res.nextPage;
+          cursor.stage = res.nextStage;
+          hasMore = res.hasMore;
+
+          if (res.items.length > 0) {
+            const isFirstBatch = renderedCount === 0;
+            const html = res.items
+              .map((rec, i) => renderTasteRecommendationCardHtml(rec, isFirstBatch ? Math.min(i * 0.05, 0.55) : Math.min(i * 0.03, 0.3)))
+              .join('');
+            const tempWrap = document.createElement('div');
+            tempWrap.innerHTML = html;
+            const newCards = Array.from(tempWrap.children);
+            const frag = document.createDocumentFragment();
+            newCards.forEach((c) => {
+              bindCardEl(c);
+              frag.appendChild(c);
+            });
+            gridEl.appendChild(frag);
+            renderedCount += newCards.length;
+          }
+
+          loading = false;
+          if (res.error) {
+            setSentinelState('error');
+          } else if (!hasMore) {
+            setSentinelState('done');
+          } else {
+            setSentinelState('idle');
+            const rect = sentinelEl.getBoundingClientRect();
+            if (rect.top < window.innerHeight + 360) {
+              loadNextTasteBatch();
+            }
+          }
+        };
+
+        let observer = null;
+        if (typeof IntersectionObserver !== 'undefined') {
+          observer = new IntersectionObserver(
+            (entries) => {
+              if (entries.some((e) => e.isIntersecting)) {
+                loadNextTasteBatch();
+              }
+            },
+            { rootMargin: '500px 0px' }
+          );
+          observer.observe(sentinelEl);
+        }
+
+        const onWindowScroll = () => {
+          if (sessionId !== tasteInfiniteSessionId || !sentinelEl.isConnected) return;
+          const rect = sentinelEl.getBoundingClientRect();
+          if (rect.top < window.innerHeight + 500) {
+            loadNextTasteBatch();
+          }
+        };
+        window.addEventListener('scroll', onWindowScroll, { passive: true });
+
+        tasteInfiniteCleanup = () => {
+          if (observer) observer.disconnect();
+          window.removeEventListener('scroll', onWindowScroll);
+        };
+
+        loadNextTasteBatch();
+      }
+    }
+  }
   const openAvFrames = document.getElementById('btn-open-avatar-frames');
   if (openAvFrames) {
     openAvFrames.onclick = () => {
@@ -21109,6 +21638,176 @@ function bindAppEvents() {
       saveSession(null);
       state.tab = 'home';
       renderApp();
+    };
+  }
+
+  // Settings -> Account: Change Password bindings
+  const resetChangePasswordDraft = () => {
+    state.changeCurrentPassword = '';
+    state.changeNewPassword = '';
+    state.changeConfirmPassword = '';
+    state.showChangeCurrentPassword = false;
+    state.showChangeNewPassword = false;
+    state.showChangeConfirmPassword = false;
+    state.changePasswordError = '';
+  };
+  const btnToggleChangePw = document.getElementById('btn-toggle-change-password');
+  if (btnToggleChangePw) {
+    btnToggleChangePw.onclick = () => {
+      state.showChangePasswordForm = !state.showChangePasswordForm;
+      state.changePasswordSuccess = '';
+      resetChangePasswordDraft();
+      renderApp();
+    };
+  }
+  const btnCancelChangePw = document.getElementById('btn-cancel-change-password');
+  if (btnCancelChangePw) {
+    btnCancelChangePw.onclick = () => {
+      state.showChangePasswordForm = false;
+      resetChangePasswordDraft();
+      renderApp();
+    };
+  }
+  const inpChangeCurrent = document.getElementById('inp-change-current-pass');
+  if (inpChangeCurrent) {
+    inpChangeCurrent.oninput = (e) => {
+      state.changeCurrentPassword = e.target.value;
+      state.changePasswordError = '';
+    };
+  }
+  const inpChangeNew = document.getElementById('inp-change-new-pass');
+  if (inpChangeNew) {
+    inpChangeNew.oninput = (e) => {
+      state.changeNewPassword = e.target.value;
+      state.changePasswordError = '';
+    };
+  }
+  const inpChangeConfirm = document.getElementById('inp-change-confirm-pass');
+  if (inpChangeConfirm) {
+    inpChangeConfirm.oninput = (e) => {
+      state.changeConfirmPassword = e.target.value;
+      state.changePasswordError = '';
+    };
+    inpChangeConfirm.onkeydown = (e) => {
+      if (e.key === 'Enter') document.getElementById('btn-submit-change-password')?.click();
+    };
+  }
+  const btnToggleChangeCurrEye = document.getElementById('btn-toggle-change-current-pass');
+  if (btnToggleChangeCurrEye) {
+    btnToggleChangeCurrEye.onclick = () => {
+      state.showChangeCurrentPassword = !state.showChangeCurrentPassword;
+      renderApp();
+    };
+  }
+  const btnToggleChangeNewEye = document.getElementById('btn-toggle-change-new-pass');
+  if (btnToggleChangeNewEye) {
+    btnToggleChangeNewEye.onclick = () => {
+      state.showChangeNewPassword = !state.showChangeNewPassword;
+      renderApp();
+    };
+  }
+  const btnToggleChangeConfirmEye = document.getElementById('btn-toggle-change-confirm-pass');
+  if (btnToggleChangeConfirmEye) {
+    btnToggleChangeConfirmEye.onclick = () => {
+      state.showChangeConfirmPassword = !state.showChangeConfirmPassword;
+      renderApp();
+    };
+  }
+  const btnSubmitChangePw = document.getElementById('btn-submit-change-password');
+  if (btnSubmitChangePw) {
+    btnSubmitChangePw.onclick = async () => {
+      if (!state.session || state.changePasswordLoading) return;
+      const curr = String(state.changeCurrentPassword || '');
+      const next = String(state.changeNewPassword || '');
+      const conf = String(state.changeConfirmPassword || '');
+      if (!curr) {
+        state.changePasswordError = 'Enter your current password.';
+        renderApp();
+        return;
+      }
+      if (next.length < 8) {
+        state.changePasswordError = 'New password must be at least 8 characters.';
+        renderApp();
+        return;
+      }
+      if (next !== conf) {
+        state.changePasswordError = 'New passwords do not match.';
+        renderApp();
+        return;
+      }
+      if (next === curr) {
+        state.changePasswordError = 'New password must be different from your current password.';
+        renderApp();
+        return;
+      }
+
+      state.changePasswordLoading = true;
+      state.changePasswordError = '';
+      state.changePasswordSuccess = '';
+      renderApp();
+
+      try {
+        let targetEmail = String(state.session.email || '').trim().toLowerCase();
+        if (!targetEmail) {
+          const userInfo = await supabaseRequest('/auth/v1/user', 'GET');
+          targetEmail = String(userInfo?.email || '').trim().toLowerCase();
+        }
+        if (!targetEmail) {
+          throw new Error('Unable to verify your account email right now.');
+        }
+
+        // Verify current password before allowing password update
+        const verifyResp = await fetchViaSupabaseTransport(
+          '/auth/v1/token?grant_type=password',
+          'POST',
+          { email: targetEmail, password: curr },
+          '',
+          ''
+        );
+        const verifyText = await verifyResp.text().catch(() => '');
+        let verifyData = {};
+        try { verifyData = JSON.parse(verifyText); } catch (_) {}
+        if (!verifyResp.ok || !verifyData.access_token) {
+          throw new Error('Current password is incorrect.');
+        }
+
+        const updateResp = await fetchViaSupabaseTransport(
+          '/auth/v1/user',
+          'PUT',
+          { password: next },
+          verifyData.access_token,
+          ''
+        );
+        const updateText = await updateResp.text().catch(() => '');
+        let updateData = {};
+        try { updateData = JSON.parse(updateText); } catch (_) {}
+        if (!updateResp.ok) {
+          const msg = updateData?.msg || updateData?.error_description || updateData?.message || 'Unable to update password right now.';
+          throw new Error(msg);
+        }
+
+        const nextExp = decodeJwtExp(verifyData.access_token) || (Math.floor(Date.now() / 1000) + (verifyData.expires_in || 3600));
+        saveSession(
+          {
+            ...state.session,
+            accessToken: verifyData.access_token,
+            refreshToken: verifyData.refresh_token || state.session.refreshToken,
+            expiresAt: nextExp,
+            email: targetEmail
+          },
+          { skipHydrate: true }
+        );
+
+        state.showChangePasswordForm = false;
+        resetChangePasswordDraft();
+        state.changePasswordSuccess = 'Password updated successfully.';
+        showToast('Password updated successfully.');
+      } catch (err) {
+        state.changePasswordError = err?.message || 'Unable to update password right now.';
+      } finally {
+        state.changePasswordLoading = false;
+        renderApp();
+      }
     };
   }
 
@@ -23967,7 +24666,44 @@ function handleNativePermissionStateSync(perm) {
   }
 }
 
+// Proactive session keep-alive check every 4 minutes so foreground sessions refresh well ahead of 1h JWT expiry
+setInterval(() => {
+  if (state.session && (!document.hidden || isTauriAppEnvironment())) {
+    refreshSessionTokenIfNeeded(false).catch(() => {});
+  }
+}, 240000);
+
 if (typeof window !== 'undefined') {
+  // Keep multiple open tabs/windows strictly in sync when any tab rotates tokens or signs out
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'anime_universe_session' && e.key !== 'auralog_session') return;
+    try {
+      if (!e.newValue) {
+        if (state.session) {
+          state.session = null;
+          state.isGuestMode = false;
+          if (typeof NotificationRealtimeManager !== 'undefined') NotificationRealtimeManager.disconnect();
+          if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
+            unifiedFeedInstance.disconnectOnSignOut();
+          }
+          clearActiveUserMemoryState();
+          state.authMode = 'signin';
+          renderApp();
+        }
+        return;
+      }
+      const nextSession = JSON.parse(e.newValue);
+      if (nextSession && state.session && nextSession.userId === state.session.userId) {
+        if (applyRotatedSessionIfNewer(nextSession, false)) {
+          NotificationRealtimeManager.forceReconnect();
+          if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
+            unifiedFeedInstance.syncAuthSession();
+          }
+        }
+      }
+    } catch (_) {}
+  });
+
   window.__onAnimeNativeNotifPermChanged = (statusStr) => {
     handleNativePermissionStateSync(statusStr);
   };
@@ -23981,6 +24717,10 @@ if (typeof window !== 'undefined') {
       }
     } catch (_) {}
   };
+  // Catch any cold-start race where MainActivity.onResume() fired before JS registered the hook
+  if (state.session) {
+    adoptFresherNativeSession().catch(() => {});
+  }
 }
 
 scheduleNextIstMidnightResetWeb();

@@ -2,12 +2,72 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 #[allow(unused_imports)]
 use tauri::plugin::PermissionState;
 #[allow(unused_imports)]
 use tauri_plugin_notification::NotificationExt;
+
+static NOTIF_SESSION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn notif_session_lock() -> &'static Mutex<()> {
+    NOTIF_SESSION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn extract_jwt_exp(jwt: &str) -> u64 {
+    let mut parts = jwt.trim().split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return 0;
+    };
+    let Some(bytes) = decode_base64url(payload_b64) else {
+        return 0;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return 0;
+    };
+    val.get("exp").and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+fn push_session_to_main_webview(app: &AppHandle, cfg: &NotifSessionConfig) {
+    if let Ok(json_raw) = serde_json::to_string(cfg) {
+        if let Ok(json_literal) = serde_json::to_string(&json_raw) {
+            if let Some(win) = app.get_webview_window("main") {
+                let script = format!(
+                    "window.__onAnimeNativeSessionSynced && window.__onAnimeNativeSessionSynced(JSON.parse({}));",
+                    json_literal
+                );
+                let _ = win.eval(&script);
+            }
+        }
+    }
+}
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const APP_AUMID: &str = "com.animeuniverse.app";
@@ -465,6 +525,7 @@ fn write_seen_ids(app: &AppHandle, ids: &HashSet<String>) {
 
 #[tauri::command]
 fn get_notification_auth(app: AppHandle) -> Option<NotifSessionConfig> {
+    let _guard = notif_session_lock().lock().ok();
     let path = session_file_path(&app)?;
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<NotifSessionConfig>(&raw).ok()
@@ -482,20 +543,41 @@ fn sync_notification_auth(
     let Some(path) = session_file_path(&app) else {
         return Err("Unable to resolve app data directory".to_string());
     };
-    let cfg = NotifSessionConfig {
-        supabase_url: supabase_url.trim_end_matches('/').to_string(),
-        anon_key,
-        access_token,
-        refresh_token,
-        user_id,
-    };
-    let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())?;
+    let mut preserved_newer: Option<NotifSessionConfig> = None;
+    {
+        let _guard = notif_session_lock().lock().map_err(|e| e.to_string())?;
+        if let Ok(existing_raw) = fs::read_to_string(&path) {
+            if let Ok(existing) = serde_json::from_str::<NotifSessionConfig>(&existing_raw) {
+                if existing.user_id.trim() == user_id.trim() && !existing.access_token.trim().is_empty() {
+                    let existing_exp = extract_jwt_exp(&existing.access_token);
+                    let incoming_exp = extract_jwt_exp(&access_token);
+                    if existing_exp > incoming_exp {
+                        preserved_newer = Some(existing);
+                    }
+                }
+            }
+        }
+        if preserved_newer.is_none() {
+            let cfg = NotifSessionConfig {
+                supabase_url: supabase_url.trim_end_matches('/').to_string(),
+                anon_key,
+                access_token,
+                refresh_token,
+                user_id,
+            };
+            let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+            fs::write(path, json).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(newer_cfg) = preserved_newer {
+        push_session_to_main_webview(&app, &newer_cfg);
+    }
     Ok(())
 }
 
 #[tauri::command]
 fn clear_notification_auth(app: AppHandle) -> Result<(), String> {
+    let _guard = notif_session_lock().lock().ok();
     if let Some(path) = session_file_path(&app) {
         let _ = fs::remove_file(path);
     }
@@ -746,6 +828,30 @@ async fn refresh_supabase_token(
     if cfg.refresh_token.trim().is_empty() {
         return false;
     }
+
+    // Re-read disk first: WebView may have already rotated the single-use refresh token
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(path) = session_file_path(app) {
+        let _guard = notif_session_lock().lock().ok();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(latest) = serde_json::from_str::<NotifSessionConfig>(&raw) {
+                if latest.user_id.trim() == cfg.user_id.trim()
+                    && latest.access_token != cfg.access_token
+                    && extract_jwt_exp(&latest.access_token) > now_sec + 30
+                {
+                    *cfg = latest;
+                    return true;
+                }
+                if latest.user_id.trim() == cfg.user_id.trim() && !latest.refresh_token.trim().is_empty() {
+                    cfg.refresh_token = latest.refresh_token;
+                }
+            }
+        }
+    }
+
     let url = format!("{}/auth/v1/token?grant_type=refresh_token", cfg.supabase_url);
     let body = serde_json::json!({ "refresh_token": cfg.refresh_token });
     let resp = client
@@ -774,10 +880,12 @@ async fn refresh_supabase_token(
         }
     }
     if let Some(path) = session_file_path(app) {
+        let _guard = notif_session_lock().lock().ok();
         if let Ok(json) = serde_json::to_string(cfg) {
             let _ = fs::write(path, json);
         }
     }
+    push_session_to_main_webview(app, cfg);
     true
 }
 
@@ -846,7 +954,14 @@ fn start_desktop_notification_poller(app: AppHandle) {
                 .await;
 
             if let Ok(ref r) = resp {
-                if r.status().as_u16() == 401 && refresh_supabase_token(&client, &mut cfg, &app).await {
+                let window_active = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_focused().ok())
+                    .unwrap_or(false);
+                if r.status().as_u16() == 401
+                    && !window_active
+                    && refresh_supabase_token(&client, &mut cfg, &app).await
+                {
                     resp = client
                         .get(&primary_url)
                         .header("apikey", &cfg.anon_key)

@@ -90,6 +90,8 @@ import com.example.ui.theme.CormorantSerifFamily
 import com.example.ui.theme.MicroUpperLabel
 import com.example.ui.theme.TabularNumLarge
 import com.example.ui.theme.TabularNumSmall
+import com.example.ui.widgets.AnimeTasteFullScreenDialog
+import com.example.ui.widgets.AnimeTasteTriggerCard
 import com.example.ui.widgets.AppCard
 import com.example.ui.widgets.AppIconButton
 import com.example.ui.widgets.AppPrimaryButton
@@ -101,6 +103,7 @@ import com.example.ui.widgets.MemberAvatar
 import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.ui.widgets.ResilientPosterImage
 import com.example.ui.widgets.RoundAvatarCarousel
+import com.example.ui.widgets.computeAnimeTaste
 import com.example.viewmodel.AnimeViewModel
 
 @Composable
@@ -128,6 +131,8 @@ fun ProfileScreen(
     var showUsernameDialog by remember { mutableStateOf(false) }
     var showCommentDecorationsDialog by remember { mutableStateOf(false) }
     var showLeaveCommunityConfirm by remember { mutableStateOf(false) }
+    var showAnimeTasteDialog by remember { mutableStateOf(false) }
+    val animeTaste = remember(watchlist) { computeAnimeTaste(watchlist) }
 
     var draftAvatarKey by remember(profile?.avatarKey) {
         mutableStateOf(BuiltInAvatar.fromKey(profile?.avatarKey).key)
@@ -372,216 +377,12 @@ fun ProfileScreen(
                     )
                 }
 
-                // Premium Community Status Card
-                if (profile != null) {
-                    item {
-                        val isActiveMember = profile!!.memberStatus == MemberStatus.ACTIVE
-                        val statusAccent = if (isActiveMember) colors.success else colors.accentPrimary
-                        val cardBrush = Brush.linearGradient(
-                            colors = if (colors.isDark) {
-                                listOf(
-                                    colors.accentPrimary.copy(alpha = 0.14f),
-                                    colors.cardBackground,
-                                    statusAccent.copy(alpha = 0.08f)
-                                )
-                            } else {
-                                listOf(
-                                    colors.accentPrimary.copy(alpha = 0.10f),
-                                    colors.cardBackground,
-                                    statusAccent.copy(alpha = 0.06f)
-                                )
-                            }
-                        )
-                        val borderBrush = Brush.linearGradient(
-                            colors = listOf(
-                                colors.accentPrimary.copy(alpha = 0.45f),
-                                colors.borderSubtle,
-                                statusAccent.copy(alpha = 0.35f)
-                            )
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(26.dp),
-                            color = Color.Transparent,
-                            border = BorderStroke(1.dp, borderBrush),
-                            shadowElevation = if (colors.isDark) 4.dp else 6.dp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("profile_community_card")
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .background(cardBrush)
-                                    .padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                // Top bar: micro-label + luminous status pill
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Group,
-                                            contentDescription = null,
-                                            tint = colors.accentPrimary,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Text(
-                                            text = "COMMUNITY STATUS",
-                                            style = MicroUpperLabel.copy(fontSize = 8.5.sp, letterSpacing = 2.2.sp),
-                                            color = colors.accentPrimary
-                                        )
-                                    }
-
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = statusAccent.copy(alpha = 0.14f),
-                                        border = BorderStroke(0.75.dp, statusAccent.copy(alpha = 0.38f))
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(statusAccent)
-                                            )
-                                            Text(
-                                                text = profile!!.memberStatus.label,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = statusAccent
-                                            )
-                                        }
-                                    }
-                                }
-
-                                // Centerpiece membership emblem + editorial tier title
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                Brush.radialGradient(
-                                                    colors = listOf(
-                                                        colors.accentPrimary.copy(alpha = 0.28f),
-                                                        colors.accentPrimary.copy(alpha = 0.08f)
-                                                    )
-                                                )
-                                            )
-                                            .border(
-                                                width = 1.dp,
-                                                brush = Brush.linearGradient(
-                                                    listOf(
-                                                        colors.accentPrimary.copy(alpha = 0.65f),
-                                                        statusAccent.copy(alpha = 0.45f)
-                                                    )
-                                                ),
-                                                shape = CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isActiveMember) Icons.Filled.Verified else Icons.Filled.Group,
-                                            contentDescription = null,
-                                            tint = if (isActiveMember) colors.accentPrimary else colors.textSecondary,
-                                            modifier = Modifier.size(22.dp)
-                                        )
-                                    }
-
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = when {
-                                                !isActiveMember -> "Lounge Inactive"
-                                                profile!!.isAdmin -> "Circle Steward"
-                                                else -> "Verified Circle Member"
-                                            },
-                                            fontFamily = CormorantSerifFamily,
-                                            fontSize = 21.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = when {
-                                                isActiveMember -> "Shared ratings & circle lounge active"
-                                                else -> "Rejoin via invite to unlock community"
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.textSecondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-
-                                if (isActiveMember) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(1.dp)
-                                            .background(
-                                                Brush.horizontalGradient(
-                                                    colors = listOf(
-                                                        Color.Transparent,
-                                                        colors.borderSubtle,
-                                                        Color.Transparent
-                                                    )
-                                                )
-                                            )
-                                    )
-
-                                    Surface(
-                                        onClick = { showLeaveCommunityConfirm = true },
-                                        shape = CircleShape,
-                                        color = colors.error.copy(alpha = 0.08f),
-                                        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.32f)),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(48.dp)
-                                            .pointerHoverIcon(PointerIcon.Hand)
-                                            .testTag("profile_leave_community_button")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxSize(),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                                                contentDescription = null,
-                                                tint = colors.error,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = "Leave Community",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = colors.error
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Anime Taste Spiral Card (replaces Community Status)
+                item {
+                    AnimeTasteTriggerCard(
+                        taste = animeTaste,
+                        onClick = { showAnimeTasteDialog = true }
+                    )
                 }
 
                 // Watchlist Highlights
@@ -772,6 +573,14 @@ fun ProfileScreen(
                     Text("Cancel", color = colors.textSecondary)
                 }
             }
+        )
+    }
+
+    if (showAnimeTasteDialog) {
+        AnimeTasteFullScreenDialog(
+            taste = animeTaste,
+            onDismiss = { showAnimeTasteDialog = false },
+            onSelectAnime = onSelectAnime
         )
     }
 

@@ -189,6 +189,11 @@ class AnimeNotifWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        // When the WebView is actively in the foreground, it already handles Realtime + polling + token refresh.
+        // Skipping background work here prevents racing with the foreground WebView on single-use refresh tokens.
+        if (MainActivity.isAppInForeground()) {
+            return Result.success()
+        }
         AnimeNotifScheduler.ensureChannels(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -262,6 +267,7 @@ class AnimeNotifWorker(
             if (refreshed != null) {
                 accessToken = refreshed.first
                 if (refreshed.second.isNotBlank()) refreshToken = refreshed.second
+                MainActivity.notifyActiveWebViewOfRotatedSession()
                 val retry = httpGet(primaryEndpoint, anonKey, accessToken)
                 code = retry.first
                 body = retry.second

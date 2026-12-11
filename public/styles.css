@@ -1586,6 +1586,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 .auth-input-icon {
   position: absolute;
   left: 16px;
+  z-index: 3;
   width: 18px;
   height: 18px;
   color: var(--accent-primary);
@@ -1598,11 +1599,12 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 .auth-eye-btn {
   position: absolute;
   right: 14px;
+  z-index: 3;
   background: none;
   border: none;
   color: #9FA6B8;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1629,6 +1631,90 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 }
 .auth-input:focus {
   border-color: var(--accent-primary);
+}
+
+/* Zero-flash stealth password masking: prevents Android/mobile WebView & Chrome
+   from revealing the last typed character even for 1ms while streaming */
+.pw-stealth-wrap {
+  position: relative;
+}
+.pw-stealth-input {
+  position: relative;
+  z-index: 2;
+  background: transparent !important;
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  text-shadow: none !important;
+  caret-color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace !important;
+  font-size: 16px !important;
+  letter-spacing: 0.14em !important;
+}
+.pw-stealth-input::placeholder {
+  color: var(--text-muted) !important;
+  -webkit-text-fill-color: var(--text-muted) !important;
+  font-family: 'Plus Jakarta Sans', sans-serif !important;
+  font-size: 14.5px !important;
+  letter-spacing: normal !important;
+  opacity: 0.72;
+}
+.pw-stealth-input::selection {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  background: rgba(var(--accent-rgb), 0.28);
+}
+.pw-stealth-input:-webkit-autofill,
+.pw-stealth-input:-webkit-autofill:hover,
+.pw-stealth-input:-webkit-autofill:focus {
+  -webkit-text-fill-color: transparent !important;
+  -webkit-box-shadow: 0 0 0 1000px transparent inset !important;
+  transition: background-color 999999s ease-in-out 0s;
+}
+.pw-stealth-mask {
+  position: absolute;
+  inset: 1px;
+  z-index: 1;
+  border-radius: 15px;
+  background: var(--surface-input);
+  display: flex;
+  align-items: center;
+  padding: 0 15px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 16px;
+  letter-spacing: 0.14em;
+  color: var(--text-primary);
+  white-space: pre;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.pw-stealth-mask.with-left-icon {
+  padding-left: 45px;
+}
+.pw-stealth-mask.with-right-icon {
+  padding-right: 45px;
+}
+.settings-password-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 16px;
+  border-radius: 18px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+.settings-password-panel .auth-field-label {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+.settings-password-panel .auth-input {
+  height: 48px;
+  border-radius: 14px;
+}
+.settings-password-panel .pw-stealth-mask {
+  border-radius: 13px;
 }
 
 .auth-forgot-row {
@@ -7969,5 +8055,1022 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
     min-width: 152px;
   }
 }
+
+/* ============================================================================
+   ANIME TASTE — PROFILE TRIGGER CARD & FULL CINEMATIC SPIRAL EXPERIENCE
+   ============================================================================ */
+
+.profile-taste-trigger-card {
+  position: relative;
+  width: 100%;
+  margin-bottom: 16px;
+  text-align: left;
+  cursor: pointer;
+  background: linear-gradient(135deg, rgba(184, 164, 255, 0.12), var(--card-bg) 52%, rgba(212, 185, 140, 0.1)) !important;
+  border: 1px solid var(--accent-border) !important;
+  overflow: hidden;
+  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.3s ease, box-shadow 0.3s ease;
+}
+
+.profile-taste-trigger-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(184, 164, 255, 0.45) !important;
+  box-shadow: 0 14px 32px rgba(6, 6, 14, 0.42), 0 0 24px rgba(184, 164, 255, 0.12);
+}
+
+.profile-taste-trigger-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.profile-taste-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-taste-gold-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #D4B98C;
+  box-shadow: 0 0 10px rgba(212, 185, 140, 0.85);
+  animation: auTasteDotPulse 3s ease-in-out infinite;
+}
+
+.profile-taste-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: #B8A4FF;
+  background: rgba(184, 164, 255, 0.14);
+  border: 1px solid rgba(184, 164, 255, 0.3);
+}
+
+.profile-taste-trigger-main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.profile-taste-mini-wrap {
+  width: 62px;
+  height: 62px;
+  flex-shrink: 0;
+  border-radius: 16px;
+  background: radial-gradient(circle at 50% 50%, rgba(184, 164, 255, 0.2), rgba(6, 6, 14, 0.92) 72%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 0 18px rgba(184, 164, 255, 0.14);
+}
+
+.taste-mini-spiral-svg {
+  width: 56px;
+  height: 56px;
+  display: block;
+}
+
+.profile-taste-trigger-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.profile-taste-genre-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.profile-taste-genre-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.universe-stage.is-taste-stage {
+  padding: 0 !important;
+  max-width: none !important;
+  width: 100% !important;
+  margin: 0 !important;
+  background: #06060E !important;
+}
+
+.au-taste-page {
+  --t-bg: #06060E;
+  --t-surf: #0E0E18;
+  --t-hair: rgba(255, 255, 255, 0.08);
+  --t-snow: #F4F4FA;
+  --t-soft: #BEBED0;
+  --t-mute: #85859A;
+  --t-gold: #D4B98C;
+  --t-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  position: relative;
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100%;
+  background: var(--t-bg);
+  color: var(--t-snow);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow-x: hidden;
+  isolation: isolate;
+  padding: calc(env(safe-area-inset-top, 0px) + 28px) 20px calc(env(safe-area-inset-bottom, 0px) + 52px);
+}
+
+/* Depth Layer 1: Slow-moving radial ambient glows (14s breathing loop) */
+.au-taste-ambient {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(circle at 22% 16%, rgba(184, 164, 255, 0.14), transparent 46%),
+    radial-gradient(circle at 82% 72%, rgba(255, 168, 150, 0.11), transparent 48%),
+    radial-gradient(circle at 52% 42%, rgba(212, 185, 140, 0.06), transparent 54%);
+  animation: auTasteAmbient 14s ease-in-out infinite alternate;
+}
+
+/* Depth Layer 2: Film grain overlay (SVG turbulence ~4% opacity, mix-blend overlay) */
+.au-taste-grain {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0.04;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 180px 180px;
+}
+
+/* Depth Layer 3: 22 floating particles drifting upward */
+.au-taste-particles {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 1;
+}
+
+.au-taste-particle {
+  position: absolute;
+  bottom: -16px;
+  border-radius: 50%;
+  opacity: 0;
+  will-change: transform, opacity;
+  animation-name: auTasteDrift;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.au-taste-frame {
+  position: relative;
+  z-index: 3;
+  max-width: 1120px;
+  margin: 0 auto;
+  opacity: 0;
+  transform: translateY(20px);
+  animation: auTasteFrameIn 0.95s var(--t-ease) 0s forwards;
+}
+
+/* [A] Minimal Header */
+.au-taste-top {
+  margin-bottom: 10px;
+}
+
+.au-taste-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  opacity: 0;
+  transform: translateY(8px);
+  animation: auTasteFadeUp 0.8s var(--t-ease) 0.1s forwards;
+}
+
+.au-taste-mark-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.au-taste-back-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--t-hair);
+  background: rgba(14, 14, 24, 0.78);
+  color: var(--t-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color 0.25s var(--t-ease), color 0.25s var(--t-ease), transform 0.25s var(--t-ease);
+}
+
+.au-taste-back-btn:hover {
+  border-color: rgba(212, 185, 140, 0.45);
+  color: var(--t-snow);
+  transform: translateX(-2px);
+}
+
+.au-taste-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: 'Sora', sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--t-snow);
+}
+
+.au-taste-mark-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--t-gold);
+  box-shadow: 0 0 12px rgba(212, 185, 140, 0.9);
+  animation: auTasteDotPulse 3.2s ease-in-out infinite;
+}
+
+.au-taste-top-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t-soft);
+  letter-spacing: 0.02em;
+}
+
+.au-taste-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #B8A4FF;
+  box-shadow: 0 0 10px rgba(184, 164, 255, 0.9);
+  animation: auTasteLivePulse 2.4s ease-in-out infinite;
+}
+
+.au-taste-headline {
+  margin: 0;
+  font-family: 'Sora', sans-serif;
+  font-size: clamp(27px, 6.2vw, 34px);
+  font-weight: 400;
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+  color: var(--t-snow);
+  opacity: 0;
+  transform: translateY(10px);
+  animation: auTasteFadeUp 0.9s var(--t-ease) 0.15s forwards;
+}
+
+.au-taste-headline em {
+  font-family: 'Fraunces', Georgia, serif;
+  font-style: italic;
+  font-weight: 400;
+  background: linear-gradient(110deg, #D4B98C 0%, #B8A4FF 45%, #FFA896 75%, #D4B98C 100%);
+  background-size: 220% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: auTasteGradShift 7s ease-in-out infinite;
+}
+
+/* [B] Spiral Chart Centerpiece + All Genres in Chart */
+.au-taste-chart-section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 8px auto 34px;
+}
+
+.au-taste-chart-wrap {
+  position: relative;
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: scale(0.93);
+  filter: blur(10px);
+  animation: auTasteChartEnter 1.4s var(--t-ease) 0.35s forwards;
+  overflow: visible;
+}
+
+/* Depth Layer 4: Soft glow bloom behind the spiral chart */
+.au-taste-chart-glow {
+  position: absolute;
+  width: 66%;
+  height: 66%;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    rgba(184, 164, 255, 0.22) 0%,
+    rgba(255, 168, 150, 0.1) 42%,
+    rgba(212, 185, 140, 0.05) 64%,
+    transparent 76%
+  );
+  filter: blur(28px);
+  opacity: 0;
+  animation: auTasteChartGlow 8s ease-in-out 0.5s infinite;
+}
+
+/* Subtle diagonal shimmer sweep across the chart */
+.au-taste-chart-shimmer {
+  position: absolute;
+  inset: 6%;
+  border-radius: 50%;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.au-taste-chart-shimmer::after {
+  content: '';
+  position: absolute;
+  top: -30%;
+  left: -90%;
+  width: 48%;
+  height: 160%;
+  transform: rotate(26deg);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(244, 244, 250, 0.08) 50%,
+    transparent 100%
+  );
+  animation: auTasteChartShimmer 6s var(--t-ease) 2.4s infinite;
+}
+
+.au-taste-chart-svg {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 660px;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.au-taste-spiral-group {
+  transition: opacity 0.28s var(--t-ease);
+}
+
+.au-taste-chart-wrap.has-focus .au-taste-spiral-group {
+  opacity: 0.18;
+}
+
+.au-taste-chart-wrap.has-focus .au-taste-spiral-group.is-focused {
+  opacity: 1;
+}
+
+.au-taste-spiral-bar {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: auTasteDrawArc 1.35s var(--t-ease) forwards;
+}
+
+.au-taste-spiral-track {
+  transition: stroke 0.25s ease;
+}
+
+.au-taste-scale-tick {
+  font-family: 'Sora', sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  fill: rgba(190, 190, 208, 0.42);
+  user-select: none;
+}
+
+.au-taste-tip-node {
+  opacity: 0;
+  animation: auTasteLabelIn 0.55s var(--t-ease) forwards;
+}
+
+.au-taste-axis-label {
+  font-family: 'Inter', sans-serif;
+  opacity: 0;
+  transform: translateY(3px);
+  animation: auTasteLabelIn 0.65s var(--t-ease) forwards;
+  user-select: none;
+}
+
+.au-taste-axis-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.au-taste-axis-label.is-compact .au-taste-axis-name {
+  font-size: 10px;
+}
+
+.au-taste-axis-pct {
+  font-family: 'Sora', sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.au-taste-chart-hub {
+  user-select: none;
+  pointer-events: none;
+}
+
+.au-taste-hub-pct {
+  font-family: 'Sora', sans-serif;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
+.au-taste-hub-name {
+  font-family: 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  fill: var(--t-soft);
+  letter-spacing: 0.02em;
+}
+
+.au-taste-chart-genre-list {
+  width: 100%;
+  max-width: 860px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+  opacity: 0;
+  transform: translateY(8px);
+  animation: auTasteFadeUp 0.75s var(--t-ease) 1.95s forwards;
+}
+
+.au-taste-genre-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--t-snow);
+  font-family: 'Inter', sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: transform 0.22s var(--t-ease), box-shadow 0.22s var(--t-ease), border-color 0.22s ease;
+}
+
+.au-taste-genre-chip:hover,
+.au-taste-genre-chip.is-active {
+  transform: translateY(-1px);
+  border-color: var(--chip-col, #D4B98C);
+  box-shadow: 0 0 18px rgba(184, 164, 255, 0.18);
+}
+
+.au-taste-genre-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.au-taste-genre-chip-name {
+  color: var(--t-snow);
+}
+
+.au-taste-genre-chip-pct {
+  font-family: 'Sora', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t-gold);
+}
+
+/* [C] Recommendations Section Header */
+.au-taste-sec {
+  margin-bottom: 16px;
+}
+
+.au-taste-sec-label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family: 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--t-gold);
+  opacity: 0;
+  transform: translateY(10px);
+  animation: auTasteFadeUp 0.7s var(--t-ease) 2.5s forwards;
+}
+
+.au-taste-sec-rule {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(212, 185, 140, 0.35), rgba(255, 255, 255, 0.04));
+}
+
+.au-taste-sec-intro {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--t-mute);
+  opacity: 0;
+  transform: translateY(8px);
+  animation: auTasteFadeUp 0.7s var(--t-ease) 2.6s forwards;
+}
+
+/* [D] Explore-Sized Recommendation Poster Grid */
+.au-taste-poster-grid {
+  gap: 22px 16px;
+}
+
+.au-taste-poster-card {
+  opacity: 0;
+  transform: translateY(20px);
+  animation: auTasteRecIn 0.75s var(--t-ease) forwards;
+  cursor: pointer;
+}
+
+.au-taste-poster-frame {
+  background: linear-gradient(150deg, #16162A 0%, #0E0E18 55%, #1A1632 100%) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  transition: transform 0.35s var(--t-ease), border-color 0.35s var(--t-ease), box-shadow 0.35s var(--t-ease);
+}
+
+.au-taste-poster-card:hover .au-taste-poster-frame,
+.au-taste-poster-card:focus-visible .au-taste-poster-frame {
+  border-color: rgba(184, 164, 255, 0.55) !important;
+  box-shadow: 0 16px 34px rgba(0, 0, 0, 0.55), 0 0 28px rgba(184, 164, 255, 0.18);
+}
+
+.au-taste-poster-frame.is-loading::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 25%, rgba(184, 164, 255, 0.1) 50%, transparent 75%);
+  background-size: 220% 100%;
+  animation: auTasteGradShift 1.8s ease-in-out infinite;
+}
+
+.au-taste-poster-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.4s ease, transform 0.55s var(--t-ease);
+}
+
+.au-taste-poster-img.is-loaded {
+  opacity: 1;
+}
+
+.au-taste-poster-card:hover .au-taste-poster-img.is-loaded {
+  transform: scale(1.03);
+}
+
+.au-taste-match-overlay {
+  width: 46px !important;
+  height: 46px !important;
+  border-radius: 50%;
+  background: rgba(6, 6, 14, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+
+.au-taste-poster-meta {
+  font-size: 11.5px !important;
+  color: rgba(244, 244, 250, 0.92) !important;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.8);
+}
+
+.au-taste-poster-info {
+  gap: 6px !important;
+  padding: 11px 4px 6px !important;
+}
+
+.au-taste-poster-info .au-taste-rec-title {
+  color: var(--t-snow) !important;
+  min-height: 0 !important;
+}
+
+.au-taste-rec-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.au-taste-rec-titles {
+  min-width: 0;
+  flex: 1;
+}
+
+.au-taste-rec-title {
+  margin: 0;
+  font-family: 'Sora', sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -0.01em;
+  color: var(--t-snow);
+}
+
+.au-taste-rec-meta {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--t-mute);
+}
+
+.au-taste-match {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.au-taste-match-svg {
+  width: 42px;
+  height: 42px;
+  transform: rotate(-90deg);
+}
+
+.au-taste-match-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.08);
+  stroke-width: 3;
+}
+
+.au-taste-match-arc {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dashoffset: var(--dash-total);
+  animation: auTasteMatchDraw 1.05s var(--t-ease) forwards;
+}
+
+.au-taste-match-num {
+  position: absolute;
+  font-family: 'Sora', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t-snow);
+  letter-spacing: -0.02em;
+}
+
+.au-taste-match-num em {
+  font-style: normal;
+  font-size: 8.5px;
+  color: var(--t-soft);
+  margin-left: 0.5px;
+}
+
+.au-taste-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.au-taste-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.au-taste-why {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--t-soft);
+}
+
+.au-taste-why em {
+  font-family: 'Fraunces', Georgia, serif;
+  font-style: italic;
+  font-weight: 500;
+  color: var(--t-gold);
+}
+
+/* Empty Taste Card & Infinite Scroll Sentinel */
+.au-taste-empty-card {
+  margin: 36px auto 0;
+  max-width: 520px;
+  padding: 36px 28px;
+  border-radius: 22px;
+  background: rgba(14, 14, 24, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.au-taste-empty-title {
+  margin: 0;
+  font-family: 'Sora', sans-serif;
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--t-snow);
+}
+
+.au-taste-empty-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--t-soft);
+}
+
+.au-taste-infinite-sentinel {
+  margin-top: 28px;
+  min-height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--t-soft);
+  font-size: 13px;
+}
+
+.au-taste-spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid rgba(212, 185, 140, 0.22);
+  border-top-color: var(--t-gold);
+  animation: auTasteSpin 0.8s linear infinite;
+}
+
+.au-taste-retry-btn {
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(212, 185, 140, 0.42);
+  background: rgba(212, 185, 140, 0.12);
+  color: var(--t-gold);
+  font-family: 'Inter', sans-serif;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@keyframes auTasteSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Keyframes (cubic-bezier(.22,1,.36,1), zero bounce) */
+@keyframes auTasteAmbient {
+  0% {
+    transform: translate3d(-1.5%, -1%, 0) scale(1);
+    opacity: 0.86;
+  }
+  100% {
+    transform: translate3d(1.5%, 1.5%, 0) scale(1.06);
+    opacity: 1;
+  }
+}
+
+@keyframes auTasteDrift {
+  0% {
+    transform: translateY(0) translateX(0);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--p-op, 0.35);
+  }
+  85% {
+    opacity: var(--p-op, 0.35);
+  }
+  100% {
+    transform: translateY(-108vh) translateX(14px);
+    opacity: 0;
+  }
+}
+
+@keyframes auTasteFrameIn {
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes auTasteFadeUp {
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes auTasteDotPulse {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes auTasteLivePulse {
+  0%, 100% {
+    opacity: 0.65;
+    box-shadow: 0 0 6px rgba(184, 164, 255, 0.55);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 14px rgba(184, 164, 255, 1);
+  }
+}
+
+@keyframes auTasteGradShift {
+  0%, 100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+@keyframes auTasteChartEnter {
+  to {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0);
+  }
+}
+
+@keyframes auTasteChartGlow {
+  0%, 100% {
+    opacity: 0.62;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+}
+
+@keyframes auTasteChartShimmer {
+  0% {
+    left: -90%;
+    opacity: 0;
+  }
+  14% {
+    opacity: 1;
+  }
+  34% {
+    left: 135%;
+    opacity: 0;
+  }
+  100% {
+    left: 135%;
+    opacity: 0;
+  }
+}
+
+@keyframes auTasteDrawArc {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes auTasteLabelIn {
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes auTasteSparkIn {
+  from {
+    opacity: 0;
+    transform: scale(0.2);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes auTasteSparkPulse {
+  0%, 100% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.3);
+  }
+}
+
+@keyframes auTasteRecIn {
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes auTasteMatchDraw {
+  to {
+    stroke-dashoffset: var(--dash-target);
+  }
+}
+
+@media (max-width: 480px) {
+  .au-taste-page {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .au-taste-lbl-name {
+    font-size: 13.5px;
+  }
+  .au-taste-rec {
+    padding: 12px;
+    gap: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .au-taste-ambient,
+  .au-taste-particle,
+  .au-taste-frame,
+  .au-taste-top-row,
+  .au-taste-mark-dot,
+  .au-taste-headline,
+  .au-taste-headline em,
+  .au-taste-chart-wrap,
+  .au-taste-chart-glow,
+  .au-taste-chart-shimmer::after,
+  .au-taste-spiral-bar,
+  .au-taste-axis-label,
+  .au-taste-sec-label,
+  .au-taste-sec-intro,
+  .au-taste-poster-card,
+  .au-taste-tip-node,
+  .au-taste-chart-genre-list,
+  .au-taste-match-arc,
+  .profile-taste-gold-dot {
+    animation: none !important;
+    transition: none !important;
+  }
+  .au-taste-frame,
+  .au-taste-top-row,
+  .au-taste-headline,
+  .au-taste-chart-wrap,
+  .au-taste-axis-label,
+  .au-taste-tip-node,
+  .au-taste-chart-genre-list,
+  .au-taste-sec-label,
+  .au-taste-sec-intro,
+  .au-taste-poster-card {
+    opacity: 1 !important;
+    transform: none !important;
+    filter: none !important;
+  }
+  .au-taste-spiral-bar {
+    stroke-dashoffset: 0 !important;
+  }
+  .au-taste-match-arc {
+    stroke-dashoffset: var(--dash-target) !important;
+  }
+  .au-taste-particle {
+    display: none !important;
+  }
+}
+
 
 

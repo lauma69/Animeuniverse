@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
@@ -154,6 +155,8 @@ fun SettingsScreen(
     val preferences by viewModel.preferences.collectAsState()
     val isDeletingAccount by viewModel.isDeletingAccount.collectAsState()
     val deleteAccountError by viewModel.deleteAccountError.collectAsState()
+    val isChangingPassword by viewModel.isChangingPassword.collectAsState()
+    val changePasswordError by viewModel.changePasswordError.collectAsState()
     val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsState()
     val storageStats by viewModel.storageStats.collectAsState()
     val isStorageStatsLoading by viewModel.isStorageStatsLoading.collectAsState()
@@ -178,6 +181,13 @@ fun SettingsScreen(
     var showCommentDecorationsDialog by remember { mutableStateOf(false) }
     var showPrivacyPolicyDialog by remember { mutableStateOf(false) }
     var showTermsDialog by remember { mutableStateOf(false) }
+    var showChangePasswordDialog by remember { mutableStateOf(false) }
+    var currentPasswordInput by remember { mutableStateOf("") }
+    var newPasswordInput by remember { mutableStateOf("") }
+    var confirmPasswordInput by remember { mutableStateOf("") }
+    var currentPasswordVisible by remember { mutableStateOf(false) }
+    var newPasswordVisible by remember { mutableStateOf(false) }
+    var confirmPasswordVisible by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var deletePassword by remember { mutableStateOf("") }
     var deletePasswordVisible by remember { mutableStateOf(false) }
@@ -352,6 +362,35 @@ fun SettingsScreen(
                                 }
 
                                 if (profile != null) {
+                                    item {
+                                        OutlinedButton(
+                                            onClick = {
+                                                currentPasswordInput = ""
+                                                newPasswordInput = ""
+                                                confirmPasswordInput = ""
+                                                currentPasswordVisible = false
+                                                newPasswordVisible = false
+                                                confirmPasswordVisible = false
+                                                viewModel.clearChangePasswordError()
+                                                showChangePasswordDialog = true
+                                            },
+                                            shape = CircleShape,
+                                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.55f)),
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                containerColor = colors.accentPrimary.copy(alpha = 0.08f),
+                                                contentColor = colors.accentPrimary
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(50.dp)
+                                                .testTag("change_password_button")
+                                        ) {
+                                            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(AppSpacing.xs))
+                                            Text("Change Password", fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+
                                     item {
                                         OutlinedButton(
                                             onClick = { viewModel.signOut() },
@@ -664,6 +703,178 @@ fun SettingsScreen(
         }
     }
 
+    // Change Password Dialog
+    if (showChangePasswordDialog && profile != null) {
+        AlertDialog(
+            onDismissRequest = { if (!isChangingPassword) showChangePasswordDialog = false },
+            shape = RoundedCornerShape(AppRadius.xl),
+            containerColor = colors.backgroundSecondary,
+            modifier = Modifier.testTag("change_password_dialog"),
+            title = {
+                Text(
+                    text = "Change Password",
+                    fontFamily = CormorantSerifFamily,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Verify your current password and enter a new password (at least 8 characters).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = currentPasswordInput,
+                        onValueChange = {
+                            currentPasswordInput = it
+                            viewModel.clearChangePasswordError()
+                        },
+                        label = { Text("Current Password") },
+                        singleLine = true,
+                        isError = !changePasswordError.isNullOrBlank(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        visualTransformation = if (currentPasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { currentPasswordVisible = !currentPasswordVisible },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (currentPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (currentPasswordVisible) "Hide current password" else "Show current password"
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(AppRadius.md),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("change_current_password_input")
+                    )
+                    OutlinedTextField(
+                        value = newPasswordInput,
+                        onValueChange = {
+                            newPasswordInput = it
+                            viewModel.clearChangePasswordError()
+                        },
+                        label = { Text("New Password (8+ chars)") },
+                        singleLine = true,
+                        isError = !changePasswordError.isNullOrBlank(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        visualTransformation = if (newPasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { newPasswordVisible = !newPasswordVisible },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (newPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (newPasswordVisible) "Hide new password" else "Show new password"
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(AppRadius.md),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("change_new_password_input")
+                    )
+                    OutlinedTextField(
+                        value = confirmPasswordInput,
+                        onValueChange = {
+                            confirmPasswordInput = it
+                            viewModel.clearChangePasswordError()
+                        },
+                        label = { Text("Confirm New Password") },
+                        singleLine = true,
+                        isError = !changePasswordError.isNullOrBlank(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        visualTransformation = if (confirmPasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { confirmPasswordVisible = !confirmPasswordVisible },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (confirmPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (confirmPasswordVisible) "Hide confirm password" else "Show confirm password"
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(AppRadius.md),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("change_confirm_password_input")
+                    )
+                    if (!changePasswordError.isNullOrBlank()) {
+                        Text(
+                            text = changePasswordError!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.error,
+                            modifier = Modifier.testTag("change_password_error")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isChangingPassword,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accentPrimary,
+                        contentColor = colors.onAccentPrimary
+                    ),
+                    onClick = {
+                        viewModel.changePassword(
+                            currentPassword = currentPasswordInput,
+                            newPassword = newPasswordInput,
+                            confirmPassword = confirmPasswordInput
+                        ) {
+                            showChangePasswordDialog = false
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_change_password_button")
+                ) {
+                    if (isChangingPassword) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onAccentPrimary)
+                    } else {
+                        Text("Update Password", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isChangingPassword,
+                    onClick = { showChangePasswordDialog = false }
+                ) {
+                    Text("Cancel", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
     // Delete Account Password Verification Dialog
     if (showDeleteAccountDialog && profile != null) {
         AlertDialog(
@@ -696,7 +907,10 @@ fun SettingsScreen(
                         label = { Text("Password") },
                         singleLine = true,
                         isError = !deleteAccountError.isNullOrBlank(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
                         visualTransformation = if (deletePasswordVisible) {
                             VisualTransformation.None
                         } else {

@@ -18,6 +18,8 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : TauriActivity() {
@@ -26,14 +28,28 @@ class MainActivity : TauriActivity() {
         private const val PREFS_NAME = "anime_universe_notif_bridge"
         private const val KEY_HAS_USER_RESPONDED_ONCE = "has_user_responded_post_notifications_v2"
         private val NEXT_NOTIF_ID = AtomicInteger(10000)
+        private val APP_IN_FOREGROUND = AtomicBoolean(false)
+        @Volatile
+        private var activeInstanceRef: WeakReference<MainActivity>? = null
+
+        fun isAppInForeground(): Boolean = APP_IN_FOREGROUND.get()
+
+        fun notifyActiveWebViewOfRotatedSession() {
+            runCatching {
+                activeInstanceRef?.get()?.notifyWebViewNativeSessionIfPresent()
+            }
+        }
     }
 
     private var activeWebView: WebView? = null
     private var autoPromptDispatchedThisLaunch: Boolean = false
     private var lastReportedPermissionStatus: String? = null
+    private var lastFcmSyncKey: String = ""
+    private var lastFcmSyncAtMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstanceRef = WeakReference(this)
         // Create all notification channels immediately so Android Settings -> Notifications
         // lists every category cleanly on Android 8–16 without ever crashing startup.
         runCatching { AnimeNotifScheduler.ensureChannels(applicationContext) }
@@ -99,6 +115,8 @@ class MainActivity : TauriActivity() {
 
     override fun onResume() {
         super.onResume()
+        activeInstanceRef = WeakReference(this)
+        APP_IN_FOREGROUND.set(true)
         // Immediately notify WebView if background workers rotated the JWT or user changed OS notification settings
         runCatching {
             notifyWebViewNativeSessionIfPresent()
@@ -115,7 +133,13 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    override fun onPause() {
+        APP_IN_FOREGROUND.set(false)
+        super.onPause()
+    }
+
     override fun onStop() {
+        APP_IN_FOREGROUND.set(false)
         super.onStop()
         // Ensure background polling worker is armed when app moves to background
         runCatching {
@@ -124,6 +148,14 @@ class MainActivity : TauriActivity() {
                 AnimeNotifScheduler.scheduleNextFastPoll(applicationContext, 20L)
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (activeInstanceRef?.get() === this) {
+            activeInstanceRef = null
+        }
+        APP_IN_FOREGROUND.set(false)
+        super.onDestroy()
     }
 
     override fun onWebViewCreate(webView: WebView) {
@@ -383,12 +415,18 @@ class MainActivity : TauriActivity() {
                 AnimeNotifScheduler.schedulePeriodic(applicationContext)
             }
             val existingToken = readStoredPushToken()
-            if (existingToken.isNotEmpty()) {
+            val nowMs = System.currentTimeMillis()
+            val syncKey = "${userId.trim()}|$existingToken"
+            if (existingToken.isNotEmpty() && (syncKey != lastFcmSyncKey || nowMs - lastFcmSyncAtMs > 30L * 60L * 1000L)) {
+                lastFcmSyncKey = syncKey
+                lastFcmSyncAtMs = nowMs
                 runCatching {
                     AnimeFirebaseMessagingService.syncTokenToSupabaseInBackground(applicationContext, existingToken)
                 }
             }
-            refreshFcmPushTokenIfAvailable()
+            if (existingToken.isEmpty()) {
+                refreshFcmPushTokenIfAvailable()
+            }
             true
         }.getOrDefault(false)
     }

@@ -408,6 +408,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _deleteAccountError = MutableStateFlow<String?>(null)
     val deleteAccountError = _deleteAccountError.asStateFlow()
 
+    private val _isChangingPassword = MutableStateFlow(false)
+    val isChangingPassword = _isChangingPassword.asStateFlow()
+
+    private val _changePasswordError = MutableStateFlow<String?>(null)
+    val changePasswordError = _changePasswordError.asStateFlow()
+
     private val _availableUpdate = MutableStateFlow<AppUpdateInfo?>(null)
     val availableUpdate = _availableUpdate.asStateFlow()
 
@@ -1807,6 +1813,71 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             _isLocalPreviewMode.value = false
             syncDisplayedCatalogPersonalFlags()
             _userMessage.value = "Signed out."
+        }
+    }
+
+    fun clearChangePasswordError() {
+        _changePasswordError.value = null
+    }
+
+    fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+        confirmPassword: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        val session = _authSession.value
+        if (session == null) {
+            _changePasswordError.value = "No active account session found."
+            return
+        }
+        if (currentPassword.isBlank()) {
+            _changePasswordError.value = "Enter your current password."
+            return
+        }
+        if (newPassword.length < 8) {
+            _changePasswordError.value = "New password must be at least 8 characters."
+            return
+        }
+        if (newPassword != confirmPassword) {
+            _changePasswordError.value = "New passwords do not match."
+            return
+        }
+        if (newPassword == currentPassword) {
+            _changePasswordError.value = "New password must be different from your current password."
+            return
+        }
+        viewModelScope.launch {
+            _isChangingPassword.value = true
+            _changePasswordError.value = null
+
+            val verifyRes = supabaseAuth.verifyPassword(session, currentPassword)
+            if (verifyRes.isFailure) {
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    verifyRes.exceptionOrNull(),
+                    "Current password is incorrect."
+                )
+                _isChangingPassword.value = false
+                return@launch
+            }
+
+            val verifiedSession = verifyRes.getOrThrow()
+            val updateRes = supabaseAuth.updatePassword(verifiedSession, newPassword)
+            if (updateRes.isFailure) {
+                _changePasswordError.value = ErrorSanitizer.sanitize(
+                    updateRes.exceptionOrNull(),
+                    "Unable to update password right now."
+                )
+                _isChangingPassword.value = false
+                return@launch
+            }
+
+            supabaseAuth.saveSession(verifiedSession)
+            _authSession.value = verifiedSession
+            _isChangingPassword.value = false
+            _changePasswordError.value = null
+            _userMessage.value = "Password updated successfully."
+            onSuccess()
         }
     }
 
