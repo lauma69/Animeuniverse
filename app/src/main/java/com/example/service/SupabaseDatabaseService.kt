@@ -86,10 +86,12 @@ data class AppUpdateInfo(
 }
 
 class SupabaseDatabaseService {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     // Session-level catalog hash cache prevents re-uploading identical metadata on rapid +1 episode clicks
     private val syncedCatalogHashes = ConcurrentHashMap<Int, Int>()

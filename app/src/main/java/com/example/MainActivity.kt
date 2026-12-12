@@ -22,6 +22,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -73,6 +75,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -145,31 +148,35 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        runCatching {
-            ScheduleUpdateWorker.createNotificationChannel(applicationContext)
-            PushTokenSyncManager.ensureNotificationChannels(applicationContext)
-        }
+        val launchIntent = intent
         runCatching {
             window?.decorView?.post {
-                runCatching {
-                    val syncWorkRequest = PeriodicWorkRequestBuilder<ScheduleUpdateWorker>(
-                        30, TimeUnit.MINUTES
-                    ).build()
-                    WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
-                        "anime_universe_schedule_sync_work",
-                        ExistingPeriodicWorkPolicy.KEEP,
-                        syncWorkRequest
-                    )
-                }
+                Thread({
+                    runCatching {
+                        ScheduleUpdateWorker.createNotificationChannel(applicationContext)
+                        PushTokenSyncManager.ensureNotificationChannels(applicationContext)
+                    }
+                    runCatching {
+                        val syncWorkRequest = PeriodicWorkRequestBuilder<ScheduleUpdateWorker>(
+                            30, TimeUnit.MINUTES
+                        ).build()
+                        WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
+                            "anime_universe_schedule_sync_work",
+                            ExistingPeriodicWorkPolicy.KEEP,
+                            syncWorkRequest
+                        )
+                    }
+                }, "au-startup-bg").start()
             }
         }
 
-        runCatching {
-            viewModel.handleDeepLinkUri(intent?.data)
-            viewModel.handleNotificationTapIntent(intent)
-        }
-
         setContent {
+            LaunchedEffect(Unit) {
+                runCatching {
+                    viewModel.handleDeepLinkUri(launchIntent?.data)
+                    viewModel.handleNotificationTapIntent(launchIntent)
+                }
+            }
             val preferences by viewModel.preferences.collectAsState()
             val authSession by viewModel.authSession.collectAsState()
             val isRestoringSession by viewModel.isRestoringSession.collectAsState()
@@ -420,8 +427,8 @@ class MainActivity : ComponentActivity() {
 
                     AnimatedVisibility(
                         visible = showSplash || isRestoringSession,
-                        enter = fadeIn(),
-                        exit = fadeOut(animationSpec = tween(260))
+                        enter = fadeIn(animationSpec = tween(1)),
+                        exit = fadeOut(animationSpec = tween(180))
                     ) {
                         AnimeUniverseSplashOverlay(onSplashFinished = { showSplash = false })
                     }
@@ -683,26 +690,20 @@ private fun AnimeUniverseMainScaffold(
 fun AnimeUniverseSplashOverlay(onSplashFinished: () -> Unit) {
     val colors = AppTheme.colors
     val reducedMotion = rememberReducedMotion()
-    val containerAlpha = remember { Animatable(1f) }
-    val titleAlpha = remember { Animatable(if (reducedMotion) 1f else 0f) }
-    val dividerWidth = remember { Animatable(if (reducedMotion) 88f else 0f) }
+    // Render emblem & wordmark immediately at full visibility on Frame 1 (never fade in from black)
+    val dividerWidth = remember { Animatable(if (reducedMotion) 88f else 36f) }
 
     LaunchedEffect(Unit) {
         if (reducedMotion) {
-            delay(320)
+            delay(140)
         } else {
-            launch { titleAlpha.animateTo(1f, tween(340)) }
-            delay(120)
-            launch { dividerWidth.animateTo(88f, tween(320)) }
-            delay(500)
-            containerAlpha.animateTo(0f, tween(240))
+            launch { dividerWidth.animateTo(88f, tween(220)) }
+            delay(260)
         }
         onSplashFinished()
     }
 
-    ObsidianAmbientBackground(
-        modifier = Modifier.graphicsLayer { alpha = containerAlpha.value }
-    ) {
+    ObsidianAmbientBackground {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -712,6 +713,12 @@ fun AnimeUniverseSplashOverlay(onSplashFinished: () -> Unit) {
                 verticalArrangement = Arrangement.Center,
                 modifier = Modifier.padding(horizontal = AppSpacing.xl)
             ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                    contentDescription = "Anime Universe",
+                    modifier = Modifier.size(92.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = buildAnnotatedString {
                         append("ANIME ")
@@ -727,11 +734,10 @@ fun AnimeUniverseSplashOverlay(onSplashFinished: () -> Unit) {
                     style = TextStyle(
                         fontFamily = CormorantSerifFamily,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 32.sp,
+                        fontSize = 30.sp,
                         letterSpacing = 2.sp,
                         color = colors.textPrimary
-                    ),
-                    modifier = Modifier.graphicsLayer { alpha = titleAlpha.value }
+                    )
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Box(
@@ -752,8 +758,7 @@ fun AnimeUniverseSplashOverlay(onSplashFinished: () -> Unit) {
                         fontSize = 9.5.sp,
                         letterSpacing = 2.8.sp
                     ),
-                    color = colors.textMuted,
-                    modifier = Modifier.graphicsLayer { alpha = titleAlpha.value }
+                    color = colors.textMuted
                 )
             }
         }

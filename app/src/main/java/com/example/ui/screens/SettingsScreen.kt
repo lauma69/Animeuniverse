@@ -127,6 +127,7 @@ import com.example.ui.widgets.AppSecondaryButton
 import com.example.ui.widgets.CommentDecorationsDialog
 import com.example.ui.widgets.CommentDecorationsTriggerButton
 import com.example.ui.widgets.ObsidianAmbientBackground
+import com.example.ui.widgets.RichChangePasswordDialog
 import com.example.util.ErrorSanitizer
 import com.example.viewmodel.AnimeViewModel
 
@@ -554,283 +555,80 @@ fun SettingsScreen(
         }
     }
 
-    // Change Password / Forgot Password (OTP) Dialog
+    // High-Craft Change Password / Forgot Password (8-Digit OTP) Dialog
     if (showChangePasswordDialog && profile != null) {
-        AlertDialog(
-            onDismissRequest = { if (!isChangingPassword && !isSendingPasswordOtp) showChangePasswordDialog = false },
-            shape = RoundedCornerShape(AppRadius.xl),
-            containerColor = colors.backgroundSecondary,
-            modifier = Modifier.testTag("change_password_dialog"),
-            title = {
-                Text(
-                    text = if (isOtpPasswordResetMode) "Reset Password via OTP" else "Change Password",
-                    fontFamily = CormorantSerifFamily,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary
-                )
+        RichChangePasswordDialog(
+            maskedEmail = ErrorSanitizer.maskEmail(profile!!.email).ifBlank { "your account email" },
+            isOtpMode = isOtpPasswordResetMode,
+            onSwitchMode = { otpMode ->
+                isOtpPasswordResetMode = otpMode
+                changeOtpCodeInput = ""
+                viewModel.clearChangePasswordState()
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (isOtpPasswordResetMode) {
-                        val maskedEmail = ErrorSanitizer.maskEmail(profile!!.email).ifBlank { "your email" }
-                        Text(
-                            text = "Enter the verification code sent to $maskedEmail and choose a new password (at least 8 characters).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                        if (!changePasswordOtpInfo.isNullOrBlank()) {
-                            Text(
-                                text = changePasswordOtpInfo!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.accentPrimary,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                        OutlinedTextField(
-                            value = changeOtpCodeInput,
-                            onValueChange = { raw ->
-                                changeOtpCodeInput = raw.filter { it.isDigit() }.take(8)
-                                viewModel.clearChangePasswordError()
-                            },
-                            label = { Text("Verification Code (OTP)") },
-                            singleLine = true,
-                            isError = !changePasswordError.isNullOrBlank(),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Number,
-                                autoCorrectEnabled = false
-                            ),
-                            shape = RoundedCornerShape(AppRadius.md),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("change_password_otp_input")
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TextButton(
-                                enabled = !isSendingPasswordOtp && !isChangingPassword,
-                                onClick = {
-                                    isOtpPasswordResetMode = false
-                                    changeOtpCodeInput = ""
-                                    viewModel.clearChangePasswordState()
-                                },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
-                            ) {
-                                Text("Use current password", fontSize = 12.sp, color = colors.textSecondary)
-                            }
-                            TextButton(
-                                enabled = !isSendingPasswordOtp && !isChangingPassword,
-                                onClick = { viewModel.sendSettingsPasswordResetOtp() },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                modifier = Modifier.testTag("resend_password_otp_button")
-                            ) {
-                                Text(
-                                    text = if (isSendingPasswordOtp) "Sending..." else "Resend OTP",
-                                    fontSize = 12.sp,
-                                    color = colors.accentPrimary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    } else {
-                        Text(
-                            text = "Verify your current password and enter a new password (at least 8 characters).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
-                        OutlinedTextField(
-                            value = currentPasswordInput,
-                            onValueChange = {
-                                currentPasswordInput = it
-                                viewModel.clearChangePasswordError()
-                            },
-                            label = { Text("Current Password") },
-                            singleLine = true,
-                            isError = !changePasswordError.isNullOrBlank(),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                autoCorrectEnabled = false
-                            ),
-                            visualTransformation = if (currentPasswordVisible) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                IconButton(
-                                    onClick = { currentPasswordVisible = !currentPasswordVisible },
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (currentPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                        contentDescription = if (currentPasswordVisible) "Hide current password" else "Show current password"
-                                    )
-                                }
-                            },
-                            shape = RoundedCornerShape(AppRadius.md),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("change_current_password_input")
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            TextButton(
-                                enabled = !isSendingPasswordOtp && !isChangingPassword,
-                                onClick = {
-                                    viewModel.sendSettingsPasswordResetOtp {
-                                        isOtpPasswordResetMode = true
-                                        changeOtpCodeInput = ""
-                                        currentPasswordInput = ""
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                modifier = Modifier.testTag("settings_forgot_password_button")
-                            ) {
-                                Text(
-                                    text = if (isSendingPasswordOtp) "Sending OTP..." else "Forgot Password?",
-                                    fontSize = 12.5.sp,
-                                    color = colors.accentPrimary,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = newPasswordInput,
-                        onValueChange = {
-                            newPasswordInput = it
-                            viewModel.clearChangePasswordError()
-                        },
-                        label = { Text("New Password (8+ chars)") },
-                        singleLine = true,
-                        isError = !changePasswordError.isNullOrBlank(),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            autoCorrectEnabled = false
-                        ),
-                        visualTransformation = if (newPasswordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { newPasswordVisible = !newPasswordVisible },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (newPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                    contentDescription = if (newPasswordVisible) "Hide new password" else "Show new password"
-                                )
-                            }
-                        },
-                        shape = RoundedCornerShape(AppRadius.md),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("change_new_password_input")
-                    )
-                    OutlinedTextField(
-                        value = confirmPasswordInput,
-                        onValueChange = {
-                            confirmPasswordInput = it
-                            viewModel.clearChangePasswordError()
-                        },
-                        label = { Text("Confirm New Password") },
-                        singleLine = true,
-                        isError = !changePasswordError.isNullOrBlank(),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            autoCorrectEnabled = false
-                        ),
-                        visualTransformation = if (confirmPasswordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { confirmPasswordVisible = !confirmPasswordVisible },
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (confirmPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                    contentDescription = if (confirmPasswordVisible) "Hide confirm password" else "Show confirm password"
-                                )
-                            }
-                        },
-                        shape = RoundedCornerShape(AppRadius.md),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("change_confirm_password_input")
-                    )
-                    if (!changePasswordError.isNullOrBlank()) {
-                        Text(
-                            text = changePasswordError!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.error,
-                            modifier = Modifier.testTag("change_password_error")
-                        )
-                    }
+            currentPassword = currentPasswordInput,
+            onCurrentPasswordChange = {
+                currentPasswordInput = it
+                viewModel.clearChangePasswordError()
+            },
+            otpCode = changeOtpCodeInput,
+            onOtpCodeChange = { raw ->
+                changeOtpCodeInput = raw.filter { it.isDigit() }.take(8)
+                viewModel.clearChangePasswordError()
+            },
+            newPassword = newPasswordInput,
+            onNewPasswordChange = {
+                newPasswordInput = it
+                viewModel.clearChangePasswordError()
+            },
+            confirmPassword = confirmPasswordInput,
+            onConfirmPasswordChange = {
+                confirmPasswordInput = it
+                viewModel.clearChangePasswordError()
+            },
+            isChangingPassword = isChangingPassword,
+            isSendingOtp = isSendingPasswordOtp,
+            otpInfo = changePasswordOtpInfo,
+            errorMessage = changePasswordError,
+            onSendOtp = {
+                viewModel.sendSettingsPasswordResetOtp {
+                    isOtpPasswordResetMode = true
+                    changeOtpCodeInput = ""
+                    currentPasswordInput = ""
                 }
             },
-            confirmButton = {
-                Button(
-                    enabled = !isChangingPassword && !isSendingPasswordOtp,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accentPrimary,
-                        contentColor = colors.onAccentPrimary
-                    ),
-                    onClick = {
-                        if (isOtpPasswordResetMode) {
-                            viewModel.resetPasswordViaSettingsOtp(
-                                otpCode = changeOtpCodeInput,
-                                newPassword = newPasswordInput,
-                                confirmPassword = confirmPasswordInput
-                            ) {
-                                showChangePasswordDialog = false
-                                isOtpPasswordResetMode = false
-                                changeOtpCodeInput = ""
-                                newPasswordInput = ""
-                                confirmPasswordInput = ""
-                            }
-                        } else {
-                            viewModel.changePassword(
-                                currentPassword = currentPasswordInput,
-                                newPassword = newPasswordInput,
-                                confirmPassword = confirmPasswordInput
-                            ) {
-                                showChangePasswordDialog = false
-                                currentPasswordInput = ""
-                                newPasswordInput = ""
-                                confirmPasswordInput = ""
-                            }
-                        }
-                    },
-                    modifier = Modifier.testTag("confirm_change_password_button")
+            onSubmitPasswordChange = {
+                viewModel.changePassword(
+                    currentPassword = currentPasswordInput,
+                    newPassword = newPasswordInput,
+                    confirmPassword = confirmPasswordInput
                 ) {
-                    if (isChangingPassword) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.onAccentPrimary)
-                    } else {
-                        Text(
-                            text = if (isOtpPasswordResetMode) "Verify & Set Password" else "Update Password",
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                    showChangePasswordDialog = false
+                    currentPasswordInput = ""
+                    newPasswordInput = ""
+                    confirmPasswordInput = ""
                 }
             },
-            dismissButton = {
-                TextButton(
-                    enabled = !isChangingPassword && !isSendingPasswordOtp,
-                    onClick = { showChangePasswordDialog = false }
+            onSubmitOtpReset = {
+                viewModel.resetPasswordViaSettingsOtp(
+                    otpCode = changeOtpCodeInput,
+                    newPassword = newPasswordInput,
+                    confirmPassword = confirmPasswordInput
                 ) {
-                    Text("Cancel", color = colors.textSecondary)
+                    showChangePasswordDialog = false
+                    isOtpPasswordResetMode = false
+                    changeOtpCodeInput = ""
+                    newPasswordInput = ""
+                    confirmPasswordInput = ""
                 }
+            },
+            onDismiss = {
+                showChangePasswordDialog = false
+                isOtpPasswordResetMode = false
+                currentPasswordInput = ""
+                changeOtpCodeInput = ""
+                newPasswordInput = ""
+                confirmPasswordInput = ""
+                viewModel.clearChangePasswordState()
             }
         )
     }

@@ -170,10 +170,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     val isDiscussionLoading = _isDiscussionLoading.asStateFlow()
 
     // Community — Random Anime of the Day State (IST midnight reset + persistent cache)
-    private val dailyRandomPrefs = application.getSharedPreferences(
-        "au_daily_random_ist_prefs",
-        android.content.Context.MODE_PRIVATE
-    )
+    private val dailyRandomPrefs by lazy {
+        application.getSharedPreferences(
+            "au_daily_random_ist_prefs",
+            android.content.Context.MODE_PRIVATE
+        )
+    }
     private val _dailyRandomAnime = MutableStateFlow<DailyAnimePick?>(null)
     val dailyRandomAnime = _dailyRandomAnime.asStateFlow()
 
@@ -342,24 +344,24 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Auth & Membership State (synchronously hydrated from fastPrefs for signed-in users to eliminate startup login flash)
-    private val initialFastSession = supabaseAuth.getFastCachedSession()
-    private val _authSession = MutableStateFlow<AuthSession?>(initialFastSession)
+    // Auth & Membership State (zero-Keystore-IPC peek on main thread; full token decrypt runs immediately on Dispatchers.IO)
+    private val initialFastHint = supabaseAuth.peekFastCachedProfileHint()
+    private val _authSession = MutableStateFlow<AuthSession?>(null)
     val authSession = _authSession.asStateFlow()
 
-    private val _isRestoringSession = MutableStateFlow(false)
+    private val _isRestoringSession = MutableStateFlow(initialFastHint != null)
     val isRestoringSession = _isRestoringSession.asStateFlow()
 
     private val _isLocalPreviewMode = MutableStateFlow(false)
     val isLocalPreviewMode = _isLocalPreviewMode.asStateFlow()
 
     private val _userProfile = MutableStateFlow<UserProfile?>(
-        if (initialFastSession != null && initialFastSession.onboardingCompleted) {
+        if (initialFastHint != null && initialFastHint.onboardingCompleted) {
             UserProfile(
-                id = initialFastSession.userId,
-                email = initialFastSession.email,
-                username = initialFastSession.pendingUsername.takeIf { it.isNotBlank() && !it.contains("@") } ?: "Member",
-                avatarKey = initialFastSession.pendingAvatarKey.ifBlank { BuiltInAvatar.AVATAR_1.key },
+                id = initialFastHint.userId,
+                email = "",
+                username = initialFastHint.username.takeIf { it.isNotBlank() && !it.contains("@") } ?: "Member",
+                avatarKey = initialFastHint.avatarKey.ifBlank { BuiltInAvatar.AVATAR_1.key },
                 memberStatus = MemberStatus.ACTIVE
             )
         } else null
@@ -495,18 +497,20 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
 
     // Anime Detail
-    private val seasonOverridePrefs = application.getSharedPreferences(
-        "anime_universe_season_overrides_v1",
-        android.content.Context.MODE_PRIVATE
-    )
-    private val customizationUnlockPrefs = application.getSharedPreferences(
-        "anime_universe_customization_unlock_v1",
-        android.content.Context.MODE_PRIVATE
-    )
-    private val _commentDecorationDisplayMode = MutableStateFlow(
-        com.example.model.CommentDecorationDisplayMode.fromStorage(
-            customizationUnlockPrefs.getString("comment_dec_display_mode", "FULL")
+    private val seasonOverridePrefs by lazy {
+        application.getSharedPreferences(
+            "anime_universe_season_overrides_v1",
+            android.content.Context.MODE_PRIVATE
         )
+    }
+    private val customizationUnlockPrefs by lazy {
+        application.getSharedPreferences(
+            "anime_universe_customization_unlock_v1",
+            android.content.Context.MODE_PRIVATE
+        )
+    }
+    private val _commentDecorationDisplayMode = MutableStateFlow(
+        com.example.model.CommentDecorationDisplayMode.FULL
     )
     val commentDecorationDisplayMode = _commentDecorationDisplayMode.asStateFlow()
 
@@ -515,7 +519,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         customizationUnlockPrefs.edit().putString("comment_dec_display_mode", mode.storageValue).apply()
     }
     private val _franchiseSeasonOverrides = MutableStateFlow<Map<Int, com.example.model.FranchiseSeasonOverrideMode>>(
-        loadSavedFranchiseOverrides()
+        emptyMap()
     )
     val franchiseSeasonOverrides = _franchiseSeasonOverrides.asStateFlow()
     private var lastDetailRootMedia: com.example.data.remote.AniListMedia? = null
@@ -603,7 +607,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var notificationReconnectJob: Job? = null
 
     init {
-        restoreCachedDailyRandomForTodayIst()
+        viewModelScope.launch(Dispatchers.IO) {
+            _commentDecorationDisplayMode.value = com.example.model.CommentDecorationDisplayMode.fromStorage(
+                customizationUnlockPrefs.getString("comment_dec_display_mode", "FULL")
+            )
+            _franchiseSeasonOverrides.value = loadSavedFranchiseOverrides()
+            restoreCachedDailyRandomForTodayIst()
+        }
         startDailyRandomIstMidnightWatcher()
         restoreSessionAndInitialData()
         observeAuthSessionForNotifications()
@@ -702,25 +712,28 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun restoreSessionAndInitialData() {
-        viewModelScope.launch {
-            // Read saved session from DataStore immediately before any network calls
+        viewModelScope.launch(Dispatchers.IO) {
+            // Decrypt saved session off the main thread immediately before any network calls
             val saved = supabaseAuth.getSavedSession()
             if (saved != null) {
                 _authSession.value = saved
                 _isLocalPreviewMode.value = false
-                ownerVaultStore.setGuestModeActive(false)
-                switchToOwnerVault(OwnerVaultStore.userKey(saved.userId))
                 if (saved.onboardingCompleted && _userProfile.value == null) {
                     _userProfile.value = buildOptimisticProfile(saved)
                 }
+                // Unblock UI immediately while local vault reconciliation completes in background
+                _isRestoringSession.value = false
+                ownerVaultStore.setGuestModeActive(false)
+                switchToOwnerVault(OwnerVaultStore.userKey(saved.userId))
             } else if (!_isLocalPreviewMode.value) {
-                // On Login screen with no active account: unblock AuthScreen immediately, clear transient Room rows while keeping per-guest vault intact on disk
+                // On Login screen with no active account: unblock AuthScreen immediately
                 _isRestoringSession.value = false
                 repository.clearUserTrackingStateOnly()
                 ownerVaultStore.setLastActiveOwnerKey(null)
                 activeOwnerKey = null
+            } else {
+                _isRestoringSession.value = false
             }
-            _isRestoringSession.value = false
 
             preferencesRepo.preferencesFlow.collect { prefs ->
                 AppConfig.updateRuntimeSupabaseConfig(prefs.supabaseUrl, prefs.supabaseAnonKey)
@@ -766,9 +779,11 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        viewModelScope.launch {
-            repository.pruneAndCompactStorage()
+        viewModelScope.launch(Dispatchers.IO) {
             refreshHome()
+            // Defer storage compaction & update check slightly so they never contend with first-frame startup
+            delay(1_800L)
+            repository.pruneAndCompactStorage()
             checkForUpdates(manual = false)
         }
     }
@@ -1633,8 +1648,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             _authError.value = "Enter the 8-digit reset code from your email."
             return
         }
-        if (newPassword.length < 6) {
-            _authError.value = "New password must be at least 6 characters."
+        if (newPassword.length < 8) {
+            _authError.value = "New password must be at least 8 characters."
             return
         }
         if (cleanCode.startsWith("http://", ignoreCase = true) ||
@@ -1856,8 +1871,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             val targetEmail = emailRes.getOrThrow()
             supabaseAuth.sendPasswordReset(targetEmail).onSuccess {
                 val masked = ErrorSanitizer.maskEmail(targetEmail).ifBlank { "your email" }
-                _changePasswordOtpInfo.value = "OTP code sent to $masked. Check your inbox."
-                _userMessage.value = "Password reset OTP sent to your email."
+                _changePasswordOtpInfo.value = "8-digit verification code sent to $masked. Check your inbox."
+                _userMessage.value = "8-digit password reset OTP sent to your email."
                 onSent()
             }.onFailure { err ->
                 _changePasswordError.value = ErrorSanitizer.sanitize(
@@ -1881,8 +1896,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val cleanOtp = otpCode.filter { it.isDigit() }
-        if (cleanOtp.length !in 6..8) {
-            _changePasswordError.value = "Enter the 6–8 digit verification code from your email."
+        if (cleanOtp.length != 8) {
+            _changePasswordError.value = "Enter the 8-digit verification code from your email."
             return
         }
         if (newPassword.length < 8) {

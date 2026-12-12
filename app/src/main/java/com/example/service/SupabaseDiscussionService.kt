@@ -73,10 +73,12 @@ sealed interface NotificationRealtimeEvent {
 }
 
 class SupabaseDiscussionService {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     private fun rpcRequest(rpcName: String, token: String, payload: JSONObject): Request {
         return Request.Builder()

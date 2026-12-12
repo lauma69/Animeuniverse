@@ -98,11 +98,14 @@ data class MyShuffleAnimeItem(
  * - Never calls YouTube Data API or trailer endpoints.
  */
 class MyShuffleService(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val httpClientOverride: OkHttpClient? = null
 ) {
+    private val httpClient: OkHttpClient by lazy {
+        httpClientOverride ?: OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val poolMutex = Mutex()
     private val batchPool = ArrayDeque<MyShuffleAnimeItem>()

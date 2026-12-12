@@ -108,6 +108,7 @@ import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
 import com.example.ui.theme.InterUiFamily
 import com.example.ui.theme.MicroUpperLabel
+import com.example.ui.widgets.RichForgotPasswordDialog
 import com.example.ui.widgets.RoundAvatarCarousel
 import com.example.ui.widgets.drawableRes
 import com.example.ui.widgets.rememberReducedMotion
@@ -686,152 +687,49 @@ fun AuthScreen(
     var resetCodeSent by rememberSaveable { mutableStateOf(false) }
     var resetOtpOrLink by rememberSaveable { mutableStateOf("") }
     var resetNewPassword by rememberSaveable { mutableStateOf("") }
+    var resetConfirmPassword by rememberSaveable { mutableStateOf("") }
 
     if (showForgotPasswordDialog) {
-        AlertDialog(
-            onDismissRequest = {
+        RichForgotPasswordDialog(
+            identifier = resetIdentifier,
+            onIdentifierChange = { resetIdentifier = it },
+            resetCodeSent = resetCodeSent,
+            onSetResetCodeSent = { resetCodeSent = it },
+            otpCode = resetOtpOrLink,
+            onOtpCodeChange = { input ->
+                resetOtpOrLink = input.filter { it.isDigit() }.take(8)
+            },
+            newPassword = resetNewPassword,
+            onNewPasswordChange = { resetNewPassword = it },
+            confirmPassword = resetConfirmPassword,
+            onConfirmPasswordChange = { resetConfirmPassword = it },
+            isLoading = isLoading,
+            errorMessage = authError,
+            infoMessage = if (resetCodeSent) pendingVerification else null,
+            onSendCode = {
+                viewModel.sendPasswordReset(resetIdentifier) {
+                    resetCodeSent = true
+                }
+            },
+            onConfirmReset = {
+                viewModel.verifyRecoveryCodeAndSetPassword(
+                    identifier = resetIdentifier,
+                    otpOrLink = resetOtpOrLink,
+                    newPassword = resetNewPassword
+                ) {
+                    resetOtpOrLink = ""
+                    resetNewPassword = ""
+                    resetConfirmPassword = ""
+                    resetCodeSent = false
+                    showForgotPasswordDialog = false
+                }
+            },
+            onDismiss = {
                 showForgotPasswordDialog = false
                 resetCodeSent = false
-            },
-            shape = RoundedCornerShape(24.dp),
-            containerColor = ObsidianSurface,
-            title = {
-                Text(
-                    text = if (resetCodeSent) "Enter Reset Code" else "Reset Password",
-                    fontWeight = FontWeight.Bold,
-                    color = IvoryText
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = resetIdentifier,
-                        onValueChange = { resetIdentifier = it },
-                        label = { Text("Email or Username") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("forgot_password_identifier_input")
-                    )
-                    if (!resetCodeSent) {
-                        Text(
-                            text = "We'll send an 8-digit reset code to your email.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AshText
-                        )
-                        TextButton(
-                            onClick = { resetCodeSent = true },
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Text("Already have a reset code?", color = ChampagneGold, fontSize = 12.sp)
-                        }
-                    } else {
-                        OutlinedTextField(
-                            value = resetOtpOrLink,
-                            onValueChange = { input ->
-                                resetOtpOrLink = input.filter { it.isDigit() }.take(8)
-                            },
-                            label = { Text("8-Digit Reset Code") },
-                            placeholder = { Text("ex-12345678") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("forgot_password_code_input")
-                        )
-                        var resetPasswordVisible by remember { mutableStateOf(false) }
-                        OutlinedTextField(
-                            value = resetNewPassword,
-                            onValueChange = { resetNewPassword = it },
-                            label = { Text("New Password (min 8 chars)") },
-                            singleLine = true,
-                            visualTransformation = if (resetPasswordVisible) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                autoCorrectEnabled = false
-                            ),
-                            trailingIcon = {
-                                IconButton(
-                                    onClick = { resetPasswordVisible = !resetPasswordVisible },
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (resetPasswordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                        contentDescription = if (resetPasswordVisible) "Hide password" else "Show password"
-                                    )
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("forgot_password_new_password_input")
-                        )
-                    }
-                    if (!authError.isNullOrBlank()) {
-                        Text(
-                            text = authError!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFF6B6B)
-                        )
-                    } else if (!pendingVerification.isNullOrBlank() && resetCodeSent) {
-                        Text(
-                            text = pendingVerification!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ChampagneGoldSoft
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                val canConfirmReset = if (!resetCodeSent) {
-                    resetIdentifier.isNotBlank()
-                } else {
-                    resetOtpOrLink.length == 8 && resetNewPassword.length >= 6
-                }
-                Button(
-                    onClick = {
-                        if (!resetCodeSent) {
-                            viewModel.sendPasswordReset(resetIdentifier) {
-                                resetCodeSent = true
-                            }
-                        } else {
-                            viewModel.verifyRecoveryCodeAndSetPassword(
-                                identifier = resetIdentifier,
-                                otpOrLink = resetOtpOrLink,
-                                newPassword = resetNewPassword
-                            ) {
-                                resetOtpOrLink = ""
-                                resetNewPassword = ""
-                                resetCodeSent = false
-                                showForgotPasswordDialog = false
-                            }
-                        }
-                    },
-                    enabled = !isLoading && canConfirmReset,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ChampagneGold,
-                        contentColor = ChampagneOnGold
-                    )
-                ) {
-                    Text(
-                        text = if (!resetCodeSent) "Send Code" else "Update Password",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showForgotPasswordDialog = false
-                        resetCodeSent = false
-                    }
-                ) {
-                    Text("Cancel", color = AshText)
-                }
+                resetOtpOrLink = ""
+                resetNewPassword = ""
+                resetConfirmPassword = ""
             }
         )
     }

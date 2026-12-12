@@ -13,12 +13,15 @@ import coil.request.CachePolicy
 class AnimeApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
-        try {
-            val codeCacheDir = java.io.File(cacheDir, "WebView/Default/HTTP Cache/Code Cache")
-            java.io.File(codeCacheDir, "wasm").mkdirs()
-            java.io.File(codeCacheDir, "js").mkdirs()
-        } catch (_: Exception) {
-        }
+        val appCacheDir = cacheDir
+        Thread({
+            try {
+                val codeCacheDir = java.io.File(appCacheDir, "WebView/Default/HTTP Cache/Code Cache")
+                java.io.File(codeCacheDir, "wasm").mkdirs()
+                java.io.File(codeCacheDir, "js").mkdirs()
+            } catch (_: Exception) {
+            }
+        }, "au-cache-prep").start()
     }
 
     override fun newImageLoader(): ImageLoader {

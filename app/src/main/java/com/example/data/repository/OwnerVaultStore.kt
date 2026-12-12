@@ -22,7 +22,9 @@ data class OwnerVaultSnapshot(
  */
 class OwnerVaultStore(context: Context) {
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val vaultsDir: File by lazy {
         File(appContext.filesDir, VAULTS_DIR).apply {
             if (!exists()) mkdirs()
@@ -35,20 +37,20 @@ class OwnerVaultStore(context: Context) {
             return existing
         }
         val fresh = generateGuestId()
-        prefs.edit().putString(KEY_GUEST_ID, fresh).commit()
+        prefs.edit().putString(KEY_GUEST_ID, fresh).apply()
         return fresh
     }
 
     fun rotateGuestId(): String {
         val fresh = generateGuestId()
-        prefs.edit().putString(KEY_GUEST_ID, fresh).commit()
+        prefs.edit().putString(KEY_GUEST_ID, fresh).apply()
         return fresh
     }
 
     fun isGuestModeActive(): Boolean = prefs.getBoolean(KEY_ACTIVE_GUEST_MODE, false)
 
     fun setGuestModeActive(active: Boolean) {
-        prefs.edit().putBoolean(KEY_ACTIVE_GUEST_MODE, active).commit()
+        prefs.edit().putBoolean(KEY_ACTIVE_GUEST_MODE, active).apply()
     }
 
     fun getLastActiveOwnerKey(): String? = prefs.getString(KEY_LAST_OWNER, null)?.takeIf { it.isNotBlank() }
@@ -57,7 +59,7 @@ class OwnerVaultStore(context: Context) {
         prefs.edit().apply {
             if (ownerKey.isNullOrBlank()) remove(KEY_LAST_OWNER)
             else putString(KEY_LAST_OWNER, ownerKey)
-        }.commit()
+        }.apply()
     }
 
     fun saveOwnerVault(

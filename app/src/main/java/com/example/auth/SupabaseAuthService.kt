@@ -65,13 +65,24 @@ class SupabaseAuthService(context: Context) {
         }
     }
 
-    private val appContext = context.applicationContext
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    data class FastSessionHint(
+        val userId: String,
+        val username: String,
+        val avatarKey: String,
+        val onboardingCompleted: Boolean
+    )
 
-    private val fastPrefs = appContext.getSharedPreferences("anime_universe_fast_auth", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val fastPrefs by lazy {
+        appContext.getSharedPreferences("anime_universe_fast_auth", Context.MODE_PRIVATE)
+    }
 
     private object Keys {
         val ACCESS_TOKEN = stringPreferencesKey("access_token")
@@ -84,6 +95,28 @@ class SupabaseAuthService(context: Context) {
         val PENDING_AVATAR_KEY = stringPreferencesKey("pending_avatar_key")
         val DELETED_EMAIL_COOLDOWNS = stringPreferencesKey("deleted_email_cooldowns")
         val DELETED_USERNAME_COOLDOWNS = stringPreferencesKey("deleted_username_cooldowns")
+    }
+
+    /**
+     * Ultra-fast non-blocking check for cached session metadata without touching AndroidKeyStore.
+     */
+    fun peekFastCachedProfileHint(): FastSessionHint? {
+        return try {
+            val hasToken = !fastPrefs.getString("access_token", null).isNullOrBlank()
+            val userId = fastPrefs.getString("user_id", null)
+            if (!hasToken || userId.isNullOrBlank()) return null
+            val onboardingCompleted = fastPrefs.getBoolean("onboarding_completed", true)
+            val username = fastPrefs.getString("pending_username", "").orEmpty()
+            val avatarKey = fastPrefs.getString("pending_avatar_key", "avatar_1").orEmpty().ifBlank { "avatar_1" }
+            FastSessionHint(
+                userId = userId,
+                username = username,
+                avatarKey = avatarKey,
+                onboardingCompleted = onboardingCompleted
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun getFastCachedSession(): AuthSession? {

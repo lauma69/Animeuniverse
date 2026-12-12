@@ -35,8 +35,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class AniListMetadataProvider(
-    private val apiService: AniListApiService = AniListApiService.create()
+    private val apiServiceFactory: () -> AniListApiService = { AniListApiService.create() }
 ) : AnimeMetadataProvider {
+    constructor(apiService: AniListApiService) : this({ apiService })
+
+    private val apiService: AniListApiService by lazy { apiServiceFactory() }
 
     private data class CachedSearchPage(
         val timestampMs: Long,
