@@ -346,6 +346,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     // Auth & Membership State (zero-Keystore-IPC peek on main thread; full token decrypt runs immediately on Dispatchers.IO)
     private val initialFastHint = supabaseAuth.peekFastCachedProfileHint()
+    val hasOptimisticSignedInAccount: Boolean = initialFastHint?.onboardingCompleted == true
     private val _authSession = MutableStateFlow<AuthSession?>(null)
     val authSession = _authSession.asStateFlow()
 
@@ -444,18 +445,18 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val favorites: StateFlow<List<AnimeEntity>> = repository.favorites
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     val selectedDay = MutableStateFlow(LocalDate.now().dayOfWeek.value)
     @OptIn(ExperimentalCoroutinesApi::class)
     val dayAnime: StateFlow<List<AnimeEntity>> = selectedDay
         .flatMapLatest { day -> repository.getPlannerAnimeByDay(day) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val homeDayAnime: StateFlow<List<AnimeEntity>> = selectedDay
         .flatMapLatest { day -> repository.getHomeAnimeByDay(day) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     // Home Highlights
     private val _trendingAnime = MutableStateFlow<List<AnimeEntity>>(emptyList())
@@ -540,7 +541,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     @OptIn(ExperimentalCoroutinesApi::class)
     val selectedAnimeDetail: StateFlow<AnimeEntity?> = _selectedAnimeId
         .flatMapLatest { id -> if (id != null) repository.getAnimeById(id) else flowOf(null) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     private val _selectedRichDetail = MutableStateFlow<AnimeRichDetail?>(null)
     val selectedRichDetail = _selectedRichDetail.asStateFlow()
@@ -767,22 +768,27 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 loadAuthenticatedWorkspace(activeSession)
                             }
-                        } else {
+                        } else if (refreshed.exceptionOrNull() is SupabaseAuthService.SessionRevokedException) {
                             supabaseAuth.clearSession()
                             repository.clearUserTrackingStateOnly()
                             ownerVaultStore.setLastActiveOwnerKey(null)
                             activeOwnerKey = null
                             _authSession.value = null
                             _userProfile.value = null
+                            _userMessage.value = "Your session expired. Please sign in again."
+                        } else {
+                            // Transient network/offline error: keep cached session active and load local workspace
+                            loadAuthenticatedWorkspace(currentSaved)
                         }
                     }
                 }
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
+            delay(150L)
             refreshHome()
-            // Defer storage compaction & update check slightly so they never contend with first-frame startup
-            delay(1_800L)
+            // Defer storage compaction & update check so they never contend with first-frame startup
+            delay(2_000L)
             repository.pruneAndCompactStorage()
             checkForUpdates(manual = false)
         }
@@ -1777,8 +1783,11 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isAuthLoading.value = true
             supabaseAuth.updatePassword(session, newPassword).onSuccess {
+                val email = supabaseAuth.resolveSessionEmail(session).getOrNull().orEmpty()
+                val freshSession = supabaseAuth.reauthenticateAfterPasswordChange(session, email, newPassword)
+                _authSession.value = freshSession
                 _isPasswordRecoveryPending.value = false
-                loadAuthenticatedWorkspace(session)
+                loadAuthenticatedWorkspace(freshSession)
                 _userMessage.value = "Password updated successfully!"
             }.onFailure { err ->
                 _authError.value = ErrorSanitizer.sanitize(err, "Unable to update password right now.")
@@ -1948,8 +1957,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            supabaseAuth.saveSession(recoveredSession)
-            _authSession.value = recoveredSession
+            val freshSession = supabaseAuth.reauthenticateAfterPasswordChange(recoveredSession, targetEmail, newPassword)
+            _authSession.value = freshSession
             _isChangingPassword.value = false
             _changePasswordError.value = null
             _changePasswordOtpInfo.value = null
@@ -2010,8 +2019,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            supabaseAuth.saveSession(verifiedSession)
-            _authSession.value = verifiedSession
+            val freshSession = supabaseAuth.reauthenticateAfterPasswordChange(verifiedSession, verifiedSession.email, newPassword)
+            _authSession.value = freshSession
             _isChangingPassword.value = false
             _changePasswordError.value = null
             _userMessage.value = "Password updated successfully."

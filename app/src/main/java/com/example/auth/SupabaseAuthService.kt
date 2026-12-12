@@ -44,6 +44,24 @@ class SupabaseAuthService(context: Context) {
         const val EMAIL_COOLDOWN_MILLIS = 5L * 60L * 1000L
         const val USERNAME_COOLDOWN_MILLIS = 24L * 60L * 60L * 1000L
 
+        private val refreshMutex = Mutex()
+
+        fun decodeJwtExp(jwt: String?): Long {
+            val clean = jwt?.trim().orEmpty()
+            if (clean.isEmpty()) return 0L
+            return runCatching {
+                val parts = clean.split(".")
+                if (parts.size < 2) return@runCatching 0L
+                val decoded = java.util.Base64.getUrlDecoder().decode(parts[1])
+                JSONObject(String(decoded, Charsets.UTF_8)).optLong("exp", 0L)
+            }.getOrDefault(0L)
+        }
+
+        fun effectiveExpirySec(session: AuthSession): Long {
+            val jwtExp = decodeJwtExp(session.accessToken)
+            return if (jwtExp > 0L) jwtExp else session.expiresAtEpochSec
+        }
+
         fun sha256Hex(raw: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest(raw.trim().lowercase().toByteArray(Charsets.UTF_8))
@@ -64,6 +82,8 @@ class SupabaseAuthService(context: Context) {
             return "$cleanBase/auth/v1/authorize?provider=google&redirect_to=$encodedRedirect"
         }
     }
+
+    class SessionRevokedException(message: String) : Exception(message)
 
     data class FastSessionHint(
         val userId: String,
@@ -152,16 +172,17 @@ class SupabaseAuthService(context: Context) {
             val existingAvatar = fastPrefs.getString("pending_avatar_key", "avatar_1").orEmpty()
             val finalUsername = session.pendingUsername.ifBlank { existingUsername }
             val finalAvatar = session.pendingAvatarKey.ifBlank { existingAvatar.ifBlank { "avatar_1" } }
+            // Commit synchronously (always called on Dispatchers.IO) so rotated refresh tokens are never lost on process kill
             fastPrefs.edit()
                 .putString("access_token", SecureStorageCodec.encrypt(session.accessToken))
                 .putString("refresh_token", SecureStorageCodec.encrypt(session.refreshToken))
                 .putString("user_id", session.userId)
                 .putString("email", SecureStorageCodec.encrypt(session.email))
-                .putLong("expires_at", session.expiresAtEpochSec)
+                .putLong("expires_at", effectiveExpirySec(session))
                 .putBoolean("onboarding_completed", session.onboardingCompleted)
                 .putString("pending_username", finalUsername)
                 .putString("pending_avatar_key", finalAvatar)
-                .apply()
+                .commit()
         } catch (_: Exception) {
         }
     }
@@ -182,31 +203,67 @@ class SupabaseAuthService(context: Context) {
         }
     }
 
+    private suspend fun readDataStoreSession(): AuthSession? {
+        return runCatching {
+            val prefs = appContext.authDataStore.data.first()
+            val storedToken = prefs[Keys.ACCESS_TOKEN] ?: return@runCatching null
+            val token = SecureStorageCodec.decrypt(storedToken)
+            if (token.isBlank()) return@runCatching null
+            val refresh = SecureStorageCodec.decrypt(prefs[Keys.REFRESH_TOKEN].orEmpty())
+            val userId = prefs[Keys.USER_ID] ?: return@runCatching null
+            val email = SecureStorageCodec.decrypt(prefs[Keys.EMAIL].orEmpty())
+            val expiresAt = prefs[Keys.EXPIRES_AT] ?: 0L
+            val onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: true
+            val username = prefs[Keys.PENDING_USERNAME].orEmpty()
+            val avatarKey = prefs[Keys.PENDING_AVATAR_KEY].orEmpty().ifBlank { "avatar_1" }
+            AuthSession(
+                accessToken = token,
+                refreshToken = refresh,
+                userId = userId,
+                email = email,
+                expiresAtEpochSec = expiresAt,
+                pendingUsername = username,
+                pendingAvatarKey = avatarKey,
+                onboardingCompleted = onboardingCompleted
+            )
+        }.getOrNull()
+    }
+
     suspend fun getSavedSession(): AuthSession? {
-        getFastCachedSession()?.let { return it }
-        val prefs = appContext.authDataStore.data.first()
-        val storedToken = prefs[Keys.ACCESS_TOKEN] ?: return null
-        val token = SecureStorageCodec.decrypt(storedToken)
-        if (token.isBlank()) return null
-        val refresh = SecureStorageCodec.decrypt(prefs[Keys.REFRESH_TOKEN].orEmpty())
-        val userId = prefs[Keys.USER_ID] ?: return null
-        val email = SecureStorageCodec.decrypt(prefs[Keys.EMAIL].orEmpty())
-        val expiresAt = prefs[Keys.EXPIRES_AT] ?: 0L
-        val onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: true
-        val username = prefs[Keys.PENDING_USERNAME].orEmpty()
-        val avatarKey = prefs[Keys.PENDING_AVATAR_KEY].orEmpty().ifBlank { "avatar_1" }
-        val session = AuthSession(
-            accessToken = token,
-            refreshToken = refresh,
-            userId = userId,
-            email = email,
-            expiresAtEpochSec = expiresAt,
-            pendingUsername = username,
-            pendingAvatarKey = avatarKey,
-            onboardingCompleted = onboardingCompleted
-        )
-        mirrorToFastPrefs(session)
-        return session
+        val fast = getFastCachedSession()
+        val durable = readDataStoreSession()
+        if (fast == null) {
+            if (durable != null) mirrorToFastPrefs(durable)
+            return durable
+        }
+        if (durable == null) {
+            return fast
+        }
+        if (fast.userId != durable.userId) {
+            // Reconcile to whichever has the strictly newer JWT expiry
+            return if (effectiveExpirySec(durable) > effectiveExpirySec(fast)) {
+                mirrorToFastPrefs(durable)
+                durable
+            } else {
+                fast
+            }
+        }
+        val fastExp = effectiveExpirySec(fast)
+        val durableExp = effectiveExpirySec(durable)
+        return if (durableExp > fastExp || (durableExp == fastExp && durable.refreshToken.isNotBlank() && fast.refreshToken.isBlank())) {
+            val merged = durable.copy(
+                pendingUsername = durable.pendingUsername.ifBlank { fast.pendingUsername },
+                pendingAvatarKey = durable.pendingAvatarKey.ifBlank { fast.pendingAvatarKey }
+            )
+            mirrorToFastPrefs(merged)
+            merged
+        } else {
+            fast.copy(
+                refreshToken = fast.refreshToken.ifBlank { durable.refreshToken },
+                pendingUsername = fast.pendingUsername.ifBlank { durable.pendingUsername },
+                pendingAvatarKey = fast.pendingAvatarKey.ifBlank { durable.pendingAvatarKey }
+            )
+        }
     }
 
     internal suspend fun saveSession(session: AuthSession) {
@@ -229,7 +286,7 @@ class SupabaseAuthService(context: Context) {
 
     suspend fun clearSession() {
         try {
-            fastPrefs.edit().clear().apply()
+            fastPrefs.edit().clear().commit()
         } catch (_: Exception) {
         }
         appContext.authDataStore.edit { prefs ->
@@ -485,11 +542,9 @@ class SupabaseAuthService(context: Context) {
         }
     }
 
-    private val refreshMutex = Mutex()
-
     suspend fun refreshSessionIfNeeded(current: AuthSession): Result<AuthSession> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis() / 1000L
-        if (current.expiresAtEpochSec > now + 300L) {
+        if (effectiveExpirySec(current) > now + 300L) {
             return@withContext Result.success(current)
         }
         if (current.refreshToken.isBlank() || !AppConfig.isSupabaseConfigured) {
@@ -497,11 +552,12 @@ class SupabaseAuthService(context: Context) {
         }
         refreshMutex.withLock {
             val lockNow = System.currentTimeMillis() / 1000L
-            // Re-read persisted session inside the mutex so concurrent callers never reuse an already-rotated single-use refresh token
+            // Re-read freshest persisted session across both fastPrefs and authDataStore inside the process-wide lock
             val latestSaved = getSavedSession()
             if (latestSaved != null && latestSaved.userId == current.userId) {
-                if (latestSaved.expiresAtEpochSec > lockNow + 300L ||
-                    (latestSaved.accessToken != current.accessToken && latestSaved.expiresAtEpochSec > lockNow + 60L)
+                val latestExp = effectiveExpirySec(latestSaved)
+                if (latestExp > lockNow + 300L ||
+                    (latestSaved.accessToken != current.accessToken && latestExp > lockNow + 60L)
                 ) {
                     return@withLock Result.success(latestSaved)
                 }
@@ -525,6 +581,24 @@ class SupabaseAuthService(context: Context) {
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         if (response.code == 400 || response.code == 401) {
+                            // Re-check storage after a brief settle in case another worker just rotated the token
+                            var recovered = getSavedSession()
+                            if (recovered == null || recovered.userId != current.userId || effectiveExpirySec(recovered) <= (System.currentTimeMillis() / 1000L) + 30L) {
+                                kotlinx.coroutines.delay(250L)
+                                recovered = getSavedSession()
+                            }
+                            if (recovered != null &&
+                                recovered.userId == current.userId &&
+                                recovered.accessToken != effectiveSession.accessToken &&
+                                effectiveExpirySec(recovered) > (System.currentTimeMillis() / 1000L) + 30L
+                            ) {
+                                return@withLock Result.success(recovered)
+                            }
+                            // Never force sign-out if the current access token itself is still valid
+                            val currentStillValid = effectiveExpirySec(effectiveSession) > (System.currentTimeMillis() / 1000L) + 30L
+                            if (currentStillValid) {
+                                return@withLock Result.success(effectiveSession)
+                            }
                             val lowerBody = body.lowercase()
                             val isRevoked = lowerBody.contains("invalid_grant") ||
                                 lowerBody.contains("refresh_token_not_found") ||
@@ -534,7 +608,7 @@ class SupabaseAuthService(context: Context) {
                                 lowerBody.contains("refresh token not found") ||
                                 lowerBody.contains("session_not_found")
                             if (isRevoked) {
-                                return@withLock Result.failure(Exception("Your session expired. Please sign in again."))
+                                return@withLock Result.failure(SessionRevokedException("Your session expired. Please sign in again."))
                             }
                         }
                         return@withLock Result.success(effectiveSession)
@@ -542,6 +616,7 @@ class SupabaseAuthService(context: Context) {
                     val json = JSONObject(body)
                     val parsed = parseSession(json, effectiveSession.email)
                     val refreshed = parsed.copy(
+                        refreshToken = parsed.refreshToken.ifBlank { effectiveSession.refreshToken },
                         pendingUsername = parsed.pendingUsername.ifBlank { effectiveSession.pendingUsername },
                         pendingAvatarKey = parsed.pendingAvatarKey.ifBlank { effectiveSession.pendingAvatarKey }
                     )
@@ -846,6 +921,32 @@ class SupabaseAuthService(context: Context) {
         }
     }
 
+    /**
+     * Mints a fresh post-password-change session (access + refresh tokens) immediately after
+     * `PUT /auth/v1/user` so the rotated/revoked pre-change refresh token never causes a later logout.
+     */
+    suspend fun reauthenticateAfterPasswordChange(
+        fallbackSession: AuthSession,
+        email: String,
+        newPassword: String
+    ): AuthSession {
+        val cleanEmail = email.trim().ifBlank { fallbackSession.email.trim() }
+        if (cleanEmail.isBlank()) {
+            saveSession(fallbackSession)
+            return fallbackSession
+        }
+        val freshRes = signInWithEmail(cleanEmail, newPassword)
+        val fresh = freshRes.getOrNull()?.let { minted ->
+            minted.copy(
+                pendingUsername = minted.pendingUsername.ifBlank { fallbackSession.pendingUsername },
+                pendingAvatarKey = minted.pendingAvatarKey.ifBlank { fallbackSession.pendingAvatarKey },
+                onboardingCompleted = fallbackSession.onboardingCompleted
+            )
+        } ?: fallbackSession
+        saveSession(fresh)
+        return fresh
+    }
+
     private fun parseKeyValueParams(raw: String?): Map<String, String> {
         if (raw.isNullOrBlank()) return emptyMap()
         val map = mutableMapOf<String, String>()
@@ -880,14 +981,16 @@ class SupabaseAuthService(context: Context) {
         val sessionObj = json.optJSONObject("session") ?: json
         val userObj = json.optJSONObject("user") ?: sessionObj.optJSONObject("user")
         val meta = userObj?.optJSONObject("user_metadata")
+        val accessToken = sessionObj.getString("access_token")
         val expiresIn = sessionObj.optLong("expires_in", 3600L)
         val now = System.currentTimeMillis() / 1000L
+        val jwtExp = decodeJwtExp(accessToken)
         return AuthSession(
-            accessToken = sessionObj.getString("access_token"),
+            accessToken = accessToken,
             refreshToken = sessionObj.optString("refresh_token", ""),
             userId = userObj?.optString("id", "") ?: "",
             email = userObj?.optString("email", fallbackEmail) ?: fallbackEmail,
-            expiresAtEpochSec = now + expiresIn,
+            expiresAtEpochSec = if (jwtExp > 0L) jwtExp else (now + expiresIn),
             pendingUsername = meta?.optString("username", "").orEmpty(),
             pendingInviteCode = meta?.optString("invite_code", "").orEmpty(),
             pendingAvatarKey = meta?.optString("avatar_key", "").orEmpty(),

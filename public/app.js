@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.75.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.75.0';
+import { createUnifiedFeed } from './feed.js?v=2.77.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.77.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,7 +15,7 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.75.0';
+} from './anime-taste.js?v=2.77.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -1882,6 +1882,54 @@ function renderZeroFlashPasswordField({
   `;
 }
 
+function renderSeamlessZeroFlashPasswordField({
+  id,
+  value = '',
+  placeholder = 'Enter password',
+  visible = false,
+  toggleBtnId = '',
+  iconType = 'lock',
+  autocomplete = 'current-password'
+}) {
+  const strVal = String(value || '');
+  const stealthCls = visible ? '' : 'pw-stealth-input';
+  const leftIconSvg =
+    iconType === 'key'
+      ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>`
+      : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
+  const eyeSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  const eyeOffSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+  return `
+    <div class="sec-input-wrap ${visible ? '' : 'pw-stealth-wrap'}">
+      <span class="sec-input-icon" aria-hidden="true">${leftIconSvg}</span>
+      ${
+        !visible
+          ? `<div class="pw-stealth-mask sec-stealth-mask" data-stealth-mask-for="${escapeHtml(id)}" aria-hidden="true">${'•'.repeat(strVal.length)}</div>`
+          : ''
+      }
+      <input
+        id="${escapeHtml(id)}"
+        class="sec-input-field ${stealthCls}"
+        type="${visible ? 'text' : 'password'}"
+        autocomplete="${escapeHtml(autocomplete)}"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        ${!visible ? 'data-stealth-password="1"' : ''}
+        placeholder="${escapeHtml(placeholder)}"
+        value="${escapeHtml(strVal)}"
+      />
+      ${
+        toggleBtnId
+          ? `<button type="button" class="sec-toggle-btn" id="${escapeHtml(toggleBtnId)}" title="${visible ? 'Hide Password' : 'Show Password'}" aria-label="${visible ? 'Hide Password' : 'Show Password'}">
+              ${visible ? eyeOffSvg : eyeSvg}
+            </button>`
+          : ''
+      }
+    </div>
+  `;
+}
+
 function syncStealthPasswordMask(inputEl) {
   if (!inputEl || !inputEl.id) return;
   const mask = document.querySelector(`[data-stealth-mask-for="${inputEl.id}"]`);
@@ -1983,32 +2031,74 @@ function syncPasswordStrengthMeter(meterId, password, confirmPassword = null) {
   el.innerHTML = hasPw ? renderPasswordStrengthInnerHtml(password, confirmPassword) : '';
 }
 
-function renderEightDigitOtpBoxesInner(clean, focused, isError) {
+function renderEightDigitOtpBoxesInner(clean, focused, isError, variant = 'default') {
   const ready = clean.length === 8;
+  const isSleek = variant === 'sleek';
   let html = '';
   for (let i = 0; i < 8; i++) {
-    if (i === 4) html += '<span class="otp8-sep" aria-hidden="true"></span>';
+    if (i === 4) {
+      html += isSleek
+        ? '<span class="sec-otp-divider" aria-hidden="true">-</span>'
+        : '<span class="otp8-sep" aria-hidden="true"></span>';
+    }
     const ch = clean[i] || '';
     const active = focused && (i === clean.length || (clean.length === 8 && i === 7));
     const cls = [
-      'otp8-cell',
+      isSleek ? 'sec-otp-cell' : 'otp8-cell',
       ch ? 'filled' : '',
       active ? 'active' : '',
       ready && !isError ? 'ready' : '',
       isError ? 'error' : ''
     ].filter(Boolean).join(' ');
-    html += `<div class="${cls}">${ch ? escapeHtml(ch) : active ? '<span class="otp8-caret"></span>' : '<span class="otp8-dot"></span>'}</div>`;
+    const emptyInner = isSleek
+      ? '<span class="sec-otp-placeholder">•</span>'
+      : active
+        ? '<span class="otp8-caret"></span>'
+        : '<span class="otp8-dot"></span>';
+    html += `<div class="${cls}">${ch ? escapeHtml(ch) : emptyInner}</div>`;
   }
   return html;
 }
 
-function renderEightDigitOtpField({ id, value = '', label = '8-DIGIT VERIFICATION CODE', disabled = false, isError = false }) {
+function renderEightDigitOtpField({ id, value = '', label = '8-DIGIT VERIFICATION CODE', disabled = false, isError = false, variant = 'default' }) {
   const clean = String(value || '').replace(/\D/g, '').slice(0, 8);
   const ready = clean.length === 8;
+  const isSleek = variant === 'sleek';
   const pillCls = isError ? 'error' : ready ? 'ready' : '';
-  const pillText = ready ? '✓ 8 / 8 Ready' : `${clean.length} / 8 digits`;
+  const pillText = isSleek
+    ? `${clean.length} / 8 digits`
+    : ready
+      ? '✓ 8 / 8 Ready'
+      : `${clean.length} / 8 digits`;
+  if (isSleek) {
+    return `
+      <div class="sec-otp-group" data-otp8-wrap-for="${escapeHtml(id)}" data-otp8-error="${isError ? '1' : '0'}" data-otp8-variant="sleek">
+        <div class="sec-otp-header">
+          <label class="sec-otp-title" for="${escapeHtml(id)}">${escapeHtml(label)}</label>
+          <span class="sec-otp-badge ${pillCls}" data-otp8-pill-for="${escapeHtml(id)}">${pillText}</span>
+        </div>
+        <div class="otp8-stage">
+          <input
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="8"
+            id="${escapeHtml(id)}"
+            class="otp8-native-input"
+            data-otp8-input="1"
+            value="${escapeHtml(clean)}"
+            aria-label="${escapeHtml(label)}"
+            ${disabled ? 'disabled' : ''}
+          />
+          <div class="sec-otp-row" data-otp8-cells-for="${escapeHtml(id)}" aria-hidden="true">
+            ${renderEightDigitOtpBoxesInner(clean, false, isError, 'sleek')}
+          </div>
+        </div>
+      </div>
+    `;
+  }
   return `
-    <div class="otp8-container" data-otp8-wrap-for="${escapeHtml(id)}" data-otp8-error="${isError ? '1' : '0'}">
+    <div class="otp8-container" data-otp8-wrap-for="${escapeHtml(id)}" data-otp8-error="${isError ? '1' : '0'}" data-otp8-variant="default">
       <div class="otp8-head">
         <label class="micro-label" for="${escapeHtml(id)}" style="font-size:10px;letter-spacing:1.5px;color:var(--text-secondary);margin:0;">${escapeHtml(label)}</label>
         <span class="otp8-status-pill ${pillCls}" data-otp8-pill-for="${escapeHtml(id)}">${pillText}</span>
@@ -2027,7 +2117,7 @@ function renderEightDigitOtpField({ id, value = '', label = '8-DIGIT VERIFICATIO
           ${disabled ? 'disabled' : ''}
         />
         <div class="otp8-cells" data-otp8-cells-for="${escapeHtml(id)}" aria-hidden="true">
-          ${renderEightDigitOtpBoxesInner(clean, false, isError)}
+          ${renderEightDigitOtpBoxesInner(clean, false, isError, 'default')}
         </div>
       </div>
     </div>
@@ -2042,14 +2132,21 @@ function syncEightDigitOtpField(inputEl) {
   const cells = document.querySelector(`[data-otp8-cells-for="${inputEl.id}"]`);
   const pill = document.querySelector(`[data-otp8-pill-for="${inputEl.id}"]`);
   const isError = wrap?.dataset?.otp8Error === '1';
+  const variant = wrap?.dataset?.otp8Variant || 'default';
+  const isSleek = variant === 'sleek';
   const focused = document.activeElement === inputEl;
   if (cells) {
-    cells.innerHTML = renderEightDigitOtpBoxesInner(clean, focused, isError);
+    cells.innerHTML = renderEightDigitOtpBoxesInner(clean, focused, isError, variant);
   }
   if (pill) {
     const ready = clean.length === 8;
-    pill.className = `otp8-status-pill ${isError ? 'error' : ready ? 'ready' : ''}`.trim();
-    pill.textContent = ready ? '✓ 8 / 8 Ready' : `${clean.length} / 8 digits`;
+    const baseCls = isSleek ? 'sec-otp-badge' : 'otp8-status-pill';
+    pill.className = `${baseCls} ${isError ? 'error' : ready ? 'ready' : ''}`.trim();
+    pill.textContent = isSleek
+      ? `${clean.length} / 8 digits`
+      : ready
+        ? '✓ 8 / 8 Ready'
+        : `${clean.length} / 8 digits`;
   }
 }
 
@@ -2852,7 +2949,7 @@ async function refreshSessionTokenIfNeeded(force = false) {
       }
 
       // If Supabase rejected the refresh token, another tab or Android/Desktop worker may have rotated it moments ago.
-      // Check immediately, and if not found yet, wait briefly for in-flight native writes to settle before deciding.
+      // Check immediately, and retry twice so in-flight native writes settle before deciding.
       if (resp.status === 400 || resp.status === 401) {
         const tryRecoverFromPeers = async () => {
           const recovered = await adoptFresherNativeSession();
@@ -2865,6 +2962,16 @@ async function refreshSessionTokenIfNeeded(force = false) {
         }
         await new Promise((resolve) => setTimeout(resolve, 450));
         if (await tryRecoverFromPeers()) {
+          return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        if (await tryRecoverFromPeers()) {
+          return true;
+        }
+
+        // Never force sign-out if the current access token itself is still valid
+        const currentStillValid = decodeJwtExp(state.session?.accessToken) > Math.floor(Date.now() / 1000) + 30;
+        if (currentStillValid) {
           return true;
         }
 
@@ -16364,140 +16471,150 @@ function renderSettingsScreen() {
                         ? (() => {
                             const isOtp = state.changePasswordMode === 'otp';
                             const maskedEmail = maskEmailAddress(state.changeOtpTargetEmail || state.session.email || '');
-                            const shieldSvg = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>`;
-                            const mailSvg = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z"/></svg>`;
+                            const shieldStrokeSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>`;
+                            const mailStrokeSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>`;
+                            const arrowBackSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>`;
                             return `
-                              <div class="settings-password-panel">
-                                <div class="pw-vault-header">
-                                  <div class="pw-vault-crest">${isOtp ? mailSvg : shieldSvg}</div>
-                                  <div class="pw-vault-title-wrap">
-                                    <div class="micro-label" style="color:var(--accent-primary);letter-spacing:1.8px;">
-                                      ${isOtp ? '8-DIGIT OTP RECOVERY' : 'ACCOUNT SECURITY'}
-                                    </div>
-                                    <div class="serif-heading" style="font-size:24px;line-height:1.15;">
-                                      ${isOtp ? 'Reset via Email Code' : 'Update Password'}
-                                    </div>
-                                    <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-                                      ${
-                                        isOtp
-                                          ? 'Verify with your 8-digit inbox code and lock in a fresh password.'
-                                          : 'Protect your Anime Universe vault with a strong password.'
-                                      }
-                                    </div>
+                              <div class="sec-panel">
+                                <div class="sec-header">
+                                  <div class="sec-icon-wrap" aria-hidden="true">${isOtp ? mailStrokeSvg : shieldStrokeSvg}</div>
+                                  <div class="sec-head-text">
+                                    <div class="sec-eyebrow">ACCOUNT SECURITY</div>
+                                    <h3 class="sec-title">${isOtp ? 'Reset via <em>Code</em>' : 'Update <em>Password</em>'}</h3>
                                   </div>
                                 </div>
 
-                                <div class="pw-vault-mode-tabs">
-                                  <button
-                                    type="button"
-                                    class="pw-vault-mode-tab ${!isOtp ? 'active' : ''}"
-                                    id="btn-back-to-current-password"
-                                    ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}
-                                  >
-                                    <span>Current Password</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    class="pw-vault-mode-tab ${isOtp ? 'active' : ''}"
-                                    id="btn-settings-forgot-password"
-                                    ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}
-                                  >
-                                    <span>${state.changeOtpSending && !isOtp ? 'Sending 8-Digit OTP...' : 'Forgot Password?'}</span>
-                                  </button>
-                                </div>
-
-                                ${
-                                  isOtp
-                                    ? `
-                                      <div class="pw-vault-email-pill">
-                                        <div class="pw-vault-email-meta">
-                                          <span style="color:var(--accent-primary);display:inline-flex;">${mailSvg.replace('viewBox', 'style="width:18px;height:18px;" viewBox')}</span>
-                                          <div style="display:flex;flex-direction:column;min-width:0;">
-                                            <span class="micro-label" style="font-size:9px;letter-spacing:1.4px;color:var(--accent-primary);">8-DIGIT CODE SENT TO</span>
-                                            <strong>${escapeHtml(maskedEmail || 'your account email')}</strong>
-                                          </div>
-                                        </div>
-                                        <button type="button" class="auth-forgot-btn" id="btn-settings-resend-otp" style="font-size:12px;color:var(--accent-primary);font-weight:700;flex-shrink:0;" ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}>
-                                          ${state.changeOtpSending ? 'Sending...' : 'Resend Code'}
+                                <div class="sec-form-body">
+                                  ${
+                                    isOtp
+                                      ? `
+                                        <button
+                                          type="button"
+                                          class="sec-back-link"
+                                          id="btn-back-to-current-password"
+                                          ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}
+                                        >
+                                          ${arrowBackSvg}
+                                          <span>Back to password</span>
                                         </button>
-                                      </div>
-                                    `
-                                    : ''
-                                }
 
-                                ${
-                                  isOtp && state.changeOtpInfo
-                                    ? `<div class="pw-vault-banner success"><span>✓</span><span>${escapeHtml(state.changeOtpInfo)}</span></div>`
-                                    : ''
-                                }
-                                ${
-                                  state.changePasswordError
-                                    ? `<div class="pw-vault-banner error"><span>!</span><span>${escapeHtml(state.changePasswordError)}</span></div>`
-                                    : ''
-                                }
+                                        <div class="sec-email-pill">
+                                          <div class="sec-email-info">
+                                            ${mailStrokeSvg}
+                                            <span class="sec-email-text">Code sent to <b>${escapeHtml(maskedEmail || 'your account email')}</b></span>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            class="sec-resend-btn"
+                                            id="btn-settings-resend-otp"
+                                            ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}
+                                          >
+                                            ${state.changeOtpSending ? 'Sending...' : 'Resend'}
+                                          </button>
+                                        </div>
 
-                                ${
-                                  isOtp
-                                    ? renderEightDigitOtpField({
-                                        id: 'inp-change-otp-code',
-                                        value: state.changeOtpCode,
-                                        label: '8-DIGIT VERIFICATION CODE',
-                                        disabled: state.changePasswordLoading,
-                                        isError: Boolean(state.changePasswordError)
-                                      })
-                                    : `
-                                      <label class="auth-field-label" for="inp-change-current-pass">Current Password</label>
-                                      ${renderZeroFlashPasswordField({
-                                        id: 'inp-change-current-pass',
-                                        value: state.changeCurrentPassword,
-                                        placeholder: 'Enter current password',
-                                        visible: state.showChangeCurrentPassword,
-                                        toggleBtnId: 'btn-toggle-change-current-pass',
-                                        hasLeftIcon: true,
-                                        autocomplete: 'current-password'
-                                      })}
-                                    `
-                                }
+                                        ${renderEightDigitOtpField({
+                                          id: 'inp-change-otp-code',
+                                          value: state.changeOtpCode,
+                                          label: 'VERIFICATION CODE',
+                                          disabled: state.changePasswordLoading,
+                                          isError: Boolean(state.changePasswordError),
+                                          variant: 'sleek'
+                                        })}
+                                      `
+                                      : `
+                                        <div class="sec-input-group">
+                                          <div class="sec-input-label">
+                                            <label for="inp-change-current-pass">Current Password</label>
+                                            <button
+                                              type="button"
+                                              class="sec-forgot-link"
+                                              id="btn-settings-forgot-password"
+                                              ${state.changeOtpSending || state.changePasswordLoading ? 'disabled' : ''}
+                                            >
+                                              ${state.changeOtpSending ? 'Sending...' : 'Forgot Password?'}
+                                            </button>
+                                          </div>
+                                          ${renderSeamlessZeroFlashPasswordField({
+                                            id: 'inp-change-current-pass',
+                                            value: state.changeCurrentPassword,
+                                            placeholder: 'Enter current password',
+                                            visible: state.showChangeCurrentPassword,
+                                            toggleBtnId: 'btn-toggle-change-current-pass',
+                                            iconType: 'key',
+                                            autocomplete: 'current-password'
+                                          })}
+                                        </div>
+                                      `
+                                  }
 
-                                <label class="auth-field-label" for="inp-change-new-pass">New Password (8+ characters)</label>
-                                ${renderZeroFlashPasswordField({
-                                  id: 'inp-change-new-pass',
-                                  value: state.changeNewPassword,
-                                  placeholder: 'Create a strong new password',
-                                  visible: state.showChangeNewPassword,
-                                  toggleBtnId: 'btn-toggle-change-new-pass',
-                                  hasLeftIcon: true,
-                                  autocomplete: 'new-password'
-                                })}
+                                  <div class="sec-input-group">
+                                    <div class="sec-input-label">
+                                      <label for="inp-change-new-pass">New Password <span class="sec-input-hint">(8+ characters)</span></label>
+                                    </div>
+                                    ${renderSeamlessZeroFlashPasswordField({
+                                      id: 'inp-change-new-pass',
+                                      value: state.changeNewPassword,
+                                      placeholder: isOtp ? 'Create strong password' : 'Create a strong new password',
+                                      visible: state.showChangeNewPassword,
+                                      toggleBtnId: 'btn-toggle-change-new-pass',
+                                      iconType: 'lock',
+                                      autocomplete: 'new-password'
+                                    })}
+                                  </div>
 
-                                ${renderPasswordStrengthMeterHtml('meter-settings-password', state.changeNewPassword, state.changeConfirmPassword)}
+                                  <div class="sec-input-group">
+                                    <div class="sec-input-label">
+                                      <label for="inp-change-confirm-pass">Confirm New Password</label>
+                                    </div>
+                                    ${renderSeamlessZeroFlashPasswordField({
+                                      id: 'inp-change-confirm-pass',
+                                      value: state.changeConfirmPassword,
+                                      placeholder: isOtp ? 'Re-enter new password' : 'Re-enter your new password',
+                                      visible: state.showChangeConfirmPassword,
+                                      toggleBtnId: 'btn-toggle-change-confirm-pass',
+                                      iconType: 'lock',
+                                      autocomplete: 'new-password'
+                                    })}
+                                  </div>
 
-                                <label class="auth-field-label" for="inp-change-confirm-pass">Confirm New Password</label>
-                                ${renderZeroFlashPasswordField({
-                                  id: 'inp-change-confirm-pass',
-                                  value: state.changeConfirmPassword,
-                                  placeholder: 'Re-enter your new password',
-                                  visible: state.showChangeConfirmPassword,
-                                  toggleBtnId: 'btn-toggle-change-confirm-pass',
-                                  hasLeftIcon: true,
-                                  autocomplete: 'new-password'
-                                })}
+                                  ${
+                                    isOtp && state.changeOtpInfo
+                                      ? `<div class="pw-vault-banner success" style="margin-bottom:14px;"><span>✓</span><span>${escapeHtml(state.changeOtpInfo)}</span></div>`
+                                      : ''
+                                  }
+                                  ${
+                                    state.changePasswordError
+                                      ? `<div class="pw-vault-banner error" style="margin-bottom:14px;"><span>!</span><span>${escapeHtml(state.changePasswordError)}</span></div>`
+                                      : ''
+                                  }
 
-                                <div style="display:flex;gap:10px;margin-top:4px;flex-wrap:wrap;">
-                                  <button type="button" class="btn-primary" id="${isOtp ? 'btn-submit-change-password-otp' : 'btn-submit-change-password'}" style="flex:1;min-width:190px;height:48px;" ${state.changePasswordLoading || state.changeOtpSending ? 'disabled' : ''}>
-                                    ${
-                                      state.changePasswordLoading
-                                        ? isOtp
-                                          ? 'VERIFYING 8-DIGIT CODE...'
-                                          : 'UPDATING PASSWORD...'
-                                        : isOtp
-                                          ? 'VERIFY 8-DIGIT OTP & SAVE'
-                                          : 'UPDATE PASSWORD'
-                                    }
-                                  </button>
-                                  <button type="button" class="btn-secondary" id="btn-cancel-change-password" style="height:48px;padding:0 18px;" ${state.changePasswordLoading || state.changeOtpSending ? 'disabled' : ''}>
-                                    Cancel
-                                  </button>
+                                  <div class="sec-actions">
+                                    <button
+                                      type="button"
+                                      class="sec-btn sec-btn-primary"
+                                      id="${isOtp ? 'btn-submit-change-password-otp' : 'btn-submit-change-password'}"
+                                      ${state.changePasswordLoading || state.changeOtpSending ? 'disabled' : ''}
+                                    >
+                                      ${
+                                        state.changePasswordLoading
+                                          ? isOtp
+                                            ? 'Verifying...'
+                                            : 'Updating...'
+                                          : isOtp
+                                            ? 'Verify & Save'
+                                            : 'Update Password'
+                                      }
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="sec-btn sec-btn-secondary"
+                                      id="btn-cancel-change-password"
+                                      ${state.changePasswordLoading || state.changeOtpSending ? 'disabled' : ''}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             `;
@@ -22326,12 +22443,29 @@ function bindAppEvents() {
           throw new Error(msg);
         }
 
-        const nextExp = decodeJwtExp(verifyData.access_token) || (Math.floor(Date.now() / 1000) + (verifyData.expires_in || 3600));
+        // Re-authenticate with the new password to mint a fresh, un-revoked post-change session
+        let freshTokenData = verifyData;
+        try {
+          const reAuthResp = await fetchViaSupabaseTransport(
+            '/auth/v1/token?grant_type=password',
+            'POST',
+            { email: targetEmail, password: next },
+            '',
+            ''
+          );
+          const reAuthText = await reAuthResp.text().catch(() => '');
+          const parsedReAuth = JSON.parse(reAuthText || '{}');
+          if (reAuthResp.ok && parsedReAuth.access_token) {
+            freshTokenData = parsedReAuth;
+          }
+        } catch (_) {}
+
+        const nextExp = decodeJwtExp(freshTokenData.access_token) || (Math.floor(Date.now() / 1000) + (freshTokenData.expires_in || 3600));
         saveSession(
           {
             ...state.session,
-            accessToken: verifyData.access_token,
-            refreshToken: verifyData.refresh_token || state.session.refreshToken,
+            accessToken: freshTokenData.access_token,
+            refreshToken: freshTokenData.refresh_token || state.session.refreshToken,
             expiresAt: nextExp,
             email: targetEmail
           },
@@ -22416,12 +22550,29 @@ function bindAppEvents() {
           throw new Error(msg);
         }
 
-        const nextExp = decodeJwtExp(verifyData.access_token) || (Math.floor(Date.now() / 1000) + (verifyData.expires_in || 3600));
+        // Re-authenticate with the new password to mint a fresh, un-revoked post-change session
+        let freshTokenData = verifyData;
+        try {
+          const reAuthResp = await fetchViaSupabaseTransport(
+            '/auth/v1/token?grant_type=password',
+            'POST',
+            { email: targetEmail, password: next },
+            '',
+            ''
+          );
+          const reAuthText = await reAuthResp.text().catch(() => '');
+          const parsedReAuth = JSON.parse(reAuthText || '{}');
+          if (reAuthResp.ok && parsedReAuth.access_token) {
+            freshTokenData = parsedReAuth;
+          }
+        } catch (_) {}
+
+        const nextExp = decodeJwtExp(freshTokenData.access_token) || (Math.floor(Date.now() / 1000) + (freshTokenData.expires_in || 3600));
         saveSession(
           {
             ...state.session,
-            accessToken: verifyData.access_token,
-            refreshToken: verifyData.refresh_token || state.session.refreshToken,
+            accessToken: freshTokenData.access_token,
+            refreshToken: freshTokenData.refresh_token || state.session.refreshToken,
             expiresAt: nextExp,
             email: targetEmail
           },
@@ -23663,7 +23814,22 @@ renderApp();
 const runPostPaintStartupFetches = () => {
   fetchDiscoverCatalog();
   if (state.session) {
-    loadCloudData(false);
+    adoptFresherNativeSession()
+      .then(() => refreshSessionTokenIfNeeded(false))
+      .then(() => {
+        if (!state.session) return;
+        loadCloudData(false);
+        NativeNotificationBridge.syncAuthToTauri(state.session);
+        NativeNotificationBridge.ensurePermissionSilently();
+        NotificationRealtimeManager.ensureConnected();
+        refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+        getUnifiedFeedInstance().syncAuthSession();
+      })
+      .catch(() => {
+        if (state.session) loadCloudData(false);
+      });
+  } else {
+    NativeNotificationBridge.detectActualOsPermission();
   }
 };
 if (typeof window.requestAnimationFrame === 'function') {
@@ -25247,21 +25413,7 @@ setInterval(() => {
   }
 }, 30000);
 
-if (state.session) {
-  adoptFresherNativeSession()
-    .then(() => refreshSessionTokenIfNeeded(false))
-    .then(() => {
-      if (!state.session) return;
-      NativeNotificationBridge.syncAuthToTauri(state.session);
-      NativeNotificationBridge.ensurePermissionSilently();
-      NotificationRealtimeManager.ensureConnected();
-      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
-      getUnifiedFeedInstance().syncAuthSession();
-    })
-    .catch(() => {});
-} else {
-  NativeNotificationBridge.detectActualOsPermission();
-}
+// Initial session/notification bootstrap runs inside runPostPaintStartupFetches() after first paint
 
 function handleNativePermissionStateSync(perm) {
   const normalized = NativeNotificationBridge.normalizePermissionValue(perm);

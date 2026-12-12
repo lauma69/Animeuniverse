@@ -241,6 +241,10 @@ class AnimeNotifWorker(
         var (code, body) = httpGet(primaryEndpoint, anonKey, accessToken)
 
         if (code == 401 && refreshToken.isNotBlank()) {
+            // Never race with the foreground WebView over Supabase's single-use refresh token
+            if (MainActivity.isAppInForeground()) {
+                return Result.success()
+            }
             val refreshed = synchronized(AnimeNotifScheduler.SESSION_REFRESH_LOCK) {
                 // Re-read notif_session.json inside lock in case WebView or FCM service already rotated the token
                 val latestCfg = runCatching { JSONObject(sessionFile.readText()) }.getOrNull()

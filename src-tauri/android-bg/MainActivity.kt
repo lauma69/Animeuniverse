@@ -50,10 +50,6 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstanceRef = WeakReference(this)
-        // Create all notification channels immediately so Android Settings -> Notifications
-        // lists every category cleanly on Android 8–16 without ever crashing startup.
-        runCatching { AnimeNotifScheduler.ensureChannels(applicationContext) }
-        runCatching { AnimeFirebaseMessagingService.ensureFirebaseInitialized(applicationContext) }
         runCatching { captureNotificationClickIntent(intent) }
         runCatching {
             addOnNewIntentListener { newIntent ->
@@ -63,14 +59,18 @@ class MainActivity : TauriActivity() {
                 }
             }
         }
-        runCatching {
-            window?.decorView?.post {
+        val runStartupInit = {
+            Thread({
+                runCatching { AnimeNotifScheduler.ensureChannels(applicationContext) }
+                runCatching { AnimeFirebaseMessagingService.ensureFirebaseInitialized(applicationContext) }
                 runCatching { AnimeNotifScheduler.schedulePeriodic(applicationContext) }
                 runCatching { refreshFcmPushTokenIfAvailable() }
-            }
+            }, "au-tauri-startup-bg").start()
+        }
+        runCatching {
+            window?.decorView?.post { runStartupInit() }
         }.onFailure {
-            runCatching { AnimeNotifScheduler.schedulePeriodic(applicationContext) }
-            runCatching { refreshFcmPushTokenIfAvailable() }
+            runStartupInit()
         }
 
         // Proactively ask for real Android 13+ POST_NOTIFICATIONS runtime permission on launch

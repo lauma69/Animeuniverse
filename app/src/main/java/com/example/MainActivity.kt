@@ -16,28 +16,20 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -62,7 +54,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,19 +62,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -105,27 +88,20 @@ import com.example.ui.screens.MyListScreen
 import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.AnimeUniverseTheme
-import com.example.ui.theme.AppMotion
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
-import com.example.ui.theme.InterUiFamily
-import com.example.ui.theme.MicroUpperLabel
 import com.example.ui.widgets.ActionFeedbackBanner
 import com.example.ui.widgets.MidnightBottomNavigationBar
 import com.example.ui.widgets.MidnightCompactRail
 import com.example.ui.widgets.MidnightDesktopSidebar
 import com.example.ui.widgets.NavDestinationItem
-import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.ui.widgets.QuickSearchBottomSheet
-import com.example.ui.widgets.rememberReducedMotion
 import com.example.push.PushTokenSyncManager
 import com.example.viewmodel.AnimeViewModel
 import com.example.viewmodel.OnboardingStage
 import com.example.worker.ScheduleUpdateWorker
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 enum class MainNavTab(
@@ -193,7 +169,7 @@ class MainActivity : ComponentActivity() {
                 accentTheme = preferences.accentTheme
             ) {
                 val colors = AppTheme.colors
-                SideEffect {
+                LaunchedEffect(colors.isDark) {
                     val barStyle = if (colors.isDark) {
                         SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                     } else {
@@ -207,11 +183,10 @@ class MainActivity : ComponentActivity() {
                         navigationBarStyle = barStyle
                     )
                 }
-                var showSplash by rememberSaveable { mutableStateOf(true) }
                 val snackbarHostState = remember { SnackbarHostState() }
 
-                LaunchedEffect(userMessage, showSplash) {
-                    if (!showSplash && userMessage != null) {
+                LaunchedEffect(userMessage) {
+                    if (userMessage != null) {
                         val msg = userMessage!!
                         val currentFeedback = viewModel.dynamicIslandFeedback.value
                         if (currentFeedback == null) {
@@ -225,7 +200,9 @@ class MainActivity : ComponentActivity() {
                     !needsInviteRedemption &&
                     onboardingStage == OnboardingStage.NONE &&
                     authSession!!.onboardingCompleted
-                val showWorkspace = hasSignedInAccount || isLocalPreviewMode
+                val showWorkspace = hasSignedInAccount ||
+                    isLocalPreviewMode ||
+                    (isRestoringSession && viewModel.hasOptimisticSignedInAccount)
 
                 var requestedPostNotifications by rememberSaveable { mutableStateOf(false) }
                 val notifPermissionLauncher = rememberLauncherForActivityResult(
@@ -234,8 +211,8 @@ class MainActivity : ComponentActivity() {
                     viewModel.syncPushDeviceRegistration()
                 }
 
-                LaunchedEffect(showWorkspace, showSplash) {
-                    if (showWorkspace && !showSplash && !requestedPostNotifications) {
+                LaunchedEffect(showWorkspace, isRestoringSession) {
+                    if (showWorkspace && !isRestoringSession && !requestedPostNotifications) {
                         requestedPostNotifications = true
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             val granted = ContextCompat.checkSelfPermission(
@@ -344,7 +321,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (availableUpdate != null && !showSplash) {
+                    if (availableUpdate != null && !isRestoringSession) {
                         val updateInfo = availableUpdate!!
                         AlertDialog(
                             onDismissRequest = {
@@ -423,14 +400,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             } else null
                         )
-                    }
-
-                    AnimatedVisibility(
-                        visible = showSplash || isRestoringSession,
-                        enter = fadeIn(animationSpec = tween(1)),
-                        exit = fadeOut(animationSpec = tween(180))
-                    ) {
-                        AnimeUniverseSplashOverlay(onSplashFinished = { showSplash = false })
                     }
                 }
             }
@@ -683,84 +652,5 @@ private fun AnimeUniverseMainScaffold(
                 navigateToTab(MainNavTab.Discover)
             }
         )
-    }
-}
-
-@Composable
-fun AnimeUniverseSplashOverlay(onSplashFinished: () -> Unit) {
-    val colors = AppTheme.colors
-    val reducedMotion = rememberReducedMotion()
-    // Render emblem & wordmark immediately at full visibility on Frame 1 (never fade in from black)
-    val dividerWidth = remember { Animatable(if (reducedMotion) 88f else 36f) }
-
-    LaunchedEffect(Unit) {
-        if (reducedMotion) {
-            delay(140)
-        } else {
-            launch { dividerWidth.animateTo(88f, tween(220)) }
-            delay(260)
-        }
-        onSplashFinished()
-    }
-
-    ObsidianAmbientBackground {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-                modifier = Modifier.padding(horizontal = AppSpacing.xl)
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
-                    contentDescription = "Anime Universe",
-                    modifier = Modifier.size(92.dp)
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = buildAnnotatedString {
-                        append("ANIME ")
-                        withStyle(
-                            SpanStyle(
-                                color = colors.accentPrimary,
-                                fontStyle = FontStyle.Italic
-                            )
-                        ) {
-                            append("UNIVERSE")
-                        }
-                    },
-                    style = TextStyle(
-                        fontFamily = CormorantSerifFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 30.sp,
-                        letterSpacing = 2.sp,
-                        color = colors.textPrimary
-                    )
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .width(dividerWidth.value.dp)
-                        .height(2.dp)
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(colors.accentSecondary, colors.accentPrimary, colors.accentSecondary)
-                            )
-                        )
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "ANIME & DONGHUA TRACKER",
-                    style = MicroUpperLabel.copy(
-                        fontFamily = InterUiFamily,
-                        fontSize = 9.5.sp,
-                        letterSpacing = 2.8.sp
-                    ),
-                    color = colors.textMuted
-                )
-            }
-        }
     }
 }

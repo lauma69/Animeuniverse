@@ -12,7 +12,7 @@
   <script type="importmap">
     {
       "imports": {
-        "@tauri-apps/api/app": "/tauri-api-app.js?v=2.75.0"
+        "@tauri-apps/api/app": "/tauri-api-app.js?v=2.77.0"
       }
     }
   </script>
@@ -38,94 +38,8 @@
     })();
   </script>
   <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      background-color: #080911;
-      color: #F4F4FA;
-    }
-    html[data-theme="light"], html[data-theme="light"] body {
-      background-color: #F5F6FA;
-      color: #161824;
-    }
-    .au-boot-splash {
-      min-height: 100vh;
-      min-height: 100dvh;
-      width: 100%;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 18px;
-      padding: 24px;
-      box-sizing: border-box;
-      background: radial-gradient(ellipse 68% 46% at 50% 42%, rgba(212, 185, 140, 0.14), transparent 72%), #080911;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-    html[data-theme="light"] .au-boot-splash {
-      background: radial-gradient(ellipse 68% 46% at 50% 42%, rgba(176, 138, 72, 0.12), transparent 72%), #F5F6FA;
-    }
-    .au-boot-crest {
-      width: 80px;
-      height: 80px;
-      border-radius: 22px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: linear-gradient(145deg, rgba(212, 185, 140, 0.16), rgba(14, 16, 26, 0.92));
-      border: 1px solid rgba(212, 185, 140, 0.32);
-      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 0 28px rgba(212, 185, 140, 0.14);
-      position: relative;
-      overflow: hidden;
-    }
-    html[data-theme="light"] .au-boot-crest {
-      background: linear-gradient(145deg, rgba(212, 185, 140, 0.22), #FFFFFF);
-      border-color: rgba(176, 138, 72, 0.34);
-      box-shadow: 0 12px 28px rgba(22, 24, 36, 0.1);
-    }
-    .au-boot-crest svg {
-      width: 44px;
-      height: 44px;
-    }
-    .au-boot-title {
-      font-size: 13px;
-      font-weight: 600;
-      letter-spacing: 0.34em;
-      text-indent: 0.34em;
-      text-transform: uppercase;
-      color: #E5D2AC;
-    }
-    html[data-theme="light"] .au-boot-title {
-      color: #7D5E29;
-    }
-    .au-boot-bar {
-      width: 112px;
-      height: 2px;
-      border-radius: 999px;
-      background: rgba(212, 185, 140, 0.18);
-      overflow: hidden;
-      position: relative;
-    }
-    .au-boot-bar::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      width: 45%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, transparent, #D4B98C, transparent);
-      animation: auBootShimmer 1.25s cubic-bezier(.22, 1, .36, 1) infinite;
-    }
-    @keyframes auBootShimmer {
-      0% { transform: translateX(-110%); }
-      100% { transform: translateX(260%); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .au-boot-bar::after {
-        animation: none;
-        width: 100%;
-        opacity: 0.55;
-      }
-    }
+    html, body { margin: 0; padding: 0; background-color: #080911; color: #F4F4FA; }
+    html[data-theme="light"], html[data-theme="light"] body { background-color: #F5F6FA; color: #161824; }
   </style>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
@@ -137,27 +51,18 @@
   <link rel="preconnect" href="https://i.ytimg.com" crossorigin />
   <link rel="preconnect" href="https://s.ytimg.com" crossorigin />
   <link rel="dns-prefetch" href="https://googlevideo.com" />
-  <link rel="modulepreload" href="/app.js?v=2.75.0" />
+  <link rel="modulepreload" href="/app.js?v=2.77.0" />
+  <link rel="modulepreload" href="/feed.js?v=2.77.0" />
+  <link rel="modulepreload" href="/useAndroidBack.js?v=2.77.0" />
+  <link rel="modulepreload" href="/anime-taste.js?v=2.77.0" />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400&family=Fraunces:ital,wght@1,400;1,500&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Sora:wght@300;400;500;600&display=swap" media="print" onload="this.media='all'" />
   <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400&family=Fraunces:ital,wght@1,400;1,500&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Sora:wght@300;400;500;600&display=swap" /></noscript>
-  <link rel="stylesheet" href="/styles.css?v=2.75.0" />
-  <link rel="stylesheet" href="/feed.css?v=2.75.0" />
+  <link rel="stylesheet" href="/styles.css?v=2.77.0" />
+  <link rel="stylesheet" href="/feed.css?v=2.77.0" />
 </head>
 <body>
-  <div id="app">
-    <div class="au-boot-splash" role="status" aria-label="Loading Anime Universe">
-      <div class="au-boot-crest" aria-hidden="true">
-        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <circle cx="32" cy="32" r="24" stroke="#D4B98C" stroke-opacity="0.35" stroke-width="1.5" />
-          <path d="M32 10L36.8 27.2L54 32L36.8 36.8L32 54L27.2 36.8L10 32L27.2 27.2L32 10Z" fill="#D4B98C" />
-          <circle cx="32" cy="32" r="4.5" fill="#080911" />
-        </svg>
-      </div>
-      <div class="au-boot-title">Anime Universe</div>
-      <div class="au-boot-bar" aria-hidden="true"></div>
-    </div>
-  </div>
+  <div id="app"></div>
   <script defer src="/assets-bundle.js"></script>
-  <script type="module" src="/app.js?v=2.75.0"></script>
+  <script type="module" src="/app.js?v=2.77.0"></script>
 </body>
 </html>

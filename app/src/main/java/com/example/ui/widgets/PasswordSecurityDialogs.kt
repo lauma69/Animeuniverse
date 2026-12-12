@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,6 +45,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -91,9 +94,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -101,6 +107,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -715,8 +722,414 @@ private fun SecurityStatusBanner(
     }
 }
 
+@Composable
+private fun SeamlessUnderlinePasswordField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    labelHint: String? = null,
+    placeholder: String,
+    visible: Boolean,
+    onToggleVisibility: () -> Unit,
+    leadingIcon: ImageVector,
+    isError: Boolean = false,
+    enabled: Boolean = true,
+    toggleDescription: String,
+    testTag: String,
+    trailingActionText: String? = null,
+    trailingActionEnabled: Boolean = true,
+    trailingActionTestTag: String? = null,
+    onTrailingActionClick: (() -> Unit)? = null
+) {
+    val colors = AppTheme.colors
+    var isFocused by remember { mutableStateOf(false) }
+
+    val focusProgress by animateFloatAsState(
+        targetValue = if (isFocused) 1f else 0f,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "underline_focus_progress"
+    )
+    val iconColor by animateColorAsState(
+        targetValue = when {
+            isError -> colors.error
+            isFocused -> colors.accentPrimary
+            else -> colors.textMuted
+        },
+        animationSpec = tween(220),
+        label = "underline_icon_color"
+    )
+    val accentGradientColors = remember(colors.isDark, colors.highlight, colors.accentPrimary, colors.accentSecondary, isError) {
+        if (isError) {
+            listOf(colors.error, colors.error)
+        } else if (colors.isDark) {
+            listOf(colors.highlight, colors.accentPrimary)
+        } else {
+            listOf(colors.accentPrimary, colors.accentSecondary)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = buildAnnotatedString {
+                    append(label)
+                    if (!labelHint.isNullOrBlank()) {
+                        append(" ")
+                        withStyle(
+                            SpanStyle(
+                                color = colors.textMuted,
+                                fontWeight = FontWeight.Normal
+                            )
+                        ) {
+                            append(labelHint)
+                        }
+                    }
+                },
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.3.sp,
+                color = colors.textSecondary
+            )
+
+            if (!trailingActionText.isNullOrBlank() && onTrailingActionClick != null) {
+                Text(
+                    text = trailingActionText,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (trailingActionEnabled) colors.accentPrimary else colors.textMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = trailingActionEnabled, onClick = onTrailingActionClick)
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .then(
+                            if (trailingActionTestTag != null) Modifier.testTag(trailingActionTestTag) else Modifier
+                        )
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .drawBehind {
+                    val y = size.height - 1.dp.toPx()
+                    val baseLineColor = if (isError) {
+                        colors.error.copy(alpha = 0.45f)
+                    } else {
+                        colors.textPrimary.copy(alpha = if (colors.isDark) 0.12f else 0.14f)
+                    }
+                    drawLine(
+                        color = baseLineColor,
+                        start = Offset(0f, y),
+                        end = Offset(size.width, y),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                    if (focusProgress > 0.005f) {
+                        val activeHalf = (size.width * focusProgress) / 2f
+                        val cx = size.width / 2f
+                        val startX = cx - activeHalf
+                        val endX = cx + activeHalf
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                colors = accentGradientColors.map { it.copy(alpha = 0.28f * focusProgress) },
+                                startX = startX,
+                                endX = endX
+                            ),
+                            start = Offset(startX, y),
+                            end = Offset(endX, y),
+                            strokeWidth = 6.dp.toPx()
+                        )
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                colors = accentGradientColors,
+                                startX = startX,
+                                endX = endX
+                            ),
+                            start = Offset(startX, y),
+                            end = Offset(endX, y),
+                            strokeWidth = 2.dp.toPx()
+                        )
+                    }
+                }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = leadingIcon,
+                    contentDescription = null,
+                    tint = iconColor,
+                    modifier = Modifier
+                        .padding(start = 2.dp, end = 12.dp)
+                        .size(18.dp)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 12.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Light,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = onValueChange,
+                        enabled = enabled,
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = colors.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Normal,
+                            letterSpacing = if (visible) 0.sp else 1.5.sp
+                        ),
+                        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        ),
+                        cursorBrush = SolidColor(colors.accentPrimary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { isFocused = it.isFocused }
+                            .testTag(testTag)
+                    )
+                }
+
+                IconButton(
+                    onClick = onToggleVisibility,
+                    enabled = enabled,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pointerHoverIcon(PointerIcon.Hand)
+                ) {
+                    Icon(
+                        imageVector = if (visible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                        contentDescription = toggleDescription,
+                        tint = if (visible) colors.accentPrimary else colors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SleekEightDigitOtpField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    isError: Boolean = false,
+    enabled: Boolean = true,
+    fieldTestTag: String = "change_password_otp_input"
+) {
+    val colors = AppTheme.colors
+    val focusRequester = remember { FocusRequester() }
+    var isFocused by remember { mutableStateOf(false) }
+    val cleanValue = value.filter { it.isDigit() }.take(8)
+    val isComplete = cleanValue.length == 8
+    val readyGreen = if (colors.isDark) Color(0xFF7FD4A0) else Color(0xFF15803D)
+    val digitColor = if (colors.isDark) colors.highlight else colors.accentPrimary
+
+    val badgeColor by animateColorAsState(
+        targetValue = when {
+            isError -> colors.error
+            isComplete -> readyGreen
+            else -> colors.accentPrimary
+        },
+        animationSpec = tween(220),
+        label = "sleek_otp_badge_fg"
+    )
+    val badgeBg by animateColorAsState(
+        targetValue = when {
+            isError -> colors.error.copy(alpha = 0.14f)
+            isComplete -> readyGreen.copy(alpha = 0.16f)
+            else -> colors.accentPrimary.copy(alpha = 0.11f)
+        },
+        animationSpec = tween(220),
+        label = "sleek_otp_badge_bg"
+    )
+    val badgeBorder by animateColorAsState(
+        targetValue = when {
+            isError -> colors.error.copy(alpha = 0.35f)
+            isComplete -> readyGreen.copy(alpha = 0.35f)
+            else -> colors.accentPrimary.copy(alpha = 0.24f)
+        },
+        animationSpec = tween(220),
+        label = "sleek_otp_badge_border"
+    )
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "VERIFICATION CODE",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.6.sp,
+                color = colors.textMuted
+            )
+            Surface(
+                shape = CircleShape,
+                color = badgeBg,
+                border = BorderStroke(1.dp, badgeBorder)
+            ) {
+                Text(
+                    text = "${cleanValue.length} / 8 digits",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = badgeColor,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    focusRequester.requestFocus()
+                }
+        ) {
+            BasicTextField(
+                value = TextFieldValue(text = cleanValue, selection = TextRange(cleanValue.length)),
+                onValueChange = { tfv ->
+                    val digits = tfv.text.filter { it.isDigit() }.take(8)
+                    if (digits != cleanValue) {
+                        onValueChange(digits)
+                    }
+                },
+                enabled = enabled,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.NumberPassword,
+                    autoCorrectEnabled = false
+                ),
+                cursorBrush = SolidColor(Color.Transparent),
+                textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+                modifier = Modifier
+                    .matchParentSize()
+                    .alpha(0.01f)
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { isFocused = it.isFocused }
+                    .testTag(fieldTestTag)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                for (index in 0 until 8) {
+                    if (index == 4) {
+                        Text(
+                            text = "-",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textMuted,
+                            modifier = Modifier.padding(horizontal = 2.dp)
+                        )
+                    }
+                    val digitChar = cleanValue.getOrNull(index)
+                    val isActive = isFocused && (index == cleanValue.length || (cleanValue.length == 8 && index == 7))
+                    val liftY by animateDpAsState(
+                        targetValue = if (isActive) (-2).dp else 0.dp,
+                        animationSpec = tween(180),
+                        label = "sleek_otp_lift_$index"
+                    )
+                    val cellBg by animateColorAsState(
+                        targetValue = when {
+                            isError -> colors.error.copy(alpha = 0.08f)
+                            isActive -> colors.accentPrimary.copy(alpha = if (colors.isDark) 0.14f else 0.12f)
+                            digitChar != null -> colors.accentPrimary.copy(alpha = if (colors.isDark) 0.07f else 0.08f)
+                            else -> colors.textPrimary.copy(alpha = if (colors.isDark) 0.035f else 0.04f)
+                        },
+                        animationSpec = tween(180),
+                        label = "sleek_otp_bg_$index"
+                    )
+                    val cellBorder by animateColorAsState(
+                        targetValue = when {
+                            isError -> colors.error.copy(alpha = 0.72f)
+                            isActive -> colors.accentPrimary
+                            isComplete -> readyGreen.copy(alpha = 0.55f)
+                            digitChar != null -> colors.accentPrimary.copy(alpha = 0.38f)
+                            else -> colors.textPrimary.copy(alpha = if (colors.isDark) 0.09f else 0.12f)
+                        },
+                        animationSpec = tween(180),
+                        label = "sleek_otp_border_$index"
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .offset(y = liftY)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(cellBg)
+                            .border(
+                                width = if (isActive) 1.5.dp else 1.dp,
+                                color = cellBorder,
+                                shape = RoundedCornerShape(12.dp)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (digitChar != null) {
+                            Text(
+                                text = digitChar.toString(),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isComplete && !isError) readyGreen else digitColor,
+                                textAlign = TextAlign.Center
+                            )
+                        } else {
+                            Text(
+                                text = "•",
+                                fontSize = 16.sp,
+                                color = if (isActive) colors.accentPrimary else colors.textMuted.copy(alpha = 0.45f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
- * Visually rich Change Password + Forgot Password (8-Digit OTP) dialog for Settings → Account.
+ * Glassmorphic Account Security dialog for Change Password & Forgot Password (8-Digit OTP)
+ * in Settings → Account, dynamically adapting to the active AppTheme colors & light/dark mode.
  */
 @Composable
 fun RichChangePasswordDialog(
@@ -765,6 +1178,19 @@ fun RichChangePasswordDialog(
         currentPassword.isNotBlank() && newPassword.length >= 8 && newPassword == confirmPassword
     }
 
+    val accentGrad = remember(colors.isDark, colors.highlight, colors.accentPrimary, colors.accentSecondary) {
+        if (colors.isDark) {
+            listOf(colors.highlight, colors.accentPrimary)
+        } else {
+            listOf(colors.accentPrimary, colors.accentSecondary)
+        }
+    }
+    val panelSurfaceColor = if (colors.isDark) {
+        colors.cardBackground.copy(alpha = 0.94f)
+    } else {
+        colors.cardBackground.copy(alpha = 0.98f)
+    }
+
     Dialog(
         onDismissRequest = { if (!isBusy) onDismiss() },
         properties = DialogProperties(
@@ -780,100 +1206,195 @@ fun RichChangePasswordDialog(
             contentAlignment = Alignment.Center
         ) {
             Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = colors.backgroundSecondary,
+                shape = RoundedCornerShape(34.dp),
+                color = panelSurfaceColor,
                 border = BorderStroke(
                     width = 1.dp,
                     brush = Brush.verticalGradient(
                         colors = listOf(
-                            colors.accentPrimary.copy(alpha = 0.42f),
-                            colors.borderSubtle.copy(alpha = 0.55f)
+                            colors.textPrimary.copy(alpha = if (colors.isDark) 0.14f else 0.08f),
+                            colors.borderSubtle.copy(alpha = if (colors.isDark) 0.45f else 0.75f)
                         )
                     )
                 ),
-                shadowElevation = 24.dp,
+                shadowElevation = 28.dp,
                 modifier = Modifier
-                    .widthIn(max = 460.dp)
+                    .widthIn(max = 430.dp)
                     .fillMaxWidth()
                     .testTag("change_password_dialog")
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .drawBehind {
+                            // Soft ambient orbs tinted by the active app theme
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        colors.accentPrimary.copy(alpha = if (colors.isDark) 0.14f else 0.10f),
+                                        Color.Transparent
+                                    ),
+                                    center = Offset(size.width * 0.14f, size.height * 0.06f),
+                                    radius = size.width * 0.68f
+                                ),
+                                center = Offset(size.width * 0.14f, size.height * 0.06f),
+                                radius = size.width * 0.68f
+                            )
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        colors.accentSecondary.copy(alpha = if (colors.isDark) 0.09f else 0.06f),
+                                        Color.Transparent
+                                    ),
+                                    center = Offset(size.width * 0.92f, size.height * 0.94f),
+                                    radius = size.width * 0.58f
+                                ),
+                                center = Offset(size.width * 0.92f, size.height * 0.94f),
+                                radius = size.width * 0.58f
+                            )
+                        }
                         .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 26.dp, vertical = 30.dp)
                 ) {
-                    SecurityVaultHeader(
-                        eyebrow = if (isOtpMode) "8-Digit OTP Recovery" else "Account Security",
-                        title = if (isOtpMode) "Reset via Email Code" else "Update Password",
-                        subtitle = if (isOtpMode) {
-                            "Verify with your 8-digit inbox code and lock in a new password."
-                        } else {
-                            "Protect your Anime Universe vault with a strong password."
-                        },
-                        icon = if (isOtpMode) Icons.Filled.MarkEmailRead else Icons.Filled.Shield,
-                        canDismiss = !isBusy,
-                        onDismiss = onDismiss
-                    )
-
-                    // Luxury Segmented Mode Switcher
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = colors.backgroundMain.copy(alpha = 0.78f),
-                        border = BorderStroke(1.dp, colors.borderSubtle.copy(alpha = 0.6f)),
+                    // Header
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
+                            .padding(bottom = 28.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        verticalAlignment = Alignment.Top
                     ) {
-                        Row(
-                            modifier = Modifier.padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            colors.textPrimary.copy(alpha = if (colors.isDark) 0.09f else 0.06f),
+                                            colors.textPrimary.copy(alpha = if (colors.isDark) 0.015f else 0.02f)
+                                        )
+                                    )
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = colors.textPrimary.copy(alpha = if (colors.isDark) 0.11f else 0.10f),
+                                    shape = RoundedCornerShape(18.dp)
+                                )
+                                .drawBehind {
+                                    drawCircle(
+                                        brush = Brush.radialGradient(
+                                            colors = listOf(
+                                                colors.accentPrimary.copy(alpha = 0.24f),
+                                                Color.Transparent
+                                            ),
+                                            radius = size.minDimension * 0.72f
+                                        )
+                                    )
+                                },
+                            contentAlignment = Alignment.Center
                         ) {
-                            ModeSegmentTab(
-                                label = "Current Password",
-                                icon = Icons.Filled.Lock,
-                                selected = !isOtpMode,
-                                enabled = !isBusy,
-                                onClick = { if (isOtpMode) onSwitchMode(false) },
-                                modifier = Modifier.weight(1f)
+                            Icon(
+                                imageVector = if (isOtpMode) Icons.Filled.Email else Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = colors.accentPrimary,
+                                modifier = Modifier.size(24.dp)
                             )
-                            ModeSegmentTab(
-                                label = if (isSendingOtp && !isOtpMode) "Sending..." else "Forgot Password?",
-                                icon = Icons.Filled.Key,
-                                selected = isOtpMode,
-                                enabled = !isBusy,
-                                onClick = { if (!isOtpMode) onSendOtp() },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("settings_forgot_password_button")
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(top = 3.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "ACCOUNT SECURITY",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 2.5.sp,
+                                color = colors.accentPrimary
+                            )
+                            Text(
+                                text = buildAnnotatedString {
+                                    append(if (isOtpMode) "Reset via " else "Update ")
+                                    withStyle(
+                                        SpanStyle(
+                                            fontFamily = CormorantSerifFamily,
+                                            fontStyle = FontStyle.Italic,
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 29.sp,
+                                            brush = Brush.linearGradient(colors = accentGrad)
+                                        )
+                                    ) {
+                                        append(if (isOtpMode) "Code" else "Password")
+                                    }
+                                },
+                                fontSize = 25.sp,
+                                lineHeight = 30.sp,
+                                fontWeight = FontWeight.Normal,
+                                letterSpacing = (-0.4).sp,
+                                color = colors.textPrimary
                             )
                         }
                     }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        AnimatedContent(
-                            targetState = isOtpMode,
-                            transitionSpec = {
-                                (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 12 }) togetherWith
-                                    (fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 12 })
-                            },
-                            label = "change_password_mode"
-                        ) { otpActive ->
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                if (otpActive) {
-                                    // Masked Email Verification Pill
+                    // Form body transitioning smoothly between Update Password & OTP Reset
+                    AnimatedContent(
+                        targetState = isOtpMode,
+                        transitionSpec = {
+                            (fadeIn(tween(240)) + slideInVertically(tween(240)) { it / 14 }) togetherWith
+                                (fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 14 })
+                        },
+                        label = "change_password_mode"
+                    ) { otpActive ->
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(22.dp)
+                        ) {
+                            if (otpActive) {
+                                // Back link + Email Pill + 8-Digit OTP
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = !isBusy) { onSwitchMode(false) }
+                                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = null,
+                                            tint = colors.textSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "Back to password",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = colors.textSecondary
+                                        )
+                                    }
+
+                                    // Email Pill
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = colors.accentPrimary.copy(alpha = 0.10f),
-                                        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.30f)),
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = colors.textPrimary.copy(alpha = if (colors.isDark) 0.04f else 0.04f),
+                                        border = BorderStroke(
+                                            width = 1.dp,
+                                            color = colors.textPrimary.copy(alpha = if (colors.isDark) 0.08f else 0.09f)
+                                        ),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
@@ -881,165 +1402,184 @@ fun RichChangePasswordDialog(
                                                 imageVector = Icons.Filled.Email,
                                                 contentDescription = null,
                                                 tint = colors.accentPrimary,
-                                                modifier = Modifier.size(18.dp)
+                                                modifier = Modifier.size(16.dp)
                                             )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "8-DIGIT CODE SENT TO",
-                                                    style = MicroUpperLabel.copy(fontSize = 9.sp, letterSpacing = 1.4.sp),
-                                                    color = colors.accentPrimary
-                                                )
-                                                Text(
-                                                    text = maskedEmail.ifBlank { "your account email" },
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = colors.textPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            TextButton(
-                                                enabled = !isBusy && resendCooldown == 0,
-                                                onClick = onSendOtp,
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            Text(
+                                                text = buildAnnotatedString {
+                                                    withStyle(SpanStyle(color = colors.textSecondary)) {
+                                                        append("Code sent to ")
+                                                    }
+                                                    withStyle(
+                                                        SpanStyle(
+                                                            color = colors.textPrimary,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    ) {
+                                                        append(maskedEmail.ifBlank { "your account email" })
+                                                    }
+                                                },
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = when {
+                                                    isSendingOtp -> "Sending..."
+                                                    resendCooldown > 0 -> "${resendCooldown}s"
+                                                    else -> "Resend"
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (!isBusy && resendCooldown == 0) colors.accentPrimary else colors.textMuted,
                                                 modifier = Modifier
-                                                    .defaultMinSize(minHeight = 40.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(
+                                                        enabled = !isBusy && resendCooldown == 0,
+                                                        onClick = onSendOtp
+                                                    )
+                                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                                    .pointerHoverIcon(PointerIcon.Hand)
                                                     .testTag("resend_password_otp_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Refresh,
-                                                    contentDescription = null,
-                                                    tint = if (resendCooldown == 0) colors.accentPrimary else colors.textMuted,
-                                                    modifier = Modifier.size(14.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(
-                                                    text = when {
-                                                        isSendingOtp -> "Sending"
-                                                        resendCooldown > 0 -> "${resendCooldown}s"
-                                                        else -> "Resend"
-                                                    },
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = if (resendCooldown == 0) colors.accentPrimary else colors.textMuted
-                                                )
-                                            }
+                                            )
                                         }
                                     }
 
-                                    if (!otpInfo.isNullOrBlank()) {
-                                        SecurityStatusBanner(message = otpInfo, isError = false)
-                                    }
-
-                                    EightDigitOtpInput(
+                                    SleekEightDigitOtpField(
                                         value = otpCode,
                                         onValueChange = onOtpCodeChange,
                                         isError = !errorMessage.isNullOrBlank(),
                                         enabled = !isBusy,
                                         fieldTestTag = "change_password_otp_input"
                                     )
-                                } else {
-                                    LuxuryPasswordField(
-                                        value = currentPassword,
-                                        onValueChange = onCurrentPasswordChange,
-                                        label = "Current Password",
-                                        placeholder = "Enter your current password",
-                                        visible = currentVisible,
-                                        onToggleVisibility = { currentVisible = !currentVisible },
-                                        leadingIcon = Icons.Filled.Lock,
-                                        isError = !errorMessage.isNullOrBlank(),
-                                        enabled = !isBusy,
-                                        toggleDescription = if (currentVisible) "Hide current password" else "Show current password",
-                                        testTag = "change_current_password_input"
-                                    )
                                 }
+                            } else {
+                                SeamlessUnderlinePasswordField(
+                                    value = currentPassword,
+                                    onValueChange = onCurrentPasswordChange,
+                                    label = "Current Password",
+                                    placeholder = "Enter current password",
+                                    visible = currentVisible,
+                                    onToggleVisibility = { currentVisible = !currentVisible },
+                                    leadingIcon = Icons.Filled.Key,
+                                    isError = !errorMessage.isNullOrBlank(),
+                                    enabled = !isBusy,
+                                    toggleDescription = if (currentVisible) "Hide current password" else "Show current password",
+                                    testTag = "change_current_password_input",
+                                    trailingActionText = if (isSendingOtp) "Sending..." else "Forgot Password?",
+                                    trailingActionEnabled = !isBusy,
+                                    trailingActionTestTag = "settings_forgot_password_button",
+                                    onTrailingActionClick = onSendOtp
+                                )
                             }
-                        }
 
-                        LuxuryPasswordField(
-                            value = newPassword,
-                            onValueChange = onNewPasswordChange,
-                            label = "New Password (8+ characters)",
-                            placeholder = "Create a strong new password",
-                            visible = newVisible,
-                            onToggleVisibility = { newVisible = !newVisible },
-                            leadingIcon = Icons.Filled.Key,
-                            isError = !errorMessage.isNullOrBlank(),
-                            enabled = !isBusy,
-                            toggleDescription = if (newVisible) "Hide new password" else "Show new password",
-                            testTag = "change_new_password_input"
-                        )
+                            SeamlessUnderlinePasswordField(
+                                value = newPassword,
+                                onValueChange = onNewPasswordChange,
+                                label = "New Password",
+                                labelHint = "(8+ characters)",
+                                placeholder = if (otpActive) "Create strong password" else "Create a strong new password",
+                                visible = newVisible,
+                                onToggleVisibility = { newVisible = !newVisible },
+                                leadingIcon = Icons.Filled.Lock,
+                                isError = !errorMessage.isNullOrBlank(),
+                                enabled = !isBusy,
+                                toggleDescription = if (newVisible) "Hide new password" else "Show new password",
+                                testTag = "change_new_password_input"
+                            )
 
-                        PasswordStrengthMeterCard(
-                            password = newPassword,
-                            confirmPassword = confirmPassword
-                        )
-
-                        LuxuryPasswordField(
-                            value = confirmPassword,
-                            onValueChange = onConfirmPasswordChange,
-                            label = "Confirm New Password",
-                            placeholder = "Re-enter your new password",
-                            visible = confirmVisible,
-                            onToggleVisibility = { confirmVisible = !confirmVisible },
-                            leadingIcon = Icons.Filled.Shield,
-                            isError = !errorMessage.isNullOrBlank() || (confirmPassword.isNotEmpty() && newPassword != confirmPassword),
-                            enabled = !isBusy,
-                            toggleDescription = if (confirmVisible) "Hide confirm password" else "Show confirm password",
-                            testTag = "change_confirm_password_input"
-                        )
-
-                        if (!errorMessage.isNullOrBlank()) {
-                            SecurityStatusBanner(
-                                message = errorMessage,
-                                isError = true,
-                                testTag = "change_password_error"
+                            SeamlessUnderlinePasswordField(
+                                value = confirmPassword,
+                                onValueChange = onConfirmPasswordChange,
+                                label = "Confirm New Password",
+                                placeholder = if (otpActive) "Re-enter new password" else "Re-enter your new password",
+                                visible = confirmVisible,
+                                onToggleVisibility = { confirmVisible = !confirmVisible },
+                                leadingIcon = Icons.Filled.Lock,
+                                isError = !errorMessage.isNullOrBlank() || (confirmPassword.isNotEmpty() && newPassword != confirmPassword),
+                                enabled = !isBusy,
+                                toggleDescription = if (confirmVisible) "Hide confirm password" else "Show confirm password",
+                                testTag = "change_confirm_password_input"
                             )
                         }
+                    }
 
-                        Spacer(modifier = Modifier.height(2.dp))
+                    if (isOtpMode && !otpInfo.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        SecurityStatusBanner(message = otpInfo, isError = false)
+                    }
 
-                        Button(
-                            enabled = !isBusy && canSubmit,
-                            onClick = {
-                                if (isOtpMode) onSubmitOtpReset() else onSubmitPasswordChange()
-                            },
-                            shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accentPrimary,
-                                contentColor = colors.onAccentPrimary,
-                                disabledContainerColor = colors.accentPrimary.copy(alpha = 0.28f),
-                                disabledContentColor = colors.onAccentPrimary.copy(alpha = 0.65f)
-                            ),
+                    if (!errorMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        SecurityStatusBanner(
+                            message = errorMessage,
+                            isError = true,
+                            testTag = "change_password_error"
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(28.dp))
+
+                    // Pill Action Row (Primary Gradient Pill + Outlined Cancel Pill)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val primaryEnabled = !isBusy && canSubmit
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .weight(1.85f)
                                 .height(52.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    brush = if (primaryEnabled) {
+                                        Brush.linearGradient(colors = accentGrad)
+                                    } else {
+                                        Brush.linearGradient(
+                                            colors = accentGrad.map { it.copy(alpha = 0.30f) }
+                                        )
+                                    }
+                                )
+                                .clickable(
+                                    enabled = primaryEnabled,
+                                    onClick = {
+                                        if (isOtpMode) onSubmitOtpReset() else onSubmitPasswordChange()
+                                    }
+                                )
                                 .pointerHoverIcon(PointerIcon.Hand)
-                                .testTag("confirm_change_password_button")
+                                .testTag("confirm_change_password_button"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            if (isChangingPassword) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.onAccentPrimary
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            ) {
+                                if (isChangingPassword) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.onAccentPrimary
+                                    )
+                                }
                                 Text(
-                                    text = if (isOtpMode) "Verifying 8-Digit Code..." else "Updating Password...",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (isOtpMode) Icons.Filled.LockReset else Icons.Filled.CheckCircle,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (isOtpMode) "Verify 8-Digit OTP & Save" else "Update Password",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.5.sp
+                                    text = when {
+                                        isChangingPassword && isOtpMode -> "Verifying..."
+                                        isChangingPassword -> "Updating..."
+                                        isOtpMode -> "Verify & Save"
+                                        else -> "Update Password"
+                                    },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.2.sp,
+                                    color = if (primaryEnabled) {
+                                        colors.onAccentPrimary
+                                    } else {
+                                        colors.onAccentPrimary.copy(alpha = 0.65f)
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -1047,16 +1587,23 @@ fun RichChangePasswordDialog(
                         OutlinedButton(
                             enabled = !isBusy,
                             onClick = onDismiss,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, colors.borderSubtle.copy(alpha = 0.7f)),
+                            shape = CircleShape,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = colors.textPrimary.copy(alpha = if (colors.isDark) 0.14f else 0.16f)
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
+                                .weight(1f)
+                                .height(52.dp)
+                                .pointerHoverIcon(PointerIcon.Hand)
                         ) {
                             Text(
                                 text = "Cancel",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
                                 color = colors.textSecondary,
-                                fontWeight = FontWeight.Medium
+                                maxLines = 1
                             )
                         }
                     }
