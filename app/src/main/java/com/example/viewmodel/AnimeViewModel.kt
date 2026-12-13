@@ -640,7 +640,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     val yukiSleepyExpressionUrl = _yukiSleepyExpressionUrl.asStateFlow()
 
     private val _yukiMessages = MutableStateFlow<List<YukiChatMessage>>(
-        buildInitialYukiMessages(_yukiSettings.value.preferredLanguage)
+        yukiService.readPersistedMessages().ifEmpty {
+            buildInitialYukiMessages(_yukiSettings.value.preferredLanguage)
+        }
     )
     val yukiMessages = _yukiMessages.asStateFlow()
 
@@ -677,6 +679,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var hasInitializedYukiForUserId: String? = null
     private var hasCheckedYukiProactiveThisSession = false
+    private val yukiRequestSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -689,7 +692,16 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             if (cachedExprs.isNotEmpty()) {
                 _yukiExpressions.value = cachedExprs
                 _yukiExpressionCount.value = cachedExprs.size
-                _yukiCurrentExpressionUrl.value = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.TSUNDERE, cachedExprs)
+                _yukiSleepyExpressionUrl.value = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.SLEEPY, cachedExprs)
+                val lastBot = _yukiMessages.value.lastOrNull { !it.isUser }
+                if (lastBot != null) {
+                    _yukiCurrentEmotion.value = lastBot.emotion
+                    _yukiCurrentExpressionId.value = lastBot.expressionId
+                    _yukiCurrentExpressionUrl.value = lastBot.expressionUrl
+                        ?: yukiService.resolveExpressionUrl(lastBot.expressionId, lastBot.emotion, cachedExprs)
+                } else {
+                    _yukiCurrentExpressionUrl.value = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.TSUNDERE, cachedExprs)
+                }
             }
         }
         startDailyRandomIstMidnightWatcher()
@@ -4622,6 +4634,10 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     // ------------------------------------------------------------------------
     // YUKI AI CHARACTER & PERSONAL ASSISTANT
     // ------------------------------------------------------------------------
+    fun onYukiExpressionLoadFailed(failedUrl: String?) {
+        yukiService.markExpressionUrlBroken(failedUrl)
+    }
+
     fun ensureYukiInitialized(forceRefresh: Boolean = false) {
         viewModelScope.launch {
             val session = _authSession.value
@@ -4633,31 +4649,61 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 if (_yukiCurrentExpressionUrl.value.isNullOrBlank()) {
                     val resolved = yukiService.resolveExpressionUrl(_yukiCurrentExpressionId.value, _yukiCurrentEmotion.value, exprs)
                     _yukiCurrentExpressionUrl.value = resolved
-                    _yukiMessages.value = _yukiMessages.value.map { msg ->
-                        if (!msg.isUser && msg.expressionUrl.isNullOrBlank()) {
-                            msg.copy(expressionUrl = yukiService.resolveExpressionUrl(msg.expressionId, msg.emotion, exprs))
-                        } else msg
-                    }
+                }
+                val updatedMsgs = _yukiMessages.value.map { msg ->
+                    if (!msg.isUser && msg.expressionUrl.isNullOrBlank()) {
+                        msg.copy(expressionUrl = yukiService.resolveExpressionUrl(msg.expressionId, msg.emotion, exprs))
+                    } else msg
+                }
+                if (updatedMsgs != _yukiMessages.value) {
+                    _yukiMessages.value = updatedMsgs
+                    yukiService.persistMessages(updatedMsgs)
                 }
             }
             if (session != null && (forceRefresh || hasInitializedYukiForUserId != session.userId)) {
                 hasInitializedYukiForUserId = session.userId
-                yukiService.fetchUserState(session).onSuccess { (mem, sets) ->
-                    _yukiMemory.value = mem
-                    _yukiSettings.value = sets
-                    // If user already had a saved language on their account and chat is still at initial prompt, greet in their language
+                yukiService.fetchUserState(session).onSuccess { state ->
+                    _yukiMemory.value = state.memory
+                    _yukiSettings.value = state.settings
+                    _yukiCurrentEmotion.value = state.emotionalState
+                    state.lastExpressionId?.let { lastId ->
+                        _yukiCurrentExpressionId.value = lastId
+                        _yukiCurrentExpressionUrl.value = yukiService.resolveExpressionUrl(lastId, state.emotionalState, _yukiExpressions.value)
+                    }
+
                     val curMsgs = _yukiMessages.value
-                    if (sets.preferredLanguage.isNotBlank() && curMsgs.size == 1 && curMsgs.first().id == "yuki_welcome" && curMsgs.first().showLanguagePicker) {
-                        _yukiMessages.value = listOf(
+                    val isOnlyInitialWelcome = curMsgs.size == 1 && curMsgs.first().id == "yuki_welcome"
+                    if (isOnlyInitialWelcome && state.recentContext.isNotEmpty()) {
+                        // Hydrate ongoing cloud conversation so reopening on a fresh install continues seamlessly
+                        val hydrated = state.recentContext.mapIndexed { idx, turn ->
+                            val isUser = turn.role != "model"
+                            val emo = if (isUser) YukiEmotionCategory.NEUTRAL else if (idx == state.recentContext.lastIndex) state.emotionalState else YukiEmotionCategory.TSUNDERE
+                            val exprId = if (isUser) "neutral" else if (idx == state.recentContext.lastIndex) (state.lastExpressionId ?: emo.key) else emo.key
+                            YukiChatMessage(
+                                id = "yuki_ctx_${idx}_${turn.text.hashCode()}",
+                                isUser = isUser,
+                                text = turn.text,
+                                expressionId = exprId,
+                                expressionUrl = if (isUser) null else yukiService.resolveExpressionUrl(exprId, emo, _yukiExpressions.value),
+                                emotion = emo
+                            )
+                        }
+                        _yukiMessages.value = hydrated.takeLast(40)
+                        yukiService.persistMessages(_yukiMessages.value)
+                    } else if (state.settings.preferredLanguage.isNotBlank() && isOnlyInitialWelcome && curMsgs.first().showLanguagePicker) {
+                        val next = listOf(
                             YukiChatMessage(
                                 id = "yuki_welcome",
                                 isUser = false,
-                                text = com.example.model.YukiLanguageHelper.welcomeMessage(sets.preferredLanguage),
+                                text = com.example.model.YukiLanguageHelper.welcomeMessage(state.settings.preferredLanguage),
+                                expressionId = "tsundere",
                                 expressionUrl = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.TSUNDERE, _yukiExpressions.value),
                                 emotion = YukiEmotionCategory.TSUNDERE,
                                 showLanguagePicker = false
                             )
                         )
+                        _yukiMessages.value = next
+                        yukiService.persistMessages(next)
                     }
                 }
                 if (!hasCheckedYukiProactiveThisSession && _yukiSettings.value.enabled && _yukiSettings.value.proactiveEnabled) {
@@ -4690,7 +4736,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     emotion = res.emotion,
                     reason = res.proactiveReason
                 )
-                _yukiMessages.value = _yukiMessages.value + YukiChatMessage(
+                val next = (_yukiMessages.value + YukiChatMessage(
                     id = "yuki_proactive_${System.currentTimeMillis()}",
                     isUser = false,
                     text = res.message,
@@ -4699,7 +4745,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     emotion = res.emotion,
                     animeCards = res.animeCards,
                     isProactive = true
-                )
+                )).takeLast(40)
+                _yukiMessages.value = next
+                yukiService.persistMessages(next)
             }
         }
     }
@@ -4748,11 +4796,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
-            _yukiMessages.value = (cleanedHistory + additions).takeLast(40)
+            val next = (cleanedHistory + additions).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
         } else {
             val cur = _yukiMessages.value
             if (cur.size == 1 && cur.first().id == "yuki_welcome") {
-                _yukiMessages.value = listOf(
+                val next = listOf(
                     YukiChatMessage(
                         id = "yuki_welcome",
                         isUser = false,
@@ -4763,6 +4813,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                         showLanguagePicker = false
                     )
                 )
+                _yukiMessages.value = next
+                yukiService.persistMessages(next)
             }
         }
     }
@@ -4778,13 +4830,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             awaitingInitialChoice = currentLang.isBlank()
         )
 
-        val baseHistory = _yukiMessages.value.map { it.copy(showLanguagePicker = false) }
+        val priorHistory = _yukiMessages.value.map { it.copy(showLanguagePicker = false) }
         val userMsg = YukiChatMessage(
             id = "u_${System.currentTimeMillis()}",
             isUser = true,
             text = clean
         )
-        _yukiMessages.value = (baseHistory + userMsg).takeLast(40)
+        val afterUser = (priorHistory + userMsg).takeLast(40)
+        _yukiMessages.value = afterUser
+        yukiService.persistMessages(afterUser)
 
         when (intent) {
             is com.example.model.YukiLanguageIntent.SetLanguage -> {
@@ -4797,7 +4851,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 _yukiCurrentEmotion.value = YukiEmotionCategory.CONFUSED
                 _yukiCurrentExpressionId.value = exprId
                 _yukiCurrentExpressionUrl.value = exprUrl
-                _yukiMessages.value = (_yukiMessages.value + YukiChatMessage(
+                val next = (_yukiMessages.value + YukiChatMessage(
                     id = "y_lang_ask_${System.currentTimeMillis()}",
                     isUser = false,
                     text = askText,
@@ -4806,12 +4860,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     emotion = YukiEmotionCategory.CONFUSED,
                     showLanguagePicker = true
                 )).takeLast(40)
+                _yukiMessages.value = next
+                yukiService.persistMessages(next)
                 return
             }
             com.example.model.YukiLanguageIntent.None -> Unit
         }
 
-        // If the user skipped the initial language picker and started chatting directly, detect & remember their language!
         val effectiveLang = if (currentLang.isBlank()) {
             val detected = com.example.model.YukiLanguageHelper.detectLanguageFromText(clean)
             updateYukiSettings(_yukiSettings.value.copy(preferredLanguage = detected))
@@ -4820,6 +4875,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             currentLang
         }
 
+        val requestToken = yukiRequestSeq.incrementAndGet()
         _isYukiSending.value = true
 
         viewModelScope.launch {
@@ -4827,11 +4883,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             val res = yukiService.sendMessage(
                 session = session,
                 message = clean,
+                conversationHistory = priorHistory,
                 userLibrary = watchlist.value,
                 communityReviews = _communityReviews.value,
                 intensity = _yukiSettings.value.personalityIntensity,
                 preferredLanguage = effectiveLang
             )
+            // Ignore stale/out-of-order responses if memory was cleared or a newer request superseded this one
+            if (yukiRequestSeq.get() != requestToken) return@launch
+
             val resolvedUrl = res.expressionUrl
                 ?: yukiService.resolveExpressionUrl(res.expressionId, res.emotion, _yukiExpressions.value)
 
@@ -4842,7 +4902,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             val botMsg = YukiChatMessage(
                 id = "y_${System.currentTimeMillis()}",
                 isUser = false,
-                text = res.message.ifBlank { "Hmph… something glitched. Say that again?" },
+                text = res.message.ifBlank { "My signal flickered for a second—run that by me again?" },
                 expressionId = res.expressionId,
                 expressionUrl = resolvedUrl,
                 emotion = res.emotion,
@@ -4850,12 +4910,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 animeCards = res.animeCards,
                 proposedAction = res.proposedAction
             )
-            _yukiMessages.value = (_yukiMessages.value + botMsg).takeLast(40)
+            val next = (_yukiMessages.value + botMsg).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
             _isYukiSending.value = false
 
             if (res.memoryUpdated && session != null) {
-                yukiService.fetchUserState(session).onSuccess { (mem, _) ->
-                    _yukiMemory.value = mem
+                yukiService.fetchUserState(session).onSuccess { state ->
+                    _yukiMemory.value = state.memory
                 }
             }
         }
@@ -4874,10 +4936,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearYukiMemory() {
+        yukiRequestSeq.incrementAndGet()
+        _isYukiSending.value = false
         _yukiMemory.value = YukiMemoryProfile()
         _yukiCurrentEmotion.value = YukiEmotionCategory.NEUTRAL
+        yukiService.clearPersistedMessages()
         val rememberedLang = _yukiSettings.value.preferredLanguage
-        _yukiMessages.value = if (rememberedLang.isBlank()) {
+        val fresh = if (rememberedLang.isBlank()) {
             buildInitialYukiMessages("")
         } else {
             listOf(
@@ -4885,11 +4950,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     id = "yuki_fresh_${System.currentTimeMillis()}",
                     isUser = false,
                     text = com.example.model.YukiLanguageHelper.resetMemoryReply(rememberedLang),
-                    expressionUrl = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.NEUTRAL, _yukiExpressions.value),
-                    emotion = YukiEmotionCategory.NEUTRAL
+                    expressionId = "tsundere",
+                    expressionUrl = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.TSUNDERE, _yukiExpressions.value),
+                    emotion = YukiEmotionCategory.TSUNDERE
                 )
             )
         }
+        _yukiMessages.value = fresh
+        yukiService.persistMessages(fresh)
         val session = _authSession.value ?: return
         viewModelScope.launch {
             yukiService.clearMemory(session).onSuccess {

@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.84.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.84.0';
+import { createUnifiedFeed } from './feed.js?v=2.85.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.85.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.84.0';
+} from './anime-taste.js?v=2.85.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.84.0';
+} from './community-bot.js?v=2.85.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -33,7 +33,7 @@ import {
   renderYukiCommunityFabHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.84.0';
+} from './yuki-assistant.js?v=2.85.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;

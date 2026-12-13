@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.84.0';
+const CACHE_NAME = 'anime-universe-pwa-v2.85.0';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const STATIC_ASSETS = [
   '/',
@@ -110,7 +110,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (/\/storage\/v1\/object\/public\/community[_-]emojis\//i.test(url.pathname)) {
+  if (/\/storage\/v1\/object\/public\/(?:community[_-]emojis|yuki[_-]bot[_-]emojis)\//i.test(url.pathname)) {
     event.respondWith(
       caches.open(EMOJI_CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(request);

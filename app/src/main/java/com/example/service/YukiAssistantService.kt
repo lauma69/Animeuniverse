@@ -9,6 +9,8 @@ import com.example.data.local.AnimeEntity
 import com.example.model.AuthSession
 import com.example.model.CommunityReview
 import com.example.model.YukiAnimeCard
+import com.example.model.YukiChatMessage
+import com.example.model.YukiConversationTurn
 import com.example.model.YukiEmotionCategory
 import com.example.model.YukiExpression
 import com.example.model.YukiLanguageHelper
@@ -17,6 +19,7 @@ import com.example.model.YukiPersonalityIntensity
 import com.example.model.YukiProposedAction
 import com.example.model.YukiReplyResult
 import com.example.model.YukiUserSettings
+import com.example.model.YukiUserStatePayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -30,25 +33,27 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
  * Manages Yuki's expression catalog (`yuki_bot_emojis` Supabase Storage bucket with recursive folder scan),
- * secure backend chat/proactive calls (`/functions/v1/yuki-chat`),
- * automatic conversation-aware local fallback (live AniList GraphQL + Community Reviews + User Library)
- * so Yuki never breaks with a "couldn't reach server" wall,
- * and per-user isolated memory & settings (`yuki_user_memory` RPCs).
+ * persistent local & cloud conversation continuity,
+ * secure backend chat/proactive calls (`/functions/v1/yuki-chat`) with multi-turn history & anti-repetition,
+ * and a context-aware local companion fallback (delegated to `YukiConversationEngine`).
  *
- * Security: Never holds or sends any Gemini API key on the client.
+ * Security: Never holds or sends any Gemini API key or Supabase service-role key on the client.
  */
 class YukiAssistantService(private val context: Context) {
 
     companion object {
-        private const val PREFS_NAME = "anime_universe_yuki_cache_v1"
+        private const val PREFS_NAME = "anime_universe_yuki_cache_v2"
         private const val KEY_EXPR_JSON = "yuki_expressions_json"
         private const val KEY_EXPR_UPDATED_AT = "yuki_expressions_updated_at"
         private const val KEY_SETTINGS_JSON = "yuki_settings_json"
-        private const val EXPR_TTL_MS = 30L * 60L * 1000L
+        private const val KEY_CHAT_HISTORY_JSON = "yuki_chat_history_json"
+        private const val EXPR_TTL_MS = 20L * 60L * 1000L
+        private const val MAX_PERSISTED_MESSAGES = 40
         private val SUPPORTED_BUCKETS = listOf("yuki_bot_emojis", "yuki-bot-emojis")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
@@ -71,10 +76,26 @@ class YukiAssistantService(private val context: Context) {
     @Volatile
     private var expressionsLoadedAt: Long = 0L
 
-    @Volatile
-    private var lastPickedExpressionId: String? = null
-
+    private val recentExpressionIds = ArrayDeque<String>()
+    private val brokenUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val preloadedIds = LinkedHashSet<String>()
+
+    fun markExpressionUrlBroken(url: String?) {
+        if (!url.isNullOrBlank()) {
+            brokenUrls.add(url)
+        }
+    }
+
+    private fun recordExpressionUse(id: String) {
+        synchronized(recentExpressionIds) {
+            if (recentExpressionIds.size >= 6) recentExpressionIds.removeFirst()
+            recentExpressionIds.addLast(id)
+        }
+    }
+
+    private fun snapshotRecentExpressions(): List<String> = synchronized(recentExpressionIds) {
+        recentExpressionIds.toList()
+    }
 
     fun readLocalSettings(): YukiUserSettings {
         val raw = prefs.getString(KEY_SETTINGS_JSON, null) ?: return YukiUserSettings()
@@ -83,6 +104,59 @@ class YukiAssistantService(private val context: Context) {
 
     fun persistLocalSettings(settings: YukiUserSettings) {
         prefs.edit().putString(KEY_SETTINGS_JSON, serializeSettingsJson(settings).toString()).apply()
+    }
+
+    fun readPersistedMessages(): List<YukiChatMessage> {
+        val raw = prefs.getString(KEY_CHAT_HISTORY_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").trim()
+                    val text = o.optString("text").trim()
+                    if (id.isEmpty() || text.isEmpty()) continue
+                    add(
+                        YukiChatMessage(
+                            id = id,
+                            isUser = o.optBoolean("is_user", false),
+                            text = text,
+                            expressionId = o.optString("expression_id", "neutral"),
+                            expressionUrl = o.optString("expression_url").takeIf { it.isNotBlank() && it != "null" },
+                            emotion = YukiEmotionCategory.fromKey(o.optString("emotion")),
+                            spoilerWarning = o.optBoolean("spoiler_warning", false),
+                            isProactive = o.optBoolean("is_proactive", false),
+                            showLanguagePicker = o.optBoolean("show_language_picker", false),
+                            timestampMs = o.optLong("timestamp_ms", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }.takeLast(MAX_PERSISTED_MESSAGES)
+        }.getOrDefault(emptyList())
+    }
+
+    fun persistMessages(messages: List<YukiChatMessage>) {
+        val arr = JSONArray()
+        messages.takeLast(MAX_PERSISTED_MESSAGES).forEach { msg ->
+            arr.put(
+                JSONObject()
+                    .put("id", msg.id)
+                    .put("is_user", msg.isUser)
+                    .put("text", msg.text)
+                    .put("expression_id", msg.expressionId)
+                    .put("expression_url", msg.expressionUrl ?: JSONObject.NULL)
+                    .put("emotion", msg.emotion.key)
+                    .put("spoiler_warning", msg.spoilerWarning)
+                    .put("is_proactive", msg.isProactive)
+                    .put("show_language_picker", msg.showLanguagePicker)
+                    .put("timestamp_ms", msg.timestampMs)
+            )
+        }
+        prefs.edit().putString(KEY_CHAT_HISTORY_JSON, arr.toString()).apply()
+    }
+
+    fun clearPersistedMessages() {
+        prefs.edit().remove(KEY_CHAT_HISTORY_JSON).apply()
     }
 
     fun readCachedExpressionsSync(): List<YukiExpression> {
@@ -117,6 +191,7 @@ class YukiAssistantService(private val context: Context) {
                 ?: if (session != null) fetchExpressionsViaStorage(null) else null
 
             if (!remote.isNullOrEmpty()) {
+                brokenUrls.clear()
                 cachedExpressions = remote
                 expressionsLoadedAt = System.currentTimeMillis()
                 persistExpressionsCache(remote, expressionsLoadedAt)
@@ -132,20 +207,20 @@ class YukiAssistantService(private val context: Context) {
         emotion: YukiEmotionCategory,
         catalog: List<YukiExpression> = cachedExpressions
     ): String? {
-        if (catalog.isEmpty()) return null
-        val target = expressionId?.trim()?.lowercase().orEmpty()
+        val usable = catalog.filter { it.url.isNotBlank() && it.url !in brokenUrls }
+        if (usable.isEmpty()) return null
+        val target = expressionId?.trim()?.lowercase(Locale.US).orEmpty()
         if (target.isNotEmpty()) {
-            catalog.firstOrNull { it.id.equals(target, ignoreCase = true) }?.let { return it.url }
+            usable.firstOrNull { it.id.equals(target, ignoreCase = true) }?.let { return it.url }
         }
-        catalog.firstOrNull { it.category == emotion }?.let { return it.url }
-        catalog.firstOrNull { it.category == YukiEmotionCategory.NEUTRAL }?.let { return it.url }
-        return catalog.firstOrNull()?.url
+        usable.firstOrNull { it.category == emotion }?.let { return it.url }
+        YukiEmotionCategory.relatedFallbacks(emotion).forEach { rel ->
+            usable.firstOrNull { it.category == rel }?.let { return it.url }
+        }
+        usable.firstOrNull { it.category == YukiEmotionCategory.NEUTRAL }?.let { return it.url }
+        return usable.firstOrNull()?.url
     }
 
-    /**
-     * Picks the best matching image from the `yuki_bot_emojis` bucket based on
-     * conversation keywords + detected emotion category, avoiding immediate repeats when alternatives exist.
-     */
     fun pickExpressionForConversation(
         userMessage: String,
         replyText: String,
@@ -153,56 +228,23 @@ class YukiAssistantService(private val context: Context) {
         preferredId: String? = null,
         catalog: List<YukiExpression> = cachedExpressions
     ): Pair<String, String?> {
-        if (catalog.isEmpty()) return emotion.key to null
-        val pref = preferredId?.trim()?.lowercase().orEmpty()
-        if (pref.isNotEmpty()) {
-            catalog.firstOrNull { it.id.equals(pref, ignoreCase = true) }?.let {
-                lastPickedExpressionId = it.id
-                return it.id to it.url
-            }
-        }
-
-        val combinedTokens = (userMessage + " " + replyText).lowercase()
-            .split(Regex("[^a-z0-9]+"))
-            .filter { it.length >= 3 }
-            .toSet()
-
-        val catPool = catalog.filter { it.category == emotion }.ifEmpty {
-            val related = when (emotion) {
-                YukiEmotionCategory.TSUNDERE -> listOf(YukiEmotionCategory.ANNOYED, YukiEmotionCategory.SARCASTIC, YukiEmotionCategory.EMBARRASSED)
-                YukiEmotionCategory.LAUGHING -> listOf(YukiEmotionCategory.HAPPY, YukiEmotionCategory.SARCASTIC)
-                YukiEmotionCategory.CELEBRATING -> listOf(YukiEmotionCategory.HAPPY, YukiEmotionCategory.LAUGHING)
-                YukiEmotionCategory.ANGRY -> listOf(YukiEmotionCategory.ANNOYED, YukiEmotionCategory.TSUNDERE)
-                YukiEmotionCategory.WORRIED -> listOf(YukiEmotionCategory.SAD, YukiEmotionCategory.NEUTRAL)
-                YukiEmotionCategory.CONFUSED -> listOf(YukiEmotionCategory.THINKING, YukiEmotionCategory.SURPRISED)
-                else -> listOf(YukiEmotionCategory.NEUTRAL)
-            }
-            related.firstNotNullOfOrNull { alt -> catalog.filter { it.category == alt }.takeIf { it.isNotEmpty() } }
-                ?: catalog
-        }
-
-        // Score candidates by filename keyword overlap with conversation context and variety
-        val scored = catPool.map { expr ->
-            val slugTokens = (expr.id + "_" + expr.storagePath).lowercase()
-                .split(Regex("[^a-z0-9]+"))
-                .filter { it.length >= 3 }
-            var score = slugTokens.count { it in combinedTokens } * 4
-            if (expr.id == lastPickedExpressionId && catPool.size > 1) score -= 5
-            expr to score
-        }.sortedByDescending { it.second }
-
-        val topScore = scored.first().second
-        val topCandidates = scored.filter { it.second == topScore }.map { it.first }
-        val seed = (userMessage.hashCode() * 31 + replyText.length).let { if (it < 0) -it else it }
-        val chosen = topCandidates[seed % topCandidates.size]
-        lastPickedExpressionId = chosen.id
-        return chosen.id to chosen.url
+        val picked = YukiConversationEngine.pickExpression(
+            userMessage = userMessage,
+            replyText = replyText,
+            emotion = emotion,
+            catalog = catalog,
+            recentExpressionIds = snapshotRecentExpressions(),
+            preferredId = preferredId,
+            brokenUrls = brokenUrls
+        )
+        recordExpressionUse(picked.first)
+        return picked
     }
 
     private fun preloadCoreExpressions(list: List<YukiExpression>) {
         if (list.isEmpty()) return
         val loader = context.applicationContext.imageLoader
-        val onePerCategory = list.groupBy { it.category }.values.mapNotNull { it.firstOrNull() }.take(15)
+        val onePerCategory = list.groupBy { it.category }.values.mapNotNull { it.firstOrNull() }.take(21)
         onePerCategory.forEach { expr ->
             val shouldQueue = synchronized(preloadedIds) { preloadedIds.add(expr.id) }
             if (shouldQueue && expr.url.isNotBlank()) {
@@ -220,10 +262,10 @@ class YukiAssistantService(private val context: Context) {
         }
     }
 
-    suspend fun fetchUserState(session: AuthSession): Result<Pair<YukiMemoryProfile, YukiUserSettings>> =
+    suspend fun fetchUserState(session: AuthSession): Result<YukiUserStatePayload> =
         withContext(Dispatchers.IO) {
             if (!AppConfig.isSupabaseConfigured) {
-                return@withContext Result.success(YukiMemoryProfile() to readLocalSettings())
+                return@withContext Result.success(YukiUserStatePayload(settings = readLocalSettings()))
             }
             runCatching {
                 val req = Request.Builder()
@@ -235,8 +277,8 @@ class YukiAssistantService(private val context: Context) {
                     .build()
                 client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return@runCatching YukiMemoryProfile() to readLocalSettings()
+                    if (!resp.isSuccessful || !body.trim().startsWith("{")) {
+                        return@runCatching YukiUserStatePayload(settings = readLocalSettings())
                     }
                     val obj = JSONObject(body)
                     val profile = parseMemoryJson(obj.optJSONObject("profile_json"))
@@ -248,7 +290,27 @@ class YukiAssistantService(private val context: Context) {
                         remoteSets
                     }
                     persistLocalSettings(mergedSettings)
-                    profile to mergedSettings
+
+                    val recentArr = obj.optJSONArray("recent_context")
+                    val turns = buildList {
+                        if (recentArr != null) {
+                            for (i in 0 until recentArr.length()) {
+                                val t = recentArr.optJSONObject(i) ?: continue
+                                val text = t.optString("text").trim()
+                                if (text.isEmpty()) continue
+                                val role = if (t.optString("role") == "model") "model" else "user"
+                                add(YukiConversationTurn(role = role, text = text))
+                            }
+                        }
+                    }
+
+                    YukiUserStatePayload(
+                        memory = profile,
+                        settings = mergedSettings,
+                        recentContext = turns,
+                        emotionalState = YukiEmotionCategory.fromKey(obj.optString("emotional_state")),
+                        lastExpressionId = obj.optString("last_expression_id").takeIf { it.isNotBlank() && it != "null" }
+                    )
                 }
             }
         }
@@ -271,7 +333,10 @@ class YukiAssistantService(private val context: Context) {
                 client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful && body.trim().startsWith("{")) {
-                        val merged = parseSettingsJson(JSONObject(body))
+                        val remote = parseSettingsJson(JSONObject(body))
+                        val merged = if (remote.preferredLanguage.isBlank() && settings.preferredLanguage.isNotBlank()) {
+                            remote.copy(preferredLanguage = settings.preferredLanguage)
+                        } else remote
                         persistLocalSettings(merged)
                         merged
                     } else {
@@ -282,6 +347,7 @@ class YukiAssistantService(private val context: Context) {
         }
 
     suspend fun clearMemory(session: AuthSession): Result<Unit> = withContext(Dispatchers.IO) {
+        clearPersistedMessages()
         if (!AppConfig.isSupabaseConfigured) return@withContext Result.success(Unit)
         runCatching {
             val payload = JSONObject().put("p_clear_context", true)
@@ -304,12 +370,15 @@ class YukiAssistantService(private val context: Context) {
     suspend fun sendMessage(
         session: AuthSession?,
         message: String,
+        conversationHistory: List<YukiChatMessage> = emptyList(),
         userLibrary: List<AnimeEntity> = emptyList(),
         communityReviews: List<CommunityReview> = emptyList(),
         intensity: YukiPersonalityIntensity = YukiPersonalityIntensity.CLASSIC,
         preferredLanguage: String = "en"
     ): YukiReplyResult = withContext(Dispatchers.IO) {
-        if (cachedExpressions.isEmpty()) {
+        // Refresh expression catalog in background if stale or empty
+        val exprStale = cachedExpressions.isEmpty() || (System.currentTimeMillis() - expressionsLoadedAt) >= EXPR_TTL_MS
+        if (exprStale) {
             runCatching { loadExpressions(session, forceRefresh = false) }
         }
         val activeLang = YukiLanguageHelper.normalizeLanguage(preferredLanguage).ifBlank { "en" }
@@ -317,11 +386,27 @@ class YukiAssistantService(private val context: Context) {
         // Layer 1: Primary Supabase Edge Function `/functions/v1/yuki-chat` (Gemini API server-side)
         if (session != null && AppConfig.isSupabaseConfigured) {
             val localHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            val historyArray = JSONArray()
+            conversationHistory
+                .filterNot { it.showLanguagePicker }
+                .takeLast(18)
+                .forEach { m ->
+                    historyArray.put(
+                        JSONObject()
+                            .put("role", if (m.isUser) "user" else "model")
+                            .put("text", m.text.take(550))
+                    )
+                }
+            val recentExprArray = JSONArray()
+            snapshotRecentExpressions().takeLast(4).forEach { recentExprArray.put(it) }
+
             val bodyJson = JSONObject()
                 .put("mode", "chat")
                 .put("message", message.take(1200))
                 .put("local_hour", localHour)
                 .put("preferred_language", activeLang)
+                .put("conversation_history", historyArray)
+                .put("recent_expressions", recentExprArray)
 
             val edgeResult = invokeYukiEdgeFunction(session, bodyJson, message)
             if (edgeResult != null) {
@@ -329,10 +414,10 @@ class YukiAssistantService(private val context: Context) {
             }
         }
 
-        // Layer 2: Seamless On-Device Conversational + Live AniList + Community Reviews + Watchlist Fallback
-        // Guarantees Yuki NEVER breaks with a "couldn't reach server" error even before Edge Function deployment
+        // Layer 2: Context-aware, non-repetitive on-device companion engine + live verified AniList (strictly gated)
         buildSmartLocalYukiReply(
             userMessage = message,
+            conversationHistory = conversationHistory,
             userLibrary = userLibrary,
             communityReviews = communityReviews,
             intensity = intensity,
@@ -384,7 +469,7 @@ class YukiAssistantService(private val context: Context) {
                         val (exprId, exprUrl) = pickExpressionForConversation(userMessage, "", YukiEmotionCategory.ANNOYED)
                         return@use YukiReplyResult(
                             ok = false,
-                            message = json?.optString("error").orEmpty().ifBlank { "Whoa, slow down! Give me a second to catch my breath." },
+                            message = json?.optString("error").orEmpty().ifBlank { "Slow down—give me a minute before firing more messages." },
                             expressionId = exprId,
                             expressionUrl = exprUrl,
                             emotion = YukiEmotionCategory.ANNOYED,
@@ -399,20 +484,23 @@ class YukiAssistantService(private val context: Context) {
                             errorCode = code
                         )
                     }
-                    // For 404 / 5xx / GEMINI_KEY_REQUIRED / undeployed function, return null so smart fallback answers seamlessly
                     return@use null
                 }
 
                 val emotion = YukiEmotionCategory.fromKey(json.optString("emotion"))
-                val replyText = json.optString("message", "").trim()
+                val rawReplyText = json.optString("message", "").trim()
                 val reqExprId = json.optString("expression", "").trim().ifBlank { null }
-                val serverExprUrl = json.optString("expression_url").takeIf { it.isNotBlank() && it != "null" }
+                val serverExprUrl = json.optString("expression_url")
+                    .takeIf { it.isNotBlank() && it != "null" && it !in brokenUrls }
+
                 val (pickedId, pickedUrl) = if (serverExprUrl != null && reqExprId != null) {
-                    lastPickedExpressionId = reqExprId
+                    recordExpressionUse(reqExprId)
                     reqExprId to serverExprUrl
                 } else {
-                    pickExpressionForConversation(userMessage, replyText, emotion, reqExprId)
+                    pickExpressionForConversation(userMessage, rawReplyText, emotion, reqExprId)
                 }
+
+                val replyText = YukiConversationEngine.stripRedundantUnicodeEmojis(rawReplyText, !pickedUrl.isNullOrBlank())
 
                 val cards = buildList {
                     val arr = json.optJSONArray("anime_cards")
@@ -476,10 +564,11 @@ class YukiAssistantService(private val context: Context) {
     }
 
     // ------------------------------------------------------------------------
-    // SMART LOCAL FALLBACK ENGINE (Conversation-Aware + Live AniList + Library)
+    // CONTEXT-AWARE LOCAL COMPANION ENGINE (Library Actions + Strict Anime Gate)
     // ------------------------------------------------------------------------
     private fun buildSmartLocalYukiReply(
         userMessage: String,
+        conversationHistory: List<YukiChatMessage>,
         userLibrary: List<AnimeEntity>,
         communityReviews: List<CommunityReview>,
         intensity: YukiPersonalityIntensity,
@@ -487,76 +576,9 @@ class YukiAssistantService(private val context: Context) {
     ): YukiReplyResult {
         val raw = userMessage.trim()
         val lower = raw.lowercase(Locale.US)
-        val isSpicy = intensity == YukiPersonalityIntensity.SPICY
-        val isMild = intensity == YukiPersonalityIntensity.MILD
         val lang = YukiLanguageHelper.normalizeLanguage(preferredLanguage).ifBlank { "en" }
 
-        // 1. Serious / emotional distress — drop tsundere act, respond gently
-        if (Regex("\\b(sad|depressed|lonely|anxious|stressed|rough day|bad day|crying|overwhelmed|exhausted|hurt|burnout|tired of|udaas|dukh|dukhi|akela|tension|mood off|bura din|thak gaya|thak gayi|triste|cansado)\\b").containsMatchIn(lower) ||
-            Regex("(उदास|दुखी|तनाव|थक गया|つらい|悲しい|疲れた)").containsMatchIn(raw)
-        ) {
-            val reply = YukiLanguageHelper.distressReply(lang)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.WORRIED)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.WORRIED)
-        }
-
-        // 2. Apology — soften gracefully
-        if (Regex("\\b(sorry|apologize|my bad|forgive me|didnt mean|didn't mean|maaf|galti|perdon|perdón|lo siento|gomen)\\b").containsMatchIn(lower) ||
-            Regex("(माफ़|माफ|गलती|ごめん|すみません)").containsMatchIn(raw)
-        ) {
-            val reply = YukiLanguageHelper.apologyReply(lang)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.EMBARRASSED)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.EMBARRASSED)
-        }
-
-        // 3. Compliment — blush & flustered tsundere reaction
-        if (Regex("\\b(cute|pretty|smart|best|love you|adorable|awesome|sweet|amazing|thank you|thanks|you're great|youre great|good job|pyari|mast ho|shukriya|dhanyawad|bahut achhi|accha kaam|gracias|genial|kawaii|arigatou)\\b").containsMatchIn(lower) ||
-            Regex("(शुक्रिया|धन्यवाद|प्यारी|बढ़िया|かわいい|ありがとう|すごい)").containsMatchIn(raw)
-        ) {
-            val reply = YukiLanguageHelper.complimentReply(lang, isMild)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.EMBARRASSED)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.EMBARRASSED)
-        }
-
-        // 4. Provocation / insult — mildly annoyed/defensive, never abusive
-        if (Regex("\\b(dumb|stupid|useless|annoying|shut up|idiot|hate you|worst|boring|trash|pagal|bewakoof|bakwas|bekar|chup|tonto|aburrido|baka)\\b").containsMatchIn(lower) ||
-            Regex("(बेवकूफ|बकवास|चुप|バカ|うるさい)").containsMatchIn(raw)
-        ) {
-            val reply = YukiLanguageHelper.provocationReply(lang, isSpicy)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.ANNOYED)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.ANNOYED)
-        }
-
-        // 5. Laughter / jokes
-        if (Regex("\\b(haha|hehe|lol|lmao|rofl|funny|joke|hilarious|jaja|hahaha|mazaak|hasna)\\b").containsMatchIn(lower) ||
-            Regex("(हाहा|मज़ाक|笑|ww+)").containsMatchIn(raw)
-        ) {
-            val reply = YukiLanguageHelper.laughterReply(lang)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.LAUGHING)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.LAUGHING)
-        }
-
-        // 6. Sleepy / late-night vibe
-        if (Regex("\\b(sleepy|good night|goodnight|gn|bedtime|cant sleep|can't sleep|late night|neend|so jao|shubh ratri|buenas noches|oyasumi)\\b").containsMatchIn(lower) ||
-            Regex("(नींद|शुभ रात्रि|眠い|おやすみ)").containsMatchIn(raw)
-        ) {
-            val reply = YukiLanguageHelper.sleepyReply(lang)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.SLEEPY)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.SLEEPY)
-        }
-
-        // 7. Pure greeting
-        if (Regex("^(hi+|hey+|hello+|yo+|sup|hola|ohayo|konnichiwa|good morning|good evening|whats up|what's up|namaste|namaskar|kya haal|kaise ho|kaisi ho|aur batao|hii+|heyy+)[!?. ]*$").matches(lower) ||
-            Regex("^(नमस्ते|हेलो|हाय|कैसी हो|おはよう|こんにちは|やあ)[!！?？。 ]*$").matches(raw)
-        ) {
-            val watching = userLibrary.firstOrNull { it.watchStatusEnum.dbValue == "watching" }
-            val watchingTitle = watching?.let { it.titleEnglish?.takeIf { t -> t.isNotBlank() } ?: it.titleRomaji }
-            val reply = YukiLanguageHelper.greetingReply(lang, watchingTitle)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.TSUNDERE)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.TSUNDERE)
-        }
-
-        // 8. User asking about their own library / watchlist / stats
+        // A. Explicit user library / watchlist query (ONLY when user asks!)
         if (Regex("\\b(my list|my library|my watchlist|what am i watching|how many anime|my stats|my favorites|unfinished|meri list|meri watchlist|kya dekh raha|kitne anime|mi lista)\\b").containsMatchIn(lower) ||
             Regex("(मेरी लिस्ट|वॉचलिस्ट|ウォッチリスト)").containsMatchIn(raw)
         ) {
@@ -567,10 +589,16 @@ class YukiAssistantService(private val context: Context) {
             }
             val reply = YukiLanguageHelper.librarySummaryReply(lang, userLibrary.size, completed.size, topWatch)
             val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.THINKING)
-            return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.THINKING)
+            return YukiReplyResult(
+                ok = true,
+                message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, !url.isNullOrBlank()),
+                expressionId = id,
+                expressionUrl = url,
+                emotion = YukiEmotionCategory.THINKING
+            )
         }
 
-        // 9. Library action request (add to watchlist) — verify via AniList first & require confirmation!
+        // B. Explicit add-to-library action request (confirmation-gated)
         val addMatch = Regex("(?:add|put|save)\\s+(.+?)\\s+(?:to\\s+my\\s+(?:list|watchlist|library)|as\\s+(?:watching|completed|plan)|ko\\s+(?:list|watchlist|library))").find(lower)
         if (addMatch != null) {
             val targetQuery = addMatch.groupValues[1].trim()
@@ -586,7 +614,7 @@ class YukiAssistantService(private val context: Context) {
                 val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.HAPPY)
                 return YukiReplyResult(
                     ok = true,
-                    message = reply,
+                    message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, !url.isNullOrBlank()),
                     expressionId = id,
                     expressionUrl = url,
                     emotion = YukiEmotionCategory.HAPPY,
@@ -602,91 +630,79 @@ class YukiAssistantService(private val context: Context) {
             }
         }
 
-        // 10. Anime discovery / recommendation / question — query real Community + AniList GraphQL live!
-        val detectedGenre = detectAniListGenre(lower)
-        val searchQuery = extractAnimeSearchQuery(raw)
-        val cards = buildList {
-            // Priority 1: Check matching Community reviews
-            val commMatches = communityReviews
-                .filter { rev ->
-                    val hay = "${rev.animeTitle} ${rev.reviewNotes}".lowercase(Locale.US)
-                    (searchQuery.length >= 3 && hay.contains(searchQuery.lowercase(Locale.US))) ||
-                        (detectedGenre != null && hay.contains(detectedGenre.lowercase(Locale.US)))
-                }
-                .distinctBy { it.animeId }
-                .take(2)
-            commMatches.forEach { rev ->
-                add(
-                    YukiAnimeCard(
-                        animeId = rev.animeId,
-                        title = rev.animeTitle,
-                        coverImage = rev.animeCoverImage,
-                        summary = rev.reviewNotes.ifBlank { "Community favorite picked by @${rev.username}." }.take(155),
-                        genres = listOfNotNull(detectedGenre),
-                        ratingStars = rev.rating?.takeIf { it > 0.0 }?.div(2.0),
-                        episodes = null,
-                        year = null
+        // C. Delegate conversation comprehension, topic tracking, anti-repetition & tsundere reactions
+        val generated = YukiConversationEngine.generateContextualLocalReply(
+            userMessage = raw,
+            history = conversationHistory,
+            intensity = intensity,
+            preferredLanguage = lang
+        )
+
+        // D. Run live Community + AniList search ONLY when explicit anime discovery intent was detected
+        if (generated.shouldSearchAnime) {
+            val detectedGenre = generated.detectedGenre
+            val searchQuery = generated.animeSearchQuery
+            val cards = buildList {
+                val commMatches = communityReviews
+                    .filter { rev ->
+                        val hay = "${rev.animeTitle} ${rev.reviewNotes}".lowercase(Locale.US)
+                        (searchQuery.length >= 3 && hay.contains(searchQuery.lowercase(Locale.US))) ||
+                            (detectedGenre != null && hay.contains(detectedGenre.lowercase(Locale.US)))
+                    }
+                    .distinctBy { it.animeId }
+                    .take(2)
+                commMatches.forEach { rev ->
+                    add(
+                        YukiAnimeCard(
+                            animeId = rev.animeId,
+                            title = rev.animeTitle,
+                            coverImage = rev.animeCoverImage,
+                            summary = rev.reviewNotes.ifBlank { "Community favorite picked by @${rev.username}." }.take(155),
+                            genres = listOfNotNull(detectedGenre),
+                            ratingStars = rev.rating?.takeIf { it > 0.0 }?.div(2.0),
+                            episodes = null,
+                            year = null
+                        )
                     )
-                )
+                }
+                val needed = 3 - size
+                if (needed > 0) {
+                    val existingIds = map { it.animeId }.toSet()
+                    val anilist = searchVerifiedAniList(
+                        search = if (detectedGenre != null && searchQuery.split(" ").size <= 2 && searchQuery.equals(detectedGenre, true)) null else searchQuery.takeIf { it.length >= 2 },
+                        genre = detectedGenre,
+                        limit = needed + 2
+                    )
+                    anilist.filter { it.animeId !in existingIds }.take(needed).forEach { add(it) }
+                }
             }
-            // Priority 2: Verified AniList GraphQL results
-            val needed = 3 - size
-            if (needed > 0) {
-                val existingIds = map { it.animeId }.toSet()
-                val anilist = searchVerifiedAniList(
-                    search = if (detectedGenre != null && searchQuery.split(" ").size <= 2 && searchQuery.equals(detectedGenre, true)) null else searchQuery.takeIf { it.length >= 2 },
-                    genre = detectedGenre,
-                    limit = needed + 2
+
+            if (cards.isNotEmpty()) {
+                val reply = YukiLanguageHelper.discoveryReply(lang, detectedGenre, cards.first().title)
+                val emotion = if (cards.size >= 2) YukiEmotionCategory.EXCITED else YukiEmotionCategory.THINKING
+                val (id, url) = pickExpressionForConversation(raw, reply, emotion)
+                return YukiReplyResult(
+                    ok = true,
+                    message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, !url.isNullOrBlank()),
+                    expressionId = id,
+                    expressionUrl = url,
+                    emotion = emotion,
+                    animeCards = cards
                 )
-                anilist.filter { it.animeId !in existingIds }.take(needed).forEach { add(it) }
             }
         }
 
-        if (cards.isNotEmpty()) {
-            val topTitle = cards.first().title
-            val reply = YukiLanguageHelper.discoveryReply(lang, detectedGenre, topTitle)
-            val emotion = if (cards.size >= 2) YukiEmotionCategory.HAPPY else YukiEmotionCategory.THINKING
-            val (id, url) = pickExpressionForConversation(raw, reply, emotion)
-            return YukiReplyResult(
-                ok = true,
-                message = reply,
-                expressionId = id,
-                expressionUrl = url,
-                emotion = emotion,
-                animeCards = cards
-            )
+        val finalText = generated.text.ifBlank {
+            "Give me a little more to work with—what specific vibe or angle are you aiming for?"
         }
-
-        // General natural conversational response
-        val reply = YukiLanguageHelper.generalFallbackReply(lang, lower.endsWith("?") || raw.endsWith("？"))
-        val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.CONFUSED)
-        return YukiReplyResult(ok = true, message = reply, expressionId = id, expressionUrl = url, emotion = YukiEmotionCategory.CONFUSED)
-    }
-
-    private fun detectAniListGenre(lower: String): String? = when {
-        Regex("\\b(romance|romcom|love|dating|shoujo|pyar|pyaar|romantic)\\b").containsMatchIn(lower) -> "Romance"
-        Regex("\\b(isekai|fantasy|magic|dungeon|demon lord|sword|jadui|jaadu)\\b").containsMatchIn(lower) -> "Fantasy"
-        Regex("\\b(action|fight|shonen|shounen|battle|overpowered|op mc|ladai|fighting)\\b").containsMatchIn(lower) -> "Action"
-        Regex("\\b(comedy|funny|hilarious|parody|hasane|mazaak|komedi)\\b").containsMatchIn(lower) -> "Comedy"
-        Regex("\\b(thriller|psychological|mind games|dark|suspense|dimag)\\b").containsMatchIn(lower) -> "Psychological"
-        Regex("\\b(mystery|detective|crime|rahasya)\\b").containsMatchIn(lower) -> "Mystery"
-        Regex("\\b(horror|scary|gore|creepy|darawna|bhoot)\\b").containsMatchIn(lower) -> "Horror"
-        Regex("\\b(sci-fi|scifi|cyberpunk|space|mecha|future)\\b").containsMatchIn(lower) -> "Sci-Fi"
-        Regex("\\b(slice of life|cozy|chill|wholesome|relaxing|healing|sukoon|shaant)\\b").containsMatchIn(lower) -> "Slice of Life"
-        Regex("\\b(sports|basketball|volleyball|football|soccer|boxing|khel)\\b").containsMatchIn(lower) -> "Sports"
-        Regex("\\b(drama|emotional|sad|cry|tearjerker|rona)\\b").containsMatchIn(lower) -> "Drama"
-        Regex("\\b(adventure|journey|quest|safar)\\b").containsMatchIn(lower) -> "Adventure"
-        Regex("\\b(supernatural|ghost|spirit|vampire)\\b").containsMatchIn(lower) -> "Supernatural"
-        else -> null
-    }
-
-    private fun extractAnimeSearchQuery(raw: String): String {
-        val cleaned = raw
-            .replace(Regex("(?i)\\b(please|pls|can you|could you|recommend|suggest|find|give|tell|me|some|good|best|top|great|an|a|the|anime|animes|show|shows|series|to|watch|like|similar|with|about|something|anything|want|looking|for|yuki|koi|accha|achha|acha|batao|bata|dekhna|dekhu|hai|mujhe|bhai|yaar|mast|badhiya|badiya|wala|wali|ka|ki|ke|mein|me|se|ek|do|karo|recomienda|ver|quiero)\\b"), " ")
-            .replace(Regex("[^a-zA-Z0-9\\s-]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        return cleaned.take(60)
+        val (id, url) = pickExpressionForConversation(raw, finalText, generated.emotion)
+        return YukiReplyResult(
+            ok = true,
+            message = YukiConversationEngine.stripRedundantUnicodeEmojis(finalText, !url.isNullOrBlank()),
+            expressionId = id,
+            expressionUrl = url,
+            emotion = generated.emotion
+        )
     }
 
     private fun searchVerifiedAniList(search: String?, genre: String?, limit: Int): List<YukiAnimeCard> {
@@ -801,13 +817,19 @@ class YukiAssistantService(private val context: Context) {
                         val path = o.optString("storage_path").trim()
                         val bucket = o.optString("bucket_name", "yuki_bot_emojis").ifBlank { "yuki_bot_emojis" }
                         if (id.isEmpty() || path.isEmpty()) continue
+                        val rawCat = o.optString("category")
+                        val category = if (rawCat.isNotBlank() && rawCat != "neutral") {
+                            YukiEmotionCategory.fromKey(rawCat)
+                        } else {
+                            YukiEmotionCategory.inferFromPath(path)
+                        }
                         add(
                             YukiExpression(
                                 id = id,
                                 bucketName = bucket,
                                 storagePath = path,
                                 fileName = o.optString("file_name", path.substringAfterLast('/')),
-                                category = YukiEmotionCategory.fromKey(o.optString("category")),
+                                category = category,
                                 mimeType = o.optString("mime_type", "image/png"),
                                 url = buildPublicStorageUrl(bucket, path)
                             )
@@ -900,7 +922,7 @@ class YukiAssistantService(private val context: Context) {
             enabled = obj.optBoolean("enabled", true),
             proactiveEnabled = obj.optBoolean("proactive_enabled", true),
             notificationsEnabled = obj.optBoolean("notifications_enabled", true),
-            remindersEnabled = obj.optBoolean("reminders_enabled", true),
+            remindersEnabled = obj.optBoolean("reminders_enabled", false),
             checkinEnabled = obj.optBoolean("checkin_enabled", false),
             quietHoursStart = obj.optInt("quiet_hours_start", 22).coerceIn(0, 23),
             quietHoursEnd = obj.optInt("quiet_hours_end", 8).coerceIn(0, 23),

@@ -73,7 +73,7 @@ export async function onRequestPost(context) {
     if (body.systemInstruction) {
       payload.systemInstruction =
         typeof body.systemInstruction === 'string'
-          ? { parts: [{ text: body.systemInstruction.slice(0, 4000) }] }
+          ? { parts: [{ text: body.systemInstruction.slice(0, 12000) }] }
           : body.systemInstruction;
     }
 

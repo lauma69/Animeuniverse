@@ -11047,6 +11047,11 @@ html[data-theme="light"] .yuki-icon-btn {
   gap: 10px;
 }
 
+.yuki-msg-col-wide {
+  max-width: 94%;
+  width: fit-content;
+}
+
 .yuki-msg-avatar {
   width: 44px;
   height: 44px;
@@ -11064,14 +11069,60 @@ html[data-theme="light"] .yuki-icon-btn {
 }
 
 .yuki-bubble-bot {
-  padding: 13px 16px;
-  border-radius: 20px 20px 20px 6px;
+  padding: 11px 14px;
+  border-radius: 12px 22px 22px 22px;
   background: linear-gradient(155deg, rgba(24, 25, 39, 0.92), rgba(16, 17, 27, 0.94));
   border: 1px solid rgba(var(--accent-rgb), 0.22);
   color: var(--text-primary);
   font-size: 14.2px;
   line-height: 1.54;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+}
+
+.yuki-bubble-bot-inner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.yuki-inline-sticker {
+  width: 62px;
+  height: 62px;
+  object-fit: contain;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.32));
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.yuki-inline-sticker.is-animated {
+  animation: yukiStickerPop 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.yuki-inline-sticker.is-thinking {
+  width: 48px;
+  height: 48px;
+}
+
+@keyframes yukiStickerPop {
+  0% { opacity: 0.4; transform: scale(0.88); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.yuki-bubble-content {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 420px) {
+  .yuki-inline-sticker {
+    width: 54px;
+    height: 54px;
+  }
 }
 
 html[data-theme="light"] .yuki-bubble-bot {

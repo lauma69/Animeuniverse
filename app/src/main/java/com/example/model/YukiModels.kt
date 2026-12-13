@@ -13,41 +13,130 @@ enum class YukiEmotionCategory(
 ) {
     NEUTRAL("neutral", "Neutral", R.drawable.bot_chibi_what),
     HAPPY("happy", "Happy", R.drawable.bot_chibi_here),
+    EXCITED("excited", "Excited", R.drawable.bot_chibi_here),
     LAUGHING("laughing", "Playful", R.drawable.bot_chibi_here),
     EMBARRASSED("embarrassed", "Blushing", R.drawable.bot_chibi_surprised),
     TSUNDERE("tsundere", "Tsundere", R.drawable.bot_chibi_what),
     ANNOYED("annoyed", "Annoyed", R.drawable.bot_chibi_what),
-    ANGRY("angry", "Frustrated", R.drawable.bot_chibi_surprised),
+    ANGRY("angry", "Angry", R.drawable.bot_chibi_surprised),
+    FRUSTRATED("frustrated", "Frustrated", R.drawable.bot_chibi_surprised),
     SAD("sad", "Down", R.drawable.bot_chibi_sleepy),
     WORRIED("worried", "Caring", R.drawable.bot_chibi_what),
     SURPRISED("surprised", "Surprised", R.drawable.bot_chibi_surprised),
-    CONFUSED("confused", "Curious", R.drawable.bot_chibi_what),
+    CONFUSED("confused", "Confused", R.drawable.bot_chibi_what),
+    CURIOUS("curious", "Curious", R.drawable.bot_chibi_what),
     THINKING("thinking", "Thinking", R.drawable.bot_chibi_what),
     SLEEPY("sleepy", "Sleepy", R.drawable.bot_chibi_sleepy),
     CELEBRATING("celebrating", "Proud", R.drawable.bot_chibi_here),
-    SARCASTIC("sarcastic", "Mischievous", R.drawable.bot_chibi_here);
+    SARCASTIC("sarcastic", "Sarcastic", R.drawable.bot_chibi_here),
+    SMUG("smug", "Smug", R.drawable.bot_chibi_here),
+    MISCHIEVOUS("mischievous", "Mischievous", R.drawable.bot_chibi_here),
+    DISBELIEF("disbelief", "Disbelief", R.drawable.bot_chibi_what);
 
     companion object {
+        private val SYNONYMS: Map<String, YukiEmotionCategory> = mapOf(
+            "happiness" to HAPPY,
+            "joy" to HAPPY,
+            "glad" to HAPPY,
+            "cheerful" to HAPPY,
+            "excitement" to EXCITED,
+            "hyped" to EXCITED,
+            "hype" to EXCITED,
+            "thrilled" to EXCITED,
+            "anger" to ANGRY,
+            "mad" to ANGRY,
+            "furious" to ANGRY,
+            "annoyance" to ANNOYED,
+            "irritated" to ANNOYED,
+            "frustration" to FRUSTRATED,
+            "exasperated" to FRUSTRATED,
+            "confusion" to CONFUSED,
+            "puzzled" to CONFUSED,
+            "curiosity" to CURIOUS,
+            "intrigued" to CURIOUS,
+            "embarrassment" to EMBARRASSED,
+            "blush" to EMBARRASSED,
+            "blushing" to EMBARRASSED,
+            "flustered" to EMBARRASSED,
+            "shy" to EMBARRASSED,
+            "sarcasm" to SARCASTIC,
+            "snarky" to SARCASTIC,
+            "sassy" to SARCASTIC,
+            "smugness" to SMUG,
+            "smirk" to SMUG,
+            "cocky" to SMUG,
+            "proud" to CELEBRATING,
+            "surprise" to SURPRISED,
+            "shocked" to SURPRISED,
+            "shock" to SURPRISED,
+            "sadness" to SAD,
+            "disappointed" to SAD,
+            "mischievousness" to MISCHIEVOUS,
+            "playful" to LAUGHING,
+            "teasing" to MISCHIEVOUS,
+            "skeptical" to DISBELIEF,
+            "eyeroll" to DISBELIEF,
+            "unimpressed" to DISBELIEF,
+            "doubt" to DISBELIEF,
+            "deadpan" to DISBELIEF,
+            "caring" to WORRIED,
+            "concerned" to WORRIED,
+            "tired" to SLEEPY,
+            "pout" to TSUNDERE,
+            "pouting" to TSUNDERE,
+            "defensive" to TSUNDERE
+        )
+
         fun fromKey(raw: String?): YukiEmotionCategory {
-            val cleaned = raw?.trim()?.lowercase().orEmpty()
-            return entries.firstOrNull { it.key == cleaned } ?: NEUTRAL
+            val cleaned = raw?.trim()?.lowercase()?.replace(Regex("[^a-z_]"), "").orEmpty()
+            return entries.firstOrNull { it.key == cleaned } ?: SYNONYMS[cleaned] ?: NEUTRAL
+        }
+
+        fun relatedFallbacks(emotion: YukiEmotionCategory): List<YukiEmotionCategory> = when (emotion) {
+            EXCITED -> listOf(HAPPY, CELEBRATING, SURPRISED, LAUGHING)
+            HAPPY -> listOf(EXCITED, LAUGHING, CELEBRATING)
+            LAUGHING -> listOf(MISCHIEVOUS, HAPPY, SARCASTIC, SMUG)
+            SMUG -> listOf(SARCASTIC, MISCHIEVOUS, CELEBRATING, TSUNDERE)
+            MISCHIEVOUS -> listOf(SMUG, SARCASTIC, LAUGHING, TSUNDERE)
+            SARCASTIC -> listOf(SMUG, MISCHIEVOUS, ANNOYED, DISBELIEF, TSUNDERE)
+            DISBELIEF -> listOf(ANNOYED, CONFUSED, SARCASTIC, SURPRISED)
+            TSUNDERE -> listOf(ANNOYED, SMUG, SARCASTIC, EMBARRASSED)
+            FRUSTRATED -> listOf(ANGRY, ANNOYED, DISBELIEF, TSUNDERE)
+            ANGRY -> listOf(FRUSTRATED, ANNOYED, TSUNDERE)
+            ANNOYED -> listOf(DISBELIEF, FRUSTRATED, SARCASTIC, TSUNDERE)
+            EMBARRASSED -> listOf(TSUNDERE, SURPRISED, HAPPY)
+            CURIOUS -> listOf(THINKING, CONFUSED, EXCITED, SURPRISED)
+            CONFUSED -> listOf(CURIOUS, THINKING, DISBELIEF, SURPRISED)
+            THINKING -> listOf(CURIOUS, CONFUSED, NEUTRAL)
+            SURPRISED -> listOf(DISBELIEF, EXCITED, CONFUSED)
+            WORRIED -> listOf(SAD, NEUTRAL)
+            SAD -> listOf(WORRIED, SLEEPY, NEUTRAL)
+            CELEBRATING -> listOf(EXCITED, HAPPY, SMUG)
+            SLEEPY -> listOf(NEUTRAL, ANNOYED)
+            NEUTRAL -> listOf(THINKING, TSUNDERE, CURIOUS)
         }
 
         fun inferFromPath(path: String): YukiEmotionCategory {
             val n = path.lowercase()
             return when {
-                Regex("(blush|embarrass|shy|fluster|bashful|uwu|flirt|heart|love)").containsMatchIn(n) -> EMBARRASSED
+                Regex("(blush|embarrass|shy|fluster|bashful|uwu|flirt|heart|love|redface)").containsMatchIn(n) -> EMBARRASSED
+                Regex("(smug|cocky|confident|superior|heh|smirk|boast)").containsMatchIn(n) -> SMUG
+                Regex("(mischiev|evil|plotting|schem|gremlin|devil|sneaky|devious)").containsMatchIn(n) -> MISCHIEVOUS
+                Regex("(sarcas|sass|troll|mock|ironic|snark)").containsMatchIn(n) -> SARCASTIC
+                Regex("(disbelief|wtf|serious|deadpan|stare|blank|bruh|speechless|skeptic|doubt)").containsMatchIn(n) -> DISBELIEF
                 Regex("(tsun|hmph|pout|baka|defensive|cross|arms|glare|stubborn)").containsMatchIn(n) -> TSUNDERE
-                Regex("(laugh|lol|haha|giggle|chuckle|tease|playful|wink|hehe)").containsMatchIn(n) -> LAUGHING
-                Regex("(smug|sarcas|mischiev|grin|evil|smirk|plotting|troll|sass)").containsMatchIn(n) -> SARCASTIC
-                Regex("(celebrat|proud|victory|win|party|cheer|trophy|star|crown|confetti)").containsMatchIn(n) -> CELEBRATING
-                Regex("(happy|smile|joy|excit|glad|sparkle|beam|cheerful|delight|bright|yay|here)").containsMatchIn(n) -> HAPPY
-                Regex("(angry|mad|rage|furious|fume|yell|shout|frustrat|explode|steam|fire)").containsMatchIn(n) -> ANGRY
-                Regex("(annoy|irritat|sigh|eyeroll|roll|bruh|stare|unimpress|done|meh|ugh|judg)").containsMatchIn(n) -> ANNOYED
+                Regex("(laugh|lol|haha|giggle|chuckle|tease|playful|wink|hehe|kek|rofl|lmao)").containsMatchIn(n) -> LAUGHING
+                Regex("(celebrat|proud|victory|win|party|cheer|trophy|crown|confetti|pose)").containsMatchIn(n) -> CELEBRATING
+                Regex("(excit|hype|pumped|thrill|starry|yay|ecstatic)").containsMatchIn(n) -> EXCITED
+                Regex("(happy|smile|joy|glad|sparkle|beam|cheerful|delight|bright|here|grin)").containsMatchIn(n) -> HAPPY
+                Regex("(frustrat|groan|facepalm|exasperat|headache|fed_up)").containsMatchIn(n) -> FRUSTRATED
+                Regex("(angry|mad|rage|furious|fume|yell|shout|explode|steam|fire|wrath)").containsMatchIn(n) -> ANGRY
+                Regex("(annoy|irritat|sigh|eyeroll|roll|unimpress|done|meh|ugh|judg|bored)").containsMatchIn(n) -> ANNOYED
                 Regex("(worr|care|concern|comfort|gentle|pat|hug|sorry|soft|sympath|warm|kind)").containsMatchIn(n) -> WORRIED
-                Regex("(sad|cry|tear|depress|disappoint|sob|gloom|down|hurt|lonely)").containsMatchIn(n) -> SAD
-                Regex("(surpris|shock|gasp|whoa|omg|stunn|wide|panic|alarm|ehh|wow)").containsMatchIn(n) -> SURPRISED
-                Regex("(confus|curious|question|huh|what|tilt|puzzle|wonder|lost)").containsMatchIn(n) -> CONFUSED
+                Regex("(sad|cry|tear|depress|disappoint|sob|gloom|down|hurt|lonely|broken)").containsMatchIn(n) -> SAD
+                Regex("(surpris|shock|gasp|whoa|omg|stunn|wide|panic|alarm|ehh|wow|jaw)").containsMatchIn(n) -> SURPRISED
+                Regex("(curious|intrigu|interest|peek|inspect|investigat|ooh)").containsMatchIn(n) -> CURIOUS
+                Regex("(confus|question|huh|what|tilt|puzzle|wonder|lost)").containsMatchIn(n) -> CONFUSED
                 Regex("(think|hmm|explain|smart|glasses|idea|read|book|study|note|ponder|analyz)").containsMatchIn(n) -> THINKING
                 Regex("(sleep|tired|yawn|zzz|nap|drowsy|exhaust|bed|blanket|lazy|snooze)").containsMatchIn(n) -> SLEEPY
                 else -> NEUTRAL
@@ -57,9 +146,9 @@ enum class YukiEmotionCategory(
 }
 
 enum class YukiPersonalityIntensity(val key: String, val label: String, val description: String) {
-    MILD("mild", "Warm", "Gentle, playful banter"),
-    CLASSIC("classic", "Balanced", "Witty, proud & expressive"),
-    SPICY("spicy", "Bold", "Sharper teasing & sass");
+    MILD("mild", "Warm", "Witty, teasing & playful"),
+    CLASSIC("classic", "Balanced", "Sharp, proud & expressive"),
+    SPICY("spicy", "Bold", "Razor-sharp sass & banter");
 
     companion object {
         fun fromKey(raw: String?): YukiPersonalityIntensity {
@@ -68,6 +157,11 @@ enum class YukiPersonalityIntensity(val key: String, val label: String, val desc
         }
     }
 }
+
+data class YukiConversationTurn(
+    val role: String, // "user" or "model"
+    val text: String
+)
 
 data class YukiExpression(
     val id: String,
@@ -83,7 +177,7 @@ data class YukiUserSettings(
     val enabled: Boolean = true,
     val proactiveEnabled: Boolean = true,
     val notificationsEnabled: Boolean = true,
-    val remindersEnabled: Boolean = true,
+    val remindersEnabled: Boolean = false,
     val checkinEnabled: Boolean = false,
     val quietHoursStart: Int = 22,
     val quietHoursEnd: Int = 8,
@@ -101,6 +195,14 @@ data class YukiMemoryProfile(
     val ongoingTopics: List<String> = emptyList(),
     val conversationPreferences: String = "",
     val moodNote: String = ""
+)
+
+data class YukiUserStatePayload(
+    val memory: YukiMemoryProfile = YukiMemoryProfile(),
+    val settings: YukiUserSettings = YukiUserSettings(),
+    val recentContext: List<YukiConversationTurn> = emptyList(),
+    val emotionalState: YukiEmotionCategory = YukiEmotionCategory.NEUTRAL,
+    val lastExpressionId: String? = null
 )
 
 data class YukiAnimeCard(

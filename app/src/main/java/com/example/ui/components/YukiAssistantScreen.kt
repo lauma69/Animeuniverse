@@ -123,6 +123,7 @@ fun YukiExpressionAvatar(
     animate: Boolean,
     size: Dp = 64.dp,
     showHalo: Boolean = false,
+    onLoadFailed: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
@@ -183,6 +184,7 @@ fun YukiExpressionAvatar(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                     error = {
+                        LaunchedEffect(url) { onLoadFailed?.invoke(url) }
                         Image(
                             painter = painterResource(id = em.fallbackDrawable),
                             contentDescription = "Yuki",
@@ -222,6 +224,72 @@ fun YukiExpressionAvatar(
             }
         } else {
             renderContent(expressionUrl to emotion)
+        }
+    }
+}
+
+/**
+ * Transparent, crisp anime character expression sticker rendered directly inside Yuki's chat message.
+ * Preserves PNG/WebP transparency without opaque box clipping and degrades cleanly on missing assets.
+ */
+@Composable
+private fun YukiInlineExpressionSticker(
+    expressionUrl: String?,
+    expressionId: String,
+    emotion: YukiEmotionCategory,
+    animate: Boolean,
+    size: Dp = 66.dp,
+    onLoadFailed: ((String) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(size)
+            .testTag("yuki_inline_expression_$expressionId")
+    ) {
+        if (!expressionUrl.isNullOrBlank()) {
+            val req = remember(expressionUrl, expressionId) {
+                ImageRequest.Builder(context)
+                    .data(expressionUrl)
+                    .memoryCacheKey("yuki_expr_$expressionId")
+                    .diskCacheKey("yuki_expr_$expressionId")
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .crossfade(animate)
+                    .build()
+            }
+            SubcomposeAsyncImage(
+                model = req,
+                contentDescription = "Yuki expression",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+                error = {
+                    LaunchedEffect(expressionUrl) { onLoadFailed?.invoke(expressionUrl) }
+                    Image(
+                        painter = painterResource(id = emotion.fallbackDrawable),
+                        contentDescription = "Yuki expression",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                },
+                loading = {
+                    Image(
+                        painter = painterResource(id = emotion.fallbackDrawable),
+                        contentDescription = "Yuki expression",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            )
+        } else {
+            Image(
+                painter = painterResource(id = emotion.fallbackDrawable),
+                contentDescription = "Yuki expression",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
@@ -496,7 +564,8 @@ fun YukiAssistantScreen(
                         emotion = currentEmotion,
                         animate = settings.animateExpressions,
                         size = 54.dp,
-                        showHalo = true
+                        showHalo = true,
+                        onLoadFailed = { viewModel.onYukiExpressionLoadFailed(it) }
                     )
 
                     Column(
@@ -625,7 +694,8 @@ fun YukiAssistantScreen(
                         onSelectAnime = onSelectAnime,
                         onConfirmAction = { action -> viewModel.confirmYukiAction(msg.id, action) },
                         onCancelAction = { viewModel.cancelYukiAction(msg.id) },
-                        onPickLanguage = { langCode -> viewModel.selectYukiLanguage(langCode, fromChat = true, echoUserPill = true) }
+                        onPickLanguage = { langCode -> viewModel.selectYukiLanguage(langCode, fromChat = true, echoUserPill = true) },
+                        onExpressionLoadFailed = { failedUrl -> viewModel.onYukiExpressionLoadFailed(failedUrl) }
                     )
                 }
 
@@ -785,7 +855,8 @@ private fun YukiMessageRow(
     onSelectAnime: (Int) -> Unit,
     onConfirmAction: (YukiProposedAction) -> Unit,
     onCancelAction: () -> Unit,
-    onPickLanguage: (String) -> Unit
+    onPickLanguage: (String) -> Unit,
+    onExpressionLoadFailed: (String) -> Unit
 ) {
     val colors = AppTheme.colors
 
@@ -815,33 +886,34 @@ private fun YukiMessageRow(
 
     var spoilerRevealed by remember(msg.id) { mutableStateOf(!msg.spoilerWarning) }
 
-    Row(
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Column(
+        verticalArrangement = Arrangement.spacedBy(9.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        YukiExpressionAvatar(
-            expressionUrl = msg.expressionUrl,
-            expressionId = msg.expressionId,
-            emotion = msg.emotion,
-            animate = animate,
-            size = 48.dp
-        )
-
-        Column(
-            verticalArrangement = Arrangement.spacedBy(9.dp),
-            modifier = Modifier.weight(1f)
+        Surface(
+            color = colors.cardBackground.copy(alpha = 0.92f),
+            shape = RoundedCornerShape(10.dp, 22.dp, 22.dp, 22.dp),
+            border = BorderStroke(0.8.dp, colors.accentPrimary.copy(alpha = 0.24f)),
+            shadowElevation = 4.dp,
+            modifier = Modifier.fillMaxWidth(0.95f)
         ) {
-            Surface(
-                color = colors.cardBackground.copy(alpha = 0.92f),
-                shape = RoundedCornerShape(6.dp, 22.dp, 22.dp, 22.dp),
-                border = BorderStroke(0.8.dp, colors.accentPrimary.copy(alpha = 0.24f)),
-                shadowElevation = 4.dp,
-                modifier = Modifier.fillMaxWidth()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp)
             ) {
+                YukiInlineExpressionSticker(
+                    expressionUrl = msg.expressionUrl,
+                    expressionId = msg.expressionId,
+                    emotion = msg.emotion,
+                    animate = animate,
+                    size = 64.dp,
+                    onLoadFailed = onExpressionLoadFailed
+                )
+
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(horizontal = 15.dp, vertical = 12.dp)
+                    modifier = Modifier.weight(1f)
                 ) {
                     if (msg.spoilerWarning && !spoilerRevealed) {
                         Row(
@@ -884,47 +956,47 @@ private fun YukiMessageRow(
                     }
                 }
             }
+        }
 
-            if (msg.showLanguagePicker) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp)
-                ) {
-                    YukiLanguagePreset.entries.forEach { preset ->
-                        Surface(
-                            onClick = { onPickLanguage(preset.code) },
-                            shape = RoundedCornerShape(999.dp),
-                            color = colors.elevatedSurface.copy(alpha = 0.94f),
-                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.45f)),
-                            shadowElevation = 3.dp,
-                            modifier = Modifier.testTag("yuki_pick_lang_${preset.code}")
-                        ) {
-                            Text(
-                                text = preset.label,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.accentPrimary,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                            )
-                        }
+        if (msg.showLanguagePicker) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+            ) {
+                YukiLanguagePreset.entries.forEach { preset ->
+                    Surface(
+                        onClick = { onPickLanguage(preset.code) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.elevatedSurface.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.45f)),
+                        shadowElevation = 3.dp,
+                        modifier = Modifier.testTag("yuki_pick_lang_${preset.code}")
+                    ) {
+                        Text(
+                            text = preset.label,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.accentPrimary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
                     }
                 }
             }
+        }
 
-            msg.animeCards.forEach { card ->
-                YukiVerifiedAnimeCard(card = card, onClick = { onSelectAnime(card.animeId) })
-            }
+        msg.animeCards.forEach { card ->
+            YukiVerifiedAnimeCard(card = card, onClick = { onSelectAnime(card.animeId) })
+        }
 
-            msg.proposedAction?.let { action ->
-                YukiActionConfirmationCard(
-                    action = action,
-                    onConfirm = { onConfirmAction(action) },
-                    onCancel = onCancelAction
-                )
-            }
+        msg.proposedAction?.let { action ->
+            YukiActionConfirmationCard(
+                action = action,
+                onConfirm = { onConfirmAction(action) },
+                onCancel = onCancelAction
+            )
         }
     }
 }

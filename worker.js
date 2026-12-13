@@ -146,7 +146,7 @@ async function handleGeminiProxy(request, env) {
     const payload = { contents };
     if (body.systemInstruction) {
       payload.systemInstruction = typeof body.systemInstruction === 'string'
-        ? { parts: [{ text: body.systemInstruction.slice(0, 4000) }] }
+        ? { parts: [{ text: body.systemInstruction.slice(0, 12000) }] }
         : body.systemInstruction;
     }
     if (body.generationConfig) payload.generationConfig = body.generationConfig;
