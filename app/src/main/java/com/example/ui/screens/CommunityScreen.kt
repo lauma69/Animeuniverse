@@ -121,7 +121,9 @@ import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.launch
 import com.example.service.CommunityEmojiCacheService
 import com.example.ui.components.AnimeDiscussionSection
+import com.example.ui.components.CommunityAnimeBotDialog
 import com.example.ui.components.RandomAnimeOfTheDaySection
+import com.example.ui.components.SleepingBotFloatingButton
 import com.example.ui.components.TopAnimeCommunitySection
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
@@ -227,6 +229,7 @@ fun CommunityScreen(
     var selectedFallbackGroup by remember { mutableStateOf<CommunityAnimeGroup?>(null) }
     var activeModalJumpTarget by remember { mutableStateOf<NotificationJumpTarget?>(null) }
     var forceLiveChatTab by remember { mutableStateOf(false) }
+    var animeBotOpen by remember { mutableStateOf(false) }
 
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, activeSection) {
@@ -1458,6 +1461,26 @@ fun CommunityScreen(
                         onSuccessCallback = onDone
                     )
                 }
+            )
+        }
+
+        // Floating Sleepy Chibi Anime Finder Bot (wakes to "what" on tap and opens dedicated chat)
+        SleepingBotFloatingButton(
+            isChatOpen = animeBotOpen,
+            onWakeAndOpen = { animeBotOpen = true },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 112.dp)
+        )
+
+        if (animeBotOpen) {
+            CommunityAnimeBotDialog(
+                communityReviews = reviews,
+                onSelectAnime = { animeId ->
+                    animeBotOpen = false
+                    onSelectAnime(animeId)
+                },
+                onDismiss = { animeBotOpen = false }
             )
         }
     }

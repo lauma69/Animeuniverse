@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.77.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.77.0';
+import { createUnifiedFeed } from './feed.js?v=2.79.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.79.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,7 +15,13 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.77.0';
+} from './anime-taste.js?v=2.79.0';
+import {
+  bindCommunityBotFab,
+  closeCommunityBotModal,
+  isCommunityBotModalOpen,
+  renderCommunityBotFabHtml
+} from './community-bot.js?v=2.79.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -15870,6 +15876,7 @@ function renderCommunityScreen() {
     `
     }
     </div>
+    ${renderCommunityBotFabHtml()}
   `;
 }
 
@@ -21497,6 +21504,14 @@ function bindAppEvents() {
     };
   }
 
+  // Community Sleepy Chibi Anime Finder Bot launcher
+  bindCommunityBotFab({
+    getCommunityReviews: () => state.communityReviews,
+    onSelectAnime: (animeId) => {
+      if (animeId > 0) openAnimeDetail(animeId);
+    }
+  });
+
   // In-App Floating Notification Banner click & dismiss
   const inAppBanner = document.getElementById('in-app-notif-banner');
   if (inAppBanner && state.inAppNotifBanner) {
@@ -23771,6 +23786,10 @@ function bindAppEvents() {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (isCommunityBotModalOpen()) {
+      closeCommunityBotModal();
+      return;
+    }
     if (state.contextMenu || state.confirmRemoveHomeAnime) {
       state.contextMenu = null;
       state.confirmRemoveHomeAnime = null;

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.77.0';
+const CACHE_NAME = 'anime-universe-pwa-v2.79.0';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const STATIC_ASSETS = [
   '/',
@@ -9,6 +9,7 @@ const STATIC_ASSETS = [
   '/tauri-api-app.js',
   '/useAndroidBack.js',
   '/anime-taste.js',
+  '/community-bot.js',
   '/app.js',
   '/feed.js',
   '/feed-reels.js',
@@ -18,6 +19,10 @@ const STATIC_ASSETS = [
   '/icon-512.png',
   '/assets/img_login_mascot.png',
   '/assets/sandrone/sandrone.png',
+  '/assets/aistudio/sleepy_05ef3b19.png',
+  '/assets/aistudio/what_d40199d3.png',
+  '/assets/aistudio/surprised_c68b6a3f.png',
+  '/assets/aistudio/here_c80bf7f0.png',
   '/assets/avatar_1.png',
   '/assets/avatar_2.png',
   '/assets/avatar_3.png',
