@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.79.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.79.0';
+import { createUnifiedFeed } from './feed.js?v=2.84.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.84.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,13 +15,25 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.79.0';
+} from './anime-taste.js?v=2.84.0';
 import {
-  bindCommunityBotFab,
   closeCommunityBotModal,
-  isCommunityBotModalOpen,
-  renderCommunityBotFabHtml
-} from './community-bot.js?v=2.79.0';
+  isCommunityBotModalOpen
+} from './community-bot.js?v=2.84.0';
+import {
+  bindYukiCommunityFab,
+  bindYukiSettingsEvents,
+  closeYukiModal,
+  dismissYukiProactiveBanner,
+  ensureYukiInitialized,
+  getYukiSettings,
+  isYukiModalOpen,
+  openYukiModal,
+  registerYukiBridge,
+  renderYukiCommunityFabHtml,
+  renderYukiProactiveBannerHtml,
+  renderYukiSettingsPanelHtml
+} from './yuki-assistant.js?v=2.84.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -14587,7 +14599,8 @@ function renderHomeScreen() {
     `;
   }
 
-  return `${topBar}${weekStripHtml}${bodyHtml}`;
+  const yukiProactiveHtml = renderYukiProactiveBannerHtml();
+  return `${topBar}${yukiProactiveHtml}${weekStripHtml}${bodyHtml}`;
 }
 
 // ============================================================================
@@ -15446,13 +15459,18 @@ function renderCommunityScreen() {
                           ? 'tagged you in Feed Chat'
                           : 'tagged you';
                       const snippet = formatPlainPreviewWithEmojis(n.preview_text || n.content_preview || '');
-                      const commName = isFeedNotif ? 'Feed Chat' : ((n.community_name && !/livtrak/i.test(n.community_name)) ? n.community_name : 'Community');
+                      const isYukiNotif =
+                        n.target_screen === 'yuki' ||
+                        n.metadata?.open_yuki === true ||
+                        n.metadata?.source === 'yuki' ||
+                        String(n.title || '').trim().toLowerCase() === 'yuki';
+                      const commName = isYukiNotif ? 'Yuki' : isFeedNotif ? 'Feed Chat' : ((n.community_name && !/livtrak/i.test(n.community_name)) ? n.community_name : 'Community');
                       return `
                         <button
                           type="button"
                           class="tagged-you-card ${n.is_read ? '' : 'unread'}"
                           data-open-tagged-notif="${escapeHtml(n.id)}"
-                          data-notif-screen="${escapeHtml(isFeedNotif ? 'feed' : (n.target_screen || ''))}"
+                          data-notif-screen="${escapeHtml(isYukiNotif ? 'yuki' : isFeedNotif ? 'feed' : (n.target_screen || ''))}"
                           data-notif-message="${escapeHtml(n.message_id || n.comment_id || '')}"
                           data-notif-anime="${Number(n.anime_id || 0)}"
                           data-notif-title="${escapeHtml(n.anime_title || '')}"
@@ -15876,7 +15894,7 @@ function renderCommunityScreen() {
     `
     }
     </div>
-    ${renderCommunityBotFabHtml()}
+    ${renderYukiCommunityFabHtml()}
   `;
 }
 
@@ -16106,7 +16124,14 @@ function renderSettingsScreen() {
                   title: 'Appearance',
                   sub: `${state.prefs.themeMode === 'DARK' ? 'Dark' : state.prefs.themeMode === 'LIGHT' ? 'Light' : 'System'} • ${getActiveAccentDisplayInfo().label}`
                 },
-                { id: 'PREFERENCES', title: 'Preferences', sub: `Title Language (${state.prefs.titleLanguage})` }
+                { id: 'PREFERENCES', title: 'Preferences', sub: `Title Language (${state.prefs.titleLanguage})` },
+                {
+                  id: 'YUKI',
+                  title: 'Yuki AI Assistant',
+                  sub: getYukiSettings().enabled
+                    ? 'Active • Community & Check-ins'
+                    : 'Disabled • Tap to configure'
+                }
               ]
                 .map(
                   (row) => `
@@ -16121,6 +16146,8 @@ function renderSettingsScreen() {
                 .join('')}
             </div>
           `
+          : cat === 'YUKI'
+          ? renderYukiSettingsPanelHtml()
           : cat === 'NOTIFICATIONS'
           ? `
             <div style="display:flex;flex-direction:column;gap:14px;">
@@ -17340,6 +17367,11 @@ function renderNotificationsScreen() {
                     n.metadata?.screen === 'feed' ||
                     n.metadata?.target_screen === 'feed' ||
                     n.metadata?.subtab === 'chat';
+                  const isYukiNotif =
+                    n.target_screen === 'yuki' ||
+                    n.metadata?.open_yuki === true ||
+                    n.metadata?.source === 'yuki' ||
+                    String(n.title || '').trim().toLowerCase() === 'yuki';
                   const computedTitle =
                     n.title ||
                     (nType === 'thread_reply' || nType === 'reply'
@@ -17355,7 +17387,7 @@ function renderNotificationsScreen() {
                       <button
                         type="button"
                         data-open-notification="${escapeHtml(n.id)}"
-                        data-notif-screen="${escapeHtml(isFeedNotif ? 'feed' : (n.target_screen || ''))}"
+                        data-notif-screen="${escapeHtml(isYukiNotif ? 'yuki' : isFeedNotif ? 'feed' : (n.target_screen || ''))}"
                         data-notif-message="${escapeHtml(n.message_id || n.comment_id || '')}"
                         data-notif-anime="${Number(n.anime_id || 0)}"
                         data-notif-comment="${escapeHtml(n.comment_id || '')}"
@@ -20107,6 +20139,21 @@ function bindAppEvents() {
       setTimeout(() => document.getElementById('inp-discover-search')?.focus(), 50);
     };
   }
+  const yukiProactiveCard = document.getElementById('yuki-proactive-banner-card');
+  if (yukiProactiveCard) {
+    yukiProactiveCard.onclick = (e) => {
+      if (e.target.closest('#btn-yuki-banner-dismiss')) return;
+      openYukiModal();
+    };
+  }
+  const btnYukiBannerDismiss = document.getElementById('btn-yuki-banner-dismiss');
+  if (btnYukiBannerDismiss) {
+    btnYukiBannerDismiss.onclick = (e) => {
+      e.stopPropagation();
+      dismissYukiProactiveBanner();
+      renderApp();
+    };
+  }
 
   const weekStripEl = document.querySelector('.week-strip');
   if (weekStripEl) {
@@ -21221,6 +21268,11 @@ function bindAppEvents() {
       const notifId = btn.getAttribute('data-open-tagged-notif');
       const targetScreen = btn.getAttribute('data-notif-screen') || '';
       const targetMsg = btn.getAttribute('data-notif-message') || '';
+      if (targetScreen === 'yuki') {
+        if (notifId) markNotificationRead(notifId).catch(() => {});
+        openYukiModal();
+        return;
+      }
       if (targetScreen === 'feed') {
         if (notifId) markNotificationRead(notifId).catch(() => {});
         openFeedChatNotification(targetMsg || null);
@@ -21504,13 +21556,8 @@ function bindAppEvents() {
     };
   }
 
-  // Community Sleepy Chibi Anime Finder Bot launcher
-  bindCommunityBotFab({
-    getCommunityReviews: () => state.communityReviews,
-    onSelectAnime: (animeId) => {
-      if (animeId > 0) openAnimeDetail(animeId);
-    }
-  });
+  // Community Floating Yuki AI Companion launcher
+  bindYukiCommunityFab();
 
   // In-App Floating Notification Banner click & dismiss
   const inAppBanner = document.getElementById('in-app-notif-banner');
@@ -22163,6 +22210,9 @@ function bindAppEvents() {
       renderApp();
     };
   });
+  if (state.tab === 'settings' && state.settingsCategory === 'YUKI') {
+    bindYukiSettingsEvents();
+  }
   document.querySelectorAll('[data-set-theme]').forEach((btn) => {
     btn.onclick = () => {
       state.prefs.themeMode = btn.getAttribute('data-set-theme');
@@ -23278,7 +23328,9 @@ function bindAppEvents() {
       const threadId = btn.getAttribute('data-notif-thread') || null;
       const replyId = btn.getAttribute('data-notif-reply') || null;
       await markNotificationRead(notifId);
-      if (animeId > 0) {
+      if (targetScreen === 'yuki') {
+        openYukiModal();
+      } else if (animeId > 0) {
         state.pendingNotificationJump = { animeId, commentId, threadId, replyId };
         await openAnimeDetail(animeId);
       } else if (targetScreen === 'feed') {
@@ -23786,6 +23838,10 @@ function bindAppEvents() {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (isYukiModalOpen()) {
+      closeYukiModal();
+      return;
+    }
     if (isCommunityBotModalOpen()) {
       closeCommunityBotModal();
       return;
@@ -23798,6 +23854,120 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+async function executeYukiLibraryAction(action) {
+  if (!action || !action.type) return;
+  const animeId = Number(action.anime_id || 0);
+  const title = String(action.title || '').trim();
+  const findExisting = () =>
+    (animeId > 0 ? state.vault.find((v) => Number(v.animeId) === animeId) : null) ||
+    (title ? state.vault.find((v) => String(v.title || '').toLowerCase() === title.toLowerCase()) : null);
+
+  try {
+    if (action.type === 'open_anime' && animeId > 0) {
+      closeYukiModal({ skipHistoryBack: true });
+      await openAnimeDetail(animeId);
+      return;
+    }
+    if (action.type === 'remove_from_library') {
+      const target = findExisting();
+      const targetId = target?.animeId || animeId;
+      if (!targetId) {
+        showToast('Could not find that anime in your library.', true);
+        return;
+      }
+      await removeFromVault(targetId);
+      showToast(`Removed ${target?.title || title || 'anime'} from your library.`);
+      renderApp();
+      return;
+    }
+    if (action.type === 'update_rating') {
+      const target = findExisting();
+      if (!target) {
+        showToast('Add this anime to your library before rating it.', true);
+        return;
+      }
+      const nextRating10 = Math.max(1, Math.min(10, Number(action.rating10 || 8)));
+      await saveVaultEntry({ ...target, rating10: nextRating10 }, { addToHome: false });
+      showToast(`Rated ${target.title} ${(nextRating10 / 2).toFixed(1)}★.`);
+      renderApp();
+      return;
+    }
+    if (action.type === 'add_to_library' || action.type === 'update_status') {
+      const rawStatus = String(action.status || 'plan_to_watch').toLowerCase();
+      const normalizedStatus = ['watching', 'completed', 'plan_to_watch', 'on_hold', 'dropped'].includes(rawStatus)
+        ? rawStatus
+        : 'plan_to_watch';
+      const existing = findExisting();
+      if (existing) {
+        await saveVaultEntry({ ...existing, status: normalizedStatus }, { addToHome: normalizedStatus === 'watching' });
+        showToast(`Updated ${existing.title} to ${normalizedStatus.replace(/_/g, ' ')}.`);
+        renderApp();
+        return;
+      }
+      if (animeId <= 0) {
+        showToast('Missing verified AniList ID for this anime.', true);
+        return;
+      }
+      const fromDiscover = state.discover.find((d) => Number(d.animeId) === animeId);
+      let entry = fromDiscover ? { ...fromDiscover } : null;
+      if (!entry) {
+        const resp = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: `query($id: Int) { Media(id: $id, type: ANIME) { id title { english romaji native } coverImage { extraLarge large } format status episodes averageScore countryOfOrigin genres } }`,
+            variables: { id: animeId }
+          })
+        });
+        const json = resp.ok ? await resp.json() : null;
+        const m = json?.data?.Media;
+        if (m) {
+          const resolvedTitle = m.title?.english || m.title?.romaji || title || `Anime #${animeId}`;
+          entry = {
+            animeId: m.id,
+            title: resolvedTitle,
+            titleEnglish: resolvedTitle,
+            titleRomaji: m.title?.romaji || '',
+            titleNative: m.title?.native || '',
+            coverImage: m.coverImage?.extraLarge || m.coverImage?.large || '',
+            format: m.format || 'TV',
+            mediaStatus: m.status || 'FINISHED',
+            totalEpisodes: m.episodes || null,
+            watchedEpisodes: 0,
+            averageScore: m.averageScore || null,
+            countryOfOrigin: m.countryOfOrigin || 'JP',
+            genres: Array.isArray(m.genres) ? m.genres : []
+          };
+        }
+      }
+      if (!entry) {
+        showToast('Could not load verified AniList metadata.', true);
+        return;
+      }
+      await saveVaultEntry(
+        { ...entry, status: normalizedStatus },
+        { addToHome: normalizedStatus === 'watching' }
+      );
+      showToast(`Added ${entry.title} to your library.`);
+      renderApp();
+    }
+  } catch (_) {
+    showToast('Could not complete that library update.', true);
+  }
+}
+
+registerYukiBridge({
+  getBaseUrl: getVaultBaseUrl,
+  getAnonKey: getVaultPublicKey,
+  getSession: () => state.session,
+  getVault: () => state.vault,
+  getCommunityReviews: () => state.communityReviews,
+  openAnimeDetail: (id) => openAnimeDetail(id),
+  showToast: (msg, isErr) => showToast(msg, isErr),
+  onStateUpdated: () => renderApp(),
+  executeLibraryAction: (action) => executeYukiLibraryAction(action)
+});
+
 // Initial Boot, HashRouter & Tauri 2 Android Back Gesture Hook (useAndroidBack)
 appRouterBridge = {
   state,
@@ -23806,6 +23976,10 @@ appRouterBridge = {
   showToast,
   openAnimeDetail,
   syncFirstTimeNotifPopupOverlayDOM,
+  isYukiOpen: () => isYukiModalOpen(),
+  closeYuki: (opts) => closeYukiModal(opts),
+  isCommunityBotOpen: () => isCommunityBotModalOpen(),
+  closeCommunityBot: (opts) => closeCommunityBotModal(opts),
   disconnectDiscussion: () => DiscussionRealtimeManager.disconnect(),
   getFeedSubTab: () => (unifiedFeedInstance ? unifiedFeedInstance.getActiveSubTab() : 'reels'),
   setFeedSubTab: (sub) => {
@@ -23843,12 +24017,17 @@ const runPostPaintStartupFetches = () => {
         NotificationRealtimeManager.ensureConnected();
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
         getUnifiedFeedInstance().syncAuthSession();
+        ensureYukiInitialized(true);
       })
       .catch(() => {
-        if (state.session) loadCloudData(false);
+        if (state.session) {
+          loadCloudData(false);
+          ensureYukiInitialized(true);
+        }
       });
   } else {
     NativeNotificationBridge.detectActualOsPermission();
+    ensureYukiInitialized(false);
   }
 };
 if (typeof window.requestAnimationFrame === 'function') {

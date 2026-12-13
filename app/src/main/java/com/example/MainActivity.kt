@@ -79,6 +79,8 @@ import androidx.navigation.navArgument
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.example.ui.components.CommunityAnimeBotDialog
+import com.example.ui.components.YukiAssistantScreen
 import com.example.ui.screens.AnimeDetailScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.CommunityScreen
@@ -546,7 +548,20 @@ private fun AnimeUniverseMainScaffold(
                         onNavigateToMyList = { navigateToTab(MainNavTab.MyList) },
                         onNavigateToCommunity = { navigateToTab(MainNavTab.Community) },
                         onNavigateToProfile = { navigateToTab(MainNavTab.Profile) },
-                        onOpenQuickSearch = { showQuickSearch = true }
+                        onOpenQuickSearch = { showQuickSearch = true },
+                        onOpenYuki = {
+                            navController.navigate("yuki_assistant") {
+                                launchSingleTop = true
+                            }
+                        }
+                    )
+                }
+
+                composable("yuki_assistant") {
+                    YukiAssistantScreen(
+                        viewModel = viewModel,
+                        onSelectAnime = { id -> navController.navigate("detail/$id") },
+                        onBack = { navController.popBackStack() }
                     )
                 }
 
@@ -572,7 +587,24 @@ private fun AnimeUniverseMainScaffold(
                     CommunityScreen(
                         viewModel = viewModel,
                         onSelectAnime = { id -> navController.navigate("detail/$id") },
-                        onNavigateToProfile = { navigateToTab(MainNavTab.Profile) }
+                        onNavigateToProfile = { navigateToTab(MainNavTab.Profile) },
+                        onOpenAnimeBot = {
+                            navController.navigate("yuki_assistant") {
+                                launchSingleTop = true
+                            }
+                        }
+                    )
+                }
+
+                composable("community_bot") {
+                    val botReviews by viewModel.communityReviews.collectAsState()
+                    CommunityAnimeBotDialog(
+                        communityReviews = botReviews,
+                        onSelectAnime = { animeId ->
+                            navController.popBackStack()
+                            navController.navigate("detail/$animeId")
+                        },
+                        onDismiss = { navController.popBackStack() }
                     )
                 }
 

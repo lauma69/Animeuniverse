@@ -45,6 +45,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +80,7 @@ import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.ui.widgets.ObsidianTopBar
 import com.example.ui.widgets.PosterTrackerCard
 import com.example.ui.widgets.RemoveFromHomeConfirmDialog
+import com.example.ui.components.YukiExpressionAvatar
 import com.example.ui.widgets.TrackingEditorDialog
 import com.example.viewmodel.AnimeViewModel
 import java.time.LocalDate
@@ -109,7 +111,8 @@ fun HomeScreen(
     onNavigateToMyList: () -> Unit,
     onNavigateToCommunity: () -> Unit,
     onNavigateToProfile: () -> Unit = {},
-    onOpenQuickSearch: () -> Unit = {}
+    onOpenQuickSearch: () -> Unit = {},
+    onOpenYuki: () -> Unit = {}
 ) {
     val colors = AppTheme.colors
     val userProfile by viewModel.userProfile.collectAsState()
@@ -121,6 +124,17 @@ fun HomeScreen(
     val selectedDay by viewModel.selectedDay.collectAsState()
     val isRefreshing by viewModel.isHomeRefreshing.collectAsState()
     val homeError by viewModel.homeError.collectAsState()
+    val yukiSettings by viewModel.yukiSettings.collectAsState()
+    val yukiBanner by viewModel.yukiProactiveBanner.collectAsState()
+    val yukiExprUrl by viewModel.yukiCurrentExpressionUrl.collectAsState()
+    val yukiEmotion by viewModel.yukiCurrentEmotion.collectAsState()
+    val yukiExprId by viewModel.yukiCurrentExpressionId.collectAsState()
+
+    LaunchedEffect(userProfile?.id) {
+        if (userProfile != null && yukiSettings.enabled) {
+            viewModel.ensureYukiInitialized()
+        }
+    }
 
     var showAllWeekDays by rememberSaveable { mutableStateOf(true) }
     var contextAnime by remember { mutableStateOf<AnimeEntity?>(null) }
@@ -241,6 +255,57 @@ fun HomeScreen(
                                 )
                             }
                         )
+                    }
+
+                    // Proactive Yuki Check-in Card (only appears when Yuki has a meaningful reason)
+                    if (yukiSettings.enabled && yukiBanner != null) {
+                        item(key = "home_yuki_proactive_banner") {
+                            val banner = yukiBanner!!
+                            Surface(
+                                onClick = {
+                                    viewModel.dismissYukiProactiveBanner()
+                                    onOpenYuki()
+                                },
+                                color = colors.cardBackground.copy(alpha = 0.94f),
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("home_yuki_proactive_card")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.padding(12.dp)
+                                ) {
+                                    YukiExpressionAvatar(
+                                        expressionUrl = banner.expressionUrl,
+                                        expressionId = banner.expressionId,
+                                        emotion = banner.emotion,
+                                        animate = yukiSettings.animateExpressions,
+                                        size = 52.dp
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "YUKI",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 1.2.sp,
+                                            color = colors.accentPrimary
+                                        )
+                                        Text(
+                                            text = banner.message,
+                                            fontSize = 13.sp,
+                                            color = colors.textPrimary,
+                                            maxLines = 2
+                                        )
+                                    }
+                                    TextButton(onClick = { viewModel.dismissYukiProactiveBanner() }) {
+                                        Text("Later", fontSize = 12.sp, color = colors.textMuted)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // "This Week" Section Title + Library Link

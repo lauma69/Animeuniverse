@@ -42,6 +42,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.DeleteForever
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Visibility
@@ -127,6 +129,9 @@ import com.example.ui.widgets.AppSecondaryButton
 import com.example.ui.widgets.CommentDecorationsDialog
 import com.example.ui.widgets.CommentDecorationsTriggerButton
 import com.example.ui.widgets.ObsidianAmbientBackground
+import com.example.model.YukiLanguageHelper
+import com.example.model.YukiLanguagePreset
+import com.example.model.YukiPersonalityIntensity
 import com.example.ui.widgets.RichChangePasswordDialog
 import com.example.util.ErrorSanitizer
 import com.example.viewmodel.AnimeViewModel
@@ -137,6 +142,7 @@ enum class SettingsCategory(
     val testTag: String
 ) {
     ACCOUNT("Account", Icons.Filled.Person, "settings_category_account"),
+    YUKI("Yuki AI Assistant", Icons.Filled.AutoAwesome, "settings_category_yuki"),
     APPEARANCE("Appearance", Icons.Filled.Palette, "settings_category_appearance"),
     PREFERENCES("Preferences", Icons.Filled.Tune, "settings_category_preferences")
 }
@@ -190,6 +196,7 @@ fun SettingsScreen(
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var deletePassword by remember { mutableStateOf("") }
     var deletePasswordVisible by remember { mutableStateOf(false) }
+    val yukiSettings by viewModel.yukiSettings.collectAsState()
 
     val navigateBack: () -> Unit = {
         if (selectedCategory != null) {
@@ -281,6 +288,17 @@ fun SettingsScreen(
                                                 subtitle = profile?.username ?: "Guest mode",
                                                 onClick = { selectedCategory = SettingsCategory.ACCOUNT },
                                                 modifier = Modifier.testTag(SettingsCategory.ACCOUNT.testTag)
+                                            )
+                                            HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.45f), thickness = 1.dp)
+                                            SettingsCategoryRow(
+                                                icon = SettingsCategory.YUKI.icon,
+                                                title = SettingsCategory.YUKI.title,
+                                                subtitle = if (yukiSettings.enabled) "Active • Community & Check-ins" else "Disabled",
+                                                onClick = {
+                                                    viewModel.ensureYukiInitialized()
+                                                    selectedCategory = SettingsCategory.YUKI
+                                                },
+                                                modifier = Modifier.testTag(SettingsCategory.YUKI.testTag)
                                             )
                                             HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.45f), thickness = 1.dp)
                                             SettingsCategoryRow(
@@ -544,6 +562,210 @@ fun SettingsScreen(
                                             leadingIcon = Icons.Filled.DeleteForever,
                                             onClick = { viewModel.clearCatalogCache() },
                                             modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsCategory.YUKI -> {
+                            LazyColumn(
+                                contentPadding = PaddingValues(
+                                    start = AppSpacing.md,
+                                    end = AppSpacing.md,
+                                    top = AppSpacing.xs,
+                                    bottom = 56.dp
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                item {
+                                    SettingsSectionCard(title = "Yuki Assistant", icon = Icons.Filled.AutoAwesome) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Enable Yuki", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text("Show Yuki across Anime Universe", fontSize = 12.sp, color = colors.textSecondary)
+                                            }
+                                            Switch(
+                                                checked = yukiSettings.enabled,
+                                                onCheckedChange = { viewModel.updateYukiSettings(yukiSettings.copy(enabled = it)) },
+                                                modifier = Modifier.testTag("yuki_toggle_enabled")
+                                            )
+                                        }
+                                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 8.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Proactive Conversations", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text("Milestones, follow-ups & watch check-ins", fontSize = 12.sp, color = colors.textSecondary)
+                                            }
+                                            Switch(
+                                                checked = yukiSettings.proactiveEnabled,
+                                                enabled = yukiSettings.enabled,
+                                                onCheckedChange = { viewModel.updateYukiSettings(yukiSettings.copy(proactiveEnabled = it)) },
+                                                modifier = Modifier.testTag("yuki_toggle_proactive")
+                                            )
+                                        }
+                                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 8.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Yuki Notifications", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text("Deliver in-app & push alerts (respects quiet hours)", fontSize = 12.sp, color = colors.textSecondary)
+                                            }
+                                            Switch(
+                                                checked = yukiSettings.notificationsEnabled,
+                                                enabled = yukiSettings.enabled && yukiSettings.proactiveEnabled,
+                                                onCheckedChange = { viewModel.updateYukiSettings(yukiSettings.copy(notificationsEnabled = it)) }
+                                            )
+                                        }
+                                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 8.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Unfinished Anime Reminders", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text("Occasional nudges for shows you're watching", fontSize = 12.sp, color = colors.textSecondary)
+                                            }
+                                            Switch(
+                                                checked = yukiSettings.remindersEnabled,
+                                                enabled = yukiSettings.enabled && yukiSettings.proactiveEnabled,
+                                                onCheckedChange = { viewModel.updateYukiSettings(yukiSettings.copy(remindersEnabled = it)) }
+                                            )
+                                        }
+                                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 8.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Gentle Emotional Check-ins", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text("Opt-in check-in if you mention a rough day", fontSize = 12.sp, color = colors.textSecondary)
+                                            }
+                                            Switch(
+                                                checked = yukiSettings.checkinEnabled,
+                                                enabled = yukiSettings.enabled && yukiSettings.proactiveEnabled,
+                                                onCheckedChange = { viewModel.updateYukiSettings(yukiSettings.copy(checkinEnabled = it)) }
+                                            )
+                                        }
+                                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.4f), modifier = Modifier.padding(vertical = 8.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Expression Animations", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                                                Text("Smooth transitions (turn off for static portrait)", fontSize = 12.sp, color = colors.textSecondary)
+                                            }
+                                            Switch(
+                                                checked = yukiSettings.animateExpressions,
+                                                onCheckedChange = { viewModel.updateYukiSettings(yukiSettings.copy(animateExpressions = it)) },
+                                                modifier = Modifier.testTag("yuki_toggle_animation")
+                                            )
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    SettingsSectionCard(title = "Chat Language", icon = Icons.Filled.AutoAwesome) {
+                                        Text(
+                                            text = "Yuki remembers your chosen language until you change it here or in chat.",
+                                            fontSize = 12.sp,
+                                            color = colors.textSecondary,
+                                            modifier = Modifier.padding(bottom = 10.dp)
+                                        )
+                                        val activeLang = YukiLanguageHelper.normalizeLanguage(yukiSettings.preferredLanguage)
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            YukiLanguagePreset.entries.take(3).forEach { preset ->
+                                                val selected = activeLang == preset.code
+                                                FilterChip(
+                                                    selected = selected,
+                                                    onClick = { viewModel.selectYukiLanguage(preset.code, fromChat = false, echoUserPill = false) },
+                                                    label = { Text(preset.label, fontSize = 12.sp) },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .testTag("yuki_lang_${preset.code}")
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            YukiLanguagePreset.entries.drop(3).forEach { preset ->
+                                                val selected = activeLang == preset.code
+                                                FilterChip(
+                                                    selected = selected,
+                                                    onClick = { viewModel.selectYukiLanguage(preset.code, fromChat = false, echoUserPill = false) },
+                                                    label = { Text(preset.label, fontSize = 12.sp) },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .testTag("yuki_lang_${preset.code}")
+                                                )
+                                            }
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    SettingsSectionCard(title = "Conversation Style", icon = Icons.Filled.Tune) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            YukiPersonalityIntensity.entries.forEach { level ->
+                                                val selected = yukiSettings.personalityIntensity == level
+                                                FilterChip(
+                                                    selected = selected,
+                                                    onClick = { viewModel.updateYukiSettings(yukiSettings.copy(personalityIntensity = level)) },
+                                                    label = { Text(level.label, fontSize = 12.5.sp) },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .testTag("yuki_intensity_${level.key}")
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = yukiSettings.personalityIntensity.description,
+                                            fontSize = 12.sp,
+                                            color = colors.textSecondary
+                                        )
+                                    }
+                                }
+
+                                item {
+                                    SettingsSectionCard(title = "Privacy", icon = Icons.Filled.Shield) {
+                                        Text(
+                                            text = "Yuki automatically learns your anime tastes privately for your account. You can reset your conversation and preferences anytime.",
+                                            fontSize = 12.5.sp,
+                                            color = colors.textSecondary
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        AppSecondaryButton(
+                                            text = "Reset Conversation & Memory",
+                                            onClick = { viewModel.clearYukiMemory() },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("settings_yuki_clear_memory")
                                         )
                                     }
                                 }

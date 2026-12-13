@@ -123,8 +123,8 @@ import com.example.service.CommunityEmojiCacheService
 import com.example.ui.components.AnimeDiscussionSection
 import com.example.ui.components.CommunityAnimeBotDialog
 import com.example.ui.components.RandomAnimeOfTheDaySection
-import com.example.ui.components.SleepingBotFloatingButton
 import com.example.ui.components.TopAnimeCommunitySection
+import com.example.ui.components.YukiCommunityFloatingButton
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
@@ -186,7 +186,8 @@ private fun normalizeCommunityReviewUserKey(review: CommunityReview): String {
 fun CommunityScreen(
     viewModel: AnimeViewModel,
     onSelectAnime: (Int) -> Unit,
-    onNavigateToProfile: () -> Unit = {}
+    onNavigateToProfile: () -> Unit = {},
+    onOpenAnimeBot: () -> Unit = {}
 ) {
     val colors = AppTheme.colors
     val profile by viewModel.userProfile.collectAsState()
@@ -202,6 +203,12 @@ fun CommunityScreen(
     val unreadNotificationCount by viewModel.unreadNotificationCount.collectAsState()
     val isNotificationsLoading by viewModel.isNotificationsLoading.collectAsState()
     val hasMoreNotifications by viewModel.hasMoreNotifications.collectAsState()
+    val yukiSettings by viewModel.yukiSettings.collectAsState()
+    val yukiSleepyUrl by viewModel.yukiSleepyExpressionUrl.collectAsState()
+
+    LaunchedEffect(Unit) {
+        viewModel.ensureYukiInitialized()
+    }
     val dailyRandomAnime by viewModel.dailyRandomAnime.collectAsState()
     val isDailyRandomLoading by viewModel.isDailyRandomLoading.collectAsState()
     val dailyRandomError by viewModel.dailyRandomError.collectAsState()
@@ -229,7 +236,6 @@ fun CommunityScreen(
     var selectedFallbackGroup by remember { mutableStateOf<CommunityAnimeGroup?>(null) }
     var activeModalJumpTarget by remember { mutableStateOf<NotificationJumpTarget?>(null) }
     var forceLiveChatTab by remember { mutableStateOf(false) }
-    var animeBotOpen by remember { mutableStateOf(false) }
 
     val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, activeSection) {
@@ -1464,23 +1470,15 @@ fun CommunityScreen(
             )
         }
 
-        // Floating Sleepy Chibi Anime Finder Bot (wakes to "what" on tap and opens dedicated chat)
-        SleepingBotFloatingButton(
-            isChatOpen = animeBotOpen,
-            onWakeAndOpen = { animeBotOpen = true },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 112.dp)
-        )
-
-        if (animeBotOpen) {
-            CommunityAnimeBotDialog(
-                communityReviews = reviews,
-                onSelectAnime = { animeId ->
-                    animeBotOpen = false
-                    onSelectAnime(animeId)
-                },
-                onDismiss = { animeBotOpen = false }
+        // Floating Yuki AI Character Orb (sleepy float in Community tab -> opens Yuki chat)
+        if (yukiSettings.enabled) {
+            YukiCommunityFloatingButton(
+                sleepyUrl = yukiSleepyUrl,
+                animate = yukiSettings.animateExpressions,
+                onWakeAndOpen = onOpenAnimeBot,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 112.dp)
             )
         }
     }

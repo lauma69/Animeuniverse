@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.79.0';
+const CACHE_NAME = 'anime-universe-pwa-v2.84.0';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const STATIC_ASSETS = [
   '/',
@@ -10,6 +10,7 @@ const STATIC_ASSETS = [
   '/useAndroidBack.js',
   '/anime-taste.js',
   '/community-bot.js',
+  '/yuki-assistant.js',
   '/app.js',
   '/feed.js',
   '/feed-reels.js',

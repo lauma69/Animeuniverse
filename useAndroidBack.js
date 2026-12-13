@@ -309,6 +309,40 @@ export function closeTopmostModalOrOverlay(bridge = activeRouterBridge) {
   const doc = typeof document !== 'undefined' ? document : null;
   const state = bridge?.state || null;
 
+  // -1. Yuki AI Assistant modal (always close first on Back gesture/button)
+  if (typeof bridge?.isYukiOpen === 'function' && bridge.isYukiOpen()) {
+    if (typeof bridge.closeYuki === 'function') {
+      bridge.closeYuki();
+      return true;
+    }
+  }
+  if (doc?.getElementById('yuki-assistant-root')) {
+    const yukiCloseBtn = doc.getElementById('yuki-close-btn');
+    if (yukiCloseBtn) {
+      yukiCloseBtn.click();
+    } else {
+      doc.getElementById('yuki-assistant-root')?.remove();
+    }
+    return true;
+  }
+
+  // 0. Community Anime Scout Bot modal (always close first on Back gesture/button)
+  if (typeof bridge?.isCommunityBotOpen === 'function' && bridge.isCommunityBotOpen()) {
+    if (typeof bridge.closeCommunityBot === 'function') {
+      bridge.closeCommunityBot();
+      return true;
+    }
+  }
+  if (doc?.getElementById('comm-bot-modal-root')) {
+    const botCloseBtn = doc.getElementById('comm-bot-close-btn');
+    if (botCloseBtn) {
+      botCloseBtn.click();
+    } else {
+      doc.getElementById('comm-bot-modal-root')?.remove();
+    }
+    return true;
+  }
+
   // 1. First-time notification permission modal
   if (state?.showFirstTimeNotifPopup || doc?.getElementById('first-time-notif-backdrop')) {
     if (state) {
@@ -549,6 +583,30 @@ function attachHashRouterListeners(bridge) {
   const handleHistoryChange = (event) => {
     if (event && event.state && typeof event.state.depth === 'number') {
       historyDepth = event.state.depth;
+    }
+    // If the Yuki AI Assistant modal is open when browser/PWA Back is pressed, close it cleanly first
+    if (
+      (typeof activeRouterBridge?.isYukiOpen === 'function' && activeRouterBridge.isYukiOpen()) ||
+      document.getElementById('yuki-assistant-root')
+    ) {
+      if (typeof activeRouterBridge?.closeYuki === 'function') {
+        activeRouterBridge.closeYuki({ skipHistoryBack: true });
+      } else {
+        document.getElementById('yuki-close-btn')?.click();
+      }
+      return;
+    }
+    // If the Community Anime Scout modal is open when browser/PWA Back is pressed, close it cleanly first
+    if (
+      (typeof activeRouterBridge?.isCommunityBotOpen === 'function' && activeRouterBridge.isCommunityBotOpen()) ||
+      document.getElementById('comm-bot-modal-root')
+    ) {
+      if (typeof activeRouterBridge?.closeCommunityBot === 'function') {
+        activeRouterBridge.closeCommunityBot({ skipHistoryBack: true });
+      } else {
+        document.getElementById('comm-bot-close-btn')?.click();
+      }
+      return;
     }
     const currentHash = window.location.hash || '#/home';
     if (currentHash === lastKnownHash && !event) return;
