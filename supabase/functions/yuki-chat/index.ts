@@ -341,13 +341,19 @@ async function callGemini(apiKey: string, model: string, systemInstruction: stri
     });
     if (res.status === 429) return { ok: false as const, status: 429, code: "QUOTA_EXCEEDED", error: "Gemini quota reached. Try again shortly." };
     const raw = await res.json().catch(() => null);
-    if (!res.ok || !raw) return { ok: false as const, status: 502, code: "UPSTREAM_ERROR", error: raw?.error?.message || `Gemini HTTP ${res.status}` };
+    if (!res.ok || !raw) {
+      const errMsg = String(raw?.error?.message || `Gemini HTTP ${res.status}`);
+      const modelUnavailable =
+        res.status === 404 ||
+        /no longer available|not found|not supported for generateContent|deprecated/i.test(errMsg);
+      return { ok: false as const, status: 502, code: "UPSTREAM_ERROR", error: errMsg, modelUnavailable };
+    }
     const txt = (raw?.candidates?.[0]?.content?.parts || []).map((p: { text?: string }) => p?.text || "").join("").trim();
     const s = txt.indexOf("{"), e = txt.lastIndexOf("}");
     try {
       const obj = JSON.parse(s >= 0 && e > s ? txt.slice(s, e + 1) : txt);
       if (!obj?.message) return { ok: false as const, status: 502, code: "INVALID_OUTPUT", error: "Empty AI reply." };
-      return { ok: true as const, data: obj };
+      return { ok: true as const, data: obj, model };
     } catch {
       return { ok: false as const, status: 502, code: "INVALID_OUTPUT", error: "Malformed AI JSON." };
     }
@@ -359,6 +365,29 @@ async function callGemini(apiKey: string, model: string, systemInstruction: stri
   } finally {
     clearTimeout(timer);
   }
+}
+
+const YUKI_DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const YUKI_FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
+
+async function callGeminiWithFallback(
+  apiKey: string,
+  preferredModel: string,
+  systemInstruction: string,
+  contents: Turn[],
+  temp: number,
+) {
+  const candidates = Array.from(new Set([preferredModel, ...YUKI_FALLBACK_MODELS].map((m) => m.trim()).filter(Boolean)));
+  let lastResult: Awaited<ReturnType<typeof callGemini>> | null = null;
+  for (const candidate of candidates) {
+    const res = await callGemini(apiKey, candidate, systemInstruction, contents, temp);
+    if (res.ok) return res;
+    lastResult = res;
+    if (!("modelUnavailable" in res) || !res.modelUnavailable) {
+      return res;
+    }
+  }
+  return lastResult!;
 }
 
 Deno.serve(async (req: Request) => {
@@ -373,7 +402,7 @@ Deno.serve(async (req: Request) => {
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
     const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
     const geminiKey = (Deno.env.get("GEMINI_API_KEY") ?? "").trim();
-    const model = (Deno.env.get("YUKI_GEMINI_MODEL") ?? "gemini-2.5-flash").trim();
+    const model = (Deno.env.get("YUKI_GEMINI_MODEL") ?? YUKI_DEFAULT_MODEL).trim();
 
     if (!geminiKey) return jsonRes({ ok: false, code: "GEMINI_KEY_REQUIRED", error: "GEMINI_API_KEY secret missing in Supabase Edge Functions." }, 503);
 
@@ -476,11 +505,11 @@ Deno.serve(async (req: Request) => {
       { role: "user", parts: userParts },
     ];
 
-    let ai = await callGemini(geminiKey, model, systemInstruction, contents, 0.78);
+    let ai = await callGeminiWithFallback(geminiKey, model, systemInstruction, contents, 0.78);
     if (!ai.ok) return jsonRes({ ok: false, code: ai.code, error: ai.error }, ai.status);
 
     if (isRepetitive(String(ai.data.message), recentModels)) {
-      const retry = await callGemini(geminiKey, model, `${systemInstruction}\nCRITICAL: Rewrite freshly without repetition or generic filler.`, contents, 0.92);
+      const retry = await callGeminiWithFallback(geminiKey, ai.model || model, `${systemInstruction}\nCRITICAL: Rewrite freshly without repetition or generic filler.`, contents, 0.92);
       if (retry.ok) ai = retry;
     }
 

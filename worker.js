@@ -32,11 +32,10 @@ function reconstructVault(s0, s1, s2, len, seedByte) {
 
 const ALLOWED_PROXY_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD']);
 const ALLOWED_GEMINI_MODELS = new Set([
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
   'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
-  'gemini-1.5-flash',
-  'gemini-1.5-pro'
+  'gemini-2.5-pro'
 ]);
 
 async function handleSupabaseProxy(request, env) {
@@ -134,7 +133,7 @@ async function handleGeminiProxy(request, env) {
       });
     }
     const body = rawBodyText ? JSON.parse(rawBodyText) : {};
-    const requestedModel = String(body.model || 'gemini-2.5-flash').trim();
+    const requestedModel = String(body.model || 'gemini-3.5-flash-lite').trim();
     if (!ALLOWED_GEMINI_MODELS.has(requestedModel)) {
       return new Response(JSON.stringify({ error: 'Disallowed or unsupported Gemini model identifier.' }), {
         status: 400,
