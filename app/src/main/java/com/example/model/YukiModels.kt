@@ -186,16 +186,40 @@ data class YukiUserSettings(
     val preferredLanguage: String = ""
 )
 
-data class YukiMemoryProfile(
-    val favoriteAnime: List<String> = emptyList(),
-    val favoriteGenres: List<String> = emptyList(),
-    val dislikedGenres: List<String> = emptyList(),
-    val favoriteCharacters: List<String> = emptyList(),
-    val previousRecommendations: List<String> = emptyList(),
-    val ongoingTopics: List<String> = emptyList(),
-    val conversationPreferences: String = "",
-    val moodNote: String = ""
+data class YukiMemoryItem(
+    val value: String,
+    val topic: String = "general",
+    val confidence: String = "medium",
+    val updatedAt: String = ""
 )
+
+data class YukiMemoryProfile(
+    val profile: Map<String, String> = emptyMap(),
+    val likes: List<YukiMemoryItem> = emptyList(),
+    val dislikes: List<YukiMemoryItem> = emptyList(),
+    val interests: List<YukiMemoryItem> = emptyList(),
+    val communicationPreferences: Map<String, String> = emptyMap(),
+    val behaviouralObservations: List<YukiMemoryItem> = emptyList(),
+    val goals: List<YukiMemoryItem> = emptyList(),
+    val socialContext: List<YukiMemoryItem> = emptyList(),
+    val ongoingProjects: List<YukiMemoryItem> = emptyList(),
+    val importantMemories: List<YukiMemoryItem> = emptyList(),
+    val temporaryContext: List<YukiMemoryItem> = emptyList(),
+    val lastUpdated: String = ""
+) {
+    val totalCount: Int
+        get() = profile.size +
+            communicationPreferences.size +
+            likes.size +
+            dislikes.size +
+            interests.size +
+            behaviouralObservations.size +
+            goals.size +
+            socialContext.size +
+            ongoingProjects.size +
+            importantMemories.size +
+            temporaryContext.size
+}
 
 data class YukiUserStatePayload(
     val memory: YukiMemoryProfile = YukiMemoryProfile(),
@@ -256,6 +280,10 @@ data class YukiChatMessage(
     val proposedAction: YukiProposedAction? = null,
     val isProactive: Boolean = false,
     val showLanguagePicker: Boolean = false,
+    val isLimitedOffline: Boolean = false,
+    val isError: Boolean = false,
+    val errorCode: String? = null,
+    val retryQuery: String? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -267,6 +295,14 @@ data class YukiProactiveBanner(
     val reason: String?,
     val animeId: Int? = null
 )
+
+enum class YukiConnectionIssue(val key: String) {
+    NONE("none"),
+    OFFLINE("offline"),
+    TIMEOUT("timeout"),
+    RATE_LIMITED("rate_limited"),
+    API_ERROR("api_error")
+}
 
 data class YukiReplyResult(
     val ok: Boolean,
@@ -282,5 +318,8 @@ data class YukiReplyResult(
     val memoryUpdated: Boolean = false,
     val skipped: Boolean = false,
     val errorCode: String? = null,
-    val proactiveReason: String? = null
+    val proactiveReason: String? = null,
+    val connectionIssue: YukiConnectionIssue = YukiConnectionIssue.NONE,
+    val isLiveResponse: Boolean = false,
+    val isLimitedOffline: Boolean = false
 )

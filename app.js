@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.87.1';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.87.1';
+import { createUnifiedFeed } from './feed.js?v=2.88.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.88.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.87.1';
+} from './anime-taste.js?v=2.88.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.87.1';
+} from './community-bot.js?v=2.88.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -31,9 +31,10 @@ import {
   openYukiModal,
   registerYukiBridge,
   renderYukiCommunityFabHtml,
+  renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.87.1';
+} from './yuki-assistant.js?v=2.88.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -15398,7 +15399,7 @@ function renderCommunityScreen() {
 
   return `
     ${topBar}
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+    <div class="community-controls-row">
       <div class="community-view-switcher" id="community-view-switcher" role="tablist" aria-label="Community Sections">
         <span class="community-view-slider" id="community-view-slider" aria-hidden="true"></span>
         <button type="button" role="tab" aria-selected="${viewTab === 'feed' ? 'true' : 'false'}" class="community-view-tab ${viewTab === 'feed' ? 'active' : ''}" data-comm-view-tab="feed">
@@ -15415,11 +15416,14 @@ function renderCommunityScreen() {
           Top
         </button>
       </div>
-      ${
-        viewTab === 'tagged' && unreadTaggedCount > 0
-          ? `<button type="button" class="capsule-pill active" id="btn-comm-tagged-mark-all">Mark all read</button>`
-          : ''
-      }
+      <div class="community-controls-actions">
+        ${
+          viewTab === 'tagged' && unreadTaggedCount > 0
+            ? `<button type="button" class="capsule-pill active" id="btn-comm-tagged-mark-all">Mark all read</button>`
+            : ''
+        }
+        ${renderYukiInlineTriggerHtml()}
+      </div>
     </div>
 
     <div class="community-section-stage ${stageSlideClass}" id="community-section-stage">
@@ -15782,16 +15786,16 @@ function renderCommunityScreen() {
                       </div>
                     </div>
 
-                    <div style="display:flex;align-items:center;justify-content:space-between;padding-top:2px;gap:10px;">
-                      <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                    <div class="community-card-footer">
+                      <div class="community-card-author">
                         <div style="display:inline-flex;align-items:center;">${stackedAvatarsHtml}</div>
                         <span style="font-size:13.5px;font-weight:500;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                           ${escapeHtml(lead?.username || 'Member')}${extraContributors > 0 ? ` +${extraContributors}` : ''}
                         </span>
                       </div>
 
-                      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                        <span style="font-size:12.5px;color:var(--text-muted);">${escapeHtml(formatReviewDate(grp.latest_updated_at))}</span>
+                      <div class="community-card-actions">
+                        <span class="community-card-date">${escapeHtml(formatReviewDate(grp.latest_updated_at))}</span>
                         ${
                           state.session
                             ? (() => {

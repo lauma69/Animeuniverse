@@ -14,9 +14,15 @@
 const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
 const YUKI_CHAT_HISTORY_KEY = 'au_yuki_chat_history_v1';
-const YUKI_EXPR_TTL_MS = 20 * 60 * 1000;
+const YUKI_PROACTIVE_TS_KEY = 'au_yuki_proactive_ts_v1';
+const YUKI_EXPR_TTL_MS = 12 * 60 * 60 * 1000;
+const YUKI_PROACTIVE_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+const YUKI_RETRY_BACKOFF_MS = 650;
+const YUKI_EDGE_TIMEOUT_MS = 12000;
+const YUKI_PROXY_TIMEOUT_MS = 14000;
 const YUKI_MAX_PERSISTED_MESSAGES = 40;
 const YUKI_BUCKETS = ['yuki_bot_emojis', 'yuki-bot-emojis'];
+const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 
 const FALLBACK_ASSETS = {
   neutral: '/assets/aistudio/what_d40199d3.png',
@@ -412,15 +418,60 @@ function buildInitialYukiMessages(preferredLang) {
 }
 
 const DEFAULT_MEMORY = {
-  favorite_anime: [],
-  favorite_genres: [],
-  disliked_genres: [],
-  favorite_characters: [],
-  previous_recommendations: [],
-  ongoing_topics: [],
-  conversation_preferences: '',
-  mood_note: ''
+  profile: {},
+  likes: [],
+  dislikes: [],
+  interests: [],
+  communication_preferences: {},
+  behavioural_observations: [],
+  goals: [],
+  social_context: [],
+  ongoing_projects: [],
+  important_memories: [],
+  temporary_context: [],
+  last_updated: ''
 };
+
+function normalizeStructuredMemory(raw) {
+  const base = {
+    profile: {},
+    likes: [],
+    dislikes: [],
+    interests: [],
+    communication_preferences: {},
+    behavioural_observations: [],
+    goals: [],
+    social_context: [],
+    ongoing_projects: [],
+    important_memories: [],
+    temporary_context: [],
+    last_updated: ''
+  };
+  if (!raw || typeof raw !== 'object') return base;
+  const arrSections = [
+    'likes', 'dislikes', 'interests', 'behavioural_observations', 'goals',
+    'social_context', 'ongoing_projects', 'important_memories', 'temporary_context'
+  ];
+  if (raw.profile && typeof raw.profile === 'object' && !Array.isArray(raw.profile)) {
+    base.profile = { ...raw.profile };
+  }
+  if (raw.communication_preferences && typeof raw.communication_preferences === 'object' && !Array.isArray(raw.communication_preferences)) {
+    base.communication_preferences = { ...raw.communication_preferences };
+  }
+  for (const sec of arrSections) {
+    if (Array.isArray(raw[sec])) {
+      base[sec] = raw[sec]
+        .map((item) => {
+          if (typeof item === 'string') return { value: item, confidence: 'confirmed', updated_at: '' };
+          if (item && typeof item === 'object' && item.value) return { ...item };
+          return null;
+        })
+        .filter(Boolean);
+    }
+  }
+  if (typeof raw.last_updated === 'string') base.last_updated = raw.last_updated;
+  return base;
+}
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -812,7 +863,7 @@ function resolveMessageWithBucketEmojis({
       if (fuzzy?.url) return { id: fuzzy.id, url: fuzzy.url };
     }
     const tokEmotion =
-      cleanTok && (VALID_EMOTIONS.includes(cleanTok) || cleanTok === 'neutral') ? cleanTok : fallbackEmotion;
+      cleanTok && (VALID_EMOTIONS.has(cleanTok) || cleanTok === 'neutral') ? cleanTok : fallbackEmotion;
 
     // Pick from effectiveCatalog (respecting category, related emotions, and avoiding duplicates within same message)
     let pool = effectiveCatalog.filter((e) => e.category === tokEmotion && !usedInMsg.has(e.id));
@@ -1105,6 +1156,12 @@ export const yukiStore = {
   pushedHistory: false,
   isSending: false,
   requestSeq: 0,
+  connectionState: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online',
+  lastConnectionIssue: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'none',
+  initPromise: null,
+  preloadedExprUrls: new Set(),
+  lastSentText: '',
+  lastSentAt: 0,
   langMenuOpen: false,
   expressions: [],
   expressionsFetchedAt: 0,
@@ -1289,187 +1346,311 @@ async function listBucketRecursive(baseUrl, anonKey, token, bucket, prefix = '',
   return out;
 }
 
-export async function ensureYukiInitialized(force = false) {
-  const bridge = yukiStore.bridge;
-  if (!bridge) return;
-  const baseUrl = bridge.getBaseUrl?.() || '';
-  const anonKey = bridge.getAnonKey?.() || '';
-  const session = bridge.getSession?.() || null;
+function isBrowserOnline() {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine !== false;
+}
 
-  // 1. Hydrate expression catalog from localStorage or Supabase
-  if (!yukiStore.expressions.length) {
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller ? controller.signal : options.signal
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function classifyConnectionFailure(err, res = null) {
+  if (!isBrowserOnline()) return 'offline';
+  if (res) {
+    if (res.status === 429) return 'rate_limited';
+    if (res.status >= 400) return 'api_error';
+  }
+  const errName = String(err?.name || '').toLowerCase();
+  const errMsg = String(err?.message || '').toLowerCase();
+  if (errName === 'aborterror' || errMsg.includes('timeout') || errMsg.includes('timed out') || errMsg.includes('abort')) {
+    return 'timeout';
+  }
+  if (errMsg.includes('network') || errMsg.includes('offline') || errMsg.includes('internet')) {
+    return isBrowserOnline() ? 'api_error' : 'offline';
+  }
+  return err ? 'api_error' : 'none';
+}
+
+let networkListenersRegistered = false;
+function registerNetworkListeners() {
+  if (networkListenersRegistered || typeof window === 'undefined' || !window.addEventListener) return;
+  networkListenersRegistered = true;
+  window.addEventListener('online', () => {
+    yukiStore.connectionState = 'online';
+    yukiStore.lastConnectionIssue = 'none';
+    syncYukiModalDom();
+    if (!yukiStore.expressions.length) {
+      ensureYukiInitialized(false);
+    }
+  });
+  window.addEventListener('offline', () => {
+    yukiStore.connectionState = 'offline';
+    yukiStore.lastConnectionIssue = 'offline';
+    syncYukiModalDom();
+  });
+}
+
+async function warmYukiExpressionCache(expressions) {
+  if (!Array.isArray(expressions) || !expressions.length || !isBrowserOnline()) return;
+  const targets = expressions
+    .filter((e) => e?.url && !String(e.url).startsWith('/assets/') && !yukiStore.brokenExprUrls.has(e.url) && !yukiStore.preloadedExprUrls.has(e.url))
+    .slice(0, 28);
+  if (!targets.length) return;
+
+  targets.forEach((t) => yukiStore.preloadedExprUrls.add(t.url));
+
+  if (typeof caches !== 'undefined' && caches?.open) {
     try {
-      const cached = JSON.parse(safeStorageGet(YUKI_EXPR_CACHE_KEY) || 'null');
-      if (cached && Array.isArray(cached.items) && cached.items.length) {
-        yukiStore.expressions = cached.items.map((e) => ({
-          ...e,
-          category: normalizeEmotion(e.category || inferCategoryFromPath(e.storage_path || e.id))
-        }));
-        yukiStore.expressionsFetchedAt = Number(cached.fetchedAt || 0);
+      const cache = await caches.open(EMOJI_CACHE_NAME);
+      for (const expr of targets) {
+        try {
+          const hit = await cache.match(expr.url);
+          if (hit) continue;
+          const resp = await fetchWithTimeout(expr.url, { method: 'GET', mode: 'cors' }, 8000);
+          if (resp && resp.ok) {
+            await cache.put(expr.url, resp.clone());
+          }
+        } catch (_) {}
       }
+      return;
     } catch (_) {}
   }
 
-  const exprStale = !yukiStore.expressions.length || Date.now() - yukiStore.expressionsFetchedAt > YUKI_EXPR_TTL_MS;
-  if ((force || exprStale) && baseUrl && anonKey) {
-    const token = session?.accessToken || anonKey;
-    let fetched = [];
-    try {
-      const rpcRes = await fetch(`${baseUrl}/rest/v1/rpc/get_yuki_expressions`, {
-        method: 'POST',
-        headers: { apikey: anonKey, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: '{}'
-      });
-      if (rpcRes.ok) {
-        const json = await rpcRes.json();
-        const arr = Array.isArray(json?.expressions) ? json.expressions : Array.isArray(json) ? json : [];
-        fetched = arr
-          .filter((e) => e?.id && e?.storage_path)
-          .map((e) => {
-            const rawCat = String(e.category || '').trim().toLowerCase();
-            const cat = rawCat && rawCat !== 'neutral' ? normalizeEmotion(rawCat) : inferCategoryFromPath(e.storage_path);
-            return {
-              id: String(e.id),
-              storage_path: String(e.storage_path),
-              category: cat,
-              url: buildStorageUrl(baseUrl, e.bucket_name || 'yuki_bot_emojis', e.storage_path)
-            };
-          });
-      }
-    } catch (_) {}
-
-    if (!fetched.length) {
-      for (const bucket of YUKI_BUCKETS) {
-        fetched = await listBucketRecursive(baseUrl, anonKey, token, bucket);
-        if (fetched.length) break;
-      }
-      if (!fetched.length && session?.accessToken && token !== anonKey) {
-        for (const bucket of YUKI_BUCKETS) {
-          fetched = await listBucketRecursive(baseUrl, anonKey, anonKey, bucket);
-          if (fetched.length) break;
-        }
-      }
-    }
-
-    if (fetched.length) {
-      yukiStore.expressions = fetched;
-      yukiStore.expressionsFetchedAt = Date.now();
-      safeStorageSet(YUKI_EXPR_CACHE_KEY, JSON.stringify({ fetchedAt: yukiStore.expressionsFetchedAt, items: fetched }));
-      const welcome = yukiStore.messages[0];
-      if (welcome && !welcome.isUser && (!welcome.expressionUrl || welcome.expressionUrl.startsWith('/assets/'))) {
-        welcome.expressionUrl = resolveYukiExpressionUrl(welcome.expressionId, welcome.emotion);
-      }
-      updateCommunityFabImage();
-    }
+  if (typeof Image !== 'undefined') {
+    targets.slice(0, 14).forEach((expr) => {
+      try {
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = expr.url;
+      } catch (_) {}
+    });
   }
+}
 
-  yukiStore.expressionUrl = resolveYukiExpressionUrl(yukiStore.expressionId, yukiStore.emotion);
+export function ensureYukiInitialized(force = false) {
+  registerNetworkListeners();
+  if (!force && yukiStore.initPromise) {
+    return yukiStore.initPromise;
+  }
+  const run = (async () => {
+    const bridge = yukiStore.bridge;
+    if (!bridge) return;
+    const baseUrl = bridge.getBaseUrl?.() || '';
+    const anonKey = bridge.getAnonKey?.() || '';
+    const session = bridge.getSession?.() || null;
 
-  // 2. Fetch user's private settings, memory & server recent_context for cross-device continuity
-  if (session?.accessToken && (force || yukiStore.initializedForUserId !== session.userId)) {
-    yukiStore.initializedForUserId = session.userId;
-    try {
-      const stateRes = await fetch(`${baseUrl}/rest/v1/rpc/get_yuki_state`, {
-        method: 'POST',
-        headers: { apikey: anonKey, Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
-        body: '{}'
-      });
-      if (stateRes.ok) {
-        const data = await stateRes.json();
-        if (data?.profile_json) yukiStore.memory = { ...DEFAULT_MEMORY, ...data.profile_json };
-        if (data?.user_settings) {
-          const prevLang = normalizeYukiLanguage(yukiStore.settings.preferred_language);
-          const remoteLang = normalizeYukiLanguage(data.user_settings.preferred_language);
-          yukiStore.settings = {
-            ...DEFAULT_SETTINGS,
-            ...data.user_settings,
-            preferred_language: remoteLang || prevLang
-          };
-          writeLocalSettings(yukiStore.settings);
+    // 1. Hydrate expression catalog from localStorage first (zero Supabase calls!)
+    if (!yukiStore.expressions.length) {
+      try {
+        const cached = JSON.parse(safeStorageGet(YUKI_EXPR_CACHE_KEY) || 'null');
+        if (cached && Array.isArray(cached.items) && cached.items.length) {
+          yukiStore.expressions = cached.items.map((e) => ({
+            ...e,
+            category: normalizeEmotion(e.category || inferCategoryFromPath(e.storage_path || e.id))
+          }));
+          yukiStore.expressionsFetchedAt = Number(cached.fetchedAt || 0);
         }
+      } catch (_) {}
+    }
 
-        const hasOnlyDefaultGreeting =
-          yukiStore.messages.length === 1 &&
-          (yukiStore.messages[0].id === 'yuki_welcome' || yukiStore.messages[0].id?.startsWith('yuki_fresh_'));
-
-        // Hydrate server recent_context when local history only has the placeholder welcome
-        const serverTurns = Array.isArray(data?.recent_context) ? data.recent_context : [];
-        if (hasOnlyDefaultGreeting && serverTurns.length > 0 && yukiStore.settings.preferred_language) {
-          const hydrated = serverTurns
-            .filter((t) => t && typeof t.text === 'string' && t.text.trim())
-            .slice(-24)
-            .map((t, idx) => {
-              const isUser = t.role === 'user';
-              const em = normalizeEmotion(t.emotion || 'neutral');
-              const exprId = String(t.expression || em);
+    const exprStale = !yukiStore.expressions.length || Date.now() - yukiStore.expressionsFetchedAt > YUKI_EXPR_TTL_MS;
+    if ((force || exprStale) && baseUrl && anonKey && isBrowserOnline()) {
+      const token = session?.accessToken || anonKey;
+      let fetched = [];
+      try {
+        const rpcRes = await fetchWithTimeout(
+          `${baseUrl}/rest/v1/rpc/get_yuki_expressions`,
+          {
+            method: 'POST',
+            headers: { apikey: anonKey, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: '{}'
+          },
+          8000
+        );
+        if (rpcRes.ok) {
+          const json = await rpcRes.json();
+          const arr = Array.isArray(json?.expressions) ? json.expressions : Array.isArray(json) ? json : [];
+          fetched = arr
+            .filter((e) => e?.id && e?.storage_path)
+            .map((e) => {
+              const rawCat = String(e.category || '').trim().toLowerCase();
+              const cat = rawCat && rawCat !== 'neutral' ? normalizeEmotion(rawCat) : inferCategoryFromPath(e.storage_path);
               return {
-                id: `yuki_srv_${idx}_${Date.now()}`,
-                isUser,
-                text: String(t.text).trim(),
-                emotion: em,
-                expressionId: exprId,
-                expressionUrl: isUser ? null : resolveYukiExpressionUrl(exprId, em),
-                spoilerWarning: false,
-                spoilerRevealed: true,
-                animeCards: [],
-                proposedAction: null,
-                isProactive: false,
-                showLanguagePicker: false
+                id: String(e.id),
+                storage_path: String(e.storage_path),
+                category: cat,
+                url: buildStorageUrl(baseUrl, e.bucket_name || 'yuki_bot_emojis', e.storage_path)
               };
             });
-          if (hydrated.length) {
-            yukiStore.messages = hydrated;
-            persistChatMessages(hydrated);
-            syncYukiModalDom();
-          }
-        } else if (
-          yukiStore.settings.preferred_language &&
-          yukiStore.messages.length === 1 &&
-          yukiStore.messages[0].id === 'yuki_welcome' &&
-          yukiStore.messages[0].showLanguagePicker
-        ) {
-          yukiStore.messages = buildInitialYukiMessages(yukiStore.settings.preferred_language);
-          yukiStore.messages[0].expressionUrl = resolveYukiExpressionUrl('smug', 'smug');
-          persistChatMessages(yukiStore.messages);
-          syncYukiModalDom();
         }
+      } catch (_) {}
 
-        if (data?.emotional_state) {
-          yukiStore.emotion = normalizeEmotion(data.emotional_state);
+      if (!fetched.length) {
+        for (const bucket of YUKI_BUCKETS) {
+          fetched = await listBucketRecursive(baseUrl, anonKey, token, bucket);
+          if (fetched.length) break;
         }
-        if (data?.last_expression_id) {
-          yukiStore.expressionId = data.last_expression_id;
-          yukiStore.expressionUrl = resolveYukiExpressionUrl(data.last_expression_id, yukiStore.emotion);
+        if (!fetched.length && session?.accessToken && token !== anonKey) {
+          for (const bucket of YUKI_BUCKETS) {
+            fetched = await listBucketRecursive(baseUrl, anonKey, anonKey, bucket);
+            if (fetched.length) break;
+          }
         }
       }
-    } catch (_) {}
 
-    if (!yukiStore.checkedProactiveThisSession && yukiStore.settings.enabled && yukiStore.settings.proactive_enabled) {
-      yukiStore.checkedProactiveThisSession = true;
-      checkYukiProactive();
+      if (fetched.length) {
+        yukiStore.expressions = fetched;
+        yukiStore.expressionsFetchedAt = Date.now();
+        safeStorageSet(YUKI_EXPR_CACHE_KEY, JSON.stringify({ fetchedAt: yukiStore.expressionsFetchedAt, items: fetched }));
+        const welcome = yukiStore.messages[0];
+        if (welcome && !welcome.isUser && (!welcome.expressionUrl || welcome.expressionUrl.startsWith('/assets/'))) {
+          welcome.expressionUrl = resolveYukiExpressionUrl(welcome.expressionId, welcome.emotion);
+        }
+        updateCommunityFabImage();
+      }
     }
-  }
+
+    if (yukiStore.expressions.length) {
+      warmYukiExpressionCache(yukiStore.expressions);
+    }
+
+    yukiStore.expressionUrl = resolveYukiExpressionUrl(yukiStore.expressionId, yukiStore.emotion);
+
+    // 2. Fetch user's private settings, memory & server recent_context when online
+    if (session?.accessToken && isBrowserOnline() && (force || yukiStore.initializedForUserId !== session.userId)) {
+      yukiStore.initializedForUserId = session.userId;
+      try {
+        const stateRes = await fetchWithTimeout(
+          `${baseUrl}/rest/v1/rpc/get_yuki_state`,
+          {
+            method: 'POST',
+            headers: { apikey: anonKey, Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
+            body: '{}'
+          },
+          8000
+        );
+        if (stateRes.ok) {
+          const data = await stateRes.json();
+          if (data?.profile_json) yukiStore.memory = normalizeStructuredMemory(data.profile_json);
+          if (data?.user_settings) {
+            const prevLang = normalizeYukiLanguage(yukiStore.settings.preferred_language);
+            const remoteLang = normalizeYukiLanguage(data.user_settings.preferred_language);
+            yukiStore.settings = {
+              ...DEFAULT_SETTINGS,
+              ...data.user_settings,
+              preferred_language: remoteLang || prevLang
+            };
+            writeLocalSettings(yukiStore.settings);
+          }
+
+          const hasOnlyDefaultGreeting =
+            yukiStore.messages.length === 1 &&
+            (yukiStore.messages[0].id === 'yuki_welcome' || yukiStore.messages[0].id?.startsWith('yuki_fresh_'));
+
+          const serverTurns = Array.isArray(data?.recent_context) ? data.recent_context : [];
+          if (hasOnlyDefaultGreeting && serverTurns.length > 0 && yukiStore.settings.preferred_language) {
+            const hydrated = serverTurns
+              .filter((t) => t && typeof t.text === 'string' && t.text.trim())
+              .slice(-24)
+              .map((t, idx) => {
+                const isUser = t.role === 'user';
+                const em = normalizeEmotion(t.emotion || 'neutral');
+                const exprId = String(t.expression || em);
+                return {
+                  id: `yuki_srv_${idx}_${Date.now()}`,
+                  isUser,
+                  text: String(t.text).trim(),
+                  emotion: em,
+                  expressionId: exprId,
+                  expressionUrl: isUser ? null : resolveYukiExpressionUrl(exprId, em),
+                  spoilerWarning: false,
+                  spoilerRevealed: true,
+                  animeCards: [],
+                  proposedAction: null,
+                  isProactive: false,
+                  showLanguagePicker: false
+                };
+              });
+            if (hydrated.length) {
+              yukiStore.messages = hydrated;
+              persistChatMessages(hydrated);
+              syncYukiModalDom();
+            }
+          } else if (
+            yukiStore.settings.preferred_language &&
+            yukiStore.messages.length === 1 &&
+            yukiStore.messages[0].id === 'yuki_welcome' &&
+            yukiStore.messages[0].showLanguagePicker
+          ) {
+            yukiStore.messages = buildInitialYukiMessages(yukiStore.settings.preferred_language);
+            yukiStore.messages[0].expressionUrl = resolveYukiExpressionUrl('smug', 'smug');
+            persistChatMessages(yukiStore.messages);
+            syncYukiModalDom();
+          }
+
+          if (data?.emotional_state) {
+            yukiStore.emotion = normalizeEmotion(data.emotional_state);
+          }
+          if (data?.last_expression_id) {
+            yukiStore.expressionId = data.last_expression_id;
+            yukiStore.expressionUrl = resolveYukiExpressionUrl(data.last_expression_id, yukiStore.emotion);
+          }
+        }
+      } catch (_) {}
+
+      if (!yukiStore.checkedProactiveThisSession && yukiStore.settings.enabled && yukiStore.settings.proactive_enabled) {
+        yukiStore.checkedProactiveThisSession = true;
+        checkYukiProactive();
+      }
+    }
+  })().finally(() => {
+    yukiStore.initPromise = null;
+  });
+
+  yukiStore.initPromise = run;
+  return run;
 }
 
 export async function checkYukiProactive() {
   const bridge = yukiStore.bridge;
   const session = bridge?.getSession?.();
-  if (!session?.accessToken || !yukiStore.settings.enabled || !yukiStore.settings.proactive_enabled) return;
+  if (!session?.accessToken || !yukiStore.settings.enabled || !yukiStore.settings.proactive_enabled || !isBrowserOnline()) return;
+  const lastCheck = Number(safeStorageGet(YUKI_PROACTIVE_TS_KEY) || 0);
+  if (Date.now() - lastCheck < YUKI_PROACTIVE_COOLDOWN_MS) return;
   const baseUrl = bridge.getBaseUrl?.() || '';
   const anonKey = bridge.getAnonKey?.() || '';
   if (!baseUrl) return;
+  safeStorageSet(YUKI_PROACTIVE_TS_KEY, String(Date.now()));
 
   try {
-    const res = await fetch(`${baseUrl}/functions/v1/yuki-chat`, {
-      method: 'POST',
-      headers: { apikey: anonKey, Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: 'proactive',
-        local_hour: new Date().getHours(),
-        send_notification: Boolean(yukiStore.settings.notifications_enabled),
-        preferred_language: normalizeYukiLanguage(yukiStore.settings.preferred_language) || 'en'
-      })
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/functions/v1/yuki-chat`,
+      {
+        method: 'POST',
+        headers: { apikey: anonKey, Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'proactive',
+          local_hour: new Date().getHours(),
+          send_notification: Boolean(yukiStore.settings.notifications_enabled),
+          preferred_language: normalizeYukiLanguage(yukiStore.settings.preferred_language) || 'en'
+        })
+      },
+      10000
+    );
     const data = await res.json().catch(() => null);
     if (res.ok && data?.ok && !data.skipped && data.message) {
       const emotion = normalizeEmotion(data.emotion);
@@ -1594,8 +1775,40 @@ export function selectYukiLanguage(langCode, { fromChat = true, echoUserPill = t
   syncYukiModalDom();
 }
 
+export async function updateYukiMemory(nextProfile) {
+  const normalized = normalizeStructuredMemory(nextProfile);
+  yukiStore.memory = normalized;
+  const bridge = yukiStore.bridge;
+  const session = bridge?.getSession?.();
+  if (session?.accessToken && isBrowserOnline()) {
+    try {
+      const res = await fetchWithTimeout(
+        `${bridge.getBaseUrl()}/rest/v1/rpc/update_yuki_memory`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: bridge.getAnonKey(),
+            Authorization: `Bearer ${session.accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ p_profile: normalized })
+        },
+        8000
+      );
+      if (res.ok) {
+        const updated = await res.json().catch(() => null);
+        if (updated && typeof updated === 'object') {
+          yukiStore.memory = normalizeStructuredMemory(updated);
+        }
+      }
+    } catch (_) {}
+  }
+  bridge?.onStateUpdated?.();
+  return yukiStore.memory;
+}
+
 export async function clearYukiMemory() {
-  yukiStore.memory = { ...DEFAULT_MEMORY };
+  yukiStore.memory = normalizeStructuredMemory(DEFAULT_MEMORY);
   yukiStore.recentExprIds = [];
   yukiStore.emotion = 'neutral';
   yukiStore.expressionId = 'neutral';
@@ -1731,157 +1944,7 @@ function shouldIncludeLibraryContext(cleanMessage, topic) {
   return /\b(watchlist|my list|my library|anime|watching|completed|plan to watch|dropped|episodes?|recommend|suggest)\b/.test(lower);
 }
 
-const CLOUDFLARE_GEMINI_FALLBACK_URL = 'https://animeuniverse.pages.dev/api/gemini';
 
-async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
-  const bridge = yukiStore.bridge;
-  const vault = bridge?.getVault?.() || [];
-  const topic = inferConversationTopic(yukiStore.messages);
-  const includeLibrary = shouldIncludeLibraryContext(cleanMessage, topic);
-  const recentAssistant = getRecentAssistantReplies(yukiStore.messages, 6);
-
-  const watching = vault.filter((v) => v.status === 'watching').slice(0, 6).map((v) => v.title).join(', ');
-  const completedCount = vault.filter((v) => v.status === 'completed').length;
-  const usableCatalog = getUsableCatalog();
-  const exprCatalogList = usableCatalog
-    .slice(0, 50)
-    .map((e) => `${e.id} (${e.category})`)
-    .join(', ');
-
-  const systemInstruction = [
-    'You are Yuki, an intelligent, sharp, genuinely tsundere anime companion inside Anime Universe.',
-    buildYukiLanguageInstruction(effectiveLang),
-    'CORE PRIORITY ORDER (NEVER VIOLATE): Understanding -> Accuracy -> Relevance -> Personality -> Emoji.',
-    'INTERNAL 8-STEP PIPELINE:',
-    '1. Understand exact user intent and question first. 2. Resolve pronouns and follow-ups ("it", "that", "why?", "kya?", "then?") using full conversation history. 3. Classify tone (factual, technical, casual, direct command, banter, serious, frustrated). 4. Form an accurate, direct answer (admit uncertainty honestly instead of inventing facts). 5. Apply Yuki\'s authentic tsundere voice WITHOUT blocking accuracy. 6. Decide selectively whether include_emoji should be true or false (do NOT attach an emoji to every message; set false on plain factual/neutral replies). 7. Pick an exact ID from the real yuki_bot_emojis catalog when include_emoji is true. 8. Return a clean, natural reply with ZERO generic filler questions.',
-    'STRICT ACCURACY & COMMAND EXECUTION:',
-    '- Answer the actual question directly. Never dodge with jokes, teasing, or unrelated questions.',
-    '- Execute direct commands immediately (e.g., "Roast karo" -> deliver an actual clever playful roast; "Kuchh nhi karna" -> natural idle tsundere reaction without asking what they plan to do; "Kya?" -> clarify your previous message directly).',
-    '- Match natural response length: short and punchy for casual banter, full and detailed for factual/technical questions.',
-    'ELIMINATE CHATBOT CLICHES (BANNED UNLESS GENUINELY APPROPRIATE):',
-    '- NEVER output filler like "What should we do next?", "Ab kya scene hai?", "Next kya scene hai?", "Tell me more.", "What are you thinking?", "Okay, got it!", "Anything else?", "So, what next?", or "Ab ispe tum kya karne ka soch rahe ho?".',
-    '- Do NOT end every message with a question. Do NOT start every message with "Hmph" or "Yuki:".',
-    `AUTHENTIC TSUNDERE PERSONALITY (${yukiStore.settings.personality_intensity || 'classic'}):`,
-    '- Sassy, slightly arrogant, witty, playfully argumentative, sarcastic when warranted, occasionally unimpressed, occasionally kind without being overly sweet or robotic.',
-    '- When the user is frustrated, distressed, or serious: immediately drop the teasing and be calm, grounded, and genuinely helpful.',
-    '- Handle ANY topic naturally (coding, science, daily life, jokes, debates, anime) — never force conversations back to anime or ask unsolicited "Still watching X?" questions.',
-    includeLibrary
-      ? `USER LIBRARY (reference ONLY if relevant to the user's question): ${vault.length} tracked (${completedCount} completed). Watching: ${watching || 'none'}.`
-      : 'Do NOT mention the user watchlist or anime library in this reply.',
-    recentAssistant.length
-      ? `ANTI-REPETITION (NEVER reuse these recent replies, openings, or phrasing):\n${recentAssistant.map((r) => `- ${r}`).join('\n')}`
-      : '',
-    exprCatalogList
-      ? `DYNAMIC CHARACTER EMOJI SYSTEM (real yuki_bot_emojis IDs — NEVER invent IDs): ${exprCatalogList}\n` +
-        'Use these images in TWO natural ways based on situation & reaction:\n' +
-        '  1) INLINE INSIDE SENTENCES (emoji_mode: "inline"): Embed 1 (max 2) [[emoji:<exact_id>]] tokens right inside your sentence for banter, teasing, smug remarks, sarcasm, light blushing, laughs, or playful replies. Example: "Obviously I knew that [[emoji:<id>]] — did you actually doubt me?"\n' +
-        '  2) NORMAL REACTION STICKER (emoji_mode: "sticker"): Leave [[emoji:...]] OUT of your text and set "expression" to an exact ID for big standalone reactions (anger, shock/surprised, worried/comfort, sad, celebrating, sleepy yawn).\n' +
-        '  3) NONE (emoji_mode: "none"): Plain text with NO emojis for heavy factual/technical answers or neutral turns.'
-      : 'No yuki_bot_emojis assets are currently loaded; set include_emoji to false and emoji_mode to "none".',
-    `Recently used expressions (avoid repeating): ${yukiStore.recentExprIds.join(', ') || 'none'}.`,
-    'Do NOT use Unicode face emojis (😏 😂 😳 etc.) — use [[emoji:<exact_id>]] or emoji_mode: "sticker" instead.',
-    'NEVER invent anime scores/episodes. If genuinely recommending anime, list exact real titles in suggested_anime_queries (max 3), otherwise [].',
-    'Return ONLY valid JSON: {"message": string, "emotion": "neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief", "expression": string, "include_emoji": boolean, "emoji_mode": "inline|sticker|none", "spoiler_warning": boolean, "suggested_anime_queries": string[]}.'
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const contents = buildNormalizedGeminiContents(yukiStore.messages, cleanMessage);
-
-  const endpoints = [];
-  if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
-    endpoints.push('/api/gemini');
-    if (window.location.origin !== 'https://animeuniverse.pages.dev') {
-      endpoints.push(CLOUDFLARE_GEMINI_FALLBACK_URL);
-    }
-  } else {
-    endpoints.push(CLOUDFLARE_GEMINI_FALLBACK_URL);
-  }
-
-  const callProxy = async (extraInstruction, temperature) => {
-    const payloadStr = JSON.stringify({
-      model: 'gemini-2.5-flash',
-      systemInstruction: extraInstruction ? `${systemInstruction}\n${extraInstruction}` : systemInstruction,
-      contents,
-      generationConfig: {
-        temperature,
-        maxOutputTokens: 900,
-        responseMimeType: 'application/json'
-      }
-    });
-
-    for (const url of endpoints) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payloadStr
-        });
-        if (!res.ok) continue;
-        const data = await res.json().catch(() => null);
-        const rawText = String(data?.text || '').trim();
-        if (!rawText) continue;
-
-        let cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-        const sIdx = cleaned.indexOf('{');
-        const eIdx = cleaned.lastIndexOf('}');
-        if (sIdx >= 0 && eIdx > sIdx) cleaned = cleaned.slice(sIdx, eIdx + 1);
-        const parsed = JSON.parse(cleaned);
-        if (parsed?.message) return parsed;
-      } catch (_) {}
-    }
-    return null;
-  };
-
-  try {
-    let parsed = await callProxy('', 0.78);
-    if (!parsed) return null;
-
-    if (isTooSimilarToRecent(parsed.message, recentAssistant) || isGenericChatbotFiller(parsed.message)) {
-      const retry = await callProxy(
-        `CRITICAL: Your previous draft "${parsed.message}" was repetitive or generic filler. Directly answer "${cleanMessage}" accurately with fresh phrasing and NO trailing filler question.`,
-        0.92
-      );
-      if (retry?.message) parsed = retry;
-    }
-
-    const emotion = normalizeEmotion(parsed.emotion);
-    const modelInclude = typeof parsed.include_emoji === 'boolean' ? parsed.include_emoji : null;
-    const rawMode = String(parsed.emoji_mode || '').toLowerCase();
-    const modelMode = ['inline', 'sticker', 'none'].includes(rawMode) ? rawMode : null;
-    const resolved = resolveMessageWithBucketEmojis({
-      rawText: String(parsed.message).trim(),
-      emotion,
-      userMessage: cleanMessage,
-      preferredExpressionId: parsed.expression || null,
-      modelSuggestedInclude: modelInclude,
-      modelSuggestedMode: modelMode
-    });
-
-    const animeCards = [];
-    const queries = Array.isArray(parsed.suggested_anime_queries) ? parsed.suggested_anime_queries.slice(0, 3) : [];
-    for (const q of queries) {
-      const found = await searchVerifiedAniList(String(q), null, 1);
-      if (found[0] && !animeCards.some((c) => c.animeId === found[0].animeId)) {
-        animeCards.push(found[0]);
-      }
-    }
-
-    return {
-      text: resolved.text,
-      emotion,
-      expressionId: resolved.expressionId,
-      expressionUrl: resolved.expressionUrl,
-      showExpression: resolved.showExpression,
-      inlineEmojis: resolved.inlineEmojis,
-      spoilerWarning: Boolean(parsed.spoiler_warning),
-      animeCards,
-      proposedAction: null
-    };
-  } catch {
-    return null;
-  }
-}
 
 function detectAniListGenre(lower) {
   if (/\b(romance|romcom|love|dating|shoujo|pyar|pyaar|romantic)\b/.test(lower)) return 'Romance';
@@ -1918,7 +1981,13 @@ function pickLocalizedList(lang, map, recentReplies, seedText) {
   return pickNonRepetitive(list, recentReplies, seedText);
 }
 
-function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang = 'en', intensity = 'classic') {
+function buildLocalConversationalReply(
+  cleanMessage,
+  historyMessages,
+  activeLang = 'en',
+  intensity = 'classic',
+  connectionIssue = 'none'
+) {
   const lower = String(cleanMessage || '').toLowerCase().trim();
   const lang = normalizeYukiLanguage(activeLang) || 'en';
   const recentAssistant = getRecentAssistantReplies(historyMessages, 8);
@@ -2714,55 +2783,183 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
     return { text: '', emotion: 'curious', shouldSearchAnime: true };
   }
 
-  // 13. General open conversation — HONEST when live AI is offline, ZERO generic chatbot filler!
+  // 13. General open conversation — HONEST & natural when connection/live AI is unavailable, ZERO robotic fallback phrases!
   const isQuestion =
     lower.endsWith('?') ||
     cleanMessage.endsWith('？') ||
-    /^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|kya|kyun|kaise|kaun|kab|kahan|explain|define)\b/.test(lower);
+    /^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|kya|kyun|kaise|kaun|kab|kahan|explain|define|batao|bata)\b/.test(lower);
 
-  return {
-    text: pickLocalizedList(
+  const issue = String(connectionIssue || 'none').toLowerCase();
+
+  let fallbackText;
+  if (isQuestion) {
+    if (issue === 'rate_limited') {
+      fallbackText = pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Itni tezi mein sawaal? Thoda saans lo—abhi rate limit hit ho gayi, ek minute baad phir pucho.',
+            'Slow down—itni speed se requests mat bhejo. Ek moment ruk ke pucho, tab check karti hoon.'
+          ],
+          hi: ['थोड़ा धीरे—अभी लगातार अनुरोधों की सीमा पूरी हो गई है, एक पल बाद फिर पूछना।'],
+          ja: ['ちょっとペース早すぎ。少し間を置いてからもう一回聞いてみて。'],
+          es: ['Baja un cambio—llegamos al límite por ahora. Pregúntame de nuevo en un momento.'],
+          en: [
+            'Easy—you hit the request limit for a moment. Give it a quick breather and ask again.',
+            'Slow down a second. Requests are throttled right now—try again shortly.'
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      );
+    } else if (issue === 'timeout') {
+      fallbackText = pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Response beech mein atak gaya aur main tukka maar ke galat jawab nahi dungi. Ek second baad dobara pucho.',
+            'Lookup timeout ho gaya—pakka fact check karne ke liye thoda stable signal chahiye.'
+          ],
+          hi: ['जवाब आने में समय ज़्यादा लग गया और मैं बिना जाँचे अंदाज़ा नहीं लगाऊँगी। थोड़ी देर में फिर पूछो।'],
+          ja: ['確認の途中でタイムアウトしちゃった。当てずっぽうで答えるのは嫌だから、少し待ってもう一回聞いて。'],
+          es: ['La consulta tardó demasiado y no pienso inventar el dato. Vuelve a intentarlo en un momento.'],
+          en: [
+            "That lookup timed out before I could verify it, and I'm not about to guess. Try hitting me again in a second.",
+            'The response hung mid-check—give it another shot rather than trusting a wild guess.'
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      );
+    } else if (issue === 'api_error') {
+      fallbackText = pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Hmm, iska exact answer abhi confirm nahi kar sakti—bina verify kiye galat detail dena mera kaam nahi.',
+            'Abhi live verification respond nahi kar rahi, isliye ispe tukka nahi marungi. Thodi der baad try karo.',
+            'Honestly, iska pakka fact abhi check nahi ho paa raha—guess karne se better hai seedha bolna.'
+          ],
+          hi: ['अभी इसकी सटीक पुष्टि नहीं हो पा रही है, और मैं बिना आधार के अंदाज़ा नहीं लगाऊँगी।'],
+          ja: ['今は正確な確認が取れないんだ。適当なことを言って誤魔化すわけにはいかないしね。'],
+          es: ['Ahora mismo no puedo confirmar ese dato con seguridad, y no voy a improvisar respuestas.'],
+          en: [
+            "Hmm, I can't confirm the exact answer right now—and I'm not going to make up facts just to sound smart.",
+            "I'd rather admit I can't verify that at the moment than feed you bogus info. Try again once it clears up.",
+            "Can't double-check that right now, and guessing isn't my style."
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      );
+    } else {
+      fallbackText = pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Abhi connection unavailable hai. Pakka answer dene ke liye connection chahiye.',
+            'Hmm, iska exact answer abhi confirm nahi kar sakti—bina network ke tukka nahi marungi.',
+            'Abhi signal gayab hai, aur bina check kiye main galat gyaan nahi chipkaungi.',
+            'Connection wapas aane do, phir iska sahi jawab seedha verify karke batati hoon.'
+          ],
+          hi: [
+            'अभी कनेक्शन उपलब्ध नहीं है। पक्का जवाब देने के लिए कनेक्शन चाहिए।',
+            'बिना कनेक्शन के मैं अंदाज़ा नहीं लगाऊँगी—सही जानकारी जाँच कर ही बताऊँगी।'
+          ],
+          ja: [
+            '今ネットにつながってないから、確実な答えは確認できないんだよね。戻ったらちゃんと調べるよ。',
+            '接続がない状態で適当なことは言えないし、戻ってからもう一回聞いて。'
+          ],
+          es: [
+            'Ahora mismo no hay conexión disponible, y necesito conexión para darte un dato seguro.',
+            'Sin conexión no puedo confirmar eso—y sabes que no voy a inventarte una respuesta.'
+          ],
+          en: [
+            "Can't reach the network right now—I'd need a live connection to give you a real answer.",
+            "Hmm, I can't verify the exact answer while we're disconnected, and I won't bluff one.",
+            "Connection's out at the moment, so I'm not guessing that. Ask again once you're back online.",
+            'I need an active connection to check that properly—not making things up out of thin air.'
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      );
+    }
+  } else {
+    fallbackText = pickLocalizedList(
       lang,
       {
-        hinglish: isQuestion
-          ? [
-              'Abhi live Gemini server connected nahi hai toh main offline mode mein hoon—andaza laga ke galat answer nahi dungi. Live AI active hote hi pucho, proper answer mil jaayega.',
-              'Offline fallback mein iska exact factual answer verify nahi kar sakti, aur fake gyaan dena mera style nahi. Live AI connect hone do phir seedha bataungi.'
-            ]
-          : [
-              'Fair point. Ispe toh mere paas sarcastic comeback bhi nahi hai—makes sense.',
-              'Theek hai, samajh gayi. Har baat pe zabardasti follow-up question puchna zaroori nahi hota.',
-              'Honestly, valid baat hai. Aaj kaafi sensible lag rahe ho, surprise kar diya.'
-            ],
-        hi: isQuestion
-          ? ['अभी लाइव Gemini सर्वर जुड़ा नहीं है, इसलिए मैं गलत अंदाज़ा नहीं लगाऊँगी। लाइव AI चालू होते ही दोबारा पूछो, सटीक जवाब दूँगी।']
-          : ['सही बात है, इसमें कोई उल्टा तर्क नहीं बनता।', 'ठीक है, समझ गई।'],
-        ja: isQuestion
-          ? ['今はオフラインモードだから、適当な推測で答えるのはやめておくね。ライブAIがつながったらちゃんと答えるよ。']
-          : ['なるほどね、そこは素直に一理あると思う。', '了解。わざわざ無理に話を広げなくてもいいよね。'],
-        es: isQuestion
-          ? ['Ahora mismo estoy en modo sin conexión porque el servidor Gemini no responde, así que prefiero no inventar la respuesta. En cuanto se conecte, pregúntamelo otra vez.']
-          : ['Buen punto. Ni siquiera tengo réplica sarcástica para eso—tiene sentido.', 'Anotado. No hace falta forzar preguntas después de todo.'],
-        en: isQuestion
-          ? [
-              "I'm running in offline fallback right now because the live Gemini server isn't connected, so I won't guess or make up an answer to that. Once live AI is active, ask me again and I'll give you the full breakdown.",
-              "Can't verify that accurately while live AI is disconnected—and I'd rather tell you straight than bluff. Connect the Gemini backend and hit me with that question again."
-            ]
-          : [
-              "Fair point. I don't even have a sarcastic comeback for that—it actually tracks.",
-              'Alright, noted. Not every statement needs a dramatic follow-up.',
-              "Honestly, that makes sense. Didn't expect you to sound that reasonable today."
-            ]
+        hinglish: [
+          'Fair point. Ispe toh mere paas sarcastic comeback bhi nahi hai—makes sense.',
+          'Theek hai, samajh gayi. Har baat pe zabardasti lamba lecture dena zaroori nahi.',
+          'Honestly, valid baat hai. Aaj kaafi sensible lag rahe ho, surprise kar diya.',
+          'Noted. Agar kuch specific check karwana ho toh seedha bolo.'
+        ],
+        hi: ['सही बात है, इसमें कोई उल्टा तर्क नहीं बनता।', 'ठीक है, समझ गई।'],
+        ja: ['なるほどね、そこは素直に一理あると思う。', '了解。わざわざ無理に話を広げなくてもいいよね。'],
+        es: ['Buen punto. Ni siquiera tengo réplica sarcástica para eso—tiene sentido.', 'Anotado. No hace falta forzar preguntas después de todo.'],
+        en: [
+          "Fair point. I don't even have a sarcastic comeback for that—it actually tracks.",
+          'Alright, noted. Not every remark needs a dramatic speech back.',
+          "Honestly, that makes sense. Didn't expect you to sound that reasonable today.",
+          "Got it. If there's something specific you want checked, just say it straight."
+        ]
       },
       recentAssistant,
       cleanMessage
-    ),
-    emotion: isQuestion ? 'thinking' : 'neutral',
+    );
+  }
+
+  return {
+    text: fallbackText,
+    emotion: isQuestion ? (issue === 'rate_limited' ? 'annoyed' : 'thinking') : 'neutral',
     shouldSearchAnime: false
   };
 }
 
-async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en') {
+function lookupCachedAnimeInfo(cleanMessage, vault = [], commReviews = [], lang = 'en') {
+  const lower = String(cleanMessage || '').toLowerCase().trim();
+  if (lower.length < 3) return null;
+
+  const asksSpecificLiveDetail = /\b(exact date|release date|air date|when does|episode count|how many episodes|total episodes|voice actor|studio|director|cast|ending|spoiler)\b/.test(lower);
+
+  const matchedVault = (vault || []).find((item) => {
+    const t = String(item?.title || '').trim().toLowerCase();
+    return t.length >= 3 && (lower.includes(t) || t.split(/\s+/).filter((w) => w.length >= 4).every((w) => lower.includes(w)));
+  });
+
+  if (matchedVault) {
+    const statusLabel = String(matchedVault.status || 'tracked').replace(/_/g, ' ');
+    const epInfo = Number(matchedVault.watchedEpisodes) > 0 ? `, ${matchedVault.watchedEpisodes} eps watched` : '';
+    const ratingInfo = Number(matchedVault.rating) > 0 ? `, rated ${matchedVault.rating}/10` : '';
+    const summaryEn = `From your saved library (cached, not live lookup): **${matchedVault.title}** is marked **${statusLabel}**${epInfo}${ratingInfo}.` +
+      (asksSpecificLiveDetail ? " I can't verify extra outside details right now without a live connection." : '');
+    const summaryHinglish = `Tumhari saved library (cached data, live lookup nahi) ke hisaab se **${matchedVault.title}** abhi **${statusLabel}** mein hai${epInfo}${ratingInfo}.` +
+      (asksSpecificLiveDetail ? ' Baaki external details bina live connection ke verify nahi kar sakti.' : '');
+    return {
+      text: normalizeYukiLanguage(lang) === 'hinglish' ? summaryHinglish : summaryEn,
+      emotion: 'thinking'
+    };
+  }
+
+  const matchedComm = (commReviews || []).find((r) => {
+    const t = String(r?.anime_title || '').trim().toLowerCase();
+    return t.length >= 4 && lower.includes(t);
+  });
+
+  if (matchedComm) {
+    const note = String(matchedComm.review_notes || '').trim().slice(0, 110);
+    const stars = matchedComm.rating ? ` (rated ${(Number(matchedComm.rating) / 2).toFixed(1)}★ by community)` : '';
+    const text = normalizeYukiLanguage(lang) === 'hinglish'
+      ? `Cached community notes mein **${matchedComm.anime_title}** mila${stars}${note ? `: "${note}"` : '.'} Live stats ke liye connection chahiye.`
+      : `From cached community notes (not live lookup), **${matchedComm.anime_title}** appears${stars}${note ? `: "${note}"` : '.'} I'd need a live connection to verify current external facts.`;
+    return { text, emotion: 'curious' };
+  }
+
+  return null;
+}
+
+async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en', connectionIssue = 'none') {
   const bridge = yukiStore.bridge;
   const vault = bridge?.getVault?.() || [];
   const commReviews = bridge?.getCommunityReviews?.() || [];
@@ -2894,13 +3091,19 @@ async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en') {
     }
   }
 
+  // Cached library / community lookup before network fallback (clearly distinguished from live facts)
+  const cachedLookup = lookupCachedAnimeInfo(cleanMessage, vault, commReviews, lang);
+  if (cachedLookup) {
+    return makeReply(cachedLookup.text, cachedLookup.emotion);
+  }
+
   // Run context-aware conversation engine first
-  const conv = buildLocalConversationalReply(cleanMessage, yukiStore.messages, lang, intensity);
+  const conv = buildLocalConversationalReply(cleanMessage, yukiStore.messages, lang, intensity, connectionIssue);
   if (!conv.shouldSearchAnime) {
     return makeReply(conv.text, conv.emotion);
   }
 
-  // Explicit anime intent: Community reviews + Live AniList lookup
+  // Explicit anime intent: Community reviews + Live AniList lookup (only hit AniList if browser is online)
   const detectedGenre = detectAniListGenre(lower);
   const query = extractAnimeSearchQuery(cleanMessage);
   const cards = [];
@@ -2927,7 +3130,7 @@ async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en') {
   }
 
   const needed = 3 - cards.length;
-  if (needed > 0 && (query.length >= 2 || detectedGenre)) {
+  if (needed > 0 && isBrowserOnline() && (query.length >= 2 || detectedGenre)) {
     const searchArg = detectedGenre && query.toLowerCase() === detectedGenre.toLowerCase() ? null : query.length >= 2 ? query : null;
     const anilist = await searchVerifiedAniList(searchArg, detectedGenre, needed + 2);
     for (const c of anilist) {
@@ -3001,9 +3204,60 @@ async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en') {
   );
 }
 
+function buildHonestErrorDetail(errorCode, rawServerError, lang) {
+  const norm = normalizeYukiLanguage(lang) || 'en';
+  if (errorCode === 'GEMINI_KEY_REQUIRED') {
+    return norm === 'hinglish'
+      ? 'Gemini API key Supabase Edge Function secrets mein configured nahi hai (`GEMINI_KEY_REQUIRED`). Server secret add karne ke baad Retry karo.'
+      : 'Gemini AI is not configured on the server (`GEMINI_KEY_REQUIRED`). Add `GEMINI_API_KEY` in Supabase Edge Function secrets and retry.';
+  }
+  if (errorCode === 'RATE_LIMITED' || errorCode === 'QUOTA_EXCEEDED') {
+    return rawServerError || (norm === 'hinglish' ? 'Rate limit hit ho gaya hai. Thode seconds ruk kar Retry karo.' : 'Rate limit or Gemini quota reached. Pause briefly and tap Retry.');
+  }
+  if (errorCode === 'TIMEOUT') {
+    return norm === 'hinglish' ? 'Gemini AI se response aane mein timeout ho gaya. Phir se Retry karo.' : 'The Gemini AI request timed out before finishing. Tap Retry to send again.';
+  }
+  if (errorCode === 'UNAUTHORIZED') {
+    return norm === 'hinglish' ? 'Yuki AI se baat karne ke liye sign in zaroori hai (session expire ho sakti hai).' : 'Please sign in to your Anime Universe account to chat with Yuki AI.';
+  }
+  return rawServerError || (norm === 'hinglish' ? 'Live Gemini AI abhi respond nahi kar paa raha. Thodi der mein Retry karo.' : 'Live Gemini AI could not complete that request right now. Tap Retry to try again.');
+}
+
+async function refreshYukiMemoryFromServer() {
+  const bridge = yukiStore.bridge;
+  const session = bridge?.getSession?.();
+  if (!session?.accessToken || !isBrowserOnline()) return;
+  try {
+    const res = await fetchWithTimeout(
+      `${bridge.getBaseUrl()}/rest/v1/rpc/get_yuki_state`,
+      {
+        method: 'POST',
+        headers: { apikey: bridge.getAnonKey(), Authorization: `Bearer ${session.accessToken}`, 'Content-Type': 'application/json' },
+        body: '{}'
+      },
+      7000
+    );
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data?.profile_json) {
+        yukiStore.memory = normalizeStructuredMemory(data.profile_json);
+        bridge.onStateUpdated?.();
+      }
+    }
+  } catch (_) {}
+}
+
 async function sendYukiChatMessage(rawText) {
+  registerNetworkListeners();
   const clean = String(rawText || '').trim();
   if (!clean || yukiStore.isSending || !yukiStore.settings.enabled) return;
+
+  const nowMs = Date.now();
+  if (yukiStore.lastSentText && clean.toLowerCase() === yukiStore.lastSentText.toLowerCase() && nowMs - yukiStore.lastSentAt < 1200) {
+    return;
+  }
+  yukiStore.lastSentText = clean;
+  yukiStore.lastSentAt = nowMs;
 
   const bridge = yukiStore.bridge;
   const session = bridge?.getSession?.();
@@ -3058,14 +3312,85 @@ async function sendYukiChatMessage(rawText) {
     updateYukiSettings({ preferred_language: effectiveLang });
   }
 
+  // True Offline Mode: zero fake AI typing indicator; clearly badged Limited Offline Mode
+  if (!isBrowserOnline()) {
+    yukiStore.connectionState = 'offline';
+    yukiStore.lastConnectionIssue = 'offline';
+    const vault = bridge?.getVault?.() || [];
+    const commReviews = bridge?.getCommunityReviews?.() || [];
+    const mathAnswer = clean.length <= 64 ? tryEvaluateSimpleArithmetic(clean) : null;
+    const cachedLookup = lookupCachedAnimeInfo(clean, vault, commReviews, effectiveLang);
+    const offlineNotice = cachedLookup
+      ? cachedLookup.text
+      : mathAnswer !== null
+      ? `${mathAnswer} (calculated locally while offline).`
+      : normalizeYukiLanguage(effectiveLang) === 'hinglish'
+      ? 'Internet connection unavailable hai — offline mode mein Gemini AI jawab nahi de sakti. Sirf tumhari saved library ka cached data check ho sakta hai.'
+      : "No internet connection right now — Gemini AI can't respond while offline. I can only inspect your locally saved library until you're back online.";
+
+    const picked = pickExpressionForConversation(clean, offlineNotice, cachedLookup?.emotion || 'thinking');
+    yukiStore.emotion = cachedLookup?.emotion || 'thinking';
+    yukiStore.expressionId = picked.id;
+    yukiStore.expressionUrl = picked.url;
+    yukiStore.messages.push({
+      id: `y_off_${Date.now()}`,
+      isUser: false,
+      text: offlineNotice,
+      emotion: yukiStore.emotion,
+      expressionId: picked.id,
+      expressionUrl: picked.url,
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null,
+      isLimitedOffline: true,
+      retryQuery: clean
+    });
+    if (yukiStore.messages.length > YUKI_MAX_PERSISTED_MESSAGES) {
+      yukiStore.messages = yukiStore.messages.slice(-YUKI_MAX_PERSISTED_MESSAGES);
+    }
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+    return;
+  }
+
+  // Require authenticated session for per-user memory & Edge Function
+  if (!session?.accessToken || !bridge?.getBaseUrl?.()) {
+    const authErrText = buildHonestErrorDetail('UNAUTHORIZED', '', effectiveLang);
+    yukiStore.connectionState = 'degraded';
+    yukiStore.lastConnectionIssue = 'api_error';
+    yukiStore.messages.push({
+      id: `y_err_${Date.now()}`,
+      isUser: false,
+      text: authErrText,
+      emotion: 'annoyed',
+      expressionId: 'annoyed',
+      expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null,
+      isError: true,
+      errorCode: 'UNAUTHORIZED',
+      retryQuery: clean
+    });
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+    return;
+  }
+
   const mySeq = ++yukiStore.requestSeq;
   yukiStore.isSending = true;
   syncYukiModalDom();
 
   const conversationHistoryPayload = yukiStore.messages
-    .slice(0, -1) // exclude the just-appended user message since backend receives `message` separately
-    .filter((m) => m?.text && m.id !== 'yuki_welcome' && !m.id?.startsWith('yuki_fresh_'))
-    .slice(-18)
+    .slice(0, -1)
+    .filter((m) => m?.text && !m.isError && !m.isLimitedOffline && m.id !== 'yuki_welcome' && !m.id?.startsWith('yuki_fresh_'))
+    .slice(-16)
     .map((m) => ({
       role: m.isUser ? 'user' : 'model',
       text: stripInlineEmojiTokens(m.text),
@@ -3073,128 +3398,166 @@ async function sendYukiChatMessage(rawText) {
       expression: m.isUser ? undefined : m.expressionId
     }));
 
-  let replyObj = null;
+  try {
+    let replyObj = null;
+    let errorInfo = null;
 
-  // Layer 1: Supabase Edge Function `/functions/v1/yuki-chat`
-  if (session?.accessToken && bridge?.getBaseUrl?.()) {
-    try {
-      const res = await fetch(`${bridge.getBaseUrl()}/functions/v1/yuki-chat`, {
-        method: 'POST',
-        headers: {
-          apikey: bridge.getAnonKey(),
-          Authorization: `Bearer ${session.accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          mode: 'chat',
-          message: clean.slice(0, 1200),
-          local_hour: new Date().getHours(),
-          preferred_language: effectiveLang,
-          conversation_history: conversationHistoryPayload,
-          recent_expressions: yukiStore.recentExprIds
-        })
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.ok && data.message) {
-        const emotion = normalizeEmotion(data.emotion);
-        const serverUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url) ? data.expression_url : null;
-        const serverShowFlag = typeof data.show_expression === 'boolean' ? data.show_expression : null;
-        const rawMode = String(data.emoji_mode || '').toLowerCase();
-        const serverMode = ['inline', 'sticker', 'none'].includes(rawMode) ? rawMode : null;
-        const resolved = resolveMessageWithBucketEmojis({
-          rawText: data.message,
-          emotion,
-          userMessage: clean,
-          preferredExpressionId: data.expression || null,
-          serverResolvedUrl: serverUrl,
-          serverInlineEmojis: data.inline_emojis && typeof data.inline_emojis === 'object' ? data.inline_emojis : null,
-          modelSuggestedInclude: serverShowFlag,
-          modelSuggestedMode: serverMode
-        });
-        if (resolved.expressionId) recordPickedExpression(resolved.expressionId);
-        replyObj = {
-          text: resolved.text,
-          emotion,
-          expressionId: resolved.expressionId,
-          expressionUrl: resolved.expressionUrl,
-          showExpression: resolved.showExpression,
-          inlineEmojis: resolved.inlineEmojis,
-          spoilerWarning: Boolean(data.spoiler_warning),
-          animeCards: Array.isArray(data.anime_cards) ? data.anime_cards : [],
-          proposedAction: data.proposed_action ? { ...data.proposed_action, state: 'pending' } : null,
-          memoryUpdated: Boolean(data.memory_updated)
+    const edgePayload = JSON.stringify({
+      mode: 'chat',
+      message: clean.slice(0, 1200),
+      local_hour: new Date().getHours(),
+      preferred_language: effectiveLang,
+      conversation_history: conversationHistoryPayload,
+      recent_expressions: yukiStore.recentExprIds
+    });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetchWithTimeout(
+          `${bridge.getBaseUrl()}/functions/v1/yuki-chat`,
+          {
+            method: 'POST',
+            headers: {
+              apikey: bridge.getAnonKey(),
+              Authorization: `Bearer ${session.accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: edgePayload
+          },
+          YUKI_EDGE_TIMEOUT_MS
+        );
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.ok && data.message) {
+          const emotion = normalizeEmotion(data.emotion);
+          const serverUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url) ? data.expression_url : null;
+          const serverShowFlag = typeof data.show_expression === 'boolean' ? data.show_expression : null;
+          const rawMode = String(data.emoji_mode || '').toLowerCase();
+          const serverMode = ['inline', 'sticker', 'none'].includes(rawMode) ? rawMode : null;
+          const resolved = resolveMessageWithBucketEmojis({
+            rawText: data.message,
+            emotion,
+            userMessage: clean,
+            preferredExpressionId: data.expression || null,
+            serverResolvedUrl: serverUrl,
+            serverInlineEmojis: data.inline_emojis && typeof data.inline_emojis === 'object' ? data.inline_emojis : null,
+            modelSuggestedInclude: serverShowFlag,
+            modelSuggestedMode: serverMode
+          });
+          if (resolved.expressionId) recordPickedExpression(resolved.expressionId);
+          replyObj = {
+            text: resolved.text,
+            emotion,
+            expressionId: resolved.expressionId,
+            expressionUrl: resolved.expressionUrl,
+            showExpression: resolved.showExpression,
+            inlineEmojis: resolved.inlineEmojis,
+            spoilerWarning: Boolean(data.spoiler_warning),
+            animeCards: Array.isArray(data.anime_cards) ? data.anime_cards : [],
+            proposedAction: data.proposed_action ? { ...data.proposed_action, state: 'pending' } : null,
+            memoryUpdated: Boolean(data.memory_updated),
+            isLiveResponse: true
+          };
+          break;
+        }
+
+        const code = String(data?.code || (res.status === 429 ? 'RATE_LIMITED' : res.status === 401 ? 'UNAUTHORIZED' : res.status === 504 ? 'TIMEOUT' : 'UPSTREAM_ERROR'));
+        const issue = classifyConnectionFailure(null, res);
+        errorInfo = {
+          code,
+          issue,
+          message: buildHonestErrorDetail(code, data?.error || '', effectiveLang)
         };
-      } else if (data?.code === 'RATE_LIMITED' || data?.code === 'QUOTA_EXCEEDED') {
-        const resolved = resolveMessageWithBucketEmojis({
-          rawText: data.error || 'Whoa, slow down! Give me a second to catch my breath.',
-          emotion: 'annoyed',
-          userMessage: clean,
-          modelSuggestedMode: 'inline'
-        });
-        replyObj = {
-          text: resolved.text,
-          emotion: 'annoyed',
-          expressionId: resolved.expressionId,
-          expressionUrl: resolved.expressionUrl,
-          showExpression: resolved.showExpression,
-          inlineEmojis: resolved.inlineEmojis,
-          spoilerWarning: false,
-          animeCards: [],
-          proposedAction: null
+
+        // Retry once only on transient 502/504 upstream errors (never retry missing key or 429/401)
+        const canRetry = (res.status === 502 || res.status === 504) && attempt === 0 && isBrowserOnline();
+        if (canRetry) {
+          yukiStore.connectionState = 'reconnecting';
+          syncYukiModalDom();
+          await delayMs(YUKI_RETRY_BACKOFF_MS);
+          continue;
+        }
+        break;
+      } catch (err) {
+        const issue = classifyConnectionFailure(err, null);
+        const code = issue === 'offline' ? 'OFFLINE' : issue === 'timeout' ? 'TIMEOUT' : 'NETWORK_ERROR';
+        errorInfo = {
+          code,
+          issue,
+          message: issue === 'offline'
+            ? (normalizeYukiLanguage(effectiveLang) === 'hinglish'
+                ? 'Connection beech mein toot gaya — offline mode mein Gemini AI respond nahi kar sakti.'
+                : 'Connection dropped mid-request — Gemini AI is unavailable while offline.')
+            : buildHonestErrorDetail(code, '', effectiveLang)
         };
+        if (issue === 'timeout' && attempt === 0 && isBrowserOnline()) {
+          yukiStore.connectionState = 'reconnecting';
+          syncYukiModalDom();
+          await delayMs(YUKI_RETRY_BACKOFF_MS);
+          continue;
+        }
+        break;
       }
-    } catch (_) {
-      // Fall through cleanly to Layer 2 / Layer 3
+    }
+
+    if (mySeq !== yukiStore.requestSeq) return;
+
+    if (replyObj) {
+      yukiStore.connectionState = 'online';
+      yukiStore.lastConnectionIssue = 'none';
+      yukiStore.emotion = replyObj.emotion;
+      yukiStore.expressionId = replyObj.expressionId;
+      yukiStore.expressionUrl = replyObj.expressionUrl;
+      yukiStore.messages.push({
+        id: `y_${Date.now()}`,
+        isUser: false,
+        text: replyObj.text,
+        emotion: replyObj.emotion,
+        expressionId: replyObj.expressionId,
+        expressionUrl: replyObj.expressionUrl,
+        showExpression: Boolean(replyObj.showExpression),
+        inlineEmojis: replyObj.inlineEmojis && typeof replyObj.inlineEmojis === 'object' ? replyObj.inlineEmojis : {},
+        spoilerWarning: Boolean(replyObj.spoilerWarning),
+        spoilerRevealed: !replyObj.spoilerWarning,
+        animeCards: Array.isArray(replyObj.animeCards) ? replyObj.animeCards : [],
+        proposedAction: replyObj.proposedAction || null
+      });
+      if (replyObj.memoryUpdated) {
+        refreshYukiMemoryFromServer();
+      }
+    } else {
+      const issue = errorInfo?.issue || 'api_error';
+      yukiStore.lastConnectionIssue = issue;
+      yukiStore.connectionState = issue === 'offline' ? 'offline' : 'degraded';
+      yukiStore.messages.push({
+        id: `y_err_${Date.now()}`,
+        isUser: false,
+        text: errorInfo?.message || buildHonestErrorDetail('UPSTREAM_ERROR', '', effectiveLang),
+        emotion: 'annoyed',
+        expressionId: 'annoyed',
+        expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+        showExpression: false,
+        inlineEmojis: {},
+        spoilerWarning: false,
+        spoilerRevealed: true,
+        animeCards: [],
+        proposedAction: null,
+        isError: errorInfo?.code !== 'OFFLINE',
+        isLimitedOffline: errorInfo?.code === 'OFFLINE',
+        errorCode: errorInfo?.code || 'UPSTREAM_ERROR',
+        retryQuery: clean
+      });
+    }
+
+    if (yukiStore.messages.length > YUKI_MAX_PERSISTED_MESSAGES) {
+      yukiStore.messages = yukiStore.messages.slice(-YUKI_MAX_PERSISTED_MESSAGES);
+    }
+    persistChatMessages(yukiStore.messages);
+  } finally {
+    if (mySeq === yukiStore.requestSeq) {
+      yukiStore.isSending = false;
+      syncYukiModalDom();
     }
   }
-
-  // Drop stale response if another request started or memory was reset
-  if (mySeq !== yukiStore.requestSeq) return;
-
-  // Layer 2: Same-origin / Cloudflare `/api/gemini` proxy (true multi-turn + strict accuracy + anti-repetition)
-  if (!replyObj) {
-    replyObj = await trySameOriginGeminiProxy(clean, effectiveLang);
-  }
-
-  if (mySeq !== yukiStore.requestSeq) return;
-
-  // Layer 3: Context-aware Local Conversation Engine + Gated Live AniList
-  if (!replyObj) {
-    replyObj = await buildSmartLocalYukiReply(clean, effectiveLang);
-  }
-
-  if (mySeq !== yukiStore.requestSeq) return;
-
-  yukiStore.isSending = false;
-  yukiStore.emotion = replyObj.emotion;
-  yukiStore.expressionId = replyObj.expressionId;
-  yukiStore.expressionUrl = replyObj.expressionUrl;
-
-  yukiStore.messages.push({
-    id: `y_${Date.now()}`,
-    isUser: false,
-    text: replyObj.text,
-    emotion: replyObj.emotion,
-    expressionId: replyObj.expressionId,
-    expressionUrl: replyObj.expressionUrl,
-    showExpression: Boolean(replyObj.showExpression),
-    inlineEmojis: replyObj.inlineEmojis && typeof replyObj.inlineEmojis === 'object' ? replyObj.inlineEmojis : {},
-    spoilerWarning: Boolean(replyObj.spoilerWarning),
-    spoilerRevealed: !replyObj.spoilerWarning,
-    animeCards: Array.isArray(replyObj.animeCards) ? replyObj.animeCards : [],
-    proposedAction: replyObj.proposedAction || null
-  });
-
-  if (yukiStore.messages.length > YUKI_MAX_PERSISTED_MESSAGES) {
-    yukiStore.messages = yukiStore.messages.slice(-YUKI_MAX_PERSISTED_MESSAGES);
-  }
-  persistChatMessages(yukiStore.messages);
-
-  if (replyObj.memoryUpdated) {
-    ensureYukiInitialized(false);
-  }
-
-  syncYukiModalDom();
 }
 
 // ============================================================================
@@ -3207,10 +3570,46 @@ function getSleepyOrbUrl() {
 
 function updateCommunityFabImage() {
   if (typeof document === 'undefined') return;
-  const img = document.getElementById('yuki-community-fab-img');
-  if (img && !img.dataset.waking) {
-    img.src = getSleepyOrbUrl();
-  }
+  const sleepyUrl = getSleepyOrbUrl();
+  ['yuki-community-fab-img', 'yuki-community-inline-img'].forEach((id) => {
+    const img = document.getElementById(id);
+    if (img && !img.dataset.waking) {
+      img.src = sleepyUrl;
+    }
+  });
+}
+
+export function renderYukiInlineTriggerHtml() {
+  if (!yukiStore.settings.enabled) return '';
+  const sleepyUrl = getSleepyOrbUrl();
+  const isOffline = !isBrowserOnline() || yukiStore.connectionState === 'offline';
+  const dotClass = isOffline
+    ? 'yuki-online-dot is-offline'
+    : yukiStore.connectionState === 'reconnecting'
+    ? 'yuki-online-dot is-reconnecting'
+    : 'yuki-online-dot';
+  return `
+    <button
+      type="button"
+      id="btn-yuki-community-inline"
+      class="community-yuki-inline-btn"
+      aria-label="Chat with Yuki"
+      title="Talk to Yuki"
+    >
+      <span class="community-yuki-inline-avatar" aria-hidden="true">
+        <img
+          id="yuki-community-inline-img"
+          src="${escapeHtml(sleepyUrl)}"
+          alt=""
+          draggable="false"
+          data-yuki-fallback="${FALLBACK_ASSETS.sleepy}"
+          onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.yukiFallback;}"
+        />
+      </span>
+      <span class="community-yuki-inline-label">YUKI</span>
+      <span class="${dotClass}" aria-hidden="true"></span>
+    </button>
+  `;
 }
 
 export function renderYukiCommunityFabHtml() {
@@ -3224,18 +3623,20 @@ export function renderYukiCommunityFabHtml() {
       aria-label="Chat with Yuki"
       title="Tap to talk to Yuki"
     >
-      <span class="comm-bot-zzz comm-bot-zzz-1" aria-hidden="true">z</span>
-      <span class="comm-bot-zzz comm-bot-zzz-2" aria-hidden="true">Z</span>
-      <span class="comm-bot-fab-aura yuki-fab-aura" aria-hidden="true"></span>
-      <span class="comm-bot-fab-avatar yuki-fab-avatar">
-        <img
-          id="yuki-community-fab-img"
-          src="${escapeHtml(sleepyUrl)}"
-          alt="Yuki"
-          draggable="false"
-          data-yuki-fallback="${FALLBACK_ASSETS.sleepy}"
-          onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.yukiFallback;}"
-        />
+      <span class="comm-bot-fab-visual" aria-hidden="true">
+        <span class="comm-bot-zzz comm-bot-zzz-1">z</span>
+        <span class="comm-bot-zzz comm-bot-zzz-2">Z</span>
+        <span class="comm-bot-fab-aura yuki-fab-aura"></span>
+        <span class="comm-bot-fab-avatar yuki-fab-avatar">
+          <img
+            id="yuki-community-fab-img"
+            src="${escapeHtml(sleepyUrl)}"
+            alt="Yuki"
+            draggable="false"
+            data-yuki-fallback="${FALLBACK_ASSETS.sleepy}"
+            onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.yukiFallback;}"
+          />
+        </span>
       </span>
       <span class="comm-bot-fab-pill yuki-fab-pill">YUKI</span>
     </button>
@@ -3243,10 +3644,8 @@ export function renderYukiCommunityFabHtml() {
 }
 
 export function bindYukiCommunityFab() {
-  const btn = document.getElementById('btn-yuki-community-fab');
-  if (!btn) return;
-  btn.onclick = () => {
-    const img = document.getElementById('yuki-community-fab-img');
+  const triggerOpen = (btn, imgId) => {
+    const img = document.getElementById(imgId);
     if (img) {
       img.dataset.waking = '1';
       img.src = resolveYukiExpressionUrl(null, 'surprised');
@@ -3261,6 +3660,16 @@ export function bindYukiCommunityFab() {
       openYukiModal();
     }, 170);
   };
+
+  const fab = document.getElementById('btn-yuki-community-fab');
+  if (fab) {
+    fab.onclick = () => triggerOpen(fab, 'yuki-community-fab-img');
+  }
+
+  const inlineBtn = document.getElementById('btn-yuki-community-inline');
+  if (inlineBtn) {
+    inlineBtn.onclick = () => triggerOpen(inlineBtn, 'yuki-community-inline-img');
+  }
 }
 
 export function renderYukiProactiveBannerHtml() {
@@ -3278,13 +3687,66 @@ export function renderYukiProactiveBannerHtml() {
   `;
 }
 
+const YUKI_MEMORY_SECTION_LABELS = [
+  { key: 'likes', label: 'Likes & Favorites' },
+  { key: 'dislikes', label: 'Dislikes' },
+  { key: 'interests', label: 'Interests' },
+  { key: 'goals', label: 'Goals' },
+  { key: 'ongoing_projects', label: 'Ongoing Projects' },
+  { key: 'social_context', label: 'Social Context' },
+  { key: 'important_memories', label: 'Important Memories' },
+  { key: 'behavioural_observations', label: 'Observations' },
+  { key: 'temporary_context', label: 'Temporary Context' }
+];
+
+function renderYukiMemoryItemsHtml() {
+  const mem = normalizeStructuredMemory(yukiStore.memory);
+  const parts = [];
+
+  for (const [k, v] of Object.entries(mem.profile || {})) {
+    if (!v) continue;
+    parts.push(`
+      <div class="yuki-memory-row">
+        <span class="yuki-memory-tag">${escapeHtml(k.replace(/_/g, ' '))}</span>
+        <span class="yuki-memory-val">${escapeHtml(v)}</span>
+        <button type="button" class="yuki-memory-mini-btn" data-yuki-mem-edit-map="profile:${escapeHtml(k)}" title="Edit">✎</button>
+        <button type="button" class="yuki-memory-mini-btn is-del" data-yuki-mem-del-map="profile:${escapeHtml(k)}" title="Delete">✕</button>
+      </div>`);
+  }
+  for (const [k, v] of Object.entries(mem.communication_preferences || {})) {
+    if (!v) continue;
+    parts.push(`
+      <div class="yuki-memory-row">
+        <span class="yuki-memory-tag">style: ${escapeHtml(k.replace(/_/g, ' '))}</span>
+        <span class="yuki-memory-val">${escapeHtml(v)}</span>
+        <button type="button" class="yuki-memory-mini-btn" data-yuki-mem-edit-map="communication_preferences:${escapeHtml(k)}" title="Edit">✎</button>
+        <button type="button" class="yuki-memory-mini-btn is-del" data-yuki-mem-del-map="communication_preferences:${escapeHtml(k)}" title="Delete">✕</button>
+      </div>`);
+  }
+  for (const sec of YUKI_MEMORY_SECTION_LABELS) {
+    const items = mem[sec.key] || [];
+    items.forEach((item, idx) => {
+      const val = typeof item === 'string' ? item : item?.value || '';
+      if (!val) return;
+      const confBadge = item?.confidence === 'tentative' ? ' <span class="yuki-memory-conf">(tentative)</span>' : '';
+      parts.push(`
+        <div class="yuki-memory-row">
+          <span class="yuki-memory-tag">${escapeHtml(sec.label)}</span>
+          <span class="yuki-memory-val">${escapeHtml(val)}${confBadge}</span>
+          <button type="button" class="yuki-memory-mini-btn" data-yuki-mem-edit-arr="${sec.key}:${idx}" title="Edit">✎</button>
+          <button type="button" class="yuki-memory-mini-btn is-del" data-yuki-mem-del-arr="${sec.key}:${idx}" title="Delete">✕</button>
+        </div>`);
+    });
+  }
+
+  if (!parts.length) {
+    return `<div style="font-size:12px;color:var(--text-muted);padding:6px 0;">No learned memories yet. Yuki learns organically as you chat naturally.</div>`;
+  }
+  return parts.join('');
+}
+
 export function renderYukiSettingsPanelHtml() {
   const s = yukiStore.settings;
-  const levels = [
-    { id: 'mild', label: 'Warm' },
-    { id: 'classic', label: 'Balanced' },
-    { id: 'spicy', label: 'Bold' }
-  ];
   return `
     <div style="display:flex;flex-direction:column;gap:14px;">
       <div class="app-card" style="display:flex;flex-direction:column;gap:12px;">
@@ -3349,30 +3811,83 @@ export function renderYukiSettingsPanelHtml() {
       </div>
 
       <div class="app-card" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="micro-label" style="color:var(--accent-primary);">CONVERSATION STYLE</div>
-        <div style="display:flex;gap:8px;">
-          ${levels
-            .map(
-              (lvl) => `
-              <button type="button" class="${s.personality_intensity === lvl.id ? 'btn-primary' : 'btn-secondary'}" data-yuki-intensity="${lvl.id}" style="flex:1;height:38px;font-size:12.5px;">
-                ${lvl.label}
-              </button>`
-            )
-            .join('')}
-        </div>
-      </div>
-
-      <div class="app-card" style="display:flex;flex-direction:column;gap:10px;">
-        <div class="micro-label" style="color:var(--accent-primary);">PRIVACY</div>
+        <div class="micro-label" style="color:var(--accent-primary);">LEARNED MEMORY & PRIVACY</div>
         <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-          Yuki automatically learns your taste privately for your account. You can reset your conversation and learned preferences anytime.
+          Yuki remembers details you voluntarily share privately for your account. Inspect, edit, or delete any entry below—or reset everything anytime.
         </div>
+        <div id="yuki-memory-manager-box" class="yuki-memory-list">${renderYukiMemoryItemsHtml()}</div>
         <div>
           <button type="button" class="btn-secondary" id="btn-yuki-clear-memory-settings" style="height:38px;padding:0 14px;font-size:12.5px;color:#F87171;">Reset Conversation & Memory</button>
         </div>
       </div>
     </div>
   `;
+}
+
+function refreshYukiMemoryManagerDom() {
+  const box = document.getElementById('yuki-memory-manager-box');
+  if (!box) return;
+  box.innerHTML = renderYukiMemoryItemsHtml();
+  bindYukiMemoryEvents();
+}
+
+function bindYukiMemoryEvents() {
+  document.querySelectorAll('[data-yuki-mem-del-arr]').forEach((btn) => {
+    btn.onclick = async () => {
+      const [sec, idxStr] = String(btn.getAttribute('data-yuki-mem-del-arr') || '').split(':');
+      const idx = Number(idxStr);
+      const next = normalizeStructuredMemory(yukiStore.memory);
+      if (Array.isArray(next[sec]) && Number.isInteger(idx)) {
+        next[sec] = next[sec].filter((_, i) => i !== idx);
+        await updateYukiMemory(next);
+        refreshYukiMemoryManagerDom();
+      }
+    };
+  });
+  document.querySelectorAll('[data-yuki-mem-edit-arr]').forEach((btn) => {
+    btn.onclick = async () => {
+      const [sec, idxStr] = String(btn.getAttribute('data-yuki-mem-edit-arr') || '').split(':');
+      const idx = Number(idxStr);
+      const next = normalizeStructuredMemory(yukiStore.memory);
+      const item = next[sec]?.[idx];
+      if (!item || typeof window === 'undefined') return;
+      const edited = window.prompt('Edit learned memory:', item.value);
+      if (edited === null) return;
+      const clean = edited.trim().slice(0, 140);
+      if (!clean) {
+        next[sec] = next[sec].filter((_, i) => i !== idx);
+      } else {
+        next[sec][idx] = { ...item, value: clean, confidence: 'confirmed', updated_at: new Date().toISOString() };
+      }
+      await updateYukiMemory(next);
+      refreshYukiMemoryManagerDom();
+    };
+  });
+  document.querySelectorAll('[data-yuki-mem-del-map]').forEach((btn) => {
+    btn.onclick = async () => {
+      const [sec, key] = String(btn.getAttribute('data-yuki-mem-del-map') || '').split(':');
+      const next = normalizeStructuredMemory(yukiStore.memory);
+      if (next[sec] && key in next[sec]) {
+        delete next[sec][key];
+        await updateYukiMemory(next);
+        refreshYukiMemoryManagerDom();
+      }
+    };
+  });
+  document.querySelectorAll('[data-yuki-mem-edit-map]').forEach((btn) => {
+    btn.onclick = async () => {
+      const [sec, key] = String(btn.getAttribute('data-yuki-mem-edit-map') || '').split(':');
+      const next = normalizeStructuredMemory(yukiStore.memory);
+      if (!next[sec] || typeof window === 'undefined') return;
+      const edited = window.prompt(`Edit ${key.replace(/_/g, ' ')}:`, String(next[sec][key] || ''));
+      if (edited === null) return;
+      const clean = edited.trim().slice(0, 140);
+      if (!clean) delete next[sec][key];
+      else next[sec][key] = clean;
+      await updateYukiMemory(next);
+      refreshYukiMemoryManagerDom();
+    };
+  });
 }
 
 export function bindYukiSettingsEvents() {
@@ -3391,13 +3906,14 @@ export function bindYukiSettingsEvents() {
     btn.onclick = () => selectYukiLanguage(btn.getAttribute('data-yuki-lang-setting'), { fromChat: false, echoUserPill: false });
   });
 
-  document.querySelectorAll('[data-yuki-intensity]').forEach((btn) => {
-    btn.onclick = () => updateYukiSettings({ personality_intensity: btn.getAttribute('data-yuki-intensity') });
-  });
+  bindYukiMemoryEvents();
 
   const clearBtn = document.getElementById('btn-yuki-clear-memory-settings');
   if (clearBtn) {
-    clearBtn.onclick = () => clearYukiMemory();
+    clearBtn.onclick = async () => {
+      await clearYukiMemory();
+      refreshYukiMemoryManagerDom();
+    };
   }
 }
 
@@ -3493,15 +4009,27 @@ function renderYukiMessagesHtml() {
              />`
           : '';
 
+        const statusBadgeHtml = msg.isError
+          ? `<div class="yuki-mode-badge is-error">⚠ Live AI Error${msg.errorCode ? ` • ${escapeHtml(msg.errorCode)}` : ''}</div>`
+          : msg.isLimitedOffline
+          ? `<div class="yuki-mode-badge is-offline">Offline • Limited Mode (Gemini unavailable)</div>`
+          : '';
+
+        const retryHtml = msg.retryQuery && (msg.isError || msg.isLimitedOffline)
+          ? `<div style="margin-top:8px;"><button type="button" class="btn-secondary yuki-retry-btn" data-yuki-retry="${escapeHtml(msg.retryQuery)}">↻ Retry with Gemini</button></div>`
+          : '';
+
         return `
           <div class="comm-bot-msg comm-bot-msg-bot yuki-msg-row">
             <div class="comm-bot-msg-col yuki-msg-col-wide">
-              <div class="yuki-bubble-bot">
+              <div class="yuki-bubble-bot${msg.isError ? ' is-error-state' : msg.isLimitedOffline ? ' is-offline-state' : ''}">
                 <div class="yuki-bubble-bot-inner">
                   ${inlineStickerHtml}
                   <div class="yuki-bubble-content">
+                    ${statusBadgeHtml}
                     ${msg.isProactive ? `<div class="micro-label" style="color:var(--accent-primary);margin-bottom:4px;">YUKI</div>` : ''}
                     ${bodyHtml}
+                    ${retryHtml}
                   </div>
                 </div>
               </div>
@@ -3573,9 +4101,17 @@ function syncYukiModalDom() {
     }
   }
   if (statusEl) {
-    statusEl.innerHTML = yukiStore.isSending
-      ? `<span class="yuki-online-dot is-thinking"></span>Thinking…`
-      : `<span class="yuki-online-dot"></span>Online`;
+    if (yukiStore.connectionState === 'reconnecting') {
+      statusEl.innerHTML = `<span class="yuki-online-dot is-reconnecting"></span>Reconnecting…`;
+    } else if (yukiStore.isSending) {
+      statusEl.innerHTML = `<span class="yuki-online-dot is-thinking"></span>Thinking…`;
+    } else if (!isBrowserOnline() || yukiStore.connectionState === 'offline') {
+      statusEl.innerHTML = `<span class="yuki-online-dot is-offline"></span>Offline • Limited Mode`;
+    } else if (yukiStore.connectionState === 'degraded') {
+      statusEl.innerHTML = `<span class="yuki-online-dot is-reconnecting"></span>AI Connection Issue`;
+    } else {
+      statusEl.innerHTML = `<span class="yuki-online-dot"></span>Online • Gemini AI`;
+    }
   }
   if (langLabelEl) {
     langLabelEl.textContent = getYukiLanguageLabel(yukiStore.settings.preferred_language);
@@ -3597,6 +4133,12 @@ function syncYukiModalDom() {
       btn.onclick = () => {
         const code = btn.getAttribute('data-yuki-pick-lang');
         if (code) selectYukiLanguage(code, { fromChat: true, echoUserPill: true });
+      };
+    });
+    listEl.querySelectorAll('[data-yuki-retry]').forEach((btn) => {
+      btn.onclick = () => {
+        const q = btn.getAttribute('data-yuki-retry');
+        if (q) sendYukiChatMessage(q);
       };
     });
     listEl.querySelectorAll('[data-yuki-anime-id]').forEach((btn) => {
@@ -3806,6 +4348,8 @@ export function openYukiModal() {
 // Pure helpers exported for automated scenario verification
 export const __yukiTestExports = {
   VALID_EMOTIONS,
+  YUKI_EXPR_TTL_MS,
+  yukiStore,
   normalizeEmotion,
   inferCategoryFromPath,
   isGenericChatbotFiller,
@@ -3822,9 +4366,21 @@ export const __yukiTestExports = {
   inferConversationTopic,
   buildNormalizedGeminiContents,
   buildLocalConversationalReply,
+  buildSmartLocalYukiReply,
+  lookupCachedAnimeInfo,
+  classifyConnectionFailure,
+  isBrowserOnline,
+  warmYukiExpressionCache,
+  ensureYukiInitialized,
+  sendYukiChatMessage,
+  updateYukiMemory,
+  normalizeStructuredMemory,
   pickExpressionForConversation,
   markYukiExpressionUrlBroken,
   getYukiWelcomeText,
   getYukiLanguageConfirmedText,
-  renderYukiMessagesHtml
+  renderYukiMessagesHtml,
+  renderYukiSettingsPanelHtml,
+  renderYukiInlineTriggerHtml,
+  renderYukiCommunityFabHtml
 };

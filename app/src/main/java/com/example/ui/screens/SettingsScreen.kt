@@ -44,9 +44,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Logout
@@ -131,7 +133,7 @@ import com.example.ui.widgets.CommentDecorationsTriggerButton
 import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.model.YukiLanguageHelper
 import com.example.model.YukiLanguagePreset
-import com.example.model.YukiPersonalityIntensity
+import com.example.model.YukiMemoryItem
 import com.example.ui.widgets.RichChangePasswordDialog
 import com.example.util.ErrorSanitizer
 import com.example.viewmodel.AnimeViewModel
@@ -197,6 +199,7 @@ fun SettingsScreen(
     var deletePassword by remember { mutableStateOf("") }
     var deletePasswordVisible by remember { mutableStateOf(false) }
     val yukiSettings by viewModel.yukiSettings.collectAsState()
+    val yukiMemory by viewModel.yukiMemory.collectAsState()
 
     val navigateBack: () -> Unit = {
         if (selectedCategory != null) {
@@ -726,46 +729,314 @@ fun SettingsScreen(
                                 }
 
                                 item {
-                                    SettingsSectionCard(title = "Conversation Style", icon = Icons.Filled.Tune) {
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            YukiPersonalityIntensity.entries.forEach { level ->
-                                                val selected = yukiSettings.personalityIntensity == level
-                                                FilterChip(
-                                                    selected = selected,
-                                                    onClick = { viewModel.updateYukiSettings(yukiSettings.copy(personalityIntensity = level)) },
-                                                    label = { Text(level.label, fontSize = 12.5.sp) },
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .testTag("yuki_intensity_${level.key}")
-                                                )
-                                            }
-                                        }
-                                        Spacer(Modifier.height(6.dp))
-                                        Text(
-                                            text = yukiSettings.personalityIntensity.description,
-                                            fontSize = 12.sp,
-                                            color = colors.textSecondary
-                                        )
-                                    }
-                                }
+                                    var editingIsMap by remember { mutableStateOf(false) }
+                                    var editingIsCommPref by remember { mutableStateOf(false) }
+                                    var editingSection by remember { mutableStateOf("") }
+                                    var editingKeyOrIdx by remember { mutableStateOf("") }
+                                    var editingLabel by remember { mutableStateOf("") }
+                                    var editingValue by remember { mutableStateOf("") }
+                                    var showEditMemoryDialog by remember { mutableStateOf(false) }
 
-                                item {
-                                    SettingsSectionCard(title = "Privacy", icon = Icons.Filled.Shield) {
+                                    val memoryGroups: List<Pair<String, Pair<String, List<YukiMemoryItem>>>> = remember(yukiMemory) {
+                                        listOf(
+                                            "likes" to ("Likes & Favorites" to yukiMemory.likes),
+                                            "dislikes" to ("Dislikes" to yukiMemory.dislikes),
+                                            "interests" to ("Interests" to yukiMemory.interests),
+                                            "goals" to ("Goals" to yukiMemory.goals),
+                                            "ongoing_projects" to ("Ongoing Activities & Projects" to yukiMemory.ongoingProjects),
+                                            "social_context" to ("Social Context" to yukiMemory.socialContext),
+                                            "behavioural_observations" to ("Communication & Patterns" to yukiMemory.behaviouralObservations),
+                                            "important_memories" to ("Important Memories" to yukiMemory.importantMemories),
+                                            "temporary_context" to ("Temporary Context (Short-Term)" to yukiMemory.temporaryContext)
+                                        ).filter { it.second.second.isNotEmpty() }
+                                    }
+
+                                    SettingsSectionCard(title = "Learned Memory & Privacy", icon = Icons.Filled.Shield) {
                                         Text(
-                                            text = "Yuki automatically learns your anime tastes privately for your account. You can reset your conversation and preferences anytime.",
+                                            text = "Yuki naturally remembers what you share in conversation without interrupting to ask questionnaires. Review, edit, or delete anything below.",
                                             fontSize = 12.5.sp,
                                             color = colors.textSecondary
                                         )
                                         Spacer(Modifier.height(10.dp))
+
+                                        if (yukiMemory.totalCount == 0) {
+                                            Surface(
+                                                color = colors.elevatedSurface.copy(alpha = 0.65f),
+                                                shape = RoundedCornerShape(12.dp),
+                                                border = BorderStroke(0.75.dp, colors.borderSubtle.copy(alpha = 0.4f)),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("settings_yuki_memory_empty")
+                                            ) {
+                                                Text(
+                                                    text = "Nothing learned yet — chat naturally with Yuki and she'll remember preferences, goals, and hobbies automatically.",
+                                                    fontSize = 12.sp,
+                                                    color = colors.textMuted,
+                                                    modifier = Modifier.padding(12.dp)
+                                                )
+                                            }
+                                        } else {
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("settings_yuki_memory_list")
+                                            ) {
+                                                if (yukiMemory.profile.isNotEmpty()) {
+                                                    Text(
+                                                        text = "PROFILE BASICS",
+                                                        style = MicroUpperLabel,
+                                                        color = colors.accentPrimary
+                                                    )
+                                                    yukiMemory.profile.entries.forEach { (k, v) ->
+                                                        Surface(
+                                                            color = colors.elevatedSurface.copy(alpha = 0.72f),
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            border = BorderStroke(0.75.dp, colors.borderSubtle.copy(alpha = 0.4f)),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                                                            ) {
+                                                                Column(modifier = Modifier.weight(1f)) {
+                                                                    Text(
+                                                                        text = k.replace('_', ' ').replaceFirstChar { it.uppercaseChar() },
+                                                                        fontSize = 11.sp,
+                                                                        fontWeight = FontWeight.SemiBold,
+                                                                        color = colors.textMuted
+                                                                    )
+                                                                    Text(
+                                                                        text = v,
+                                                                        fontSize = 13.sp,
+                                                                        color = colors.textPrimary
+                                                                    )
+                                                                }
+                                                                IconButton(
+                                                                    onClick = {
+                                                                        editingIsMap = true
+                                                                        editingIsCommPref = false
+                                                                        editingKeyOrIdx = k
+                                                                        editingLabel = k.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
+                                                                        editingValue = v
+                                                                        showEditMemoryDialog = true
+                                                                    },
+                                                                    modifier = Modifier.testTag("yuki_mem_edit_profile_$k")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.Edit,
+                                                                        contentDescription = "Edit $k",
+                                                                        tint = colors.accentPrimary,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                                IconButton(
+                                                                    onClick = { viewModel.removeYukiMemoryMapEntry(false, k) },
+                                                                    modifier = Modifier.testTag("yuki_mem_del_profile_$k")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.Close,
+                                                                        contentDescription = "Delete $k",
+                                                                        tint = Color(0xFFF87171),
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                if (yukiMemory.communicationPreferences.isNotEmpty()) {
+                                                    Text(
+                                                        text = "COMMUNICATION PREFERENCES",
+                                                        style = MicroUpperLabel,
+                                                        color = colors.accentPrimary
+                                                    )
+                                                    yukiMemory.communicationPreferences.entries.forEach { (k, v) ->
+                                                        Surface(
+                                                            color = colors.elevatedSurface.copy(alpha = 0.72f),
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            border = BorderStroke(0.75.dp, colors.borderSubtle.copy(alpha = 0.4f)),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                                                            ) {
+                                                                Column(modifier = Modifier.weight(1f)) {
+                                                                    Text(
+                                                                        text = k.replace('_', ' ').replaceFirstChar { it.uppercaseChar() },
+                                                                        fontSize = 11.sp,
+                                                                        fontWeight = FontWeight.SemiBold,
+                                                                        color = colors.textMuted
+                                                                    )
+                                                                    Text(
+                                                                        text = v,
+                                                                        fontSize = 13.sp,
+                                                                        color = colors.textPrimary
+                                                                    )
+                                                                }
+                                                                IconButton(
+                                                                    onClick = {
+                                                                        editingIsMap = true
+                                                                        editingIsCommPref = true
+                                                                        editingKeyOrIdx = k
+                                                                        editingLabel = k.replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
+                                                                        editingValue = v
+                                                                        showEditMemoryDialog = true
+                                                                    },
+                                                                    modifier = Modifier.testTag("yuki_mem_edit_comm_$k")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.Edit,
+                                                                        contentDescription = "Edit $k",
+                                                                        tint = colors.accentPrimary,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                                IconButton(
+                                                                    onClick = { viewModel.removeYukiMemoryMapEntry(true, k) },
+                                                                    modifier = Modifier.testTag("yuki_mem_del_comm_$k")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.Close,
+                                                                        contentDescription = "Delete $k",
+                                                                        tint = Color(0xFFF87171),
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                memoryGroups.forEach { (sectionKey, titleAndItems) ->
+                                                    val (sectionTitle, itemsList) = titleAndItems
+                                                    Text(
+                                                        text = sectionTitle.uppercase(),
+                                                        style = MicroUpperLabel,
+                                                        color = colors.accentPrimary
+                                                    )
+                                                    itemsList.forEachIndexed { idx, item ->
+                                                        Surface(
+                                                            color = colors.elevatedSurface.copy(alpha = 0.72f),
+                                                            shape = RoundedCornerShape(12.dp),
+                                                            border = BorderStroke(0.75.dp, colors.borderSubtle.copy(alpha = 0.4f)),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                                                            ) {
+                                                                Column(modifier = Modifier.weight(1f)) {
+                                                                    Text(
+                                                                        text = item.value,
+                                                                        fontSize = 13.sp,
+                                                                        color = colors.textPrimary
+                                                                    )
+                                                                    if (item.topic.isNotBlank() && item.topic != "general") {
+                                                                        Text(
+                                                                            text = item.topic,
+                                                                            fontSize = 11.sp,
+                                                                            color = colors.textMuted
+                                                                        )
+                                                                    }
+                                                                }
+                                                                IconButton(
+                                                                    onClick = {
+                                                                        editingIsMap = false
+                                                                        editingSection = sectionKey
+                                                                        editingKeyOrIdx = idx.toString()
+                                                                        editingLabel = sectionTitle
+                                                                        editingValue = item.value
+                                                                        showEditMemoryDialog = true
+                                                                    },
+                                                                    modifier = Modifier.testTag("yuki_mem_edit_${sectionKey}_$idx")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.Edit,
+                                                                        contentDescription = "Edit memory item",
+                                                                        tint = colors.accentPrimary,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                                IconButton(
+                                                                    onClick = { viewModel.removeYukiMemoryArrayItem(sectionKey, idx) },
+                                                                    modifier = Modifier.testTag("yuki_mem_del_${sectionKey}_$idx")
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Filled.Close,
+                                                                        contentDescription = "Delete memory item",
+                                                                        tint = Color(0xFFF87171),
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Spacer(Modifier.height(12.dp))
                                         AppSecondaryButton(
                                             text = "Reset Conversation & Memory",
                                             onClick = { viewModel.clearYukiMemory() },
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("settings_yuki_clear_memory")
+                                        )
+                                    }
+
+                                    if (showEditMemoryDialog) {
+                                        AlertDialog(
+                                            onDismissRequest = { showEditMemoryDialog = false },
+                                            containerColor = colors.cardBackground,
+                                            title = {
+                                                Text(
+                                                    text = "Edit $editingLabel",
+                                                    color = colors.textPrimary,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            },
+                                            text = {
+                                                OutlinedTextField(
+                                                    value = editingValue,
+                                                    onValueChange = { if (it.length <= 140) editingValue = it },
+                                                    singleLine = false,
+                                                    maxLines = 3,
+                                                    label = { Text("Memory Value") },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .testTag("yuki_edit_memory_input")
+                                                )
+                                            },
+                                            confirmButton = {
+                                                Button(
+                                                    onClick = {
+                                                        val trimmed = editingValue.trim()
+                                                        if (trimmed.isNotEmpty()) {
+                                                            if (editingIsMap) {
+                                                                viewModel.editYukiMemoryMapEntry(editingIsCommPref, editingKeyOrIdx, trimmed)
+                                                            } else {
+                                                                val idx = editingKeyOrIdx.toIntOrNull()
+                                                                if (idx != null) {
+                                                                    viewModel.editYukiMemoryArrayItem(editingSection, idx, trimmed)
+                                                                }
+                                                            }
+                                                        }
+                                                        showEditMemoryDialog = false
+                                                    },
+                                                    modifier = Modifier.testTag("yuki_edit_memory_save")
+                                                ) {
+                                                    Text("Save")
+                                                }
+                                            },
+                                            dismissButton = {
+                                                TextButton(onClick = { showEditMemoryDialog = false }) {
+                                                    Text("Cancel")
+                                                }
+                                            }
                                         )
                                     }
                                 }

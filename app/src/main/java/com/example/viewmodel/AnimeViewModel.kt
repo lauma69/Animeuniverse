@@ -49,8 +49,10 @@ import com.example.model.VisibilityLevel
 import com.example.model.WatchStatus
 import com.example.model.WatchlistLayoutMode
 import com.example.model.YukiChatMessage
+import com.example.model.YukiConnectionIssue
 import com.example.model.YukiEmotionCategory
 import com.example.model.YukiExpression
+import com.example.model.YukiMemoryItem
 import com.example.model.YukiMemoryProfile
 import com.example.model.YukiProactiveBanner
 import com.example.model.YukiProposedAction
@@ -675,11 +677,16 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _isYukiSending = MutableStateFlow(false)
     val isYukiSending = _isYukiSending.asStateFlow()
 
+    private val _yukiConnectionIssue = MutableStateFlow(YukiConnectionIssue.NONE)
+    val yukiConnectionIssue = _yukiConnectionIssue.asStateFlow()
+
     private val _yukiProactiveBanner = MutableStateFlow<YukiProactiveBanner?>(null)
     val yukiProactiveBanner = _yukiProactiveBanner.asStateFlow()
 
     private var hasInitializedYukiForUserId: String? = null
     private var hasCheckedYukiProactiveThisSession = false
+    private var lastSentYukiText: String = ""
+    private var lastSentYukiAtMs: Long = 0L
     private val yukiRequestSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
     init {
@@ -4826,10 +4833,23 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun retryYukiQuery(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty() || _isYukiSending.value) return
+        lastSentYukiText = ""
+        lastSentYukiAtMs = 0L
+        sendYukiMessage(clean)
+    }
+
     fun sendYukiMessage(rawText: String) {
         val clean = rawText.trim()
         if (clean.isEmpty() || _isYukiSending.value) return
         if (!_yukiSettings.value.enabled) return
+
+        val nowMs = System.currentTimeMillis()
+        if (clean.equals(lastSentYukiText, ignoreCase = true) && (nowMs - lastSentYukiAtMs) < 1200L) return
+        lastSentYukiText = clean
+        lastSentYukiAtMs = nowMs
 
         val currentLang = com.example.model.YukiLanguageHelper.normalizeLanguage(_yukiSettings.value.preferredLanguage)
         val intent = com.example.model.YukiLanguageHelper.parseLanguageIntent(
@@ -4883,53 +4903,155 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val requestToken = yukiRequestSeq.incrementAndGet()
-        _isYukiSending.value = true
+        val isOnline = yukiService.isNetworkConnected()
+        _isYukiSending.value = isOnline
 
         viewModelScope.launch {
-            val session = _authSession.value
-            val res = yukiService.sendMessage(
-                session = session,
-                message = clean,
-                conversationHistory = priorHistory,
-                userLibrary = watchlist.value,
-                communityReviews = _communityReviews.value,
-                intensity = _yukiSettings.value.personalityIntensity,
-                preferredLanguage = effectiveLang
-            )
-            // Ignore stale/out-of-order responses if memory was cleared or a newer request superseded this one
-            if (yukiRequestSeq.get() != requestToken) return@launch
+            try {
+                val session = _authSession.value
+                val res = yukiService.sendMessage(
+                    session = session,
+                    message = clean,
+                    conversationHistory = priorHistory,
+                    userLibrary = watchlist.value,
+                    communityReviews = _communityReviews.value,
+                    intensity = _yukiSettings.value.personalityIntensity,
+                    preferredLanguage = effectiveLang
+                )
+                // Ignore stale/out-of-order responses if memory was cleared or a newer request superseded this one
+                if (yukiRequestSeq.get() != requestToken) return@launch
 
-            val resolvedUrl = res.expressionUrl
-                ?: yukiService.resolveExpressionUrl(res.expressionId, res.emotion, _yukiExpressions.value)
+                val isOfflineMsg = res.isLimitedOffline || res.connectionIssue == YukiConnectionIssue.OFFLINE
+                val isErrMsg = !res.ok && !isOfflineMsg
 
-            _yukiCurrentEmotion.value = res.emotion
-            _yukiCurrentExpressionId.value = res.expressionId
-            _yukiCurrentExpressionUrl.value = resolvedUrl
+                _yukiConnectionIssue.value = when {
+                    res.isLiveResponse -> YukiConnectionIssue.NONE
+                    isOfflineMsg -> YukiConnectionIssue.OFFLINE
+                    res.connectionIssue != YukiConnectionIssue.NONE -> res.connectionIssue
+                    else -> YukiConnectionIssue.API_ERROR
+                }
 
-            val botMsg = YukiChatMessage(
-                id = "y_${System.currentTimeMillis()}",
-                isUser = false,
-                text = res.message.ifBlank { "My signal flickered for a second—run that by me again?" },
-                expressionId = res.expressionId,
-                expressionUrl = resolvedUrl,
-                showExpression = res.showExpression && !resolvedUrl.isNullOrBlank(),
-                inlineEmojis = res.inlineEmojis,
-                emotion = res.emotion,
-                spoilerWarning = res.spoilerWarning,
-                animeCards = res.animeCards,
-                proposedAction = res.proposedAction
-            )
-            val next = (_yukiMessages.value + botMsg).takeLast(40)
-            _yukiMessages.value = next
-            yukiService.persistMessages(next)
-            _isYukiSending.value = false
+                val resolvedUrl = res.expressionUrl
+                    ?: yukiService.resolveExpressionUrl(res.expressionId, res.emotion, _yukiExpressions.value)
 
-            if (res.memoryUpdated && session != null) {
-                yukiService.fetchUserState(session).onSuccess { state ->
-                    _yukiMemory.value = state.memory
+                _yukiCurrentEmotion.value = res.emotion
+                _yukiCurrentExpressionId.value = res.expressionId
+                _yukiCurrentExpressionUrl.value = resolvedUrl
+
+                val replyText = res.message.ifBlank {
+                    "Could not reach Yuki's live Gemini AI right now. Check your connection and tap Retry."
+                }
+                val botMsg = YukiChatMessage(
+                    id = "y_${System.currentTimeMillis()}",
+                    isUser = false,
+                    text = replyText,
+                    expressionId = res.expressionId,
+                    expressionUrl = resolvedUrl,
+                    showExpression = !isErrMsg && !isOfflineMsg && res.showExpression && !resolvedUrl.isNullOrBlank(),
+                    inlineEmojis = if (isErrMsg || isOfflineMsg) emptyMap() else res.inlineEmojis,
+                    emotion = res.emotion,
+                    spoilerWarning = res.spoilerWarning,
+                    animeCards = res.animeCards,
+                    proposedAction = res.proposedAction,
+                    isLimitedOffline = isOfflineMsg,
+                    isError = isErrMsg,
+                    errorCode = res.errorCode,
+                    retryQuery = if (isErrMsg || isOfflineMsg) clean else null
+                )
+                val next = (_yukiMessages.value + botMsg).takeLast(40)
+                _yukiMessages.value = next
+                yukiService.persistMessages(next)
+
+                if (res.memoryUpdated && session != null) {
+                    yukiService.fetchUserState(session).onSuccess { state ->
+                        _yukiMemory.value = state.memory
+                    }
+                }
+            } finally {
+                if (yukiRequestSeq.get() == requestToken) {
+                    _isYukiSending.value = false
                 }
             }
         }
+    }
+
+    fun updateYukiMemoryProfile(next: YukiMemoryProfile) {
+        val session = _authSession.value ?: return
+        val previous = _yukiMemory.value
+        _yukiMemory.value = next
+        viewModelScope.launch {
+            yukiService.updateMemory(session, next)
+                .onSuccess { saved ->
+                    _yukiMemory.value = saved
+                }
+                .onFailure { err ->
+                    _yukiMemory.value = previous
+                    _userMessage.value = err.message ?: "Could not save Yuki memory update."
+                }
+        }
+    }
+
+    fun editYukiMemoryMapEntry(isCommPref: Boolean, key: String, newValue: String) {
+        val cleaned = newValue.replace(Regex("\\s+"), " ").trim().take(120)
+        if (cleaned.isEmpty()) return
+        val cur = _yukiMemory.value
+        val next = if (isCommPref) {
+            cur.copy(communicationPreferences = cur.communicationPreferences.toMutableMap().apply { put(key, cleaned) })
+        } else {
+            cur.copy(profile = cur.profile.toMutableMap().apply { put(key, cleaned) })
+        }
+        updateYukiMemoryProfile(next)
+    }
+
+    fun removeYukiMemoryMapEntry(isCommPref: Boolean, key: String) {
+        val cur = _yukiMemory.value
+        val next = if (isCommPref) {
+            cur.copy(communicationPreferences = cur.communicationPreferences.toMutableMap().apply { remove(key) })
+        } else {
+            cur.copy(profile = cur.profile.toMutableMap().apply { remove(key) })
+        }
+        updateYukiMemoryProfile(next)
+    }
+
+    fun editYukiMemoryArrayItem(section: String, index: Int, newValue: String) {
+        val cleaned = newValue.replace(Regex("\\s+"), " ").trim().take(140)
+        if (cleaned.isEmpty()) return
+        val cur = _yukiMemory.value
+        fun updateList(list: List<YukiMemoryItem>): List<YukiMemoryItem> =
+            if (index !in list.indices) list
+            else list.mapIndexed { i, item -> if (i == index) item.copy(value = cleaned) else item }
+        val next = when (section) {
+            "likes" -> cur.copy(likes = updateList(cur.likes))
+            "dislikes" -> cur.copy(dislikes = updateList(cur.dislikes))
+            "interests" -> cur.copy(interests = updateList(cur.interests))
+            "behavioural_observations" -> cur.copy(behaviouralObservations = updateList(cur.behaviouralObservations))
+            "goals" -> cur.copy(goals = updateList(cur.goals))
+            "social_context" -> cur.copy(socialContext = updateList(cur.socialContext))
+            "ongoing_projects" -> cur.copy(ongoingProjects = updateList(cur.ongoingProjects))
+            "important_memories" -> cur.copy(importantMemories = updateList(cur.importantMemories))
+            "temporary_context" -> cur.copy(temporaryContext = updateList(cur.temporaryContext))
+            else -> return
+        }
+        updateYukiMemoryProfile(next)
+    }
+
+    fun removeYukiMemoryArrayItem(section: String, index: Int) {
+        val cur = _yukiMemory.value
+        fun removeAt(list: List<YukiMemoryItem>): List<YukiMemoryItem> =
+            list.filterIndexed { i, _ -> i != index }
+        val next = when (section) {
+            "likes" -> cur.copy(likes = removeAt(cur.likes))
+            "dislikes" -> cur.copy(dislikes = removeAt(cur.dislikes))
+            "interests" -> cur.copy(interests = removeAt(cur.interests))
+            "behavioural_observations" -> cur.copy(behaviouralObservations = removeAt(cur.behaviouralObservations))
+            "goals" -> cur.copy(goals = removeAt(cur.goals))
+            "social_context" -> cur.copy(socialContext = removeAt(cur.socialContext))
+            "ongoing_projects" -> cur.copy(ongoingProjects = removeAt(cur.ongoingProjects))
+            "important_memories" -> cur.copy(importantMemories = removeAt(cur.importantMemories))
+            "temporary_context" -> cur.copy(temporaryContext = removeAt(cur.temporaryContext))
+            else -> return
+        }
+        updateYukiMemoryProfile(next)
     }
 
     fun updateYukiSettings(next: YukiUserSettings) {
@@ -4947,6 +5069,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     fun clearYukiMemory() {
         yukiRequestSeq.incrementAndGet()
         _isYukiSending.value = false
+        _yukiConnectionIssue.value = YukiConnectionIssue.NONE
+        lastSentYukiText = ""
+        lastSentYukiAtMs = 0L
         _yukiMemory.value = YukiMemoryProfile()
         _yukiCurrentEmotion.value = YukiEmotionCategory.NEUTRAL
         yukiService.clearPersistedMessages()

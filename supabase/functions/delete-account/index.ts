@@ -183,6 +183,7 @@ serve(async (req: Request) => {
     await adminClient.from("user_notification_settings").delete().eq("user_id", userId);
     await adminClient.from("user_notifications").delete().eq("recipient_user_id", userId);
     await adminClient.from("user_push_tokens").delete().eq("user_id", userId);
+    await adminClient.from("yuki_user_memory").delete().eq("user_id", userId);
     await adminClient.from("invitations").update({ created_by: null }).eq("created_by", userId);
     await adminClient.from("profiles").delete().eq("id", userId);
 

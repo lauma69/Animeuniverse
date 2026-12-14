@@ -1,6 +1,7 @@
 package com.example.service
 
 import com.example.model.YukiChatMessage
+import com.example.model.YukiConnectionIssue
 import com.example.model.YukiEmotionCategory
 import com.example.model.YukiEmojiDisplayMode
 import com.example.model.YukiExpression
@@ -57,17 +58,21 @@ class YukiConversationEngineTest {
         assertTrue(identity.text.contains("Yuki"))
         assertFalse(YukiConversationEngine.isGenericChatbotFiller(identity.text))
 
-        // Open-ended factual question offline admits disconnection honestly instead of generic filler
+        // Open-ended factual question offline admits limitation honestly without generic filler or fabrication
         val openFact = YukiConversationEngine.generateContextualLocalReply(
             "What is the capital of Mongolia?",
             emptyList(),
             YukiPersonalityIntensity.CLASSIC,
-            "en"
+            "en",
+            YukiConnectionIssue.OFFLINE
         )
+        val openLower = openFact.text.lowercase()
         assertTrue(
-            "Expected honest offline notice, got: ${openFact.text}",
-            openFact.text.lowercase().contains("offline") || openFact.text.lowercase().contains("disconnected")
+            "Expected honest connection/verification notice, got: ${openFact.text}",
+            listOf("connection", "network", "disconnected", "verify", "confirm", "guess", "bluff", "online").any { openLower.contains(it) }
         )
+        assertFalse("Must never fabricate Mongolia's capital offline", openLower.contains("ulaanbaatar"))
+        assertFalse("Must not use robotic boilerplate", openLower.contains("running in offline fallback"))
         assertFalse(YukiConversationEngine.isGenericChatbotFiller(openFact.text))
     }
 
@@ -500,5 +505,49 @@ class YukiConversationEngineTest {
 
         // 6. Prompt history stripper cleanly removes inline tokens
         assertEquals("Obviously I knew that — nice!", YukiConversationEngine.stripEmojiTokensForPrompt("Obviously I knew that [[emoji:yuki_smug]] — nice!"))
+    }
+
+    // Scenario 12: Connection-aware honest fallback variants never fabricate or emit robotic boilerplate
+    @Test
+    fun scenario12_connectionAwareFallbackModesAreHonestNaturalAndDistinct() {
+        val offlineHi = YukiConversationEngine.generateContextualLocalReply(
+            "Attack on Titan ka exact release date kya tha?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "hinglish",
+            YukiConnectionIssue.OFFLINE
+        )
+        assertFalse("Banned boilerplate must never appear", offlineHi.text.lowercase().contains("offline fallback mein"))
+        assertTrue("Expected natural connection limitation in Hinglish, got: ${offlineHi.text}", listOf("connection", "confirm", "network", "verify").any { offlineHi.text.lowercase().contains(it) })
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(offlineHi.text))
+
+        val timeoutEn = YukiConversationEngine.generateContextualLocalReply(
+            "Who directed Akira?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en",
+            YukiConnectionIssue.TIMEOUT
+        )
+        assertTrue("Expected timeout-aware honest reply, got: ${timeoutEn.text}", listOf("timed out", "hung", "guess").any { timeoutEn.text.lowercase().contains(it) })
+        assertFalse("Must not hallucinate director", timeoutEn.text.lowercase().contains("otomo"))
+
+        val apiErrEn = YukiConversationEngine.generateContextualLocalReply(
+            "Explain episode count of One Piece?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en",
+            YukiConnectionIssue.API_ERROR
+        )
+        assertTrue("Expected api-error honest uncertainty, got: ${apiErrEn.text}", listOf("confirm", "verify", "check", "guess").any { apiErrEn.text.lowercase().contains(it) })
+
+        val rateLimitEn = YukiConversationEngine.generateContextualLocalReply(
+            "What happened in chapter 236?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en",
+            YukiConnectionIssue.RATE_LIMITED
+        )
+        assertEquals(YukiEmotionCategory.ANNOYED, rateLimitEn.emotion)
+        assertTrue("Expected rate-limit hint, got: ${rateLimitEn.text}", listOf("limit", "slow down", "throttled").any { rateLimitEn.text.lowercase().contains(it) })
     }
 }

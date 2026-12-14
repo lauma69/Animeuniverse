@@ -125,6 +125,7 @@ import com.example.ui.components.CommunityAnimeBotDialog
 import com.example.ui.components.RandomAnimeOfTheDaySection
 import com.example.ui.components.TopAnimeCommunitySection
 import com.example.ui.components.YukiCommunityFloatingButton
+import com.example.ui.components.YukiCommunityInlineButton
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
@@ -679,7 +680,9 @@ fun CommunityScreen(
                     tabScrollState.animateScrollTo((leftPx - 48).coerceAtLeast(0))
                 }
 
-                Box(
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = AppSpacing.md, vertical = 6.dp)
@@ -688,7 +691,7 @@ fun CommunityScreen(
                         shape = CircleShape,
                         color = colors.elevatedSurface.copy(alpha = 0.65f),
                         border = BorderStroke(1.dp, colors.borderSubtle.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.weight(1f)
                     ) {
                         Box(
                             modifier = Modifier
@@ -852,6 +855,14 @@ fun CommunityScreen(
                                 }
                             }
                         }
+                    }
+
+                    if (yukiSettings.enabled) {
+                        YukiCommunityInlineButton(
+                            sleepyUrl = yukiSleepyUrl,
+                            animate = yukiSettings.animateExpressions,
+                            onWakeAndOpen = onOpenAnimeBot
+                        )
                     }
                 }
 
@@ -1258,7 +1269,7 @@ fun CommunityScreen(
                                         start = AppSpacing.md,
                                         end = AppSpacing.md,
                                         top = 8.dp,
-                                        bottom = 112.dp
+                                        bottom = 128.dp
                                     ),
                                     verticalArrangement = Arrangement.spacedBy(16.dp),
                                     modifier = Modifier.fillMaxSize()
@@ -1470,16 +1481,20 @@ fun CommunityScreen(
             )
         }
 
-        // Floating Yuki AI Character Orb (sleepy float in Community tab -> opens Yuki chat)
+        // Outer-gutter Sleepy Yuki Orb only on wide desktop screens (never overlaps mobile/tablet card Rate or speech-bubble buttons)
         if (yukiSettings.enabled) {
-            YukiCommunityFloatingButton(
-                sleepyUrl = yukiSleepyUrl,
-                animate = yukiSettings.animateExpressions,
-                onWakeAndOpen = onOpenAnimeBot,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 112.dp)
-            )
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                if (maxWidth >= 1260.dp) {
+                    YukiCommunityFloatingButton(
+                        sleepyUrl = yukiSleepyUrl,
+                        animate = yukiSettings.animateExpressions,
+                        onWakeAndOpen = onOpenAnimeBot,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 24.dp, bottom = 28.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -1730,11 +1745,11 @@ internal fun CommunityAnimeTemplateCard(
                 }
             }
 
-            // Attribution Footer + Themed Comment Icon Pill + Like Pill
+            // Attribution Footer + Uniform Action Pills (Rate, Speech-Bubble Comment, Like)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1779,7 +1794,7 @@ internal fun CommunityAnimeTemplateCard(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (onQuickRate != null) {
                         Surface(
@@ -1787,46 +1802,47 @@ internal fun CommunityAnimeTemplateCard(
                             color = colors.accentPrimary.copy(alpha = if (showQuickRate) 0.24f else 0.14f),
                             border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.55f)),
                             modifier = Modifier
-                                .height(34.dp)
+                                .height(36.dp)
                                 .pointerHoverIcon(PointerIcon.Hand)
                                 .clip(CircleShape)
                                 .clickable { showQuickRate = !showQuickRate }
                                 .testTag("quick_rate_anime_${group.animeId}")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 11.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Star,
                                     contentDescription = "Rate directly in Community",
                                     tint = colors.accentPrimary,
-                                    modifier = Modifier.size(13.dp)
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 Text(
                                     text = if (initialMyRatingStars > 0f) StarRatingUtils.formatStars(initialMyRatingStars) else "Rate",
-                                    style = TabularNumSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-                                    color = colors.highlight
+                                    style = TabularNumSmall.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                                    color = colors.highlight,
+                                    maxLines = 1
                                 )
                             }
                         }
                     }
 
-                    // Themed Comment Icon Pill (Obsidian + Champagne Gold)
+                    // Themed Comment Icon Pill (Obsidian + Accent)
                     Surface(
                         shape = CircleShape,
                         color = colors.accentPrimary.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.55f)),
                         modifier = Modifier
-                            .height(34.dp)
+                            .height(36.dp)
                             .pointerHoverIcon(PointerIcon.Hand)
                             .clip(CircleShape)
                             .clickable { onOpenComments() }
                             .testTag("comment_anime_${group.animeId}")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -1838,8 +1854,9 @@ internal fun CommunityAnimeTemplateCard(
                             )
                             Text(
                                 text = "${group.notesAndRatingsCount}",
-                                style = TabularNumSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
-                                color = colors.highlight
+                                style = TabularNumSmall.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                                color = colors.highlight,
+                                maxLines = 1
                             )
                         }
                     }
@@ -1850,15 +1867,15 @@ internal fun CommunityAnimeTemplateCard(
                         color = if (lead.likedByMe) colors.accentPrimary.copy(alpha = 0.2f) else colors.elevatedSurface.copy(alpha = 0.65f),
                         border = if (lead.likedByMe) BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.6f)) else null,
                         modifier = Modifier
-                            .height(34.dp)
+                            .height(36.dp)
                             .clip(CircleShape)
                             .clickable(enabled = onToggleLike != null) { onToggleLike?.invoke() }
                             .testTag("like_review_${lead.id}")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Icon(
                                 imageVector = if (lead.likedByMe) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
@@ -1868,8 +1885,9 @@ internal fun CommunityAnimeTemplateCard(
                             )
                             Text(
                                 text = "${lead.likesCount}",
-                                style = TabularNumSmall.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                                color = if (lead.likedByMe) colors.highlight else colors.textSecondary
+                                style = TabularNumSmall.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                                color = if (lead.likedByMe) colors.highlight else colors.textSecondary,
+                                maxLines = 1
                             )
                         }
                     }

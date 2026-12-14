@@ -1,6 +1,7 @@
 package com.example.service
 
 import com.example.model.YukiChatMessage
+import com.example.model.YukiConnectionIssue
 import com.example.model.YukiEmojiDisplayMode
 import com.example.model.YukiEmotionCategory
 import com.example.model.YukiExpression
@@ -706,7 +707,8 @@ object YukiConversationEngine {
         userMessage: String,
         history: List<YukiChatMessage>,
         intensity: YukiPersonalityIntensity,
-        preferredLanguage: String
+        preferredLanguage: String,
+        connectionIssue: YukiConnectionIssue = YukiConnectionIssue.NONE
     ): YukiLocalGenerationResult {
         val raw = userMessage.trim()
         val lower = raw.lowercase(Locale.US)
@@ -1294,8 +1296,12 @@ object YukiConversationEngine {
             return YukiLocalGenerationResult(reply, YukiEmotionCategory.SMUG)
         }
 
-        // 14. Anime explicit discovery vs anime discussion
-        if (isExplicitAnimeIntent(raw, activeTopic)) {
+        val isFactualQuestionEarly = raw.endsWith("?") || raw.endsWith("？") ||
+            Regex("^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|tell|explain|define|which|kaise|kya|kyun|kaun|kab|kahan|kitna|kitne|kaunsa)\\b").containsMatchIn(lower) ||
+            Regex("\\b(release date|air date|episode count|how many episodes|who voiced|who wrote|who created|when did|kya tha|kitne episode|kab aaya)\\b").containsMatchIn(lower)
+
+        // 14. Anime explicit discovery vs anime discussion (skip anime banter on factual questions while offline/degraded)
+        if (connectionIssue == YukiConnectionIssue.NONE && isExplicitAnimeIntent(raw, activeTopic)) {
             val genre = detectAniListGenre(lower)
             val query = extractAnimeSearchQuery(raw)
             return YukiLocalGenerationResult(
@@ -1307,7 +1313,7 @@ object YukiConversationEngine {
             )
         }
 
-        if (activeTopic == YukiTopic.ANIME) {
+        if (activeTopic == YukiTopic.ANIME && !(connectionIssue != YukiConnectionIssue.NONE && isFactualQuestionEarly)) {
             val reply = choose(
                 en = listOf(
                     "Now you're talking my language. Drop your actual take on it—no safe fence-sitting allowed.",
@@ -1326,43 +1332,118 @@ object YukiConversationEngine {
             return YukiLocalGenerationResult(reply, YukiEmotionCategory.EXCITED)
         }
 
-        // 15. General intelligent conversational reply — HONEST when live AI is offline, ZERO generic chatbot filler!
-        val isQuestion = raw.endsWith("?") || raw.endsWith("？") ||
-            Regex("^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|kya|kyun|kaise|kaun|kab|kahan|explain|define)\\b").containsMatchIn(lower)
+        // 15. General open conversation — honest, concise, varied, and natural tsundere voice (no fabricated facts or robotic boilerplate)
+        val isQuestion = isFactualQuestionEarly
 
         val reply = if (isQuestion) {
-            choose(
-                en = listOf(
-                    "I'm running in offline fallback right now because the live Gemini server isn't connected, so I won't guess or make up an answer to that. Once live AI is active, ask me again and I'll give you the full breakdown.",
-                    "Can't verify that accurately while live AI is disconnected—and I'd rather tell you straight than bluff. Connect the Gemini backend and hit me with that question again."
-                ),
-                hinglish = listOf(
-                    "Abhi live Gemini server connected nahi hai toh main offline mode mein hoon—andaza laga ke galat answer nahi dungi. Live AI active hote hi pucho, proper answer mil jaayega.",
-                    "Offline fallback mein iska exact factual answer verify nahi kar sakti, aur fake gyaan dena mera style nahi. Live AI connect hone do phir seedha bataungi."
-                ),
-                hi = listOf(
-                    "अभी लाइव Gemini सर्वर जुड़ा नहीं है, इसलिए मैं गलत अंदाज़ा नहीं लगाऊँगी। लाइव AI चालू होते ही दोबारा पूछो, सटीक जवाब दूँगी।"
-                ),
-                ja = listOf(
-                    "今はオフラインモードだから、適当な推測で答えるのはやめておくね。ライブAIがつながったらちゃんと答えるよ。"
-                ),
-                es = listOf(
-                    "Ahora mismo estoy en modo sin conexión porque el servidor Gemini no responde, así que prefiero no inventar la respuesta. En cuanto se conecte, pregúntamelo otra vez."
+            when (connectionIssue) {
+                YukiConnectionIssue.TIMEOUT -> choose(
+                    en = listOf(
+                        "Hmm, that took too long to verify cleanly—I'm not going to bluff the answer. Try asking again in a second.",
+                        "My lookup timed out before I could double-check that, and I refuse to guess. Hit me with it once more.",
+                        "That request stalled mid-check. Give me another shot in a moment if you want the exact answer."
+                    ),
+                    hinglish = listOf(
+                        "Hmm, server response delay ho gaya—andaza lagake galat jawab toh nahi dungi. Ek second baad dobara try karo.",
+                        "Iska exact detail verify karte waqt request atak gayi. Thodi der mein phir pucho, confirm karke batati hoon.",
+                        "Check complete hone se pehle timeout ho gaya, aur tukke maarna meri aadat nahi."
+                    ),
+                    hi = listOf(
+                        "सर्वर से जवाब आने में देरी हो गई, और मैं बिना पक्का किए अंदाज़ा नहीं लगाऊँगी। एक पल बाद फिर पूछो।",
+                        "इसकी सटीक जानकारी जांचते समय कनेक्शन रुक गया—थोड़ी देर में दोबारा पूछो।"
+                    ),
+                    ja = listOf(
+                        "確認の途中でタイムアウトしちゃった。当てずっぽうで答えるのは嫌だから、少し待ってもう一回聞いて。",
+                        "応答が途中で止まっちゃったみたい。適当なことは言えないから、もう一度試してみて。"
+                    ),
+                    es = listOf(
+                        "La consulta tardó demasiado en responder y no pienso inventar el dato. Inténtalo de nuevo en un momento.",
+                        "Se cortó la verificación a mitad de camino—vuelve a preguntarme en unos segundos para dártelo exacto."
+                    )
                 )
-            )
+                YukiConnectionIssue.API_ERROR -> choose(
+                    en = listOf(
+                        "Hmm, I can't confirm that right now without live lookup, and I'm not making up facts just to fill space.",
+                        "I'd rather admit I can't verify that right now than feed you a wrong answer. Ask again once the connection clears up.",
+                        "I can't check the exact facts on that at the moment—and guessing isn't my style."
+                    ),
+                    hinglish = listOf(
+                        "Hmm, iska exact answer abhi confirm nahi kar sakti—galat info dene se better hai seedha bolna.",
+                        "Abhi iska pakka fact verify nahi ho paa raha, aur tukke maar ke gyaan dena mera style nahi.",
+                        "Live verification abhi respond nahi kar rahi, isliye ispe guess nahi karungi. Thodi der baad pucho."
+                    ),
+                    hi = listOf(
+                        "अभी इसकी सटीक पुष्टि नहीं हो पा रही है, और मैं बिना आधार के अंदाज़ा नहीं लगाऊँगी।",
+                        "इसका पक्का जवाब अभी जाँचा नहीं जा सका—थोड़ी देर बाद दोबारा पूछना।"
+                    ),
+                    ja = listOf(
+                        "今は正確な確認が取れないんだ。適当なことを言って誤魔化すわけにはいかないしね。",
+                        "その詳細は今ちょっと裏付けが取れないや。確実な時だけちゃんと答えるよ。"
+                    ),
+                    es = listOf(
+                        "Ahora mismo no puedo confirmar ese dato con seguridad, y no voy a improvisar respuestas.",
+                        "Prefiero decirte que no puedo verificarlo ahora antes que darte un dato falso."
+                    )
+                )
+                YukiConnectionIssue.RATE_LIMITED -> choose(
+                    en = listOf(
+                        "Slow down a notch—we hit the live AI rate limit. Give me a moment before firing more questions.",
+                        "Whoa, easy on the spam—the request limit throttled me. Wait a few seconds and ask again."
+                    ),
+                    hinglish = listOf(
+                        "Thoda slow down karo—live AI rate limit hit ho gayi hai. Ek second ruk ke dobara pucho.",
+                        "Arey itni jaldi mat bhejo—limit lag gayi hai. Thoda break deke retry karo."
+                    ),
+                    hi = listOf(
+                        "थोड़ा धीरे—लाइव AI की सीमा पूरी हो गई है। एक पल रुककर फिर पूछो।"
+                    ),
+                    ja = listOf(
+                        "ちょっとペース速すぎ！レート制限にかかったから、少し待ってからもう一回聞いて。"
+                    ),
+                    es = listOf(
+                        "Baja el ritmo un poco—alcanzamos el límite de peticiones. Espera un momento y vuelve a intentar."
+                    )
+                )
+                YukiConnectionIssue.OFFLINE, YukiConnectionIssue.NONE -> choose(
+                    en = listOf(
+                        "Can't reach the network right now—I'd need a live connection to give you a real answer.",
+                        "Hmm, I can't verify the exact answer while we're disconnected, and I'm not making something up.",
+                        "Connection's unavailable at the moment, so I won't guess that. Ask again once you're back online.",
+                        "I need a live connection to check that properly. Don't expect me to bluff facts out of thin air."
+                    ),
+                    hinglish = listOf(
+                        "Abhi connection unavailable hai. Pakka answer dene ke liye connection chahiye.",
+                        "Hmm, iska exact answer abhi confirm nahi kar sakti—bina connection ke tukka nahi marungi.",
+                        "Abhi network nahi aa raha, aur bina verify kiye main galat detail nahi chipkaungi.",
+                        "Connection wapas aane do, phir iska sahi jawab seedha check karke batati hoon."
+                    ),
+                    hi = listOf(
+                        "अभी कनेक्शन उपलब्ध नहीं है। पक्का जवाब देने के लिए कनेक्शन चाहिए।",
+                        "बिना कनेक्शन के मैं इस सवाल का अंदाज़ा नहीं लगाऊँगी—सही जानकारी जांच कर ही बताऊँगी।"
+                    ),
+                    ja = listOf(
+                        "今ネットにつながってないから、確実な答えは確認できないんだよね。戻ったらちゃんと調べるよ。",
+                        "接続がない状態で適当なことは言えないし、戻ってからもう一回聞いて。"
+                    ),
+                    es = listOf(
+                        "Ahora mismo no hay conexión disponible, y necesito conexión para darte un dato seguro.",
+                        "Sin conexión no puedo confirmar eso—y sabes que no voy a inventarte una respuesta."
+                    )
+                )
+            }
         } else {
             choose(
                 en = listOf(
                     "Fair point. I don't even have a sarcastic comeback for that—it actually tracks.",
-                    "Alright, noted. Not every statement needs a dramatic follow-up.",
+                    "Alright, noted. Not every remark needs a dramatic speech back.",
                     "Honestly, that makes sense. Didn't expect you to sound that reasonable today.",
-                    "Got it. I'm listening if you've got more, otherwise I'm fine letting that sit."
+                    "Got it. If there's something specific you want checked, just say it straight."
                 ),
                 hinglish = listOf(
                     "Fair point. Ispe toh mere paas sarcastic comeback bhi nahi hai—makes sense.",
-                    "Theek hai, samajh gayi. Har baat pe zabardasti follow-up question puchna zaroori nahi hota.",
+                    "Theek hai, samajh gayi. Har baat pe zabardasti lamba lecture dena zaroori nahi.",
                     "Honestly, valid baat hai. Aaj kaafi sensible lag rahe ho, surprise kar diya.",
-                    "Noted. Aur kuch bolna ho toh bolo, warna chill."
+                    "Noted. Seedha koi sawaal ya topic ho toh batao, warna chill."
                 ),
                 hi = listOf(
                     "सही बात है, इसमें कोई उल्टा तर्क नहीं बनता।",
@@ -1378,7 +1459,12 @@ object YukiConversationEngine {
                 )
             )
         }
-        return YukiLocalGenerationResult(reply, if (isQuestion) YukiEmotionCategory.THINKING else YukiEmotionCategory.NEUTRAL)
+        val replyEmotion = if (isQuestion) {
+            if (connectionIssue == YukiConnectionIssue.RATE_LIMITED) YukiEmotionCategory.ANNOYED else YukiEmotionCategory.THINKING
+        } else {
+            YukiEmotionCategory.NEUTRAL
+        }
+        return YukiLocalGenerationResult(reply, replyEmotion)
     }
 
     private fun buildShortFollowUpReply(
