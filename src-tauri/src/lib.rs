@@ -1207,7 +1207,7 @@ fn pending_oauth_callback_slot() -> &'static Mutex<Option<String>> {
     PENDING_OAUTH_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
+#[cfg(desktop)]
 fn push_oauth_callback_to_main_webview(app: &AppHandle, callback_url: &str) {
     let clean = callback_url.trim().to_string();
     if clean.is_empty() {
