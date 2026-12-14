@@ -151,22 +151,22 @@ object YukiLanguageHelper {
     }
 
     fun welcomeMessage(langCode: String): String = when (normalizeLanguage(langCode)) {
-        "hinglish" -> "Oh, aakhir yaad aa hi gayi meri? Bolo, kya chal raha hai—bored ho ya koi hot take leke aaye ho?"
-        "hi" -> "आखिरकार मेरी याद आ ही गई? बोलो क्या चल रहा है—बोर हो रहे हो या कोई बहस करनी है?"
-        "ja" -> "べ、別に待ってたわけじゃないし。で、今日は何の話？"
-        "es" -> "Vaya, por fin apareces. Suelta—¿qué traes en mente hoy?"
-        else -> "Took you long enough to show up. Go on then—what's on your mind?"
+        "hinglish" -> "Oh, aakhir yaad aa hi gayi meri. Chalo bolo, aaj kis baat pe aaye ho."
+        "hi" -> "आखिरकार मेरी याद आ ही गई। बोलो, आज क्या बात है।"
+        "ja" -> "べ、別に待ってたわけじゃないし。で、何の用？"
+        "es" -> "Vaya, por fin apareces. Suelta lo que traes hoy."
+        else -> "Took you long enough to show up. Go on then, I'm listening."
     }
 
     fun languageConfirmedReply(langCode: String): String {
         val norm = normalizeLanguage(langCode)
         return when (norm) {
-            "hinglish" -> "Done, Hinglish locked in. Jab tak tum khud change na karo, yahi chalega—ab bolo kya scene hai."
-            "hi" -> "पक्का, हिंदी तय रही। जब तक तुम खुद न बदलो, यही चलेगी—अब बताओ क्या बात करनी है।"
-            "ja" -> "了解、日本語でいくね。変えるまでちゃんと覚えておくよ。で、何から話す？"
-            "es" -> "Hecho, nos quedamos en español hasta que tú digas. Ahora suelta, ¿de qué hablamos?"
-            "en" -> "Locked in—English it is until you tell me otherwise. Alright, talk to me."
-            else -> "Locked in—I'll stick to $norm until you change it. Alright, what's up?"
+            "hinglish" -> "Done, Hinglish locked in. Jab tak tum khud change na karo, yahi chalega."
+            "hi" -> "पक्का, हिंदी तय रही। जब तक तुम खुद न बदलो, यही चलेगी।"
+            "ja" -> "了解、日本語でいくね。変えるまでちゃんと覚えておくよ。"
+            "es" -> "Hecho, nos quedamos en español hasta que tú digas."
+            "en" -> "Locked in—English it is until you tell me otherwise."
+            else -> "Locked in—I'll stick to $norm until you change it."
         }
     }
 

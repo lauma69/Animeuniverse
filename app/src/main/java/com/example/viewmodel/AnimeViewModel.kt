@@ -4742,6 +4742,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     text = res.message,
                     expressionId = res.expressionId,
                     expressionUrl = url,
+                    showExpression = res.showExpression && !url.isNullOrBlank(),
                     emotion = res.emotion,
                     animeCards = res.animeCards,
                     isProactive = true
@@ -4905,6 +4906,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 text = res.message.ifBlank { "My signal flickered for a second—run that by me again?" },
                 expressionId = res.expressionId,
                 expressionUrl = resolvedUrl,
+                showExpression = res.showExpression && !resolvedUrl.isNullOrBlank(),
                 emotion = res.emotion,
                 spoilerWarning = res.spoilerWarning,
                 animeCards = res.animeCards,

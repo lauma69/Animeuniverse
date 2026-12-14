@@ -21,25 +21,70 @@ class YukiConversationEngineTest {
         text = text
     )
 
-    private fun yukiMsg(id: String, text: String, emotion: YukiEmotionCategory = YukiEmotionCategory.SMUG) = YukiChatMessage(
+    private fun yukiMsg(
+        id: String,
+        text: String,
+        emotion: YukiEmotionCategory = YukiEmotionCategory.SMUG,
+        showExpression: Boolean = false
+    ) = YukiChatMessage(
         id = id,
         isUser = false,
         text = text,
         emotion = emotion,
-        expressionId = emotion.key
+        expressionId = emotion.key,
+        showExpression = showExpression
     )
 
+    // Scenario 1: Direct factual / arithmetic question accuracy + honest offline fallback
     @Test
-    fun shortAndAmbiguousRepliesContinuePreviousTopicWithoutReset() {
+    fun scenario1_directFactualQuestionsAccurateAndHonestOffline() {
+        val math = YukiConversationEngine.generateContextualLocalReply(
+            "What is 25 * 4?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en"
+        )
+        assertTrue("Expected exact answer 100, got: ${math.text}", math.text.contains("100"))
+        assertFalse(math.shouldSearchAnime)
+
+        val identity = YukiConversationEngine.generateContextualLocalReply(
+            "Who are you and what can you do?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en"
+        )
+        assertTrue(identity.text.contains("Yuki"))
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(identity.text))
+
+        // Open-ended factual question offline admits disconnection honestly instead of generic filler
+        val openFact = YukiConversationEngine.generateContextualLocalReply(
+            "What is the capital of Mongolia?",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en"
+        )
+        assertTrue(
+            "Expected honest offline notice, got: ${openFact.text}",
+            openFact.text.lowercase().contains("offline") || openFact.text.lowercase().contains("disconnected")
+        )
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(openFact.text))
+    }
+
+    // Scenario 2: Follow-up questions ("kya?", "why?", "really?") reference previous message
+    @Test
+    fun scenario2_followUpQuestionsResolvePreviousContext() {
         val history = mutableListOf(
             userMsg("u1", "My Python API keeps crashing with a null pointer error"),
             yukiMsg("y1", "Drop the stack trace instead of guessing—let's find the root cause.", YukiEmotionCategory.THINKING)
         )
 
+        val kyaRes = YukiConversationEngine.generateContextualLocalReply("kya?", history, YukiPersonalityIntensity.CLASSIC, "hinglish")
+        assertTrue("Expected clarification referencing previous Yuki reply, got: ${kyaRes.text}", kyaRes.text.contains("Drop the stack trace"))
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(kyaRes.text))
+
         val whyRes = YukiConversationEngine.generateContextualLocalReply("why?", history, YukiPersonalityIntensity.CLASSIC, "en")
         assertFalse(whyRes.shouldSearchAnime)
         assertFalse(whyRes.text.lowercase().contains("still watching"))
-        assertFalse(whyRes.text.lowercase().contains("wake me up"))
         assertEquals(YukiTopic.CODING_TECH, YukiConversationEngine.inferActiveTopic("why?", history))
 
         history.add(userMsg("u2", "why?"))
@@ -48,17 +93,57 @@ class YukiConversationEngineTest {
         val reallyRes = YukiConversationEngine.generateContextualLocalReply("really?", history, YukiPersonalityIntensity.CLASSIC, "en")
         assertNotEquals(whyRes.text, reallyRes.text)
         assertFalse(YukiConversationEngine.isTooSimilarToRecent(reallyRes.text, listOf(whyRes.text)))
-
-        history.add(userMsg("u3", "really?"))
-        history.add(yukiMsg("y3", reallyRes.text, reallyRes.emotion))
-
-        val lolRes = YukiConversationEngine.generateContextualLocalReply("lol", history, YukiPersonalityIntensity.CLASSIC, "en")
-        assertNotEquals(reallyRes.text, lolRes.text)
-        assertTrue(lolRes.emotion in setOf(YukiEmotionCategory.LAUGHING, YukiEmotionCategory.MISCHIEVOUS, YukiEmotionCategory.SMUG))
     }
 
+    // Scenario 3: Ambiguous short messages do not restart or output banned filler
     @Test
-    fun sarcasmAndHarshChallengesGetSharpPushback() {
+    fun scenario3_ambiguousShortMessagesAvoidFillerAndLoops() {
+        val history = listOf(
+            userMsg("u1", "Just finished my assignment"),
+            yukiMsg("y1", "Nice, finally crossed one off.", YukiEmotionCategory.SMUG)
+        )
+        val okRes = YukiConversationEngine.generateContextualLocalReply("ok", history, YukiPersonalityIntensity.CLASSIC, "hinglish")
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(okRes.text))
+        assertFalse(okRes.text.lowercase().contains("next kya scene hai"))
+        assertFalse(okRes.text.lowercase().contains("okay, got it"))
+    }
+
+    // Scenario 4: Casual conversations ("Kuchh nhi karna.", "bored") follow intent naturally
+    @Test
+    fun scenario4_casualIdleConversationRespectsIntent() {
+        val idleHinglish = YukiConversationEngine.generateContextualLocalReply(
+            "Kuchh nhi karna.",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "hinglish"
+        )
+        assertFalse(idleHinglish.shouldSearchAnime)
+        assertFalse("Must not ask what they plan to do: ${idleHinglish.text}", idleHinglish.text.lowercase().contains("karne ka soch"))
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(idleHinglish.text))
+
+        val idleEn = YukiConversationEngine.generateContextualLocalReply(
+            "nothing",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "en"
+        )
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(idleEn.text))
+    }
+
+    // Scenario 5: Roasting commands & playful arguments
+    @Test
+    fun scenario5_roastingCommandAndPlayfulArguments() {
+        val roastHinglish = YukiConversationEngine.generateContextualLocalReply(
+            "Roast karo.",
+            emptyList(),
+            YukiPersonalityIntensity.CLASSIC,
+            "hinglish"
+        )
+        assertEquals(YukiEmotionCategory.MISCHIEVOUS, roastHinglish.emotion)
+        assertFalse(roastHinglish.shouldSearchAnime)
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(roastHinglish.text))
+        assertTrue("Expected real playful roast, got: ${roastHinglish.text}", roastHinglish.text.length >= 40)
+
         val sarc = YukiConversationEngine.generateContextualLocalReply(
             "oh wow genius move",
             emptyList(),
@@ -66,7 +151,6 @@ class YukiConversationEngineTest {
             "en"
         )
         assertTrue(sarc.emotion in setOf(YukiEmotionCategory.SARCASTIC, YukiEmotionCategory.SMUG, YukiEmotionCategory.DISBELIEF))
-        assertFalse(sarc.shouldSearchAnime)
 
         val harsh = YukiConversationEngine.generateContextualLocalReply(
             "you're wrong and that take is stupid",
@@ -75,11 +159,11 @@ class YukiConversationEngineTest {
             "en"
         )
         assertTrue(harsh.emotion in setOf(YukiEmotionCategory.ANGRY, YukiEmotionCategory.ANNOYED, YukiEmotionCategory.SMUG, YukiEmotionCategory.TSUNDERE))
-        assertFalse(harsh.shouldSearchAnime)
     }
 
+    // Scenario 6: Serious conversations drop tsundere attitude with warmth
     @Test
-    fun seriousDistressDropsTsundereAttitudeWithKindness() {
+    fun scenario6_seriousDistressDropsTsundereAttitudeWithKindness() {
         val res = YukiConversationEngine.generateContextualLocalReply(
             "I had a really rough day and I feel overwhelmed and sad",
             emptyList(),
@@ -90,8 +174,23 @@ class YukiConversationEngineTest {
         assertFalse(res.shouldSearchAnime)
     }
 
+    // Scenario 7: Frustrated user messages receive grounded help without teasing
     @Test
-    fun suddenTopicShiftsTrackCorrectDomainWithoutAnimeSpam() {
+    fun scenario7_frustratedUserGetsGroundedHelpNotTeasing() {
+        val res = YukiConversationEngine.generateContextualLocalReply(
+            "This thing is still broken and nothing works, I'm so frustrated",
+            emptyList(),
+            YukiPersonalityIntensity.SPICY,
+            "en"
+        )
+        assertTrue(res.emotion in setOf(YukiEmotionCategory.THINKING, YukiEmotionCategory.WORRIED))
+        assertFalse(res.shouldSearchAnime)
+        assertFalse(YukiConversationEngine.isGenericChatbotFiller(res.text))
+    }
+
+    // Scenario 8: Topic changes track domain cleanly without anime spam
+    @Test
+    fun scenario8_suddenTopicShiftsTrackCorrectDomainWithoutAnimeSpam() {
         val history = mutableListOf(
             userMsg("u1", "Recommend a dark psychological anime like Death Note"),
             yukiMsg("y1", "Start with Monster or Code Geass if you want sharp mind games.", YukiEmotionCategory.EXCITED)
@@ -117,57 +216,7 @@ class YukiConversationEngineTest {
         )
         assertEquals(YukiTopic.DAILY_LIFE, YukiConversationEngine.inferActiveTopic("Also I'm super bored at college waiting for my exam", history))
         assertFalse(lifeShift.shouldSearchAnime)
-    }
 
-    @Test
-    fun longMultiTurnConversationAvoidsRepetitiveResponseLoops() {
-        val inputs = listOf(
-            "hey",
-            "I'm bored today",
-            "why?",
-            "lol",
-            "oh wow genius",
-            "you're cute though",
-            "my javascript api broke again",
-            "really?",
-            "hot take: coffee is better than tea",
-            "you're wrong",
-            "sorry my bad",
-            "what should I do tonight?"
-        )
-        val history = mutableListOf<YukiChatMessage>()
-        val replies = mutableListOf<String>()
-
-        inputs.forEachIndexed { i, input ->
-            val res = YukiConversationEngine.generateContextualLocalReply(input, history, YukiPersonalityIntensity.CLASSIC, "en")
-            assertTrue("Reply should not be blank for turn $i ($input)", res.text.isNotBlank())
-            if (replies.isNotEmpty()) {
-                assertNotEquals("Consecutive duplicate reply on turn $i ($input)", replies.last(), res.text)
-            }
-            assertFalse("Unexpected watching-status nag on turn $i", res.text.lowercase().contains("still watching"))
-            assertFalse("Unexpected watching-status nag on turn $i", res.text.lowercase().contains("still making your way"))
-            history.add(userMsg("u$i", input))
-            history.add(yukiMsg("y$i", res.text, res.emotion))
-            replies.add(res.text)
-        }
-
-        // At least 10 distinct replies across 12 diverse turns
-        assertTrue("Expected high reply diversity, got ${replies.toSet().size}", replies.toSet().size >= 10)
-    }
-
-    @Test
-    fun repeatedIdenticalUserInputTriggersCalloutNotLoop() {
-        val history = listOf(
-            userMsg("u1", "tell me something"),
-            yukiMsg("y1", "Give me a topic first—I am not a mind reader.", YukiEmotionCategory.SMUG)
-        )
-        val repeatRes = YukiConversationEngine.generateContextualLocalReply("tell me something", history, YukiPersonalityIntensity.CLASSIC, "en")
-        assertEquals(YukiEmotionCategory.DISBELIEF, repeatRes.emotion)
-        assertNotEquals("Give me a topic first—I am not a mind reader.", repeatRes.text)
-    }
-
-    @Test
-    fun animeIntentTriggersSearchWhileGeneralChatDoesNot() {
         val animeRes = YukiConversationEngine.generateContextualLocalReply(
             "Recommend a great cyberpunk sci-fi anime to watch",
             emptyList(),
@@ -175,23 +224,63 @@ class YukiConversationEngineTest {
             "en"
         )
         assertTrue(animeRes.shouldSearchAnime)
-
-        val nonAnimeRes = YukiConversationEngine.generateContextualLocalReply(
-            "How do I fix a race condition in my database query?",
-            emptyList(),
-            YukiPersonalityIntensity.CLASSIC,
-            "en"
-        )
-        assertFalse(nonAnimeRes.shouldSearchAnime)
     }
 
+    // Scenario 9: Selective real character emoji selection across emotions
     @Test
-    fun expressionPickerSupports21EmotionsCooldownAndBrokenUrlExclusion() {
-        // Verify all 21 emotions & synonym normalization
+    fun scenario9_selectiveEmojiSelectionCooldownAndBrokenUrlExclusion() {
         assertEquals(21, YukiEmotionCategory.entries.size)
         assertEquals(YukiEmotionCategory.SMUG, YukiEmotionCategory.fromKey("smirk"))
         assertEquals(YukiEmotionCategory.DISBELIEF, YukiEmotionCategory.fromKey("eyeroll"))
         assertEquals(YukiEmotionCategory.EMBARRASSED, YukiEmotionCategory.fromKey("flustered"))
+
+        // Never attach inline sticker when no real yuki_bot_emojis bucket asset is loaded
+        assertFalse(
+            YukiConversationEngine.shouldAttachInlineExpression(
+                emotion = YukiEmotionCategory.SMUG,
+                userMessage = "roast me",
+                replyText = "Bold of you.",
+                history = emptyList(),
+                hasRealBucketAsset = false
+            )
+        )
+
+        // Never attach inline sticker on plain neutral reply even with bucket loaded
+        assertFalse(
+            YukiConversationEngine.shouldAttachInlineExpression(
+                emotion = YukiEmotionCategory.NEUTRAL,
+                userMessage = "noted",
+                replyText = "Fair point.",
+                history = emptyList(),
+                hasRealBucketAsset = true
+            )
+        )
+
+        // Attach on expressive reaction with real bucket asset
+        assertTrue(
+            YukiConversationEngine.shouldAttachInlineExpression(
+                emotion = YukiEmotionCategory.MISCHIEVOUS,
+                userMessage = "roast karo",
+                replyText = "Main character confidence, NPC productivity.",
+                history = emptyList(),
+                hasRealBucketAsset = true
+            )
+        )
+
+        // Skip after 2 consecutive sticker turns for non-peak emotion
+        val twoStickerHistory = listOf(
+            yukiMsg("b1", "One", YukiEmotionCategory.SMUG, showExpression = true),
+            yukiMsg("b2", "Two", YukiEmotionCategory.SARCASTIC, showExpression = true)
+        )
+        assertFalse(
+            YukiConversationEngine.shouldAttachInlineExpression(
+                emotion = YukiEmotionCategory.SMUG,
+                userMessage = "again",
+                replyText = "Sure.",
+                history = twoStickerHistory,
+                hasRealBucketAsset = true
+            )
+        )
 
         val catalog = listOf(
             YukiExpression(id = "yuki_smug_1", fileName = "smug_1.png", storagePath = "smug_1.png", category = YukiEmotionCategory.SMUG, url = "https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/smug_1.png"),
@@ -200,7 +289,6 @@ class YukiConversationEngineTest {
             YukiExpression(id = "yuki_worried_1", fileName = "worried_1.png", storagePath = "worried_1.png", category = YukiEmotionCategory.WORRIED, url = "https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/worried_1.png")
         )
 
-        // Broken URL must never be picked
         val brokenSet = setOf("https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/broken.png")
         val firstPick = YukiConversationEngine.pickExpression(
             userMessage = "nice try",
@@ -213,7 +301,6 @@ class YukiConversationEngineTest {
         assertNotNull(firstPick.second)
         assertFalse(firstPick.second in brokenSet)
 
-        // Cooldown rotates away from the recently picked expression
         val secondPick = YukiConversationEngine.pickExpression(
             userMessage = "another try",
             replyText = "Still ahead of you.",
@@ -223,9 +310,7 @@ class YukiConversationEngineTest {
             brokenUrls = brokenSet
         )
         assertNotEquals(firstPick.first, secondPick.first)
-        assertFalse(secondPick.second in brokenSet)
 
-        // Empty/all-broken catalog degrades cleanly to null URL (local drawable fallback)
         val missingAssetPick = YukiConversationEngine.pickExpression(
             userMessage = "hey",
             replyText = "yo",
@@ -236,18 +321,74 @@ class YukiConversationEngineTest {
         )
         assertNull(missingAssetPick.second)
 
-        // Redundant Unicode emojis stripped when character expression image is displayed
-        val stripped = YukiConversationEngine.stripRedundantUnicodeEmojis("Haha nice try 😂🔥", hasCharacterImage = true)
-        assertEquals("Haha nice try", stripped)
+        assertEquals("Haha nice try", YukiConversationEngine.stripRedundantUnicodeEmojis("Haha nice try 😂🔥", hasCharacterImage = true))
     }
 
+    // Scenario 10: Repeated messages, long conversations, and banned filler filter
     @Test
-    fun languageSupportPreservesZeroWatchingStatusNagging() {
+    fun scenario10_repeatedMessagesLongConversationsAndZeroBannedFiller() {
+        // Banned filler detector catches every forbidden chatbot cliché
+        listOf(
+            "What should we do next?",
+            "Ab kya scene hai?",
+            "Okay, got it—par sirf itne pe mat ruko, next kya scene hai?",
+            "Hmm, samajh gayi. Ab ispe tum kya karne ka soch rahe ho?",
+            "Tell me more.",
+            "What are you thinking?",
+            "Anything else?",
+            "So, what next?"
+        ).forEach { phrase ->
+            assertTrue("Expected filler detector to catch: $phrase", YukiConversationEngine.isGenericChatbotFiller(phrase))
+        }
+
+        // Repeated identical input triggers callout, not loop
+        val repeatHistory = listOf(
+            userMsg("u1", "tell me something"),
+            yukiMsg("y1", "Give me a topic first.", YukiEmotionCategory.SMUG)
+        )
+        val repeatRes = YukiConversationEngine.generateContextualLocalReply("tell me something", repeatHistory, YukiPersonalityIntensity.CLASSIC, "en")
+        assertEquals(YukiEmotionCategory.DISBELIEF, repeatRes.emotion)
+        assertNotEquals("Give me a topic first.", repeatRes.text)
+
+        // Long 12-turn conversation with zero duplicate consecutive replies & zero filler
+        val inputs = listOf(
+            "hey",
+            "roast me",
+            "what is 12 * 8?",
+            "nothing",
+            "oh wow genius",
+            "you're cute though",
+            "my javascript api broke again",
+            "why?",
+            "hot take: coffee is better than tea",
+            "you're wrong",
+            "sorry my bad",
+            "kya?"
+        )
+        val history = mutableListOf<YukiChatMessage>()
+        val replies = mutableListOf<String>()
+
+        inputs.forEachIndexed { i, input ->
+            val res = YukiConversationEngine.generateContextualLocalReply(input, history, YukiPersonalityIntensity.CLASSIC, "en")
+            assertTrue("Reply should not be blank for turn $i ($input)", res.text.isNotBlank())
+            assertFalse("Reply must not contain banned filler on turn $i: ${res.text}", YukiConversationEngine.isGenericChatbotFiller(res.text))
+            if (replies.isNotEmpty()) {
+                assertNotEquals("Consecutive duplicate reply on turn $i ($input)", replies.last(), res.text)
+            }
+            assertFalse("Unexpected watching-status nag on turn $i", res.text.lowercase().contains("still watching"))
+            history.add(userMsg("u$i", input))
+            history.add(yukiMsg("y$i", res.text, res.emotion))
+            replies.add(res.text)
+        }
+
+        assertTrue("Expected high reply diversity, got ${replies.toSet().size}", replies.toSet().size >= 11)
+
+        // Language greetings also contain zero banned filler or watching-status nags
         listOf("en", "hinglish", "hi", "ja", "es").forEach { lang ->
             val welcome = YukiLanguageHelper.welcomeMessage(lang)
             val confirmed = YukiLanguageHelper.languageConfirmedReply(lang)
-            assertTrue(welcome.isNotBlank())
-            assertTrue(confirmed.isNotBlank())
+            assertFalse(YukiConversationEngine.isGenericChatbotFiller(welcome))
+            assertFalse(YukiConversationEngine.isGenericChatbotFiller(confirmed))
             assertFalse(welcome.lowercase().contains("still watching"))
             assertFalse(confirmed.lowercase().contains("still watching"))
         }

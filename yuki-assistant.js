@@ -277,15 +277,15 @@ function getYukiFirstAskText() {
 function getYukiWelcomeText(langCode) {
   switch (normalizeYukiLanguage(langCode)) {
     case 'hinglish':
-      return 'Hmph, finally aa gaye? Bolo kya chal raha hai—anime pe debate karni hai ya waise hi timepass?';
+      return 'Oh, aakhir yaad aa hi gayi meri. Chalo bolo, aaj kis baat pe aaye ho.';
     case 'hi':
-      return 'हम्फ, आखिरकार आ ही गए? बोलो क्या चल रहा है—एनीमे की बात करनी है या कुछ और?';
+      return 'आखिरकार मेरी याद आ ही गई। बोलो, आज क्या बात है।';
     case 'ja':
-      return 'べ、別に待ってたわけじゃないんだからね。それで、今日は何の話？';
+      return 'べ、別に待ってたわけじゃないし。で、何の用？';
     case 'es':
-      return 'Hmph, por fin apareces. ¿Qué traes hoy—ganas de debatir o solo aburrimiento?';
+      return 'Vaya, por fin apareces. Suelta lo que traes hoy.';
     default:
-      return "Hmph, finally decided to show up? Don't just stare—what's on your mind today?";
+      return "Took you long enough to show up. Go on then, I'm listening.";
   }
 }
 
@@ -293,17 +293,17 @@ function getYukiLanguageConfirmedText(langCode) {
   const norm = normalizeYukiLanguage(langCode);
   switch (norm) {
     case 'hinglish':
-      return 'Done. Ab se Hinglish mein baat hogi aur yaad rakhungi jab tak change na karo. Chal ab batao, kya scene hai?';
+      return 'Done, Hinglish locked in. Jab tak tum khud change na karo, yahi chalega.';
     case 'hi':
-      return 'पक्का, अब से हिंदी में बात होगी और जब तक बदलो नहीं, यही याद रखूँगी। बोलो, क्या चल रहा है?';
+      return 'पक्का, हिंदी तय रही। जब तक तुम खुद न बदलो, यही चलेगी।';
     case 'ja':
-      return '了解、これからは日本語で話すよ。変えるまで覚えておくからね。で、何から話す？';
+      return '了解、日本語でいくね。変えるまでちゃんと覚えておくよ。';
     case 'es':
-      return 'Hecho, hablamos en español y lo recordaré hasta que lo cambies. A ver, ¿qué cuentas?';
+      return 'Hecho, nos quedamos en español hasta que tú digas.';
     case 'en':
-      return "Got it—English it is, and I'll remember it until you switch. Alright, hit me—what are we talking about?";
+      return 'Locked in—English it is until you tell me otherwise.';
     default:
-      return `Got it—I'll stick to ${norm} until you change it. So, what's on your mind?`;
+      return `Locked in—I'll stick to ${norm} until you change it.`;
   }
 }
 
@@ -493,6 +493,7 @@ function readPersistedChatMessages() {
         emotion: normalizeEmotion(m.emotion || 'neutral'),
         expressionId: String(m.expressionId || m.emotion || 'neutral'),
         expressionUrl: m.expressionUrl ? String(m.expressionUrl) : null,
+        showExpression: Boolean(m.showExpression),
         spoilerWarning: Boolean(m.spoilerWarning),
         spoilerRevealed: m.spoilerRevealed !== undefined ? Boolean(m.spoilerRevealed) : !m.spoilerWarning,
         animeCards: Array.isArray(m.animeCards) ? m.animeCards : [],
@@ -514,6 +515,7 @@ function persistChatMessages(messages) {
       emotion: m.emotion || 'neutral',
       expressionId: m.expressionId || 'neutral',
       expressionUrl: m.expressionUrl || null,
+      showExpression: Boolean(m.showExpression),
       spoilerWarning: Boolean(m.spoilerWarning),
       spoilerRevealed: Boolean(m.spoilerRevealed),
       animeCards: Array.isArray(m.animeCards) ? m.animeCards : [],
@@ -541,9 +543,29 @@ function normalizeForSimilarity(text) {
     .trim();
 }
 
+const GENERIC_CHATBOT_FILLER_PATTERNS = [
+  /\bwhat should we do next\b/i,
+  /\bab kya scene hai\b/i,
+  /\bnext kya scene hai\b/i,
+  /\btell me more\b/i,
+  /\bwhat are you thinking\b/i,
+  /\bokay,?\s*got it\b/i,
+  /\banything else\??\b/i,
+  /\bso,?\s*what next\b/i,
+  /\bab ispe tum kya karne ka soch rahe ho\b/i,
+  /\bthoda aur explain karo\b/i,
+  /\bgive me a bit more context\b/i
+];
+
+function isGenericChatbotFiller(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return true;
+  return GENERIC_CHATBOT_FILLER_PATTERNS.some((rx) => rx.test(clean));
+}
+
 function isTooSimilarToRecent(candidate, recentReplies) {
   const normCand = normalizeForSimilarity(candidate);
-  if (!normCand) return true;
+  if (!normCand || isGenericChatbotFiller(candidate)) return true;
   const candWords = normCand.split(' ').filter((w) => w.length >= 2);
   const candSet = new Set(candWords);
   const candPrefix = candWords.slice(0, 5).join(' ');
@@ -574,6 +596,57 @@ function stripRedundantUnicodeEmojis(text, hasCharacterExpression) {
     .replace(/\s{2,}/g, ' ')
     .trim();
   return stripped || String(text || '').trim();
+}
+
+function shouldAttachInlineExpression(emotion, userMessage, replyText, historyMessages, hasRealBucketAsset, modelSuggestedInclude = null) {
+  if (!hasRealBucketAsset) return false;
+  if (modelSuggestedInclude === false) return false;
+  const cat = normalizeEmotion(emotion);
+  if (cat === 'neutral') return false;
+
+  if (String(replyText || '').length > 260 && ['thinking', 'curious', 'neutral'].includes(cat)) {
+    return false;
+  }
+
+  const highImpact = new Set([
+    'smug', 'sarcastic', 'mischievous', 'laughing', 'embarrassed',
+    'angry', 'annoyed', 'frustrated', 'disbelief', 'worried',
+    'sad', 'surprised', 'celebrating', 'sleepy', 'excited'
+  ]);
+  const peakOverride = new Set(['angry', 'embarrassed', 'surprised', 'worried', 'laughing']);
+
+  const recentBot = (historyMessages || []).filter((m) => m && !m.isUser).slice(-2);
+  if (recentBot.length === 2 && recentBot.every((m) => m.showExpression) && !peakOverride.has(cat)) {
+    return false;
+  }
+
+  if (modelSuggestedInclude === true) return true;
+  if (highImpact.has(cat)) return true;
+
+  const hash = Math.abs(
+    Array.from(`${userMessage || ''}|${replyText || ''}`).reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)
+  );
+  return cat === 'tsundere' && hash % 2 === 0;
+}
+
+function tryEvaluateSimpleArithmetic(raw) {
+  const m = String(raw || '').match(/(-?\d+(?:\.\d+)?)\s*([+\-*/×÷x])\s*(-?\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const a = Number(m[1]);
+  const op = m[2];
+  const b = Number(m[3]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  let res;
+  if (op === '+') res = a + b;
+  else if (op === '-') res = a - b;
+  else if (op === '*' || op === '×' || op === 'x') res = a * b;
+  else if (op === '/' || op === '÷') {
+    if (b === 0) return "undefined (can't divide by zero)";
+    res = a / b;
+  } else {
+    return null;
+  }
+  return Number.isInteger(res) ? String(res) : Number(res.toFixed(4)).toString();
 }
 
 function pickNonRepetitive(candidates, recentReplies, seedText = '') {
@@ -1274,8 +1347,9 @@ function shouldIncludeLibraryContext(cleanMessage, topic) {
   return /\b(watchlist|my list|my library|anime|watching|completed|plan to watch|dropped|episodes?|recommend|suggest)\b/.test(lower);
 }
 
+const CLOUDFLARE_GEMINI_FALLBACK_URL = 'https://animeuniverse.pages.dev/api/gemini';
+
 async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
-  if (typeof window === 'undefined' || !window.location?.origin?.startsWith('http')) return null;
   const bridge = yukiStore.bridge;
   const vault = bridge?.getVault?.() || [];
   const topic = inferConversationTopic(yukiStore.messages);
@@ -1284,83 +1358,117 @@ async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
 
   const watching = vault.filter((v) => v.status === 'watching').slice(0, 6).map((v) => v.title).join(', ');
   const completedCount = vault.filter((v) => v.status === 'completed').length;
-  const exprCatalogList = getUsableCatalog()
+  const usableCatalog = getUsableCatalog();
+  const exprCatalogList = usableCatalog
     .slice(0, 50)
     .map((e) => `${e.id} (${e.category})`)
     .join(', ');
 
   const systemInstruction = [
-    'You are Yuki, a sharp, confident, witty, playfully arrogant tsundere anime companion inside Anime Universe.',
+    'You are Yuki, an intelligent, sharp, genuinely tsundere anime companion inside Anime Universe.',
     buildYukiLanguageInstruction(effectiveLang),
-    'PERSONALITY & VOICE:',
-    '- Speak like a real expressive person in live chat: crisp 1-3 sentences, punchy timing, natural slang/rhythm, zero robotic filler.',
-    '- Be opinionated, sarcastic when teased, cocky when right, flustered when complimented, and push back with sharp wit when provoked or challenged (never genuinely cruel).',
-    '- Drop the tsundere edge ONLY when the user is genuinely upset, hurt, or dealing with something serious.',
-    '- Handle ANY topic naturally (coding, school, daily life, jokes, debates, random banter, anime) — never force conversations back to anime.',
-    '- NEVER ask unsolicited watching-status questions like "Still watching X?" or nag about their watchlist unless the user explicitly asked.',
-    '- NEVER start your reply with "Yuki:". Do NOT put Unicode face emojis in your text because your character expression image is rendered directly inside your message.',
-    '- Read the ENTIRE conversation history carefully. Interpret short replies ("why?", "really?", "lol", "bruh", "fr?") using the previous turns—NEVER reset the conversation or give a generic greeting.',
-    `Personality intensity: ${yukiStore.settings.personality_intensity || 'classic'}.`,
+    'CORE PRIORITY ORDER (NEVER VIOLATE): Understanding -> Accuracy -> Relevance -> Personality -> Emoji.',
+    'INTERNAL 8-STEP PIPELINE:',
+    '1. Understand exact user intent and question first. 2. Resolve pronouns and follow-ups ("it", "that", "why?", "kya?", "then?") using full conversation history. 3. Classify tone (factual, technical, casual, direct command, banter, serious, frustrated). 4. Form an accurate, direct answer (admit uncertainty honestly instead of inventing facts). 5. Apply Yuki\'s authentic tsundere voice WITHOUT blocking accuracy. 6. Decide selectively whether include_emoji should be true or false (do NOT attach an emoji to every message; set false on plain factual/neutral replies). 7. Pick an exact ID from the real yuki_bot_emojis catalog when include_emoji is true. 8. Return a clean, natural reply with ZERO generic filler questions.',
+    'STRICT ACCURACY & COMMAND EXECUTION:',
+    '- Answer the actual question directly. Never dodge with jokes, teasing, or unrelated questions.',
+    '- Execute direct commands immediately (e.g., "Roast karo" -> deliver an actual clever playful roast; "Kuchh nhi karna" -> natural idle tsundere reaction without asking what they plan to do; "Kya?" -> clarify your previous message directly).',
+    '- Match natural response length: short and punchy for casual banter, full and detailed for factual/technical questions.',
+    'ELIMINATE CHATBOT CLICHES (BANNED UNLESS GENUINELY APPROPRIATE):',
+    '- NEVER output filler like "What should we do next?", "Ab kya scene hai?", "Next kya scene hai?", "Tell me more.", "What are you thinking?", "Okay, got it!", "Anything else?", "So, what next?", or "Ab ispe tum kya karne ka soch rahe ho?".',
+    '- Do NOT end every message with a question. Do NOT start every message with "Hmph" or "Yuki:".',
+    `AUTHENTIC TSUNDERE PERSONALITY (${yukiStore.settings.personality_intensity || 'classic'}):`,
+    '- Sassy, slightly arrogant, witty, playfully argumentative, sarcastic when warranted, occasionally unimpressed, occasionally kind without being overly sweet or robotic.',
+    '- When the user is frustrated, distressed, or serious: immediately drop the teasing and be calm, grounded, and genuinely helpful.',
+    '- Handle ANY topic naturally (coding, science, daily life, jokes, debates, anime) — never force conversations back to anime or ask unsolicited "Still watching X?" questions.',
     includeLibrary
       ? `USER LIBRARY (reference ONLY if relevant to the user's question): ${vault.length} tracked (${completedCount} completed). Watching: ${watching || 'none'}.`
       : 'Do NOT mention the user watchlist or anime library in this reply.',
     recentAssistant.length
       ? `ANTI-REPETITION (NEVER reuse these recent replies, openings, or phrasing):\n${recentAssistant.map((r) => `- ${r}`).join('\n')}`
       : '',
-    exprCatalogList ? `Available Yuki expression IDs from yuki_bot_emojis: ${exprCatalogList}` : '',
+    exprCatalogList
+      ? `Available real yuki_bot_emojis IDs (NEVER invent IDs): ${exprCatalogList}`
+      : 'No yuki_bot_emojis assets are currently loaded; set include_emoji to false.',
     `Recently used expressions (avoid repeating): ${yukiStore.recentExprIds.join(', ') || 'none'}.`,
+    'Do NOT put Unicode face emojis in your message text when include_emoji is true.',
     'NEVER invent anime scores/episodes. If genuinely recommending anime, list exact real titles in suggested_anime_queries (max 3), otherwise [].',
-    'Return ONLY valid JSON: {"message": string, "emotion": "neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief", "expression": string, "spoiler_warning": boolean, "suggested_anime_queries": string[]}.'
+    'Return ONLY valid JSON: {"message": string, "emotion": "neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief", "expression": string, "include_emoji": boolean, "spoiler_warning": boolean, "suggested_anime_queries": string[]}.'
   ]
     .filter(Boolean)
     .join('\n');
 
   const contents = buildNormalizedGeminiContents(yukiStore.messages, cleanMessage);
 
-  const callProxy = async (extraInstruction, temperature) => {
-    const res = await fetch('/api/gemini', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'gemini-2.5-flash',
-        systemInstruction: extraInstruction ? `${systemInstruction}\n${extraInstruction}` : systemInstruction,
-        contents,
-        generationConfig: {
-          temperature,
-          maxOutputTokens: 460,
-          responseMimeType: 'application/json'
-        }
-      })
-    });
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => null);
-    const rawText = String(data?.text || '').trim();
-    if (!rawText) return null;
+  const endpoints = [];
+  if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
+    endpoints.push('/api/gemini');
+    if (window.location.origin !== 'https://animeuniverse.pages.dev') {
+      endpoints.push(CLOUDFLARE_GEMINI_FALLBACK_URL);
+    }
+  } else {
+    endpoints.push(CLOUDFLARE_GEMINI_FALLBACK_URL);
+  }
 
-    let cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-    const sIdx = cleaned.indexOf('{');
-    const eIdx = cleaned.lastIndexOf('}');
-    if (sIdx >= 0 && eIdx > sIdx) cleaned = cleaned.slice(sIdx, eIdx + 1);
-    const parsed = JSON.parse(cleaned);
-    return parsed?.message ? parsed : null;
+  const callProxy = async (extraInstruction, temperature) => {
+    const payloadStr = JSON.stringify({
+      model: 'gemini-2.5-flash',
+      systemInstruction: extraInstruction ? `${systemInstruction}\n${extraInstruction}` : systemInstruction,
+      contents,
+      generationConfig: {
+        temperature,
+        maxOutputTokens: 900,
+        responseMimeType: 'application/json'
+      }
+    });
+
+    for (const url of endpoints) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadStr
+        });
+        if (!res.ok) continue;
+        const data = await res.json().catch(() => null);
+        const rawText = String(data?.text || '').trim();
+        if (!rawText) continue;
+
+        let cleaned = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+        const sIdx = cleaned.indexOf('{');
+        const eIdx = cleaned.lastIndexOf('}');
+        if (sIdx >= 0 && eIdx > sIdx) cleaned = cleaned.slice(sIdx, eIdx + 1);
+        const parsed = JSON.parse(cleaned);
+        if (parsed?.message) return parsed;
+      } catch (_) {}
+    }
+    return null;
   };
 
   try {
-    let parsed = await callProxy('', 0.85);
+    let parsed = await callProxy('', 0.78);
     if (!parsed) return null;
 
-    // Anti-repetition post-check with single high-diversity retry
-    if (isTooSimilarToRecent(parsed.message, recentAssistant)) {
+    if (isTooSimilarToRecent(parsed.message, recentAssistant) || isGenericChatbotFiller(parsed.message)) {
       const retry = await callProxy(
-        `CRITICAL: Your previous draft "${parsed.message}" was too repetitive. Write a completely fresh, sharper angle directly reacting to "${cleanMessage}" with different words and structure.`,
-        0.95
+        `CRITICAL: Your previous draft "${parsed.message}" was repetitive or generic filler. Directly answer "${cleanMessage}" accurately with fresh phrasing and NO trailing filler question.`,
+        0.92
       );
       if (retry?.message) parsed = retry;
     }
 
     const emotion = normalizeEmotion(parsed.emotion);
     const picked = pickExpressionForConversation(cleanMessage, parsed.message, emotion, parsed.expression);
-    const finalMsg = stripRedundantUnicodeEmojis(String(parsed.message).trim(), picked.fromBucket);
+    const modelInclude = typeof parsed.include_emoji === 'boolean' ? parsed.include_emoji : null;
+    const showExpression = shouldAttachInlineExpression(
+      emotion,
+      cleanMessage,
+      parsed.message,
+      yukiStore.messages,
+      picked.fromBucket,
+      modelInclude
+    );
+    const finalMsg = stripRedundantUnicodeEmojis(String(parsed.message).trim(), showExpression);
 
     const animeCards = [];
     const queries = Array.isArray(parsed.suggested_anime_queries) ? parsed.suggested_anime_queries.slice(0, 3) : [];
@@ -1376,6 +1484,7 @@ async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
       emotion,
       expressionId: picked.id,
       expressionUrl: picked.url,
+      showExpression,
       spoilerWarning: Boolean(parsed.spoiler_warning),
       animeCards,
       proposedAction: null
@@ -1426,6 +1535,161 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
   const recentAssistant = getRecentAssistantReplies(historyMessages, 8);
   const topic = inferConversationTopic(historyMessages);
   const lastUserTurn = getLastSubstantiveUserTurn(historyMessages, cleanMessage);
+
+  const lastYukiSnippet = (recentAssistant[recentAssistant.length - 1] || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+
+  // 0A. Direct arithmetic calculation — strict accuracy first!
+  const mathAns = tryEvaluateSimpleArithmetic(cleanMessage);
+  if (mathAns !== null && cleanMessage.length <= 64) {
+    return {
+      text: pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            `${mathAns} hota hai. Iske liye calculator kholne mein bhi aalas aa raha tha kya?`,
+            `Seedha ${mathAns}. Ab yeh mat bolna verify karna padega.`
+          ],
+          hi: [`इसका उत्तर ${mathAns} है।`],
+          ja: [`答えは ${mathAns} だよ。電卓くらい自分で叩きなよ。`],
+          es: [`Da ${mathAns}. Tampoco hacía falta una supercomputadora para eso.`],
+          en: [
+            `It's ${mathAns}. Not exactly rocket science, though I'm glad you checked.`,
+            `${mathAns}. There—saved you opening a calculator.`
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      ),
+      emotion: 'smug',
+      shouldSearchAnime: false
+    };
+  }
+
+  // 0B. Direct roast command ("Roast karo.", "roast me", "mujhe roast") — ACTUALLY deliver a roast!
+  if (/\b(roast\s*(me|karo|kar|kardo|karna|it|him|her)?|mujhe\s+roast)\b/.test(lower) || /(रोस्ट करो|मुझे रोस्ट)/.test(cleanMessage)) {
+    return {
+      text: pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            "Khud chal ke aaye ho roast karwane? Honestly, tumhara screen time aur 'kal se start karunga' wali watchlist already aadha kaam kar chuki hai.",
+            "Main character jitna confidence aur buffering wale NPC jitni productivity—tumhe roast karne mein zyada mehnat bhi nahi lagti.",
+            "Chalo maang hi liya toh sun lo: din bhar phone haath mein rehta hai, phir bhi 'bore ho raha hoon' bolne ka talent sirf tum mein hai.",
+            "Itni himmat kahaan se aati hai? Tumhara sleep schedule khud ek horror story hai, upar se mujhse roast maang rahe ho."
+          ],
+          hi: [
+            "खुद रोस्ट माँगने आ गए? तुम्हारी 'कल से शुरू करूँगा' वाली लिस्ट और नींद का टाइमटेबल खुद ही आधा मज़ाक बना देते हैं।",
+            'मेन कैरेक्टर जैसा आत्मविश्वास और बफ़रिंग करते एनपीसी जैसी स्पीड—अब और क्या ही बोलूँ।'
+          ],
+          ja: [
+            '自分で煽ってくれって言ってくるあたり、なかなかの猛者だね。積みアニメだけ増やして満足してるくせに。',
+            '主人公気取りの自信に対して、行動力が完全にモブキャラ並みじゃん。ほら、望み通り。'
+          ],
+          es: [
+            "Viniste a pedir que te rostice cuando tu horario de sueño y tu lista de 'luego lo empiezo' ya hacen medio trabajo por mí.",
+            'Tienes la confianza de un protagonista y la productividad de un NPC cargando en señal lenta. Tú lo pediste.'
+          ],
+          en: [
+            'You literally walked into an anime app and begged an AI to roast you—honestly, your browser history already did half my job.',
+            "Bold of you to ask for a roast when your biggest daily achievement is opening three apps, staring at them, and still saying you're bored.",
+            'Fine, you asked for it: you have the confidence of a main character and the decision-making speed of a background NPC buffering on 2G.',
+            "Asking me to roast you is brave for someone whose sleep schedule looks like a crime scene and whose watchlist is 90% 'I'll start it tomorrow.'"
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      ),
+      emotion: 'mischievous',
+      shouldSearchAnime: false
+    };
+  }
+
+  // 0C. Direct idle / "nothing to do" statements ("Kuchh nhi karna.", "nothing", "kuch nahi") — NEVER ask what they plan to do!
+  if (
+    /^(kuchh?\s*(nahi|nhi|nai)\s*(karna|krna|hai)?|nothing(\s+much|\s+really|\s+to\s+do)?|nm|nthg|nada)[!?. ]*$/.test(lower) ||
+    /^(कुछ नहीं करना|कुछ नहीं)[।!?. ]*$/.test(cleanMessage)
+  ) {
+    return {
+      text: pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Toh phir mujhe kyun disturb kiya? Khair, kabhi-kabhi kuch na karna bhi best plan hota hai.',
+            'Theek hai, full aaram mode. Main bhi kaunsa zabardasti kaam dene wali thi.',
+            'Fair enough—bina wajah busy dikhne se better hai seedha maan lena ki chill karna hai.'
+          ],
+          hi: ['तो फिर मुझे क्यों छेड़ा? खैर, कभी-कभी कुछ न करना भी ठीक ही है।', 'चलो ठीक है, आराम मोड सही है।'],
+          ja: ['じゃあなんで話しかけてきたのさ…まあ、何もしない日があっても悪くないけど。', 'ふーん、完全オフモードね。'],
+          es: ['Entonces para qué me molestas… aunque bueno, no hacer nada a veces es el mejor plan.', 'Justo. Modo descanso absoluto activado.'],
+          en: [
+            'Then stop poking me for no reason… though honestly, doing nothing beats pretending to be busy.',
+            'Fair enough. Sometimes staring at the ceiling is the most honest plan anyway.',
+            "Cool, professional slacking mode. Don't expect me to entertain you for free then."
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      ),
+      emotion: 'tsundere',
+      shouldSearchAnime: false
+    };
+  }
+
+  // 0D. Direct identity / capability questions
+  if (/\b(who are you|what are you|tum kaun ho|aap kaun ho|what can you do|what do you do|kya kar sakti ho)\b/.test(lower)) {
+    return {
+      text: pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Main Yuki hoon—Anime Universe mein tumhari companion. Seedhe sawaal pucho, debate karo, verified anime suggestions lo, ya apni watchlist manage karo.',
+            'Yuki naam hai mera. Real questions ke straight answers, AniList-verified anime picks, aur tumhare hot takes ko reality check dena mera kaam hai.'
+          ],
+          hi: ['मैं युकी हूँ—Anime Universe में तुम्हारी साथी। सवाल पूछो, एनीमे सुझाव लो या वॉचलिस्ट सँभालो।'],
+          ja: ['ユキだよ。質問に答えたり、アニメを探したり、ウォッチリストを整理したりできるよ。'],
+          es: ['Soy Yuki, tu compañera en Anime Universe. Pregunta lo que quieras, pide recomendaciones verificadas o gestiona tu lista.'],
+          en: [
+            "I'm Yuki—your sharpest companion inside Anime Universe. Ask me real questions, argue hot takes, get verified anime picks, or manage your watchlist.",
+            'Yuki. I handle straight answers, anime recommendations backed by AniList, library updates, and keeping your bad takes in check.'
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      ),
+      emotion: 'smug',
+      shouldSearchAnime: false
+    };
+  }
+
+  // 0E. Frustrated user — drop teasing immediately, stay calm & helpful
+  if (
+    /\b(not working|isn't working|isnt working|doesn't work|doesnt work|still broken|so frustrated|frustrating|nothing works|driving me crazy|fed up|kaam nahi kar raha|chal nahi raha|dimag kharab|pareshan ho gaya)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      text: pickLocalizedList(
+        lang,
+        {
+          hinglish: [
+            'Okay, koi mazaak nahi—lag raha hai sach mein irritate ho gaye ho. Exact kya fail ho raha hai ya kaunsa error aa raha hai, seedha batao.',
+            'Baar-baar ek hi cheez atakna genuinely annoying hota hai. Exact issue batao, step by step solve karte hain.'
+          ],
+          hi: ['ठीक है, बिना मज़ाक के—सटीक समस्या या एरर बताओ, सीधे हल निकालते हैं।'],
+          ja: ['今は茶化さないよ。どこで止まってるのか具体的に教えて、一緒に切り分けよう。'],
+          es: ['Sin bromas ahora—entiendo la frustración. Dime exactamente qué está fallando y vamos al grano.'],
+          en: [
+            "Okay, no teasing—that sounds genuinely frustrating. Tell me the exact step that's failing or the error you're seeing, and let's fix it directly.",
+            "Yeah, hitting a wall over and over is exhausting. Drop the exact symptom or message you're getting and we'll narrow it down."
+          ]
+        },
+        recentAssistant,
+        cleanMessage
+      ),
+      emotion: 'thinking',
+      shouldSearchAnime: false
+    };
+  }
 
   // Detect repeated user message (same or near-identical to previous user turn)
   const prevUserMsgs = (historyMessages || []).filter((m) => m?.isUser).slice(-4);
@@ -1708,10 +1972,49 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
     ) ||
       wordCount === 1);
 
-  if (isShortFollowUp && historyMessages.length > 2) {
+  if (isShortFollowUp && historyMessages.length >= 1) {
+    const isClarify = /^(what|huh|wdym|kya|matlab|wait what)[!?.\s]*$/.test(lower);
     const isLaugh = /^(lol|lmao|haha|hehe)/.test(lower);
-    const isWhy = /^(why|how|explain|elaborate|wdym|matlab|kyu|kyun|prove it)/.test(lower);
-    const isSkeptical = /^(really|fr|for real|seriously|cap|nah|nope|bruh|bro|wait|wait what|sachi|sachhi)/.test(lower);
+    const isWhy = /^(why|how|explain|elaborate|kyu|kyun|prove it)/.test(lower);
+    const isSkeptical = /^(really|fr|for real|seriously|cap|nah|nope|bruh|bro|wait|sachi|sachhi)/.test(lower);
+
+    if (isClarify) {
+      return {
+        text: lastYukiSnippet
+          ? pickLocalizedList(
+              lang,
+              {
+                hinglish: [
+                  `Mere pichhle message ka matlab simple tha: "${lastYukiSnippet}" — kaunsa part clear nahi hua, seedha batao.`,
+                  `Abhi jo bola tha ("${lastYukiSnippet}"), usi ke baare mein tha. Agar confused lag raha hai toh exact part pucho.`
+                ],
+                hi: [`मेरे पिछले संदेश ("${lastYukiSnippet}") का सीधा मतलब वही था—कौन-सा हिस्सा साफ़ नहीं हुआ?`],
+                ja: [`さっきの「${lastYukiSnippet}」って話だよ。どこがわかりにくかった？`],
+                es: [`Me refería a lo que acabo de decir ("${lastYukiSnippet}"). Dime qué parte no quedó clara.`],
+                en: [
+                  `I meant what I just said: "${lastYukiSnippet}" — point to the part that didn't click and I'll put it plainer.`,
+                  `Referring to my last message ("${lastYukiSnippet}"). Tell me which bit you want cleared up.`
+                ]
+              },
+              recentAssistant,
+              cleanMessage
+            )
+          : pickLocalizedList(
+              lang,
+              {
+                hinglish: ["Kis baat pe 'kya'? Abhi tak tumne kuch pucha hi nahi."],
+                hi: ["किस बात पर 'क्या'? अभी कुछ पूछा ही नहीं।"],
+                ja: ['何に対しての「え？」なの？まだ何も話してないじゃん。'],
+                es: ['¿Qué de qué? Todavía no has dicho nada.'],
+                en: ["Wait, what are you reacting to? You haven't asked anything yet."]
+              },
+              recentAssistant,
+              cleanMessage
+            ),
+        emotion: 'confused',
+        shouldSearchAnime: false
+      };
+    }
 
     if (isLaugh) {
       return {
@@ -1720,26 +2023,12 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
           {
             hinglish: [
               'Heh, hasi toh aayi na? Maan lo meri timing zabardast hai.',
-              'Lo, finally crack ho gaye. Ab aage bolo kya chal raha tha.',
-              'At least tumhara sense of humor zinda hai—warna yaha bore ho jaati.'
+              'At least tumhara sense of humor zinda hai.'
             ],
-            hi: [
-              'हेह, हँसी आ गई न? मान लो मेरी बात में दम था।',
-              'चलो कम से कम माहौल हल्का हुआ। अब आगे बताओ।'
-            ],
-            ja: [
-              'ふふっ、笑ったでしょ？私の勝ちだね。で、続きは？',
-              'まあ、ウケたならよかったよ。次どうする？'
-            ],
-            es: [
-              'Jaja, admite que te saqué una risa. Venga, sigue contando.',
-              'Al menos tienes sentido del humor. ¿Y ahora qué?'
-            ],
-            en: [
-              "Heh, got a laugh out of you—I'll count that as a win. Anyway, keep going.",
-              'Glad one of us is entertaining. What else you got?',
-              "Don't just laugh it off—you know I had a point."
-            ]
+            hi: ['हेह, हँसी आ गई न? मान लो मेरी बात में दम था।'],
+            ja: ['ふふっ、笑ったでしょ？私の勝ちだね。'],
+            es: ['Jaja, admite que te saqué una risa.'],
+            en: ["Heh, got a laugh out of you—I'll count that as a win.", "Don't just laugh it off—you know I had a point."]
           },
           recentAssistant,
           cleanMessage
@@ -1757,7 +2046,9 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
           ? 'Because pacing and payoff matter way more than hype clips—tell me which part you disagree with.'
           : topic === 'daily_life'
           ? 'Because overthinking it makes it twice as annoying—give me the actual details and we can sort it out.'
-          : 'Because I actually pay attention to what you say—now tell me which piece you want me to break down.';
+          : lastYukiSnippet
+          ? `Because of what I just brought up ("${lastYukiSnippet}")—the nuance is the whole reason it matters.`
+          : 'Because surface-level takes fall apart the second you look closely. Point to the part you doubt.';
       return {
         text: pickLocalizedList(
           lang,
@@ -1765,26 +2056,19 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
             hinglish: [
               topic === 'coding_tech'
                 ? 'Kyunki root cause skip karoge toh aage aur bura bug phatega—error ya logic batao, dekhte hain.'
-                : 'Seedhi si baat hai—tumne half story batayi hai. Thoda context do, main properly break down karti hoon.',
-              'Arre, reason obvious hai—par agar tumhe alag lagta hai toh apna angle batao na.'
+                : lastYukiSnippet
+                ? `Jo abhi bola ("${lastYukiSnippet}") uska seedha logic yahi hai—bina nuance ke baat adhoori rehti hai.`
+                : 'Seedhi si baat hai—upar-upar se har cheez simple lagti hai, asli reason detail mein hota hai.',
+              'Reason obvious hai—par agar tumhe alag lagta hai toh apna angle batao.'
             ],
-            hi: [
-              'सीधी सी बात है—तुमने आधी बात बताई है। थोड़ा और संदर्भ दो, मैं साफ़ समझा दूँगी।',
-              'क्योंकि बिना पूरी बात जाने अंदाज़ा लगाना बेकार है—अपना पक्ष बताओ।'
-            ],
-            ja: [
-              '理由はシンプルだよ—肝心なところがまだ抜けてるから。もうちょっと詳しく話してよ。',
-              'だって筋が通ってるでしょ？納得いかないならどこが引っかかるか言ってみて。'
-            ],
-            es: [
-              'Porque me falta la otra mitad de la historia—dame un poco más de contexto y lo desglosamos.',
-              'Es bastante obvio, pero si no te convence dime exactamente qué parte te chirría.'
-            ],
+            hi: ['सीधी सी बात है—असली बात बारीकियों में होती है। किस हिस्से पर संदेह है बताओ, साफ़ समझा दूँगी।'],
+            ja: ['表面だけ見ても本質はわからないからだよ。どこが引っかかったのか言って。'],
+            es: ['Porque lo importante está en el detalle, no en la superficie. Dime qué parte te genera duda.'],
             en: [
               topicHint,
               lastUserTurn
-                ? `Because you left the interesting part out when you mentioned "${lastUserTurn.slice(0, 48)}". Fill in the blank for me.`
-                : "Because half-baked takes don't fly with me. Tell me which part you want me to unpack."
+                ? `Because you left the key piece out when you mentioned "${lastUserTurn.slice(0, 48)}".`
+                : "Because half-baked takes don't hold up under scrutiny."
             ]
           },
           recentAssistant,
@@ -1803,22 +2087,13 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
             hinglish: [
               'Haan, bilkul for real. Itna shocked kyun lag rahe ho—kabhi galat bola hai kya maine?',
               'Sachi mein. Ab yeh side-eye mat do, khud hi soch ke dekho.',
-              '100% serious. Agar doubt hai toh counter karo na.'
+              '100% serious. Agar doubt hai toh counter karo.'
             ],
-            hi: [
-              'हाँ, बिल्कुल सच में। इतना हैरान क्यों लग रहे हो—मैंने कब गलत कहा?',
-              'सौ प्रतिशत। शक है तो अपना तर्क रखो।'
-            ],
-            ja: [
-              '本気だよ。そんなに疑うなら自分で反論してみなよ。',
-              'マジだって。私が適当なこと言うと思ってるの？'
-            ],
-            es: [
-              'Totalmente en serio. ¿Por qué esa cara de duda? Si no estás de acuerdo, rebátelo.',
-              'De verdad. Nunca hablo por hablar—piénsalo dos segundos.'
-            ],
+            hi: ['हाँ, बिल्कुल सच में। इतना हैरान क्यों लग रहे हो—मैंने कब गलत कहा?', 'सौ प्रतिशत। शक है तो अपना तर्क रखो।'],
+            ja: ['本気だよ。そんなに疑うなら自分で反論してみなよ。', 'マジだって。私が適当なこと言うと思ってるの？'],
+            es: ['Totalmente en serio. Si no estás de acuerdo, rebátelo.', 'De verdad. Nunca hablo por hablar.'],
             en: [
-              "Dead serious. Why the side-eye—have I ever steered you wrong?",
+              'Dead serious. Why the side-eye—have I ever steered you wrong?',
               "For real. Don't act shocked just because I called it straight.",
               "Yep, 100%. If you're skeptical, hit me with a better take."
             ]
@@ -1836,32 +2111,19 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
         lang,
         {
           hinglish: [
-            'Itna chhota reply? Mujhe mind-reader samajh rakha hai kya—thoda aur batao.',
-            'Hmph, one-word replies se baat aage nahi badhegi. Aage kya socha hai?',
-            'Okay, got it—par sirf itne pe mat ruko, next kya scene hai?'
+            'Itna dry reply? Theek hai, teri marzi.',
+            'Noted. Jab kuch add karne ko na ho toh chup rehna bhi fine hai.',
+            'Fair enough.'
           ],
-          hi: [
-            'बस इतना छोटा जवाब? मैं मन नहीं पढ़ सकती—थोड़ा और बताओ।',
-            'हम्फ, एक शब्द से बात आगे नहीं बढ़ेगी। आगे क्या सोच रहे हो?'
-          ],
-          ja: [
-            '返事短っ！心までは読めないんだから、もう少し話してよ。',
-            'ふーん、それで終わり？次はどうするつもり？'
-          ],
-          es: [
-            '¿Esa es toda tu respuesta? No leo mentes—suelta un poco más.',
-            'Hmph, con monosílabos no llegamos lejos. ¿Y luego qué?'
-          ],
-          en: [
-            "That's all I get? I'm sharp, not psychic—give me a little more to work with.",
-            "Riveting one-word reply. Go on, don't leave the thread hanging.",
-            'Alright, fair enough—so where are you going with this?'
-          ]
+          hi: ['ठीक है, समझ गई।', 'चलो सही है।'],
+          ja: ['返事短っ。まあいいけど。', '了解。'],
+          es: ['Qué breve. Bueno, vale.', 'Justo.'],
+          en: ['Short and dry, huh. Fine by me.', "Noted. No need to drag it out if there's nothing to add.", 'Fair enough.']
         },
         recentAssistant,
         cleanMessage
       ),
-      emotion: 'curious',
+      emotion: 'tsundere',
       shouldSearchAnime: false
     };
   }
@@ -2063,66 +2325,50 @@ function buildLocalConversationalReply(cleanMessage, historyMessages, activeLang
     return { text: '', emotion: 'curious', shouldSearchAnime: true };
   }
 
-  // 13. General open conversation — contextual, varied, NEVER defaults to anime/watchlist
-  const isQuestion = lower.endsWith('?') || cleanMessage.endsWith('？');
+  // 13. General open conversation — HONEST when live AI is offline, ZERO generic chatbot filler!
+  const isQuestion =
+    lower.endsWith('?') ||
+    cleanMessage.endsWith('？') ||
+    /^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|kya|kyun|kaise|kaun|kab|kahan|explain|define)\b/.test(lower);
+
   return {
     text: pickLocalizedList(
       lang,
       {
         hinglish: isQuestion
           ? [
-              'Interesting sawaal hai—thoda aur context batao kis angle se puch rahe ho, tab exact jawaab dungi.',
-              'Depends karta hai yaar. Tumhara apna take kya hai ispe? Pehle woh sunna hai mujhe.',
-              'Seedha jawaab chahiye ya diplomatic? Thoda detail do, main real opinion dungi.'
+              'Abhi live Gemini server connected nahi hai toh main offline mode mein hoon—andaza laga ke galat answer nahi dungi. Live AI active hote hi pucho, proper answer mil jaayega.',
+              'Offline fallback mein iska exact factual answer verify nahi kar sakti, aur fake gyaan dena mera style nahi. Live AI connect hone do phir seedha bataungi.'
             ]
           : [
-              'Fair point—par iske peeche poori kahani kya hai? Aage batao.',
-              'Hmm, samajh gayi. Ab ispe tum kya karne ka soch rahe ho?',
-              'Interesting. Waise mujhe laga nahi tha tum aisa bologe—thoda aur explain karo.'
+              'Fair point. Ispe toh mere paas sarcastic comeback bhi nahi hai—makes sense.',
+              'Theek hai, samajh gayi. Har baat pe zabardasti follow-up question puchna zaroori nahi hota.',
+              'Honestly, valid baat hai. Aaj kaafi sensible lag rahe ho, surprise kar diya.'
             ],
         hi: isQuestion
-          ? [
-              'अच्छा सवाल है—थोड़ा और संदर्भ बताओ, फिर सटीक जवाब देती हूँ।',
-              'इस पर तुम्हारी अपनी राय क्या है? पहले वो बताओ।'
-            ]
-          : [
-              'समझ गई—इसके आगे क्या हुआ? पूरी बात बताओ।',
-              'दिलचस्प बात है। अब इस पर क्या सोच रहे हो?'
-            ],
+          ? ['अभी लाइव Gemini सर्वर जुड़ा नहीं है, इसलिए मैं गलत अंदाज़ा नहीं लगाऊँगी। लाइव AI चालू होते ही दोबारा पूछो, सटीक जवाब दूँगी।']
+          : ['सही बात है, इसमें कोई उल्टा तर्क नहीं बनता।', 'ठीक है, समझ गई।'],
         ja: isQuestion
-          ? [
-            'いい質問だね。どういう文脈で聞いてるのかもう少し教えてよ。',
-            'それ、そっちはどう思ってるの？まず自分の意見を聞かせてよ。'
-          ]
-          : [
-            'ふーん、なるほどね。それで、次はどうするつもり？',
-            'ちょっと意外かも。もう少し詳しく話してみてよ。'
-          ],
+          ? ['今はオフラインモードだから、適当な推測で答えるのはやめておくね。ライブAIがつながったらちゃんと答えるよ。']
+          : ['なるほどね、そこは素直に一理あると思う。', '了解。わざわざ無理に話を広げなくてもいいよね。'],
         es: isQuestion
-          ? [
-              'Buena pregunta—dame un poco más de contexto y te doy mi respuesta sin rodeos.',
-              'Depende. ¿Cuál es tu propia postura primero?'
-            ]
-          : [
-              'Interesante… ¿y qué piensas hacer al respecto?',
-              'Te sigo—cuéntame el resto, que me dejaste a medias.'
-            ],
+          ? ['Ahora mismo estoy en modo sin conexión porque el servidor Gemini no responde, así que prefiero no inventar la respuesta. En cuanto se conecte, pregúntamelo otra vez.']
+          : ['Buen punto. Ni siquiera tengo réplica sarcástica para eso—tiene sentido.', 'Anotado. No hace falta forzar preguntas después de todo.'],
         en: isQuestion
           ? [
-              "Good question—give me a bit more context on what angle you're asking from so I can give you a real answer.",
-              'Depends on how you look at it. What is your own take first? I want to see where your head is at.',
-              'Do you want the polite answer or the honest one? Give me a little more detail and I will shoot straight.'
+              "I'm running in offline fallback right now because the live Gemini server isn't connected, so I won't guess or make up an answer to that. Once live AI is active, ask me again and I'll give you the full breakdown.",
+              "Can't verify that accurately while live AI is disconnected—and I'd rather tell you straight than bluff. Connect the Gemini backend and hit me with that question again."
             ]
           : [
-              'Alright, I am listening—what led up to that? Give me the rest of the story.',
-              "Interesting take. Can't say I expected that from you—elaborate a little.",
-              "Fair enough. So what's your next move on that?"
+              "Fair point. I don't even have a sarcastic comeback for that—it actually tracks.",
+              'Alright, noted. Not every statement needs a dramatic follow-up.',
+              "Honestly, that makes sense. Didn't expect you to sound that reasonable today."
             ]
       },
       recentAssistant,
       cleanMessage
     ),
-    emotion: isQuestion ? 'thinking' : 'curious',
+    emotion: isQuestion ? 'thinking' : 'neutral',
     shouldSearchAnime: false
   };
 }
@@ -2138,11 +2384,13 @@ async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en') {
 
   const makeReply = (text, emotion, extra = {}) => {
     const picked = pickExpressionForConversation(cleanMessage, text, emotion);
+    const showExpression = shouldAttachInlineExpression(emotion, cleanMessage, text, yukiStore.messages, picked.fromBucket);
     return {
-      text: stripRedundantUnicodeEmojis(text, picked.fromBucket),
+      text: stripRedundantUnicodeEmojis(text, showExpression),
       emotion: normalizeEmotion(emotion),
       expressionId: picked.id,
       expressionUrl: picked.url,
+      showExpression,
       spoilerWarning: false,
       animeCards: [],
       proposedAction: null,
@@ -2461,11 +2709,21 @@ async function sendYukiChatMessage(rawText) {
           serverUrl && data.expression
             ? (recordPickedExpression(data.expression), { id: data.expression, url: serverUrl, fromBucket: true })
             : pickExpressionForConversation(clean, data.message, emotion, data.expression);
+        const serverShowFlag = typeof data.show_expression === 'boolean' ? data.show_expression : null;
+        const showExpression = shouldAttachInlineExpression(
+          emotion,
+          clean,
+          data.message,
+          yukiStore.messages,
+          picked.fromBucket,
+          serverShowFlag
+        );
         replyObj = {
-          text: stripRedundantUnicodeEmojis(data.message, picked.fromBucket),
+          text: stripRedundantUnicodeEmojis(data.message, showExpression),
           emotion,
           expressionId: picked.id,
           expressionUrl: picked.url,
+          showExpression,
           spoilerWarning: Boolean(data.spoiler_warning),
           animeCards: Array.isArray(data.anime_cards) ? data.anime_cards : [],
           proposedAction: data.proposed_action ? { ...data.proposed_action, state: 'pending' } : null,
@@ -2478,6 +2736,7 @@ async function sendYukiChatMessage(rawText) {
           emotion: 'annoyed',
           expressionId: picked.id,
           expressionUrl: picked.url,
+          showExpression: picked.fromBucket,
           spoilerWarning: false,
           animeCards: [],
           proposedAction: null
@@ -2491,7 +2750,7 @@ async function sendYukiChatMessage(rawText) {
   // Drop stale response if another request started or memory was reset
   if (mySeq !== yukiStore.requestSeq) return;
 
-  // Layer 2: Same-origin Cloudflare `/api/gemini` proxy (true multi-turn + anti-repetition)
+  // Layer 2: Same-origin / Cloudflare `/api/gemini` proxy (true multi-turn + strict accuracy + anti-repetition)
   if (!replyObj) {
     replyObj = await trySameOriginGeminiProxy(clean, effectiveLang);
   }
@@ -2517,6 +2776,7 @@ async function sendYukiChatMessage(rawText) {
     emotion: replyObj.emotion,
     expressionId: replyObj.expressionId,
     expressionUrl: replyObj.expressionUrl,
+    showExpression: Boolean(replyObj.showExpression),
     spoilerWarning: Boolean(replyObj.spoilerWarning),
     spoilerRevealed: !replyObj.spoilerWarning,
     animeCards: Array.isArray(replyObj.animeCards) ? replyObj.animeCards : [],
@@ -2748,11 +3008,12 @@ function renderYukiMessagesHtml() {
           return `<div class="comm-bot-msg comm-bot-msg-user"><div class="yuki-bubble-user">${escapeHtml(msg.text)}</div></div>`;
         }
         const emotion = normalizeEmotion(msg.emotion);
-        const fallbackUrl = FALLBACK_ASSETS[emotion] || FALLBACK_ASSETS.neutral;
         const candidateUrl =
           msg.expressionUrl && !yukiStore.brokenExprUrls.has(msg.expressionUrl)
             ? msg.expressionUrl
             : resolveYukiExpressionUrl(msg.expressionId, emotion);
+        const isRealBucketUrl = Boolean(candidateUrl && !candidateUrl.startsWith('/assets/'));
+        const showInlineSticker = Boolean(msg.showExpression && isRealBucketUrl);
 
         const cardsHtml = (msg.animeCards || [])
           .map((c) => {
@@ -2818,19 +3079,23 @@ function renderYukiMessagesHtml() {
             ).join('')}</div>`
           : '';
 
+        const inlineStickerHtml = showInlineSticker
+          ? `<img
+               class="yuki-inline-sticker ${animClass}"
+               src="${escapeHtml(candidateUrl)}"
+               alt="Yuki expression"
+               loading="lazy"
+               data-yuki-expr-url="${escapeHtml(candidateUrl)}"
+               data-yuki-hide-on-error="1"
+             />`
+          : '';
+
         return `
           <div class="comm-bot-msg comm-bot-msg-bot yuki-msg-row">
             <div class="comm-bot-msg-col yuki-msg-col-wide">
               <div class="yuki-bubble-bot">
                 <div class="yuki-bubble-bot-inner">
-                  <img
-                    class="yuki-inline-sticker ${animClass}"
-                    src="${escapeHtml(candidateUrl)}"
-                    alt="Yuki expression"
-                    loading="lazy"
-                    data-yuki-expr-url="${escapeHtml(candidateUrl)}"
-                    data-yuki-fallback="${escapeHtml(fallbackUrl)}"
-                  />
+                  ${inlineStickerHtml}
                   <div class="yuki-bubble-content">
                     ${msg.isProactive ? `<div class="micro-label" style="color:var(--accent-primary);margin-bottom:4px;">YUKI</div>` : ''}
                     ${bodyHtml}
@@ -2849,7 +3114,6 @@ function renderYukiMessagesHtml() {
            <div class="comm-bot-msg-col yuki-msg-col-wide">
              <div class="yuki-bubble-bot comm-bot-searching-bubble">
                <div class="yuki-bubble-bot-inner">
-                 <img class="yuki-inline-sticker is-thinking" src="${escapeHtml(resolveYukiExpressionUrl(null, 'thinking'))}" alt="Yuki thinking" data-yuki-fallback="${FALLBACK_ASSETS.thinking}" />
                  <span class="comm-bot-typing-dots"><i></i><i></i><i></i></span>
                </div>
              </div>
@@ -2861,6 +3125,13 @@ function renderYukiMessagesHtml() {
 
 function attachExpressionErrorGuards(container) {
   if (!container) return;
+  container.querySelectorAll('img[data-yuki-hide-on-error]').forEach((img) => {
+    img.addEventListener('error', () => {
+      const failedUrl = img.getAttribute('data-yuki-expr-url') || img.src;
+      markYukiExpressionUrlBroken(failedUrl);
+      img.remove();
+    });
+  });
   container.querySelectorAll('img[data-yuki-fallback]').forEach((img) => {
     img.addEventListener('error', () => {
       if (img.dataset.fbApplied) return;
@@ -3134,7 +3405,10 @@ export const __yukiTestExports = {
   VALID_EMOTIONS,
   normalizeEmotion,
   inferCategoryFromPath,
+  isGenericChatbotFiller,
   isTooSimilarToRecent,
+  shouldAttachInlineExpression,
+  tryEvaluateSimpleArithmetic,
   stripRedundantUnicodeEmojis,
   isExplicitAnimeIntent,
   inferConversationTopic,

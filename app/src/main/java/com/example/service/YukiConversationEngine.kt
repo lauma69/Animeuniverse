@@ -64,9 +64,29 @@ object YukiConversationEngine {
         return if (union > 0) inter.toDouble() / union.toDouble() else 0.0
     }
 
+    private val GENERIC_FILLER_PATTERNS = listOf(
+        Regex("\\bwhat should we do next\\b"),
+        Regex("\\bab kya scene hai\\b"),
+        Regex("\\bnext kya scene hai\\b"),
+        Regex("\\btell me more\\b"),
+        Regex("\\bwhat are you thinking\\b"),
+        Regex("\\bokay,?\\s*got it\\b"),
+        Regex("\\banything else\\??\\b"),
+        Regex("\\bso,?\\s*what next\\b"),
+        Regex("\\bab ispe tum kya karne ka soch rahe ho\\b"),
+        Regex("\\bthoda aur explain karo\\b"),
+        Regex("\\bgive me a bit more context\\b")
+    )
+
+    fun isGenericChatbotFiller(text: String): Boolean {
+        val norm = text.trim().lowercase(Locale.US)
+        if (norm.isBlank()) return true
+        return GENERIC_FILLER_PATTERNS.any { it.containsMatchIn(norm) }
+    }
+
     fun isTooSimilarToRecent(candidate: String, recentReplies: List<String>): Boolean {
         val norm = candidate.trim().lowercase(Locale.US)
-        if (norm.isBlank()) return true
+        if (norm.isBlank() || isGenericChatbotFiller(norm)) return true
         val pref = openingPrefix(norm, 4)
         for (prev in recentReplies.takeLast(6)) {
             val prevNorm = prev.trim().lowercase(Locale.US)
@@ -91,6 +111,89 @@ object YukiConversationEngine {
         return text.replace(UNICODE_EMOJI_REGEX, "")
             .replace(Regex("[ \\t]{2,}"), " ")
             .trim()
+    }
+
+    /**
+     * Selective inline sticker attachment: never attach an emoji to every message,
+     * never attach when no real Supabase `yuki_bot_emojis` asset is available,
+     * and skip stickers on plain neutral or heavy factual explanations.
+     */
+    fun shouldAttachInlineExpression(
+        emotion: YukiEmotionCategory,
+        userMessage: String,
+        replyText: String,
+        history: List<YukiChatMessage>,
+        hasRealBucketAsset: Boolean,
+        modelSuggestedInclude: Boolean? = null
+    ): Boolean {
+        if (!hasRealBucketAsset) return false
+        if (modelSuggestedInclude == false) return false
+        if (emotion == YukiEmotionCategory.NEUTRAL) return false
+
+        val isLongFactual = replyText.length > 260 && emotion in setOf(
+            YukiEmotionCategory.THINKING,
+            YukiEmotionCategory.CURIOUS,
+            YukiEmotionCategory.NEUTRAL
+        )
+        if (isLongFactual) return false
+
+        val highImpactEmotions = setOf(
+            YukiEmotionCategory.SMUG,
+            YukiEmotionCategory.SARCASTIC,
+            YukiEmotionCategory.MISCHIEVOUS,
+            YukiEmotionCategory.LAUGHING,
+            YukiEmotionCategory.EMBARRASSED,
+            YukiEmotionCategory.ANGRY,
+            YukiEmotionCategory.ANNOYED,
+            YukiEmotionCategory.FRUSTRATED,
+            YukiEmotionCategory.DISBELIEF,
+            YukiEmotionCategory.WORRIED,
+            YukiEmotionCategory.SAD,
+            YukiEmotionCategory.SURPRISED,
+            YukiEmotionCategory.CELEBRATING,
+            YukiEmotionCategory.SLEEPY,
+            YukiEmotionCategory.EXCITED
+        )
+
+        val recentBotMsgs = history.filter { !it.isUser }.takeLast(2)
+        val recentConsecutiveStickers = recentBotMsgs.size == 2 && recentBotMsgs.all { it.showExpression }
+        if (recentConsecutiveStickers && emotion !in setOf(
+                YukiEmotionCategory.ANGRY,
+                YukiEmotionCategory.EMBARRASSED,
+                YukiEmotionCategory.SURPRISED,
+                YukiEmotionCategory.WORRIED,
+                YukiEmotionCategory.LAUGHING
+            )
+        ) {
+            return false
+        }
+
+        if (modelSuggestedInclude == true) return true
+        if (emotion in highImpactEmotions) return true
+
+        // For calm/analytical emotions (THINKING, CURIOUS, HAPPY, TSUNDERE), attach only occasionally
+        val hash = (userMessage.hashCode() * 31 + replyText.hashCode()).let { if (it < 0) -it else it }
+        return emotion == YukiEmotionCategory.TSUNDERE && (hash % 2 == 0)
+    }
+
+    /**
+     * Evaluates straightforward arithmetic expressions (e.g. "15 * 4", "what is 128 + 72?")
+     * accurately without guessing.
+     */
+    fun tryEvaluateSimpleArithmetic(raw: String): String? {
+        val m = Regex("(-?\\d+(?:\\.\\d+)?)\\s*([+\\-*/×÷x])\\s*(-?\\d+(?:\\.\\d+)?)").find(raw) ?: return null
+        val a = m.groupValues[1].toDoubleOrNull() ?: return null
+        val op = m.groupValues[2]
+        val b = m.groupValues[3].toDoubleOrNull() ?: return null
+        val res = when (op) {
+            "+" -> a + b
+            "-" -> a - b
+            "*", "×", "x" -> a * b
+            "/", "÷" -> if (b == 0.0) return "undefined (can't divide by zero)" else a / b
+            else -> return null
+        }
+        return if (res == res.toLong().toDouble()) res.toLong().toString()
+        else String.format(Locale.US, "%.4f", res).trimEnd('0').trimEnd('.')
     }
 
     /**
@@ -245,6 +348,125 @@ object YukiConversationEngine {
                 else -> en
             }
             return pickNonRepetitive(pool, recentYukiReplies, seed)
+        }
+
+        // 0A. Direct arithmetic calculation — strict accuracy first!
+        val mathAnswer = tryEvaluateSimpleArithmetic(raw)
+        if (mathAnswer != null && raw.length <= 64) {
+            val reply = choose(
+                en = listOf(
+                    "It's $mathAnswer. Not exactly rocket science, though I'm glad you checked.",
+                    "$mathAnswer. There—saved you opening a calculator."
+                ),
+                hinglish = listOf(
+                    "$mathAnswer hota hai. Iske liye calculator kholne mein bhi aalas aa raha tha kya?",
+                    "Seedha $mathAnswer. Ab yeh mat bolna verify karna padega."
+                ),
+                hi = listOf("इसका उत्तर $mathAnswer है।"),
+                ja = listOf("答えは $mathAnswer だよ。電卓くらい自分で叩きなよ。"),
+                es = listOf("Da $mathAnswer. Tampoco hacía falta una supercomputadora para eso.")
+            )
+            return YukiLocalGenerationResult(reply, YukiEmotionCategory.SMUG)
+        }
+
+        // 0B. Direct roast command ("Roast karo.", "roast me", "mujhe roast karo") — ACTUALLY deliver a roast!
+        if (Regex("\\b(roast\\s*(me|karo|kar|kardo|karna|it|him|her)?|mujhe\\s+roast)\\b").containsMatchIn(lower) ||
+            Regex("(रोस्ट करो|मुझे रोस्ट)").containsMatchIn(raw)
+        ) {
+            val reply = choose(
+                en = listOf(
+                    "You literally walked into an anime app and begged an AI to roast you—honestly, your browser history already did half my job.",
+                    "Bold of you to ask for a roast when your biggest daily achievement is opening three apps, staring at them, and still saying you're bored.",
+                    "Fine, you asked for it: you have the confidence of a main character and the decision-making speed of a background NPC buffering on 2G.",
+                    "Asking me to roast you is brave for someone whose sleep schedule looks like a crime scene and whose watchlist is 90% 'I'll start it tomorrow.'"
+                ),
+                hinglish = listOf(
+                    "Khud chal ke aaye ho roast karwane? Honestly, tumhara screen time aur 'kal se start karunga' wali watchlist already aadha kaam kar chuki hai.",
+                    "Main character jitna confidence aur buffering wale NPC jitni productivity—tumhe roast karne mein zyada mehnat bhi nahi lagti.",
+                    "Chalo maang hi liya toh sun lo: din bhar phone haath mein rehta hai, phir bhi 'bore ho raha hoon' bolne ka talent sirf tum mein hai.",
+                    "Itni himmat kahaan se aati hai? Tumhara sleep schedule khud ek horror story hai, upar se mujhse roast maang rahe ho."
+                ),
+                hi = listOf(
+                    "खुद रोस्ट माँगने आ गए? तुम्हारी 'कल से शुरू करूँगा' वाली लिस्ट और नींद का टाइमटेबल खुद ही आधा मज़ाक बना देते हैं।",
+                    "मेन कैरेक्टर जैसा आत्मविश्वास और बफ़रिंग करते एनपीसी जैसी स्पीड—अब और क्या ही बोलूँ।"
+                ),
+                ja = listOf(
+                    "自分で煽ってくれって言ってくるあたり、なかなかの猛者だね。積みアニメだけ増やして満足してるくせに。",
+                    "主人公気取りの自信に対して、行動力が完全にモブキャラ並みじゃん。ほら、望み通り。"
+                ),
+                es = listOf(
+                    "Viniste a pedir que te rostice cuando tu horario de sueño y tu lista de 'luego lo empiezo' ya hacen medio trabajo por mí.",
+                    "Tienes la confianza de un protagonista y la productividad de un NPC cargando en señal lenta. Tú lo pediste."
+                )
+            )
+            return YukiLocalGenerationResult(reply, YukiEmotionCategory.MISCHIEVOUS)
+        }
+
+        // 0C. Direct idle / "nothing to do" statements ("Kuchh nhi karna.", "nothing", "kuch nahi") — DO NOT ask what they plan to do!
+        if (Regex("^(kuchh?\\s*(nahi|nhi|nai)\\s*(karna|krna|hai)?|nothing(\\s+much|\\s+really|\\s+to\\s+do)?|nm|nthg|nada|bet\\s+nothing)[!?. ]*$").matches(lower) ||
+            Regex("^(कुछ नहीं करना|कुछ नहीं)[।!?. ]*$").matches(raw)
+        ) {
+            val reply = choose(
+                en = listOf(
+                    "Then stop poking me for no reason… though honestly, doing nothing beats pretending to be busy.",
+                    "Fair enough. Sometimes staring at the ceiling is the most honest plan anyway.",
+                    "Cool, professional slacking mode. Don't expect me to entertain you for free then."
+                ),
+                hinglish = listOf(
+                    "Toh phir mujhe kyun disturb kiya? Khair, kabhi-kabhi kuch na karna bhi best plan hota hai.",
+                    "Theek hai, full aaram mode. Main bhi kaunsa zabardasti kaam dene wali thi.",
+                    "Fair enough—bina wajah busy dikhne se better hai seedha maan lena ki chill karna hai."
+                ),
+                hi = listOf(
+                    "तो फिर मुझे क्यों छेड़ा? खैर, कभी-कभी कुछ न करना भी ठीक ही है।",
+                    "चलो ठीक है, आराम मोड सही है।"
+                ),
+                ja = listOf(
+                    "じゃあなんで話しかけてきたのさ…まあ、何もしない日があっても悪くないけど。",
+                    "ふーん、完全オフモードね。別に無理に何かしなくていいんじゃない。"
+                ),
+                es = listOf(
+                    "Entonces para qué me molestas… aunque bueno, no hacer nada a veces es el mejor plan.",
+                    "Justo. Modo descanso absoluto activado."
+                )
+            )
+            return YukiLocalGenerationResult(reply, YukiEmotionCategory.TSUNDERE)
+        }
+
+        // 0D. Direct identity / capability questions ("who are you?", "tum kaun ho?", "what can you do?")
+        if (Regex("\\b(who are you|what are you|tum kaun ho|aap kaun ho|what can you do|what do you do|kya kar sakti ho)\\b").containsMatchIn(lower)) {
+            val reply = choose(
+                en = listOf(
+                    "I'm Yuki—your sharpest companion inside Anime Universe. Ask me real questions, argue hot takes, get verified anime picks, or manage your watchlist.",
+                    "Yuki. I handle straight answers, anime recommendations backed by AniList, library updates, and keeping your bad takes in check."
+                ),
+                hinglish = listOf(
+                    "Main Yuki hoon—Anime Universe mein tumhari companion. Seedhe sawaal pucho, debate karo, verified anime suggestions lo, ya apni watchlist manage karo.",
+                    "Yuki naam hai mera. Real questions ke straight answers, AniList-verified anime picks, aur tumhare hot takes ko reality check dena mera kaam hai."
+                ),
+                hi = listOf("मैं युकी हूँ—Anime Universe में तुम्हारी साथी। सवाल पूछो, एनीमे सुझाव लो या वॉचलिस्ट सँभालो।"),
+                ja = listOf("ユキだよ。質問に答えたり、アニメを探したり、ウォッチリストを整理したりできるよ。"),
+                es = listOf("Soy Yuki, tu compañera en Anime Universe. Pregunta lo que quieras, pide recomendaciones verificadas o gestiona tu lista.")
+            )
+            return YukiLocalGenerationResult(reply, YukiEmotionCategory.SMUG)
+        }
+
+        // 0E. Frustrated user (technical/app/life frustration) — calm, helpful, zero teasing!
+        if (Regex("\\b(not working|isn't working|isnt working|doesn't work|doesnt work|still broken|so frustrated|frustrating|nothing works|driving me crazy|fed up|kaam nahi kar raha|chal nahi raha|dimag kharab|pareshan ho gaya)\\b").containsMatchIn(lower)) {
+            val reply = choose(
+                en = listOf(
+                    "Okay, no teasing—that sounds genuinely frustrating. Tell me the exact step that's failing or the error you're seeing, and let's fix it directly.",
+                    "Yeah, hitting a wall over and over is exhausting. Drop the exact symptom or message you're getting and we'll narrow it down."
+                ),
+                hinglish = listOf(
+                    "Okay, koi mazaak nahi—lag raha hai sach mein irritate ho gaye ho. Exact kya fail ho raha hai ya kaunsa error aa raha hai, seedha batao.",
+                    "Baar-baar ek hi cheez atakna genuinely annoying hota hai. Exact issue batao, step by step solve karte hain."
+                ),
+                hi = listOf("ठीक है, बिना मज़ाक के—सटीक समस्या या एरर बताओ, सीधे हल निकालते हैं।"),
+                ja = listOf("今は茶化さないよ。どこで止まってるのか具体的に教えて、一緒に切り分けよう。"),
+                es = listOf("Sin bromas ahora—entiendo la frustración. Dime exactamente qué está fallando y vamos al grano.")
+            )
+            return YukiLocalGenerationResult(reply, YukiEmotionCategory.THINKING)
         }
 
         // 1. Serious emotional distress — immediately drop tsundere act, stay warm & grounded
@@ -725,68 +947,59 @@ object YukiConversationEngine {
             return YukiLocalGenerationResult(reply, YukiEmotionCategory.EXCITED)
         }
 
-        // 15. General intelligent conversational reply (NO watching-status spam, NO generic repeat loop)
+        // 15. General intelligent conversational reply — HONEST when live AI is offline, ZERO generic chatbot filler!
         val isQuestion = raw.endsWith("?") || raw.endsWith("？") ||
-            Regex("^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|kya|kyun|kaise|kaun|kab|kahan)\\b").containsMatchIn(lower)
+            Regex("^(what|why|how|who|when|where|can|do|does|is|are|should|would|could|kya|kyun|kaise|kaun|kab|kahan|explain|define)\\b").containsMatchIn(lower)
 
         val reply = if (isQuestion) {
             choose(
                 en = listOf(
-                    "Good question, though you're leaving out half the context. Give me the angle you're actually thinking about and I'll give you a straight answer.",
-                    "Depends on how blunt you want me to be. Narrow it down a bit—what's making you ask that right now?",
-                    "Interesting thought. I've got an opinion on it, obviously, but tell me where you're coming from first so I don't roast the wrong take.",
-                    "Wait—are you asking out of genuine curiosity or trying to set up a trap? Either way, give me a little more to go on."
+                    "I'm running in offline fallback right now because the live Gemini server isn't connected, so I won't guess or make up an answer to that. Once live AI is active, ask me again and I'll give you the full breakdown.",
+                    "Can't verify that accurately while live AI is disconnected—and I'd rather tell you straight than bluff. Connect the Gemini backend and hit me with that question again."
                 ),
                 hinglish = listOf(
-                    "Interesting sawaal hai, par aadha context kha gaye tum. Thoda clear angle batao toh main seedha jawab doon.",
-                    "Depend karta hai kitna blunt answer sunne ka mood hai. Exactly kis context mein puch rahe ho?",
-                    "Hmm, accha point hai—mera opinion toh obviously strong hai, par pehle tum batao tumhara take kya hai.",
-                    "Wait—sach mein jaanna hai ya mujhe test kar rahe ho? Jo bhi ho, thoda aur context do."
+                    "Abhi live Gemini server connected nahi hai toh main offline mode mein hoon—andaza laga ke galat answer nahi dungi. Live AI active hote hi pucho, proper answer mil jaayega.",
+                    "Offline fallback mein iska exact factual answer verify nahi kar sakti, aur fake gyaan dena mera style nahi. Live AI connect hone do phir seedha bataungi."
                 ),
                 hi = listOf(
-                    "अच्छा सवाल है, पर थोड़ा और संदर्भ बताओ ताकि मैं सीधा और सही जवाब दूँ।",
-                    "दिलचस्प बात पूछी है—पहले बताओ तुम्हारा अपना नज़रिया क्या है?"
+                    "अभी लाइव Gemini सर्वर जुड़ा नहीं है, इसलिए मैं गलत अंदाज़ा नहीं लगाऊँगी। लाइव AI चालू होते ही दोबारा पूछो, सटीक जवाब दूँगी।"
                 ),
                 ja = listOf(
-                    "面白い質問だけど、前提がちょっと足りなくない？どういう文脈で聞いてるの？",
-                    "ふーん、悪くない視点だね。まず君自身の考えを聞かせてよ。"
+                    "今はオフラインモードだから、適当な推測で答えるのはやめておくね。ライブAIがつながったらちゃんと答えるよ。"
                 ),
                 es = listOf(
-                    "Buena pregunta, aunque dejaste la mitad del contexto fuera. Dame un poco más de detalle y te respondo sin rodeos.",
-                    "Interesante—depende de qué tan directa quieras que sea. ¿Por qué te vino eso a la cabeza?"
+                    "Ahora mismo estoy en modo sin conexión porque el servidor Gemini no responde, así que prefiero no inventar la respuesta. En cuanto se conecte, pregúntamelo otra vez."
                 )
             )
         } else {
             choose(
                 en = listOf(
-                    "Fair point. I don't totally disagree—though I still think you're leaving out the most interesting part.",
-                    "Heh, alright, you've got my attention. Keep going—where are you taking this?",
-                    "Honestly, that tracks. I wasn't expecting you to say that, I'll give you credit.",
-                    "Noted. Sounds like there's a bigger story behind that—don't leave it half-told.",
-                    "Bold statement to just drop casually like that. I'm curious now—what triggered it?"
+                    "Fair point. I don't even have a sarcastic comeback for that—it actually tracks.",
+                    "Alright, noted. Not every statement needs a dramatic follow-up.",
+                    "Honestly, that makes sense. Didn't expect you to sound that reasonable today.",
+                    "Got it. I'm listening if you've got more, otherwise I'm fine letting that sit."
                 ),
                 hinglish = listOf(
-                    "Fair point. Poori tarah disagree nahi karungi—par lagta hai sabse interesting part abhi chhupa rahe ho.",
-                    "Heh, theek hai, attention mil gayi meri. Aage bolo, kahan le ja rahe ho baat?",
-                    "Honestly, makes sense. Expect nahi kiya tha tumse yeh, par credit dena padega.",
-                    "Noted. Iske peeche koi badi story lag rahi hai—aadha chhod ke mat bhaago.",
-                    "Itni casual tarike se itna bold point bol diya? Ab curiosity jaag gayi—hua kya?"
+                    "Fair point. Ispe toh mere paas sarcastic comeback bhi nahi hai—makes sense.",
+                    "Theek hai, samajh gayi. Har baat pe zabardasti follow-up question puchna zaroori nahi hota.",
+                    "Honestly, valid baat hai. Aaj kaafi sensible lag rahe ho, surprise kar diya.",
+                    "Noted. Aur kuch bolna ho toh bolo, warna chill."
                 ),
                 hi = listOf(
-                    "सही बात है, पूरा असहमत नहीं हूँ—पर लगता है असली हिस्सा अभी बाकी है।",
-                    "अच्छा पॉइंट है। इसके पीछे की पूरी कहानी बताओ।"
+                    "सही बात है, इसमें कोई उल्टा तर्क नहीं बनता।",
+                    "ठीक है, समझ गई।"
                 ),
                 ja = listOf(
-                    "なるほどね、そこは一理あるかも。でも一番面白いところ省いてない？",
-                    "へぇ、意外といいこと言うじゃん。続きも聞かせてよ。"
+                    "なるほどね、そこは素直に一理あると思う。",
+                    "了解。わざわざ無理に話を広げなくてもいいよね。"
                 ),
                 es = listOf(
-                    "Buen punto. No estoy en desacuerdo—aunque siento que te saltaste la parte más interesante.",
-                    "Heh, vale, captaste mi atención. Sigue, no lo dejes a medias."
+                    "Buen punto. Ni siquiera tengo réplica sarcástica para eso—tiene sentido.",
+                    "Anotado. No hace falta forzar preguntas después de todo."
                 )
             )
         }
-        return YukiLocalGenerationResult(reply, if (isQuestion) YukiEmotionCategory.CURIOUS else YukiEmotionCategory.THINKING)
+        return YukiLocalGenerationResult(reply, if (isQuestion) YukiEmotionCategory.THINKING else YukiEmotionCategory.NEUTRAL)
     }
 
     private fun buildShortFollowUpReply(
@@ -808,29 +1021,57 @@ object YukiConversationEngine {
             return pickNonRepetitive(pool, recentYukiReplies, seed)
         }
 
-        // "why?" / "elaborate" / "tell me more" / "how?"
+        val lastSnippet = lastYuki.trim().replace(Regex("\\s+"), " ").take(90)
+
+        // Clarification follow-ups: "kya?" / "what?" / "huh?" / "wdym?" / "matlab?"
+        if (Regex("^(what|huh|wdym|kya|matlab|samajh nahi aaya|wait what)[!?. ]*$").matches(lower)) {
+            val reply = if (lastSnippet.isNotBlank()) {
+                choose(
+                    en = listOf(
+                        "I meant what I just said: \"$lastSnippet\" — tell me which part didn't click and I'll put it plainer.",
+                        "Referring to my last message (\"$lastSnippet\"). If that wasn't clear, point to the exact bit you want explained."
+                    ),
+                    hinglish = listOf(
+                        "Mere pichhle message ka matlab simple tha: \"$lastSnippet\" — kaunsa part clear nahi hua, seedha batao.",
+                        "Abhi jo bola tha (\"$lastSnippet\"), usi ke baare mein tha. Agar confused lag raha hai toh exact part pucho."
+                    ),
+                    hi = listOf("मेरे पिछले संदेश (\"$lastSnippet\") का सीधा मतलब वही था—कौन-सा हिस्सा साफ़ नहीं हुआ?"),
+                    ja = listOf("さっきの「$lastSnippet」って話だよ。どこがわかりにくかった？"),
+                    es = listOf("Me refería a lo que acabo de decir (\"$lastSnippet\"). Dime qué parte no quedó clara.")
+                )
+            } else {
+                choose(
+                    en = listOf("Wait, what are you reacting to? You didn't ask anything yet."),
+                    hinglish = listOf("Kis baat pe 'kya'? Abhi tak tumne kuch pucha hi nahi."),
+                    hi = listOf("किस बात पर 'क्या'? अभी कुछ पूछा ही नहीं।"),
+                    ja = listOf("何に対しての「え？」なの？まだ何も話してないじゃん。"),
+                    es = listOf("¿Qué de qué? Todavía no has dicho nada.")
+                )
+            }
+            return YukiLocalGenerationResult(reply, YukiEmotionCategory.CONFUSED)
+        }
+
+        // "why?" / "elaborate" / "go on" / "how?"
         if (Regex("^(why|kyu|kyun|elaborate|tell me more|go on|continue|and|aur|phir|fir|\\?+)[!?. ]*$").matches(lower)) {
             val topicHint = when (activeTopic) {
                 YukiTopic.CODING_TECH -> "the bug or design decision"
                 YukiTopic.ANIME -> "the writing and payoff"
                 YukiTopic.DEBATE_OPINION -> "my side of the debate"
                 YukiTopic.DAILY_LIFE -> "what you just brought up"
-                else -> "what I just said"
+                else -> "that point"
             }
             val reply = choose(
                 en = listOf(
-                    "Because surface-level takes fall apart the second you look closely at $topicHint. If you want the full breakdown, tell me which part you're doubting.",
-                    "Simple—context matters more than hype. Look back at what we were just on; the nuance is the whole point.",
-                    "You really want me to spell out every step? Fine—point to the exact piece that threw you off and I'll break it down properly."
+                    "Because surface-level takes fall apart the second you look closely at $topicHint. Point to the part you disagree with and I'll break it down.",
+                    if (lastSnippet.isNotBlank()) "Because of what I just brought up (\"$lastSnippet\")—the nuance is the whole reason it matters." else "Simple—context matters more than knee-jerk reactions. Tell me which part you want unpacked."
                 ),
                 hinglish = listOf(
-                    "Kyunki upar-upar se dekhne pe har cheez simple lagti hai, par detail mein jaao toh asli game wahan hota hai. Kaunsa part doubt lag raha hai batao.",
-                    "Simple logic hai—sirf hype se baat nahi banti, context matter karta hai. Exact point pucho, properly explain kar deti hoon.",
-                    "Har step spoon-feed karna padega kya? Theek hai, batao kis line pe atke ho, breakdown kar deti hoon."
+                    "Kyunki upar-upar se dekhne pe har cheez simple lagti hai, asli reason detail mein hota hai. Kaunsa part doubt lag raha hai batao.",
+                    if (lastSnippet.isNotBlank()) "Jo abhi bola (\"$lastSnippet\") uska seedha logic yahi hai—bina nuance ke baat adhoori rehti hai." else "Simple logic hai—context matter karta hai. Exact point pucho, properly explain kar deti hoon."
                 ),
-                hi = listOf("क्योंकि असली बात बारीकियों में होती है। बताओ किस हिस्से पर संदेह है, समझा देती हूँ।"),
-                ja = listOf("だって表面だけ見ても本質はわからないでしょ。どこが引っかかったのか言ってよ、ちゃんと説明するから。"),
-                es = listOf("Porque lo importante está en los detalles, no en la superficie. Dime qué parte te genera duda y te lo explico bien.")
+                hi = listOf("क्योंकि असली बात बारीकियों में होती है। किस हिस्से पर संदेह है बताओ, साफ़ समझा दूँगी।"),
+                ja = listOf("表面だけ見ても本質はわからないからだよ。どこが引っかかったのか言って。"),
+                es = listOf("Porque lo importante está en el detalle, no en la superficie. Dime qué parte te genera duda.")
             )
             return YukiLocalGenerationResult(reply, YukiEmotionCategory.THINKING)
         }
@@ -839,14 +1080,14 @@ object YukiConversationEngine {
         if (Regex("^(really|fr|for real|seriously|cap|nah|nope|sure|whatever|sachi|sach)[!?. ]*$").matches(lower)) {
             val reply = choose(
                 en = listOf(
-                    "Dead serious. Look, you don't have to take my word for it—prove me wrong if you think you can.",
-                    "Yes, really. Why do you sound so shocked every time I make a solid point?",
-                    "Oh, skeptical now? Classic. Give me ten seconds of actual counter-evidence then."
+                    "Dead serious. You don't have to take my word for it—prove me wrong if you think you can.",
+                    "Yes, really. Why do you look shocked every time I make a solid point?",
+                    "Skeptical now? Classic. Bring a counter-argument then."
                 ),
                 hinglish = listOf(
-                    "Bilkul serious hoon. Mera yakeen nahi hai toh galat prove karke dikha do.",
-                    "Haan sachi! Jab bhi main solid point bolti hoon tum itne shocked kyun ho jaate ho?",
-                    "Ab doubt kar rahe ho? Classic. Koi actual counter-point hai toh lao saamne."
+                    "Bilkul serious hoon. Yakeen nahi hai toh galat prove karke dikha do.",
+                    "Haan sachi. Jab bhi main solid point bolti hoon tum itne shocked kyun ho jaate ho?",
+                    "Ab doubt kar rahe ho? Koi actual counter-point hai toh rakho saamne."
                 ),
                 hi = listOf("बिलकुल सच कह रही हूँ। यकीन न हो तो गलत साबित करके दिखाओ।"),
                 ja = listOf("本気だよ。信じないなら反証してみなよ。"),
@@ -859,41 +1100,39 @@ object YukiConversationEngine {
         val reply = when {
             Regex("^(lol|lmao|haha|hehe)[!?. ]*$").matches(lower) -> choose(
                 en = listOf(
-                    "Glad you're entertained. Now stop laughing and actually add something to the conversation.",
-                    "Heh, at least one of us has a sense of humor. What's next?",
-                    "See? Told you I'm witty. Don't act surprised."
+                    "Glad you're entertained. See? Told you I've got timing.",
+                    "Heh, at least one of us has a sense of humor.",
+                    "Don't act surprised—I'm obviously funnier than you expected."
                 ),
                 hinglish = listOf(
-                    "Chalo entertain toh ho rahe ho. Ab sirf hasna band karo aur kuch dhang ka add karo.",
-                    "Heh, kam se kam sense of humor toh zinda hai. Aage kya?",
-                    "Dekha? Bola tha na main witty hoon."
+                    "Chalo hasi toh aayi. Bola tha na meri timing solid hai.",
+                    "Heh, kam se kam sense of humor toh zinda hai.",
+                    "Dekha? Itna shocked mat bano, main witty hoon."
                 )
             )
-            Regex("^(bruh|bro|wait|what|huh|wdym|kya)[!?. ]*$").matches(lower) -> choose(
+            Regex("^(bruh|bro|wait)[!?. ]*$").matches(lower) -> choose(
                 en = listOf(
-                    if (lastYuki.isNotBlank()) "Don't 'bruh' me—you heard me. Tell me which part doesn't sit right with you." else "What? You're the one who dropped a single word and expected mind-reading.",
-                    "Give me more than one syllable if you want me to read your mind, genius.",
-                    "Relax, I'm right here—what part caught you off guard?"
+                    "Don't 'bruh' me—you heard me. I stand by it.",
+                    "Relax, I'm not taking it back just because you said 'bruh'."
                 ),
                 hinglish = listOf(
-                    "Mujhe 'bruh' mat bolo—sahi suna tumne. Batao kaunsi baat hazam nahi hui.",
-                    "Ek word bol ke expect kar rahe ho main mind-read kar loon? Thoda aur bolo.",
-                    "Arey chill—kaunsi baat pe shock lag gaya?"
+                    "Mujhe 'bruh' mat bolo—sahi suna tumne, aur main apni baat pe tikii hoon.",
+                    "Arey chill, sirf 'bruh' bolne se main apna point wapas nahi lungi."
                 )
             )
             else -> choose(
                 en = listOf(
-                    "One-word reply? Riveting. Come on, you've definitely got more to say than that.",
-                    "Noted. You're being suspiciously quiet—what are you actually thinking?",
-                    "Fair enough. Ball's in your court whenever you want to take this somewhere interesting."
+                    "Short and dry, huh. Fine by me.",
+                    "Noted. No need to drag it out if there's nothing to add.",
+                    "Fair enough."
                 ),
                 hinglish = listOf(
-                    "Itna chhota reply? Come on, mujhe pata hai tumhare paas bolne ko aur bhi hai.",
-                    "Noted. Aaj kuch zyada hi silent mode mein ho—actually kya chal raha hai dimaag mein?",
-                    "Theek hai. Ab tumhari baari—baat ko kisi interesting direction mein le chalo."
+                    "Itna dry reply? Theek hai, teri marzi.",
+                    "Noted. Jab kuch add karne ko na ho toh chup rehna bhi fine hai.",
+                    "Fair enough."
                 )
             )
         }
-        return YukiLocalGenerationResult(reply, YukiEmotionCategory.MISCHIEVOUS)
+        return YukiLocalGenerationResult(reply, if (Regex("^(lol|lmao|haha|hehe)").matches(lower)) YukiEmotionCategory.LAUGHING else YukiEmotionCategory.TSUNDERE)
     }
 }

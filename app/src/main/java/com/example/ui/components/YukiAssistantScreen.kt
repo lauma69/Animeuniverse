@@ -234,63 +234,45 @@ fun YukiExpressionAvatar(
  */
 @Composable
 private fun YukiInlineExpressionSticker(
-    expressionUrl: String?,
+    expressionUrl: String,
     expressionId: String,
-    emotion: YukiEmotionCategory,
     animate: Boolean,
-    size: Dp = 66.dp,
+    size: Dp = 64.dp,
     onLoadFailed: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    var failed by remember(expressionUrl) { mutableStateOf(false) }
+    if (failed) return
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
             .testTag("yuki_inline_expression_$expressionId")
     ) {
-        if (!expressionUrl.isNullOrBlank()) {
-            val req = remember(expressionUrl, expressionId) {
-                ImageRequest.Builder(context)
-                    .data(expressionUrl)
-                    .memoryCacheKey("yuki_expr_$expressionId")
-                    .diskCacheKey("yuki_expr_$expressionId")
-                    .memoryCachePolicy(CachePolicy.ENABLED)
-                    .diskCachePolicy(CachePolicy.ENABLED)
-                    .crossfade(animate)
-                    .build()
-            }
-            SubcomposeAsyncImage(
-                model = req,
-                contentDescription = "Yuki expression",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(),
-                error = {
-                    LaunchedEffect(expressionUrl) { onLoadFailed?.invoke(expressionUrl) }
-                    Image(
-                        painter = painterResource(id = emotion.fallbackDrawable),
-                        contentDescription = "Yuki expression",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                },
-                loading = {
-                    Image(
-                        painter = painterResource(id = emotion.fallbackDrawable),
-                        contentDescription = "Yuki expression",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            )
-        } else {
-            Image(
-                painter = painterResource(id = emotion.fallbackDrawable),
-                contentDescription = "Yuki expression",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
+        val req = remember(expressionUrl, expressionId) {
+            ImageRequest.Builder(context)
+                .data(expressionUrl)
+                .memoryCacheKey("yuki_expr_$expressionId")
+                .diskCacheKey("yuki_expr_$expressionId")
+                .memoryCachePolicy(CachePolicy.ENABLED)
+                .diskCachePolicy(CachePolicy.ENABLED)
+                .crossfade(animate)
+                .build()
         }
+        SubcomposeAsyncImage(
+            model = req,
+            contentDescription = "Yuki expression",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+            error = {
+                LaunchedEffect(expressionUrl) {
+                    failed = true
+                    onLoadFailed?.invoke(expressionUrl)
+                }
+            }
+        )
     }
 }
 
@@ -900,16 +882,18 @@ private fun YukiMessageRow(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp)
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
-                YukiInlineExpressionSticker(
-                    expressionUrl = msg.expressionUrl,
-                    expressionId = msg.expressionId,
-                    emotion = msg.emotion,
-                    animate = animate,
-                    size = 64.dp,
-                    onLoadFailed = onExpressionLoadFailed
-                )
+                val realStickerUrl = msg.expressionUrl?.takeIf { msg.showExpression && it.isNotBlank() }
+                if (realStickerUrl != null) {
+                    YukiInlineExpressionSticker(
+                        expressionUrl = realStickerUrl,
+                        expressionId = msg.expressionId,
+                        animate = animate,
+                        size = 64.dp,
+                        onLoadFailed = onExpressionLoadFailed
+                    )
+                }
 
                 Column(
                     verticalArrangement = Arrangement.spacedBy(6.dp),

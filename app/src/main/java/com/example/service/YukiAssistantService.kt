@@ -54,6 +54,7 @@ class YukiAssistantService(private val context: Context) {
         private const val KEY_CHAT_HISTORY_JSON = "yuki_chat_history_json"
         private const val EXPR_TTL_MS = 20L * 60L * 1000L
         private const val MAX_PERSISTED_MESSAGES = 40
+        private const val CLOUDFLARE_GEMINI_PROXY_URL = "https://animeuniverse.pages.dev/api/gemini"
         private val SUPPORTED_BUCKETS = listOf("yuki_bot_emojis", "yuki-bot-emojis")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
@@ -123,6 +124,7 @@ class YukiAssistantService(private val context: Context) {
                             text = text,
                             expressionId = o.optString("expression_id", "neutral"),
                             expressionUrl = o.optString("expression_url").takeIf { it.isNotBlank() && it != "null" },
+                            showExpression = o.optBoolean("show_expression", false),
                             emotion = YukiEmotionCategory.fromKey(o.optString("emotion")),
                             spoilerWarning = o.optBoolean("spoiler_warning", false),
                             isProactive = o.optBoolean("is_proactive", false),
@@ -145,6 +147,7 @@ class YukiAssistantService(private val context: Context) {
                     .put("text", msg.text)
                     .put("expression_id", msg.expressionId)
                     .put("expression_url", msg.expressionUrl ?: JSONObject.NULL)
+                    .put("show_expression", msg.showExpression)
                     .put("emotion", msg.emotion.key)
                     .put("spoiler_warning", msg.spoilerWarning)
                     .put("is_proactive", msg.isProactive)
@@ -408,13 +411,25 @@ class YukiAssistantService(private val context: Context) {
                 .put("conversation_history", historyArray)
                 .put("recent_expressions", recentExprArray)
 
-            val edgeResult = invokeYukiEdgeFunction(session, bodyJson, message)
+            val edgeResult = invokeYukiEdgeFunction(session, bodyJson, message, conversationHistory)
             if (edgeResult != null) {
                 return@withContext edgeResult
             }
         }
 
-        // Layer 2: Context-aware, non-repetitive on-device companion engine + live verified AniList (strictly gated)
+        // Layer 2: Cloudflare Pages `/api/gemini` live Gemini proxy (multi-turn + strict accuracy + anti-repetition)
+        val proxyResult = tryCloudflareGeminiProxy(
+            userMessage = message,
+            conversationHistory = conversationHistory,
+            userLibrary = userLibrary,
+            intensity = intensity,
+            preferredLanguage = activeLang
+        )
+        if (proxyResult != null) {
+            return@withContext proxyResult
+        }
+
+        // Layer 3: Context-aware, non-repetitive on-device companion engine + live verified AniList (strictly gated)
         buildSmartLocalYukiReply(
             userMessage = message,
             conversationHistory = conversationHistory,
@@ -440,13 +455,14 @@ class YukiAssistantService(private val context: Context) {
             .put("send_notification", sendNotification)
             .put("preferred_language", YukiLanguageHelper.normalizeLanguage(preferredLanguage).ifBlank { "en" })
 
-        invokeYukiEdgeFunction(session, bodyJson, "") ?: YukiReplyResult(ok = true, message = "", skipped = true)
+        invokeYukiEdgeFunction(session, bodyJson, "", emptyList()) ?: YukiReplyResult(ok = true, message = "", skipped = true)
     }
 
     private fun invokeYukiEdgeFunction(
         session: AuthSession,
         payload: JSONObject,
-        userMessage: String
+        userMessage: String,
+        conversationHistory: List<YukiChatMessage> = emptyList()
     ): YukiReplyResult? {
         val req = Request.Builder()
             .url("${AppConfig.supabaseUrl}/functions/v1/yuki-chat")
@@ -492,6 +508,7 @@ class YukiAssistantService(private val context: Context) {
                 val reqExprId = json.optString("expression", "").trim().ifBlank { null }
                 val serverExprUrl = json.optString("expression_url")
                     .takeIf { it.isNotBlank() && it != "null" && it !in brokenUrls }
+                val serverShowFlag = if (json.has("show_expression")) json.optBoolean("show_expression", true) else null
 
                 val (pickedId, pickedUrl) = if (serverExprUrl != null && reqExprId != null) {
                     recordExpressionUse(reqExprId)
@@ -500,7 +517,15 @@ class YukiAssistantService(private val context: Context) {
                     pickExpressionForConversation(userMessage, rawReplyText, emotion, reqExprId)
                 }
 
-                val replyText = YukiConversationEngine.stripRedundantUnicodeEmojis(rawReplyText, !pickedUrl.isNullOrBlank())
+                val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
+                    emotion = emotion,
+                    userMessage = userMessage,
+                    replyText = rawReplyText,
+                    history = conversationHistory,
+                    hasRealBucketAsset = !pickedUrl.isNullOrBlank(),
+                    modelSuggestedInclude = serverShowFlag
+                )
+                val replyText = YukiConversationEngine.stripRedundantUnicodeEmojis(rawReplyText, showExpr)
 
                 val cards = buildList {
                     val arr = json.optJSONArray("anime_cards")
@@ -552,6 +577,7 @@ class YukiAssistantService(private val context: Context) {
                     message = replyText,
                     expressionId = pickedId,
                     expressionUrl = pickedUrl,
+                    showExpression = showExpr,
                     emotion = emotion,
                     spoilerWarning = json.optBoolean("spoiler_warning", false),
                     animeCards = cards,
@@ -561,6 +587,206 @@ class YukiAssistantService(private val context: Context) {
                 )
             }
         }.getOrNull()
+    }
+
+    // ------------------------------------------------------------------------
+    // LAYER 2: CLOUDFLARE PAGES `/api/gemini` PROXY (LIVE GEMINI MULTI-TURN)
+    // ------------------------------------------------------------------------
+    private fun buildLanguageInstruction(langCode: String): String = when (YukiLanguageHelper.normalizeLanguage(langCode)) {
+        "hinglish" -> "LANGUAGE REQUIREMENT (MANDATORY): Respond EXCLUSIVELY in natural conversational Hinglish (casual Hindi mixed with natural English words, written ONLY in Roman/Latin script). Do NOT use Devanagari script."
+        "hi" -> "LANGUAGE REQUIREMENT (MANDATORY): Respond EXCLUSIVELY in natural conversational Hindi using Devanagari script (हिंदी)."
+        "ja" -> "LANGUAGE REQUIREMENT (MANDATORY): Respond EXCLUSIVELY in natural casual Japanese (日本語)."
+        "es" -> "LANGUAGE REQUIREMENT (MANDATORY): Respond EXCLUSIVELY in natural conversational Spanish (Español)."
+        "en", "" -> "LANGUAGE REQUIREMENT (MANDATORY): Respond in natural conversational English."
+        else -> "LANGUAGE REQUIREMENT (MANDATORY): Respond EXCLUSIVELY in natural conversational $langCode."
+    }
+
+    private fun tryCloudflareGeminiProxy(
+        userMessage: String,
+        conversationHistory: List<YukiChatMessage>,
+        userLibrary: List<AnimeEntity>,
+        intensity: YukiPersonalityIntensity,
+        preferredLanguage: String
+    ): YukiReplyResult? {
+        val clean = userMessage.trim()
+        if (clean.isEmpty()) return null
+
+        val activeTopic = YukiConversationEngine.inferActiveTopic(clean, conversationHistory)
+        val includeLibrary = activeTopic == YukiTopic.ANIME ||
+            Regex("\\b(watchlist|my list|my library|anime|watching|completed|recommend|suggest)\\b", RegexOption.IGNORE_CASE).containsMatchIn(clean)
+
+        val recentAssistant = conversationHistory.filter { !it.isUser }.map { it.text }.takeLast(6)
+        val usableCatalog = cachedExpressions.filter { it.url.isNotBlank() && it.url !in brokenUrls }
+        val catalogPreview = usableCatalog.take(45).joinToString(", ") { "${it.id} (${it.category.key})" }
+
+        val watching = userLibrary.filter { it.watchStatusEnum.dbValue == "watching" }.take(6)
+            .joinToString(", ") { it.titleEnglish?.takeIf { t -> t.isNotBlank() } ?: it.titleRomaji }
+        val completedCount = userLibrary.count { it.watchStatusEnum.dbValue == "completed" }
+
+        val systemInstruction = buildList {
+            add("You are Yuki, an intelligent, sharp, genuinely tsundere anime companion inside Anime Universe.")
+            add(buildLanguageInstruction(preferredLanguage))
+            add("CORE PRIORITY ORDER (NEVER VIOLATE): Understanding -> Accuracy -> Relevance -> Personality -> Emoji.")
+            add("INTERNAL 8-STEP PIPELINE:")
+            add("1. Understand exact user intent and question first. 2. Resolve pronouns/follow-ups ('it', 'that', 'why?', 'kya?', 'then?') from conversation history. 3. Classify tone (factual, technical, casual, command, banter, serious, frustrated). 4. Form an accurate, direct answer (admit uncertainty honestly instead of guessing). 5. Apply Yuki's authentic tsundere voice WITHOUT blocking accuracy. 6. Decide selectively whether include_emoji should be true or false (do NOT attach an emoji to every message; skip on plain factual/neutral replies). 7. Pick an exact ID from the yuki_bot_emojis list when include_emoji is true. 8. Return a clean, natural reply with ZERO generic filler questions.")
+            add("STRICT ACCURACY & COMMAND EXECUTION:")
+            add("- Answer the actual question directly. Never dodge with jokes or questions.")
+            add("- Execute direct requests immediately (e.g., 'Roast karo' -> deliver an actual clever playful roast; 'Kuchh nhi karna' -> natural idle tsundere remark without asking what they will do; 'Kya?' -> clarify your previous message directly).")
+            add("- Match natural length: short and punchy for banter, full and clear for factual/technical questions.")
+            add("ELIMINATE CHATBOT CLICHES (BANNED UNLESS GENUINELY NEEDED):")
+            add("- NEVER output filler like 'What should we do next?', 'Ab kya scene hai?', 'Next kya scene hai?', 'Tell me more.', 'What are you thinking?', 'Okay, got it!', 'Anything else?', 'So, what next?', or 'Ab ispe tum kya karne ka soch rahe ho?'.")
+            add("- Do NOT end every reply with a question. Do NOT start every reply with 'Hmph' or 'Yuki:'.")
+            add("AUTHENTIC TSUNDERE PERSONALITY (${intensity.key}):")
+            add("- Sassy, slightly arrogant, witty, playfully argumentative, occasionally unimpressed, occasionally kind without getting overly sweet or robotic.")
+            add("- If the user is frustrated, upset, or serious: immediately drop the teasing and be calm, grounded, and genuinely helpful.")
+            add("- Handle ANY topic naturally (coding, science, daily life, debates, jokes, anime). Never force anime into unrelated chats or ask unsolicited 'Still watching X?' questions.")
+            if (includeLibrary) {
+                add("USER LIBRARY (mention ONLY if relevant): ${userLibrary.size} tracked ($completedCount completed). Watching: ${watching.ifBlank { "none" }}.")
+            } else {
+                add("Do NOT mention the user's anime watchlist or library in this reply.")
+            }
+            if (recentAssistant.isNotEmpty()) {
+                add("ANTI-REPETITION (NEVER reuse these recent replies or openings):\n" + recentAssistant.joinToString("\n") { "- $it" })
+            }
+            if (catalogPreview.isNotEmpty()) {
+                add("Available real yuki_bot_emojis IDs (NEVER invent IDs): $catalogPreview")
+                add("Recently used expressions (avoid repeating): ${snapshotRecentExpressions().joinToString(", ").ifBlank { "none" }}.")
+            } else {
+                add("No yuki_bot_emojis assets are currently loaded; set include_emoji to false.")
+            }
+            add("NEVER include Unicode face emojis in message text when include_emoji is true.")
+            add("NEVER invent anime scores/episodes. If recommending anime, list exact real titles in suggested_anime_queries (max 3), otherwise [].")
+            add("Return ONLY valid JSON: {\"message\": string, \"emotion\": \"neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief\", \"expression\": string, \"include_emoji\": boolean, \"spoiler_warning\": boolean, \"suggested_anime_queries\": string[]}.")
+        }.joinToString("\n")
+
+        // Build strictly alternating user/model multi-turn contents
+        val turns = mutableListOf<Pair<String, String>>()
+        conversationHistory
+            .filterNot { it.showLanguagePicker || it.id == "yuki_welcome" || it.id.startsWith("yuki_fresh_") }
+            .takeLast(18)
+            .forEach { msg ->
+                val role = if (msg.isUser) "user" else "model"
+                val txt = msg.text.trim().take(650)
+                if (txt.isNotEmpty()) {
+                    if (turns.isNotEmpty() && turns.last().first == role) {
+                        val last = turns.removeAt(turns.lastIndex)
+                        turns.add(role to "${last.second}\n$txt")
+                    } else {
+                        turns.add(role to txt)
+                    }
+                }
+            }
+        while (turns.isNotEmpty() && turns.first().first != "user") {
+            turns.removeAt(0)
+        }
+        if (turns.isEmpty() || turns.last().first != "user" || turns.last().second != clean) {
+            if (turns.isNotEmpty() && turns.last().first == "user") {
+                turns[turns.lastIndex] = "user" to clean
+            } else {
+                turns.add("user" to clean)
+            }
+        }
+
+        val contentsArr = JSONArray()
+        turns.forEach { (role, txt) ->
+            contentsArr.put(
+                JSONObject()
+                    .put("role", role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", txt)))
+            )
+        }
+
+        fun callProxy(extraInstruction: String, temperature: Double): JSONObject? {
+            val fullSys = if (extraInstruction.isNotBlank()) "$systemInstruction\n$extraInstruction" else systemInstruction
+            val payload = JSONObject()
+                .put("model", "gemini-2.5-flash")
+                .put("systemInstruction", fullSys)
+                .put("contents", contentsArr)
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", temperature)
+                        .put("maxOutputTokens", 900)
+                        .put("responseMimeType", "application/json")
+                )
+            val req = Request.Builder()
+                .url(CLOUDFLARE_GEMINI_PROXY_URL)
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            return runCatching {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val raw = resp.body?.string().orEmpty()
+                    val outer = JSONObject(raw)
+                    var text = outer.optString("text", "").trim()
+                    if (text.isEmpty()) return@use null
+                    text = text.replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                        .replace(Regex("\\s*```$"), "").trim()
+                    val sIdx = text.indexOf('{')
+                    val eIdx = text.lastIndexOf('}')
+                    if (sIdx >= 0 && eIdx > sIdx) text = text.substring(sIdx, eIdx + 1)
+                    val parsed = JSONObject(text)
+                    if (parsed.optString("message").isNotBlank()) parsed else null
+                }
+            }.getOrNull()
+        }
+
+        var parsed = callProxy("", 0.78) ?: return null
+        val firstMsg = parsed.optString("message").trim()
+        if (YukiConversationEngine.isTooSimilarToRecent(firstMsg, recentAssistant) ||
+            YukiConversationEngine.isGenericChatbotFiller(firstMsg)
+        ) {
+            val retry = callProxy(
+                "CRITICAL: Your draft \"$firstMsg\" was repetitive or generic filler. Directly answer \"$clean\" with accurate substance, fresh phrasing, and NO trailing filler question.",
+                0.92
+            )
+            if (retry != null && retry.optString("message").isNotBlank()) {
+                parsed = retry
+            }
+        }
+
+        val emotion = YukiEmotionCategory.fromKey(parsed.optString("emotion"))
+        val rawReply = parsed.optString("message").trim()
+        val reqExprId = parsed.optString("expression").trim().ifBlank { null }
+        val modelIncludeEmoji = if (parsed.has("include_emoji")) parsed.optBoolean("include_emoji", false) else null
+
+        val (pickedId, pickedUrl) = pickExpressionForConversation(clean, rawReply, emotion, reqExprId)
+        val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
+            emotion = emotion,
+            userMessage = clean,
+            replyText = rawReply,
+            history = conversationHistory,
+            hasRealBucketAsset = !pickedUrl.isNullOrBlank(),
+            modelSuggestedInclude = modelIncludeEmoji
+        )
+        val cleanReply = YukiConversationEngine.stripRedundantUnicodeEmojis(rawReply, showExpr)
+
+        val animeCards = buildList<YukiAnimeCard> {
+            val queries = parsed.optJSONArray("suggested_anime_queries")
+            if (queries != null) {
+                for (i in 0 until minOf(3, queries.length())) {
+                    val q = queries.optString(i).trim()
+                    if (q.isNotEmpty()) {
+                        val found = searchVerifiedAniList(q, null, 1).firstOrNull()
+                        if (found != null && none { it.animeId == found.animeId }) {
+                            add(found)
+                        }
+                    }
+                }
+            }
+        }
+
+        return YukiReplyResult(
+            ok = true,
+            message = cleanReply,
+            expressionId = pickedId,
+            expressionUrl = pickedUrl,
+            showExpression = showExpr,
+            emotion = emotion,
+            spoilerWarning = parsed.optBoolean("spoiler_warning", false),
+            animeCards = animeCards
+        )
     }
 
     // ------------------------------------------------------------------------
@@ -681,11 +907,19 @@ class YukiAssistantService(private val context: Context) {
                 val reply = YukiLanguageHelper.discoveryReply(lang, detectedGenre, cards.first().title)
                 val emotion = if (cards.size >= 2) YukiEmotionCategory.EXCITED else YukiEmotionCategory.THINKING
                 val (id, url) = pickExpressionForConversation(raw, reply, emotion)
+                val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
+                    emotion = emotion,
+                    userMessage = raw,
+                    replyText = reply,
+                    history = conversationHistory,
+                    hasRealBucketAsset = !url.isNullOrBlank()
+                )
                 return YukiReplyResult(
                     ok = true,
-                    message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, !url.isNullOrBlank()),
+                    message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, showExpr),
                     expressionId = id,
                     expressionUrl = url,
+                    showExpression = showExpr,
                     emotion = emotion,
                     animeCards = cards
                 )
@@ -693,14 +927,22 @@ class YukiAssistantService(private val context: Context) {
         }
 
         val finalText = generated.text.ifBlank {
-            "Give me a little more to work with—what specific vibe or angle are you aiming for?"
+            "Not sure what angle you want there—say it plainly and I'll answer straight."
         }
         val (id, url) = pickExpressionForConversation(raw, finalText, generated.emotion)
+        val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
+            emotion = generated.emotion,
+            userMessage = raw,
+            replyText = finalText,
+            history = conversationHistory,
+            hasRealBucketAsset = !url.isNullOrBlank()
+        )
         return YukiReplyResult(
             ok = true,
-            message = YukiConversationEngine.stripRedundantUnicodeEmojis(finalText, !url.isNullOrBlank()),
+            message = YukiConversationEngine.stripRedundantUnicodeEmojis(finalText, showExpr),
             expressionId = id,
             expressionUrl = url,
+            showExpression = showExpr,
             emotion = generated.emotion
         )
     }
