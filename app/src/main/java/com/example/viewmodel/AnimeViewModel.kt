@@ -624,6 +624,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     val yukiMemory = _yukiMemory.asStateFlow()
 
     private val _yukiExpressions = MutableStateFlow<List<YukiExpression>>(emptyList())
+    val yukiExpressions = _yukiExpressions.asStateFlow()
     private val _yukiExpressionCount = MutableStateFlow(0)
     val yukiExpressionCount = _yukiExpressionCount.asStateFlow()
 
@@ -4730,7 +4731,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 _yukiCurrentExpressionId.value = res.expressionId
                 _yukiCurrentExpressionUrl.value = url
                 _yukiProactiveBanner.value = YukiProactiveBanner(
-                    message = res.message,
+                    message = com.example.service.YukiConversationEngine.stripEmojiTokensForPrompt(res.message),
                     expressionId = res.expressionId,
                     expressionUrl = url,
                     emotion = res.emotion,
@@ -4743,6 +4744,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     expressionId = res.expressionId,
                     expressionUrl = url,
                     showExpression = res.showExpression && !url.isNullOrBlank(),
+                    inlineEmojis = res.inlineEmojis,
                     emotion = res.emotion,
                     animeCards = res.animeCards,
                     isProactive = true
@@ -4785,13 +4787,17 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
+                val confirmResolvedText = if (!exprUrl.isNullOrBlank()) "$confirmText [[emoji:$exprId]]" else confirmText
+                val confirmInlineMap = if (!exprUrl.isNullOrBlank()) mapOf(exprId to exprUrl) else emptyMap()
                 add(
                     YukiChatMessage(
                         id = "y_lang_${System.currentTimeMillis() + 1}",
                         isUser = false,
-                        text = confirmText,
+                        text = confirmResolvedText,
                         expressionId = exprId,
                         expressionUrl = exprUrl,
+                        showExpression = false,
+                        inlineEmojis = confirmInlineMap,
                         emotion = YukiEmotionCategory.HAPPY,
                         showLanguagePicker = false
                     )
@@ -4907,6 +4913,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 expressionId = res.expressionId,
                 expressionUrl = resolvedUrl,
                 showExpression = res.showExpression && !resolvedUrl.isNullOrBlank(),
+                inlineEmojis = res.inlineEmojis,
                 emotion = res.emotion,
                 spoilerWarning = res.spoilerWarning,
                 animeCards = res.animeCards,

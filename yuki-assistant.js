@@ -11,7 +11,7 @@
 // anti-repeat cooldown, broken-URL tracking, transparent inline sticker UI)
 // ============================================================================
 
-const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v3';
+const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
 const YUKI_CHAT_HISTORY_KEY = 'au_yuki_chat_history_v1';
 const YUKI_EXPR_TTL_MS = 20 * 60 * 1000;
@@ -433,25 +433,25 @@ function escapeHtml(value) {
 
 function inferCategoryFromPath(path) {
   const n = String(path || '').toLowerCase();
-  if (/(blush|embarrass|shy|fluster|bashful|uwu|flirt|heart|love|cute_shy)/.test(n)) return 'embarrassed';
-  if (/(tsun|hmph|pout|baka|defensive|cross_arms|glare|stubborn)/.test(n)) return 'tsundere';
+  if (/(blush|embarrass|shy|fluster|bashful|uwu|flirt|heart|love|affection|cute_shy)/.test(n)) return 'embarrassed';
+  if (/(tsun|hmph|pout|refus|baka|defensive|cross_arms|glare|stubborn)/.test(n)) return 'tsundere';
   if (/(smug|smirk|cocky|confident|heh|superior|flex|sunglass)/.test(n)) return 'smug';
   if (/(mischiev|evil|plotting|schem|troll|devil|sneak|wink|teas)/.test(n)) return 'mischievous';
   if (/(sarcas|sass|irony|deadpan|mock|snark)/.test(n)) return 'sarcastic';
-  if (/(disbelief|bruh|seriously|really|eyeroll|roll|unimpress|wtf|stare|judge|skeptic|doubt)/.test(n)) return 'disbelief';
+  if (/(disbelief|disgust|bruh|seriously|really|eyeroll|roll|unimpress|wtf|stare|staring|judge|skeptic|doubt)/.test(n)) return 'disbelief';
   if (/(laugh|lol|haha|giggle|chuckle|lmao|hehe|rofl|cackle)/.test(n)) return 'laughing';
-  if (/(celebrat|proud|victory|win|yay|party|cheer|trophy|star|crown|confetti)/.test(n)) return 'celebrating';
-  if (/(excit|hype|sparkle|wow_happy|thrill|starry|pump|woah_happy)/.test(n)) return 'excited';
-  if (/(happy|smile|joy|glad|beam|cheerful|delight|bright|here|peace|thumbs)/.test(n)) return 'happy';
-  if (/(frustrat|groan|facepalm|stress|headache|exasperat|ugh)/.test(n)) return 'frustrated';
+  if (/(celebrat|proud|motivat|salut|victory|win|yay|party|cheer|trophy|crown|confetti)/.test(n)) return 'celebrating';
+  if (/(excit|eager|hype|sparkle|wow_happy|thrill|starry|pump|woah_happy)/.test(n)) return 'excited';
+  if (/(happy|smile|joy|glad|beam|cheerful|delight|bright|peace|thumbs|greet|wav|approv|agree|reliev)/.test(n)) return 'happy';
+  if (/(frustrat|sigh|groan|facepalm|stress|headache|exasperat|ugh)/.test(n)) return 'frustrated';
   if (/(angry|mad|rage|furious|fume|yell|shout|explode|steam|fire|angy)/.test(n)) return 'angry';
-  if (/(annoy|irritat|sigh|done|meh|grumpy|bored_annoy)/.test(n)) return 'annoyed';
-  if (/(worr|care|concern|comfort|gentle|pat|hug|sorry|soft|sympath|warm|kind)/.test(n)) return 'worried';
-  if (/(sad|cry|tear|depress|disappoint|sob|gloom|down|hurt|lonely|pensive)/.test(n)) return 'sad';
+  if (/(annoy|irritat|done|meh|grumpy|bored_annoy)/.test(n)) return 'annoyed';
+  if (/(worr|nervous|care|concern|comfort|gentle|pat|hug|sorry|soft|sympath|warm|kind)/.test(n)) return 'worried';
+  if (/(sad|cry|tear|depress|disappoint|sob|gloom|down|hurt|lonely)/.test(n)) return 'sad';
   if (/(surpris|shock|gasp|whoa|omg|stunn|wide|panic|alarm|ehh|wow|what_shock)/.test(n)) return 'surprised';
   if (/(curious|intrigu|interest|peek|lean|wonder|ooh)/.test(n)) return 'curious';
   if (/(confus|question|huh|what|tilt|puzzle|lost|eh\b)/.test(n)) return 'confused';
-  if (/(think|hmm|explain|smart|glasses|idea|read|book|study|note|ponder|analyz)/.test(n)) return 'thinking';
+  if (/(think|pensive|hmm|explain|smart|glasses|idea|read|book|study|note|ponder|analyz)/.test(n)) return 'thinking';
   if (/(sleep|tired|yawn|zzz|nap|drowsy|exhaust|bed|blanket|lazy|snooze)/.test(n)) return 'sleepy';
   return 'neutral';
 }
@@ -494,6 +494,7 @@ function readPersistedChatMessages() {
         expressionId: String(m.expressionId || m.emotion || 'neutral'),
         expressionUrl: m.expressionUrl ? String(m.expressionUrl) : null,
         showExpression: Boolean(m.showExpression),
+        inlineEmojis: m.inlineEmojis && typeof m.inlineEmojis === 'object' ? { ...m.inlineEmojis } : {},
         spoilerWarning: Boolean(m.spoilerWarning),
         spoilerRevealed: m.spoilerRevealed !== undefined ? Boolean(m.spoilerRevealed) : !m.spoilerWarning,
         animeCards: Array.isArray(m.animeCards) ? m.animeCards : [],
@@ -516,6 +517,7 @@ function persistChatMessages(messages) {
       expressionId: m.expressionId || 'neutral',
       expressionUrl: m.expressionUrl || null,
       showExpression: Boolean(m.showExpression),
+      inlineEmojis: m.inlineEmojis && typeof m.inlineEmojis === 'object' ? m.inlineEmojis : {},
       spoilerWarning: Boolean(m.spoilerWarning),
       spoilerRevealed: Boolean(m.spoilerRevealed),
       animeCards: Array.isArray(m.animeCards) ? m.animeCards : [],
@@ -535,8 +537,44 @@ function clearPersistedChatMessages() {
 // ANTI-REPETITION, TOPIC CONTINUITY & TEXT SANITIZATION UTILITIES
 // ============================================================================
 
-function normalizeForSimilarity(text) {
+const INLINE_EMOJI_TOKEN_REGEX = /\[\[emoji:([a-zA-Z0-9_-]{1,64})\]\]/g;
+const LOOSE_EMOJI_TOKEN_REGEX = /\[\[emoji:([a-zA-Z0-9_-]{1,64})\]\]|\[emoji:([a-zA-Z0-9_-]{1,64})\]|:(yuki_[a-zA-Z0-9_-]{1,56}):/g;
+const UNICODE_EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu;
+
+const UNICODE_TO_EMOTION = [
+  [/[😂🤣😆😹]/u, 'laughing'],
+  [/[😏😎😌😈]/u, 'smug'],
+  [/[😒🙄😑🤨]/u, 'annoyed'],
+  [/[😠😡🤬💢]/u, 'angry'],
+  [/[😳😊🥺💕❤️🩷]/u, 'embarrassed'],
+  [/[😤]/u, 'tsundere'],
+  [/[😢😭😔😞💔]/u, 'sad'],
+  [/[😟😰😨🫂]/u, 'worried'],
+  [/[😱😮😲🤯❗]/u, 'surprised'],
+  [/[🤔🧐💭]/u, 'thinking'],
+  [/[😕❓🤷]/u, 'confused'],
+  [/[😴🥱💤]/u, 'sleepy'],
+  [/[🎉🥳🙌🏆✨🔥]/u, 'celebrating'],
+  [/[😁😄😃😀🙂]/u, 'happy'],
+  [/[🤩⚡]/u, 'excited'],
+  [/[😜😝🤪😉]/u, 'mischievous']
+];
+
+function stripInlineEmojiTokens(text) {
   return String(text || '')
+    .replace(LOOSE_EMOJI_TOKEN_REGEX, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ +([,.!?])/g, '$1')
+    .trim();
+}
+
+function containsInlineEmojiToken(text) {
+  INLINE_EMOJI_TOKEN_REGEX.lastIndex = 0;
+  return INLINE_EMOJI_TOKEN_REGEX.test(String(text || ''));
+}
+
+function normalizeForSimilarity(text) {
+  return stripInlineEmojiTokens(text)
     .toLowerCase()
     .replace(/[^a-z0-9\u0900-\u097f\u3040-\u30ff\u4e00-\u9fff\s]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -558,7 +596,7 @@ const GENERIC_CHATBOT_FILLER_PATTERNS = [
 ];
 
 function isGenericChatbotFiller(text) {
-  const clean = String(text || '').trim();
+  const clean = stripInlineEmojiTokens(text);
   if (!clean) return true;
   return GENERIC_CHATBOT_FILLER_PATTERNS.some((rx) => rx.test(clean));
 }
@@ -592,41 +630,361 @@ function isTooSimilarToRecent(candidate, recentReplies) {
 function stripRedundantUnicodeEmojis(text, hasCharacterExpression) {
   if (!hasCharacterExpression) return String(text || '').trim();
   const stripped = String(text || '')
-    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
-    .replace(/\s{2,}/g, ' ')
+    .replace(UNICODE_EMOJI_REGEX, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ +([,.!?])/g, '$1')
     .trim();
   return stripped || String(text || '').trim();
 }
 
-function shouldAttachInlineExpression(emotion, userMessage, replyText, historyMessages, hasRealBucketAsset, modelSuggestedInclude = null) {
-  if (!hasRealBucketAsset) return false;
-  if (modelSuggestedInclude === false) return false;
+function decideEmojiDisplayMode(
+  emotion,
+  userMessage,
+  replyText,
+  historyMessages,
+  hasRealBucketAsset,
+  modelSuggestedInclude = null,
+  modelSuggestedMode = null,
+  hasInlineTokensInText = false
+) {
+  if (!hasRealBucketAsset) return 'none';
+  if (modelSuggestedInclude === false) return 'none';
+
   const cat = normalizeEmotion(emotion);
-  if (cat === 'neutral') return false;
+  const plainReply = stripInlineEmojiTokens(replyText);
+  const lowerMsg = String(userMessage || '').toLowerCase();
 
-  if (String(replyText || '').length > 260 && ['thinking', 'curious', 'neutral'].includes(cat)) {
-    return false;
+  // Keep long factual/technical answers clean unless model explicitly placed an inline token
+  const isHeavyFactual =
+    plainReply.length > 260 &&
+    ['thinking', 'curious', 'neutral'].includes(cat) &&
+    !/\b(roast|joke|funny|cute|baka|idiot|stupid|love|smart)\b/.test(lowerMsg);
+  if (isHeavyFactual && !hasInlineTokensInText) return 'none';
+
+  if (cat === 'neutral' && !hasInlineTokensInText && modelSuggestedMode !== 'inline' && modelSuggestedMode !== 'sticker') {
+    return 'none';
   }
-
-  const highImpact = new Set([
-    'smug', 'sarcastic', 'mischievous', 'laughing', 'embarrassed',
-    'angry', 'annoyed', 'frustrated', 'disbelief', 'worried',
-    'sad', 'surprised', 'celebrating', 'sleepy', 'excited'
-  ]);
-  const peakOverride = new Set(['angry', 'embarrassed', 'surprised', 'worried', 'laughing']);
 
   const recentBot = (historyMessages || []).filter((m) => m && !m.isUser).slice(-2);
-  if (recentBot.length === 2 && recentBot.every((m) => m.showExpression) && !peakOverride.has(cat)) {
-    return false;
+  const consecutiveStickers = recentBot.length === 2 && recentBot.every((m) => Boolean(m.showExpression));
+
+  const stickerPriority = new Set([
+    'angry', 'surprised', 'worried', 'sad', 'celebrating', 'sleepy', 'frustrated', 'disbelief'
+  ]);
+  const inlinePriority = new Set([
+    'smug', 'sarcastic', 'mischievous', 'laughing', 'embarrassed',
+    'tsundere', 'annoyed', 'happy', 'excited', 'curious', 'confused', 'thinking'
+  ]);
+  const peakStickerOverride = new Set(['angry', 'surprised', 'worried', 'sad']);
+
+  // Respect explicit inline tokens already placed inside the sentence
+  if (hasInlineTokensInText || modelSuggestedMode === 'inline') {
+    return 'inline';
   }
 
-  if (modelSuggestedInclude === true) return true;
-  if (highImpact.has(cat)) return true;
+  if (modelSuggestedMode === 'sticker') {
+    if (consecutiveStickers && !peakStickerOverride.has(cat)) return 'inline';
+    return 'sticker';
+  }
+  if (modelSuggestedMode === 'none') {
+    return 'none';
+  }
 
   const hash = Math.abs(
-    Array.from(`${userMessage || ''}|${replyText || ''}`).reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)
+    Array.from(`${userMessage || ''}|${plainReply}`).reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)
   );
-  return cat === 'tsundere' && hash % 2 === 0;
+
+  // Big standalone emotional beats -> normal reaction sticker (unless two stickers just fired)
+  if (stickerPriority.has(cat)) {
+    if (consecutiveStickers && !peakStickerOverride.has(cat)) return 'inline';
+    if (plainReply.length > 150 && !peakStickerOverride.has(cat)) return 'inline';
+    return 'sticker';
+  }
+
+  // Banter, teasing, blushing, laughs, casual reactions -> inline inside sentence (occasionally sticker for short punchy beats)
+  if (inlinePriority.has(cat)) {
+    if (!consecutiveStickers && plainReply.length <= 75 && ['embarrassed', 'laughing', 'excited'].includes(cat) && hash % 3 === 0) {
+      return 'sticker';
+    }
+    return 'inline';
+  }
+
+  return modelSuggestedInclude === true ? 'inline' : 'none';
+}
+
+function shouldAttachInlineExpression(emotion, userMessage, replyText, historyMessages, hasRealBucketAsset, modelSuggestedInclude = null) {
+  return (
+    decideEmojiDisplayMode(
+      emotion,
+      userMessage,
+      replyText,
+      historyMessages,
+      hasRealBucketAsset,
+      modelSuggestedInclude,
+      null,
+      containsInlineEmojiToken(replyText)
+    ) !== 'none'
+  );
+}
+
+function insertInlineEmojiNaturally(text, expressionId) {
+  const clean = String(text || '').trim();
+  const token = `[[emoji:${expressionId}]]`;
+  if (!clean) return token;
+  const sentenceSplit = clean.match(/^([^.!?।。]{8,85}[.!?।。])(\s+.+)$/);
+  if (sentenceSplit) {
+    const first = sentenceSplit[1].trimEnd();
+    const rest = sentenceSplit[2].trimStart();
+    const hash = Math.abs(Array.from(clean).reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 13));
+    if (hash % 2 === 0) {
+      return `${first} ${token} ${rest}`;
+    }
+  }
+  return `${clean} ${token}`;
+}
+
+/**
+ * Resolves a Yuki reply using real `yuki_bot_emojis` images in two natural modes:
+ * - "inline": crisp transparent character emoji(s) embedded inside sentences via `[[emoji:<id>]]`
+ * - "sticker": larger standalone reaction sticker beside the bubble for big emotional beats
+ * - "none": plain text (no emoji clutter)
+ */
+function resolveMessageWithBucketEmojis({
+  rawText,
+  emotion,
+  userMessage = '',
+  historyMessages = null,
+  preferredExpressionId = null,
+  serverResolvedUrl = null,
+  serverInlineEmojis = null,
+  modelSuggestedInclude = null,
+  modelSuggestedMode = null,
+  catalogOverride = null,
+  brokenUrlsOverride = null
+}) {
+  const cat = normalizeEmotion(emotion);
+  const broken = brokenUrlsOverride || yukiStore.brokenExprUrls;
+  const catalog = Array.isArray(catalogOverride)
+    ? catalogOverride.filter((e) => e?.url && !broken.has(e.url))
+    : getUsableCatalog();
+  const history = Array.isArray(historyMessages) ? historyMessages : yukiStore.messages;
+
+  // Build effective catalog merging any server-resolved URLs
+  const effectiveCatalog = [...catalog];
+  const seenIds = new Set(effectiveCatalog.map((e) => String(e.id || '').toLowerCase()));
+  if (serverResolvedUrl && preferredExpressionId && !broken.has(serverResolvedUrl) && !seenIds.has(String(preferredExpressionId).toLowerCase())) {
+    effectiveCatalog.push({ id: preferredExpressionId, category: cat, url: serverResolvedUrl, storage_path: preferredExpressionId });
+    seenIds.add(String(preferredExpressionId).toLowerCase());
+  }
+  if (serverInlineEmojis && typeof serverInlineEmojis === 'object') {
+    for (const [k, u] of Object.entries(serverInlineEmojis)) {
+      if (k && u && !broken.has(u) && !seenIds.has(k.toLowerCase())) {
+        effectiveCatalog.push({ id: k, category: normalizeEmotion(k), url: u, storage_path: k });
+        seenIds.add(k.toLowerCase());
+      }
+    }
+  }
+
+  if (!effectiveCatalog.length) {
+    return {
+      text: stripInlineEmojiTokens(rawText),
+      expressionId: preferredExpressionId || cat,
+      expressionUrl: FALLBACK_ASSETS[cat] || FALLBACK_ASSETS.neutral,
+      showExpression: false,
+      inlineEmojis: {},
+      displayMode: 'none'
+    };
+  }
+
+  const inlineEmojis = {};
+  const usedInMsg = new Set();
+
+  const pickFromEffective = (rawToken, fallbackEmotion) => {
+    const cleanTok = String(rawToken || '').trim().toLowerCase();
+    if (cleanTok) {
+      const exact = effectiveCatalog.find((e) => String(e.id || '').toLowerCase() === cleanTok);
+      if (exact?.url) return { id: exact.id, url: exact.url };
+      const fuzzy = effectiveCatalog.find(
+        (e) =>
+          String(e.id || '').toLowerCase().includes(cleanTok) ||
+          String(e.storage_path || '').toLowerCase().replace(/\.[^.]+$/, '') === cleanTok
+      );
+      if (fuzzy?.url) return { id: fuzzy.id, url: fuzzy.url };
+    }
+    const tokEmotion =
+      cleanTok && (VALID_EMOTIONS.includes(cleanTok) || cleanTok === 'neutral') ? cleanTok : fallbackEmotion;
+
+    // Pick from effectiveCatalog (respecting category, related emotions, and avoiding duplicates within same message)
+    let pool = effectiveCatalog.filter((e) => e.category === tokEmotion && !usedInMsg.has(e.id));
+    if (!pool.length) pool = effectiveCatalog.filter((e) => e.category === tokEmotion);
+    if (!pool.length) {
+      for (const alt of RELATED_EMOTIONS[tokEmotion] || ['neutral']) {
+        const m = effectiveCatalog.filter((e) => e.category === alt);
+        if (m.length) {
+          pool = m;
+          break;
+        }
+      }
+    }
+    if (!pool.length) pool = effectiveCatalog;
+
+    if (!catalogOverride) {
+      // Use full contextual scorer when running on live store
+      const picked = pickExpressionForConversation(userMessage, rawText, tokEmotion, cleanTok || preferredExpressionId);
+      if (picked?.fromBucket && picked.url && !broken.has(picked.url)) {
+        return { id: picked.id, url: picked.url };
+      }
+    }
+    const chosen = pool[0];
+    return chosen ? { id: chosen.id, url: chosen.url } : { id: tokEmotion, url: null };
+  };
+
+  let working = String(rawText || '').trim();
+  let inlineCount = 0;
+
+  // Step 1: Resolve explicit `[[emoji:...]]` / `[emoji:...]` / `:yuki_...:` tokens (max 2)
+  LOOSE_EMOJI_TOKEN_REGEX.lastIndex = 0;
+  if (LOOSE_EMOJI_TOKEN_REGEX.test(working)) {
+    LOOSE_EMOJI_TOKEN_REGEX.lastIndex = 0;
+    working = working.replace(LOOSE_EMOJI_TOKEN_REGEX, (_m, g1, g2, g3) => {
+      if (inlineCount >= 2) return '';
+      const rawTok = g1 || g2 || g3 || '';
+      const picked = pickFromEffective(rawTok, cat);
+      if (picked?.url) {
+        inlineCount++;
+        usedInMsg.add(picked.id);
+        inlineEmojis[picked.id] = picked.url;
+        return `[[emoji:${picked.id}]]`;
+      }
+      return '';
+    });
+  }
+
+  // Step 2: Replace Unicode face emojis with matching real `yuki_bot_emojis` inline tokens
+  UNICODE_EMOJI_REGEX.lastIndex = 0;
+  if (inlineCount < 2 && UNICODE_EMOJI_REGEX.test(working)) {
+    UNICODE_EMOJI_REGEX.lastIndex = 0;
+    working = working.replace(UNICODE_EMOJI_REGEX, (ch) => {
+      if (ch === '\uFE0F' || inlineCount >= 2) return '';
+      const mapped = UNICODE_TO_EMOTION.find(([rx]) => rx.test(ch))?.[1] || cat;
+      const picked = pickFromEffective(null, mapped);
+      if (picked?.url) {
+        inlineCount++;
+        usedInMsg.add(picked.id);
+        inlineEmojis[picked.id] = picked.url;
+        return ` [[emoji:${picked.id}]] `;
+      }
+      return '';
+    });
+  }
+
+  working = working.replace(/[ \t]{2,}/g, ' ').replace(/ +([,.!?])/g, '$1').trim();
+
+  const hasResolvedInline = Object.keys(inlineEmojis).length > 0;
+  const mode = decideEmojiDisplayMode(
+    cat,
+    userMessage,
+    working,
+    history,
+    true,
+    modelSuggestedInclude,
+    modelSuggestedMode,
+    hasResolvedInline
+  );
+
+  let primaryId;
+  let primaryUrl;
+  if (usedInMsg.size > 0) {
+    primaryId = Array.from(usedInMsg)[0];
+    primaryUrl = inlineEmojis[primaryId];
+  } else if (serverResolvedUrl && preferredExpressionId && !broken.has(serverResolvedUrl)) {
+    primaryId = preferredExpressionId;
+    primaryUrl = serverResolvedUrl;
+  } else {
+    const picked = pickFromEffective(preferredExpressionId, cat);
+    primaryId = picked.id;
+    primaryUrl = picked.url;
+  }
+
+  if (mode === 'inline') {
+    if (!Object.keys(inlineEmojis).length && primaryUrl) {
+      inlineEmojis[primaryId] = primaryUrl;
+      working = insertInlineEmojiNaturally(working, primaryId);
+    }
+    return {
+      text: stripRedundantUnicodeEmojis(working, true),
+      expressionId: primaryId,
+      expressionUrl: primaryUrl,
+      showExpression: false,
+      inlineEmojis,
+      displayMode: 'inline'
+    };
+  }
+
+  if (mode === 'sticker') {
+    return {
+      text: stripRedundantUnicodeEmojis(stripInlineEmojiTokens(working), true),
+      expressionId: primaryId,
+      expressionUrl: primaryUrl,
+      showExpression: Boolean(primaryUrl),
+      inlineEmojis: {},
+      displayMode: 'sticker'
+    };
+  }
+
+  return {
+    text: stripInlineEmojiTokens(working),
+    expressionId: primaryId,
+    expressionUrl: primaryUrl,
+    showExpression: false,
+    inlineEmojis: {},
+    displayMode: 'none'
+  };
+}
+
+/**
+ * Renders Yuki's text into safe HTML with real `yuki_bot_emojis` images embedded cleanly inline
+ * inside sentences. Unresolved or broken tokens are silently stripped so raw `[[emoji:...]]` never renders.
+ */
+function renderRichYukiTextHtml(text, inlineEmojis = {}, animClass = '', catalogOverride = null, brokenUrlsOverride = null) {
+  const raw = String(text || '');
+  INLINE_EMOJI_TOKEN_REGEX.lastIndex = 0;
+  if (!INLINE_EMOJI_TOKEN_REGEX.test(raw)) {
+    return escapeHtml(raw);
+  }
+  const broken = brokenUrlsOverride || yukiStore.brokenExprUrls;
+  const catalog = Array.isArray(catalogOverride)
+    ? catalogOverride.filter((e) => e?.url && !broken.has(e.url))
+    : getUsableCatalog();
+
+  INLINE_EMOJI_TOKEN_REGEX.lastIndex = 0;
+  let html = '';
+  let lastIdx = 0;
+  let match;
+  while ((match = INLINE_EMOJI_TOKEN_REGEX.exec(raw)) !== null) {
+    if (match.index > lastIdx) {
+      html += escapeHtml(raw.slice(lastIdx, match.index));
+    }
+    const key = match[1];
+    const directUrl = inlineEmojis && typeof inlineEmojis === 'object' ? inlineEmojis[key] : null;
+    let url = directUrl && !broken.has(directUrl) ? directUrl : null;
+    if (!url && catalog.length) {
+      const exact = catalog.find((e) => String(e.id || '').toLowerCase() === key.toLowerCase());
+      url = exact?.url || null;
+      if (!url) {
+        const byCat = catalog.find((e) => e.category === normalizeEmotion(key));
+        url = byCat?.url || null;
+      }
+    }
+    if (url && !url.startsWith('/assets/')) {
+      html += `<img class="yuki-sentence-emoji ${escapeHtml(animClass)}" src="${escapeHtml(url)}" alt="" loading="lazy" data-yuki-expr-url="${escapeHtml(url)}" data-yuki-hide-on-error="1" />`;
+    }
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < raw.length) {
+    html += escapeHtml(raw.slice(lastIdx));
+  }
+  return html;
 }
 
 function tryEvaluateSimpleArithmetic(raw) {
@@ -967,12 +1325,16 @@ export async function ensureYukiInitialized(force = false) {
         const arr = Array.isArray(json?.expressions) ? json.expressions : Array.isArray(json) ? json : [];
         fetched = arr
           .filter((e) => e?.id && e?.storage_path)
-          .map((e) => ({
-            id: String(e.id),
-            storage_path: String(e.storage_path),
-            category: normalizeEmotion(e.category || inferCategoryFromPath(e.storage_path)),
-            url: buildStorageUrl(baseUrl, e.bucket_name || 'yuki_bot_emojis', e.storage_path)
-          }));
+          .map((e) => {
+            const rawCat = String(e.category || '').trim().toLowerCase();
+            const cat = rawCat && rawCat !== 'neutral' ? normalizeEmotion(rawCat) : inferCategoryFromPath(e.storage_path);
+            return {
+              id: String(e.id),
+              storage_path: String(e.storage_path),
+              category: cat,
+              url: buildStorageUrl(baseUrl, e.bucket_name || 'yuki_bot_emojis', e.storage_path)
+            };
+          });
       }
     } catch (_) {}
 
@@ -1111,24 +1473,37 @@ export async function checkYukiProactive() {
     const data = await res.json().catch(() => null);
     if (res.ok && data?.ok && !data.skipped && data.message) {
       const emotion = normalizeEmotion(data.emotion);
-      const exprUrl = data.expression_url || resolveYukiExpressionUrl(data.expression, emotion);
-      const cleanMsg = stripRedundantUnicodeEmojis(data.message, Boolean(exprUrl && !exprUrl.startsWith('/assets/')));
-      yukiStore.emotion = emotion;
-      yukiStore.expressionId = data.expression || emotion;
-      yukiStore.expressionUrl = exprUrl;
-      yukiStore.proactiveBanner = {
-        message: cleanMsg,
+      const serverUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url) ? data.expression_url : null;
+      const rawMode = String(data.emoji_mode || '').toLowerCase();
+      const serverMode = ['inline', 'sticker', 'none'].includes(rawMode) ? rawMode : null;
+      const resolved = resolveMessageWithBucketEmojis({
+        rawText: data.message,
         emotion,
-        expressionId: data.expression || emotion,
-        expressionUrl: exprUrl
+        userMessage: 'proactive',
+        preferredExpressionId: data.expression || null,
+        serverResolvedUrl: serverUrl,
+        serverInlineEmojis: data.inline_emojis && typeof data.inline_emojis === 'object' ? data.inline_emojis : null,
+        modelSuggestedInclude: typeof data.show_expression === 'boolean' ? data.show_expression : null,
+        modelSuggestedMode: serverMode
+      });
+      yukiStore.emotion = emotion;
+      yukiStore.expressionId = resolved.expressionId;
+      yukiStore.expressionUrl = resolved.expressionUrl;
+      yukiStore.proactiveBanner = {
+        message: stripInlineEmojiTokens(resolved.text),
+        emotion,
+        expressionId: resolved.expressionId,
+        expressionUrl: resolved.expressionUrl
       };
       yukiStore.messages.push({
         id: `yuki_proactive_${Date.now()}`,
         isUser: false,
-        text: cleanMsg,
+        text: resolved.text,
         emotion,
-        expressionId: data.expression || emotion,
-        expressionUrl: exprUrl,
+        expressionId: resolved.expressionId,
+        expressionUrl: resolved.expressionUrl,
+        showExpression: resolved.showExpression,
+        inlineEmojis: resolved.inlineEmojis,
         spoilerWarning: false,
         spoilerRevealed: true,
         animeCards: Array.isArray(data.anime_cards) ? data.anime_cards : [],
@@ -1186,13 +1561,22 @@ export function selectYukiLanguage(langCode, { fromChat = true, echoUserPill = t
         text: getYukiLanguageLabel(norm)
       });
     }
+    const resolvedConfirm = resolveMessageWithBucketEmojis({
+      rawText: confirmText,
+      emotion: 'smug',
+      userMessage: norm,
+      preferredExpressionId: picked.id,
+      modelSuggestedMode: 'inline'
+    });
     yukiStore.messages.push({
       id: `y_lang_${Date.now() + 1}`,
       isUser: false,
-      text: confirmText,
+      text: resolvedConfirm.text,
       emotion: 'smug',
-      expressionId: picked.id,
-      expressionUrl: picked.url,
+      expressionId: resolvedConfirm.expressionId,
+      expressionUrl: resolvedConfirm.expressionUrl,
+      showExpression: resolvedConfirm.showExpression,
+      inlineEmojis: resolvedConfirm.inlineEmojis,
       spoilerWarning: false,
       spoilerRevealed: true,
       animeCards: [],
@@ -1319,7 +1703,7 @@ function buildNormalizedGeminiContents(historyMessages, cleanMessage) {
   for (const m of (historyMessages || []).slice(-18)) {
     if (!m?.text || m.id === 'yuki_welcome' || m.id?.startsWith('yuki_fresh_')) continue;
     const role = m.isUser ? 'user' : 'model';
-    const text = String(m.text).trim();
+    const text = stripInlineEmojiTokens(m.text);
     if (!text) continue;
     if (turns.length && turns[turns.length - 1].role === role) {
       turns[turns.length - 1].parts[0].text += `\n${text}`;
@@ -1388,12 +1772,16 @@ async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
       ? `ANTI-REPETITION (NEVER reuse these recent replies, openings, or phrasing):\n${recentAssistant.map((r) => `- ${r}`).join('\n')}`
       : '',
     exprCatalogList
-      ? `Available real yuki_bot_emojis IDs (NEVER invent IDs): ${exprCatalogList}`
-      : 'No yuki_bot_emojis assets are currently loaded; set include_emoji to false.',
+      ? `DYNAMIC CHARACTER EMOJI SYSTEM (real yuki_bot_emojis IDs — NEVER invent IDs): ${exprCatalogList}\n` +
+        'Use these images in TWO natural ways based on situation & reaction:\n' +
+        '  1) INLINE INSIDE SENTENCES (emoji_mode: "inline"): Embed 1 (max 2) [[emoji:<exact_id>]] tokens right inside your sentence for banter, teasing, smug remarks, sarcasm, light blushing, laughs, or playful replies. Example: "Obviously I knew that [[emoji:<id>]] — did you actually doubt me?"\n' +
+        '  2) NORMAL REACTION STICKER (emoji_mode: "sticker"): Leave [[emoji:...]] OUT of your text and set "expression" to an exact ID for big standalone reactions (anger, shock/surprised, worried/comfort, sad, celebrating, sleepy yawn).\n' +
+        '  3) NONE (emoji_mode: "none"): Plain text with NO emojis for heavy factual/technical answers or neutral turns.'
+      : 'No yuki_bot_emojis assets are currently loaded; set include_emoji to false and emoji_mode to "none".',
     `Recently used expressions (avoid repeating): ${yukiStore.recentExprIds.join(', ') || 'none'}.`,
-    'Do NOT put Unicode face emojis in your message text when include_emoji is true.',
+    'Do NOT use Unicode face emojis (😏 😂 😳 etc.) — use [[emoji:<exact_id>]] or emoji_mode: "sticker" instead.',
     'NEVER invent anime scores/episodes. If genuinely recommending anime, list exact real titles in suggested_anime_queries (max 3), otherwise [].',
-    'Return ONLY valid JSON: {"message": string, "emotion": "neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief", "expression": string, "include_emoji": boolean, "spoiler_warning": boolean, "suggested_anime_queries": string[]}.'
+    'Return ONLY valid JSON: {"message": string, "emotion": "neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief", "expression": string, "include_emoji": boolean, "emoji_mode": "inline|sticker|none", "spoiler_warning": boolean, "suggested_anime_queries": string[]}.'
   ]
     .filter(Boolean)
     .join('\n');
@@ -1458,17 +1846,17 @@ async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
     }
 
     const emotion = normalizeEmotion(parsed.emotion);
-    const picked = pickExpressionForConversation(cleanMessage, parsed.message, emotion, parsed.expression);
     const modelInclude = typeof parsed.include_emoji === 'boolean' ? parsed.include_emoji : null;
-    const showExpression = shouldAttachInlineExpression(
+    const rawMode = String(parsed.emoji_mode || '').toLowerCase();
+    const modelMode = ['inline', 'sticker', 'none'].includes(rawMode) ? rawMode : null;
+    const resolved = resolveMessageWithBucketEmojis({
+      rawText: String(parsed.message).trim(),
       emotion,
-      cleanMessage,
-      parsed.message,
-      yukiStore.messages,
-      picked.fromBucket,
-      modelInclude
-    );
-    const finalMsg = stripRedundantUnicodeEmojis(String(parsed.message).trim(), showExpression);
+      userMessage: cleanMessage,
+      preferredExpressionId: parsed.expression || null,
+      modelSuggestedInclude: modelInclude,
+      modelSuggestedMode: modelMode
+    });
 
     const animeCards = [];
     const queries = Array.isArray(parsed.suggested_anime_queries) ? parsed.suggested_anime_queries.slice(0, 3) : [];
@@ -1480,11 +1868,12 @@ async function trySameOriginGeminiProxy(cleanMessage, effectiveLang) {
     }
 
     return {
-      text: finalMsg,
+      text: resolved.text,
       emotion,
-      expressionId: picked.id,
-      expressionUrl: picked.url,
-      showExpression,
+      expressionId: resolved.expressionId,
+      expressionUrl: resolved.expressionUrl,
+      showExpression: resolved.showExpression,
+      inlineEmojis: resolved.inlineEmojis,
       spoilerWarning: Boolean(parsed.spoiler_warning),
       animeCards,
       proposedAction: null
@@ -2383,14 +2772,18 @@ async function buildSmartLocalYukiReply(cleanMessage, activeLang = 'en') {
   const recentAssistant = getRecentAssistantReplies(yukiStore.messages, 8);
 
   const makeReply = (text, emotion, extra = {}) => {
-    const picked = pickExpressionForConversation(cleanMessage, text, emotion);
-    const showExpression = shouldAttachInlineExpression(emotion, cleanMessage, text, yukiStore.messages, picked.fromBucket);
+    const resolved = resolveMessageWithBucketEmojis({
+      rawText: text,
+      emotion,
+      userMessage: cleanMessage
+    });
     return {
-      text: stripRedundantUnicodeEmojis(text, showExpression),
+      text: resolved.text,
       emotion: normalizeEmotion(emotion),
-      expressionId: picked.id,
-      expressionUrl: picked.url,
-      showExpression,
+      expressionId: resolved.expressionId,
+      expressionUrl: resolved.expressionUrl,
+      showExpression: resolved.showExpression,
+      inlineEmojis: resolved.inlineEmojis,
       spoilerWarning: false,
       animeCards: [],
       proposedAction: null,
@@ -2675,7 +3068,7 @@ async function sendYukiChatMessage(rawText) {
     .slice(-18)
     .map((m) => ({
       role: m.isUser ? 'user' : 'model',
-      text: m.text,
+      text: stripInlineEmojiTokens(m.text),
       emotion: m.isUser ? undefined : m.emotion,
       expression: m.isUser ? undefined : m.expressionId
     }));
@@ -2705,38 +3098,46 @@ async function sendYukiChatMessage(rawText) {
       if (res.ok && data?.ok && data.message) {
         const emotion = normalizeEmotion(data.emotion);
         const serverUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url) ? data.expression_url : null;
-        const picked =
-          serverUrl && data.expression
-            ? (recordPickedExpression(data.expression), { id: data.expression, url: serverUrl, fromBucket: true })
-            : pickExpressionForConversation(clean, data.message, emotion, data.expression);
         const serverShowFlag = typeof data.show_expression === 'boolean' ? data.show_expression : null;
-        const showExpression = shouldAttachInlineExpression(
+        const rawMode = String(data.emoji_mode || '').toLowerCase();
+        const serverMode = ['inline', 'sticker', 'none'].includes(rawMode) ? rawMode : null;
+        const resolved = resolveMessageWithBucketEmojis({
+          rawText: data.message,
           emotion,
-          clean,
-          data.message,
-          yukiStore.messages,
-          picked.fromBucket,
-          serverShowFlag
-        );
+          userMessage: clean,
+          preferredExpressionId: data.expression || null,
+          serverResolvedUrl: serverUrl,
+          serverInlineEmojis: data.inline_emojis && typeof data.inline_emojis === 'object' ? data.inline_emojis : null,
+          modelSuggestedInclude: serverShowFlag,
+          modelSuggestedMode: serverMode
+        });
+        if (resolved.expressionId) recordPickedExpression(resolved.expressionId);
         replyObj = {
-          text: stripRedundantUnicodeEmojis(data.message, showExpression),
+          text: resolved.text,
           emotion,
-          expressionId: picked.id,
-          expressionUrl: picked.url,
-          showExpression,
+          expressionId: resolved.expressionId,
+          expressionUrl: resolved.expressionUrl,
+          showExpression: resolved.showExpression,
+          inlineEmojis: resolved.inlineEmojis,
           spoilerWarning: Boolean(data.spoiler_warning),
           animeCards: Array.isArray(data.anime_cards) ? data.anime_cards : [],
           proposedAction: data.proposed_action ? { ...data.proposed_action, state: 'pending' } : null,
           memoryUpdated: Boolean(data.memory_updated)
         };
       } else if (data?.code === 'RATE_LIMITED' || data?.code === 'QUOTA_EXCEEDED') {
-        const picked = pickExpressionForConversation(clean, '', 'annoyed');
-        replyObj = {
-          text: data.error || 'Whoa, slow down! Give me a second to catch my breath.',
+        const resolved = resolveMessageWithBucketEmojis({
+          rawText: data.error || 'Whoa, slow down! Give me a second to catch my breath.',
           emotion: 'annoyed',
-          expressionId: picked.id,
-          expressionUrl: picked.url,
-          showExpression: picked.fromBucket,
+          userMessage: clean,
+          modelSuggestedMode: 'inline'
+        });
+        replyObj = {
+          text: resolved.text,
+          emotion: 'annoyed',
+          expressionId: resolved.expressionId,
+          expressionUrl: resolved.expressionUrl,
+          showExpression: resolved.showExpression,
+          inlineEmojis: resolved.inlineEmojis,
           spoilerWarning: false,
           animeCards: [],
           proposedAction: null
@@ -2777,6 +3178,7 @@ async function sendYukiChatMessage(rawText) {
     expressionId: replyObj.expressionId,
     expressionUrl: replyObj.expressionUrl,
     showExpression: Boolean(replyObj.showExpression),
+    inlineEmojis: replyObj.inlineEmojis && typeof replyObj.inlineEmojis === 'object' ? replyObj.inlineEmojis : {},
     spoilerWarning: Boolean(replyObj.spoilerWarning),
     spoilerRevealed: !replyObj.spoilerWarning,
     animeCards: Array.isArray(replyObj.animeCards) ? replyObj.animeCards : [],
@@ -2869,7 +3271,7 @@ export function renderYukiProactiveBannerHtml() {
       <img class="yuki-proactive-avatar" src="${escapeHtml(b.expressionUrl || FALLBACK_ASSETS.neutral)}" alt="Yuki" onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${FALLBACK_ASSETS.neutral}';}" />
       <div class="yuki-proactive-body">
         <div class="micro-label" style="color:var(--accent-primary);">YUKI</div>
-        <div class="yuki-proactive-text">${escapeHtml(b.message)}</div>
+        <div class="yuki-proactive-text">${escapeHtml(stripInlineEmojiTokens(b.message))}</div>
       </div>
       <button type="button" class="btn-secondary" id="btn-yuki-banner-dismiss" style="height:32px;padding:0 10px;font-size:11.5px;">Later</button>
     </div>
@@ -3068,10 +3470,11 @@ function renderYukiMessagesHtml() {
             </div>`;
         }
 
+        const hasInlineToken = containsInlineEmojiToken(msg.text);
         const bodyHtml =
           msg.spoilerWarning && !msg.spoilerRevealed
             ? `<button type="button" class="yuki-spoiler-shield" data-yuki-reveal="${escapeHtml(msg.id)}">⚠ Spoiler alert — Tap to reveal</button>`
-            : `<div class="comm-bot-bubble-text">${escapeHtml(msg.text)}</div>`;
+            : `<div class="comm-bot-bubble-text${hasInlineToken ? ' has-inline-emoji' : ''}">${renderRichYukiTextHtml(msg.text, msg.inlineEmojis, animClass)}</div>`;
 
         const langPickerHtml = msg.showLanguagePicker
           ? `<div class="yuki-lang-chips">${YUKI_LANGUAGE_PRESETS.map(
@@ -3407,7 +3810,12 @@ export const __yukiTestExports = {
   inferCategoryFromPath,
   isGenericChatbotFiller,
   isTooSimilarToRecent,
+  decideEmojiDisplayMode,
   shouldAttachInlineExpression,
+  insertInlineEmojiNaturally,
+  resolveMessageWithBucketEmojis,
+  stripInlineEmojiTokens,
+  renderRichYukiTextHtml,
   tryEvaluateSimpleArithmetic,
   stripRedundantUnicodeEmojis,
   isExplicitAnimeIntent,

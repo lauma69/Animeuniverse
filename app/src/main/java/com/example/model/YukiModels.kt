@@ -119,25 +119,25 @@ enum class YukiEmotionCategory(
         fun inferFromPath(path: String): YukiEmotionCategory {
             val n = path.lowercase()
             return when {
-                Regex("(blush|embarrass|shy|fluster|bashful|uwu|flirt|heart|love|redface)").containsMatchIn(n) -> EMBARRASSED
+                Regex("(blush|embarrass|shy|fluster|bashful|uwu|flirt|heart|love|affection|redface)").containsMatchIn(n) -> EMBARRASSED
                 Regex("(smug|cocky|confident|superior|heh|smirk|boast)").containsMatchIn(n) -> SMUG
-                Regex("(mischiev|evil|plotting|schem|gremlin|devil|sneaky|devious)").containsMatchIn(n) -> MISCHIEVOUS
+                Regex("(mischiev|evil|plotting|schem|gremlin|devil|sneaky|devious|wink)").containsMatchIn(n) -> MISCHIEVOUS
                 Regex("(sarcas|sass|troll|mock|ironic|snark)").containsMatchIn(n) -> SARCASTIC
-                Regex("(disbelief|wtf|serious|deadpan|stare|blank|bruh|speechless|skeptic|doubt)").containsMatchIn(n) -> DISBELIEF
-                Regex("(tsun|hmph|pout|baka|defensive|cross|arms|glare|stubborn)").containsMatchIn(n) -> TSUNDERE
-                Regex("(laugh|lol|haha|giggle|chuckle|tease|playful|wink|hehe|kek|rofl|lmao)").containsMatchIn(n) -> LAUGHING
-                Regex("(celebrat|proud|victory|win|party|cheer|trophy|crown|confetti|pose)").containsMatchIn(n) -> CELEBRATING
-                Regex("(excit|hype|pumped|thrill|starry|yay|ecstatic)").containsMatchIn(n) -> EXCITED
-                Regex("(happy|smile|joy|glad|sparkle|beam|cheerful|delight|bright|here|grin)").containsMatchIn(n) -> HAPPY
-                Regex("(frustrat|groan|facepalm|exasperat|headache|fed_up)").containsMatchIn(n) -> FRUSTRATED
+                Regex("(disbelief|disgust|wtf|serious|deadpan|stare|staring|blank|bruh|speechless|skeptic|doubt)").containsMatchIn(n) -> DISBELIEF
+                Regex("(tsun|hmph|pout|refus|baka|defensive|cross|arms|glare|stubborn)").containsMatchIn(n) -> TSUNDERE
+                Regex("(laugh|lol|haha|giggle|chuckle|tease|playful|hehe|kek|rofl|lmao)").containsMatchIn(n) -> LAUGHING
+                Regex("(celebrat|proud|motivat|salut|victory|win|party|cheer|trophy|crown|confetti|pose)").containsMatchIn(n) -> CELEBRATING
+                Regex("(excit|eager|hype|pumped|thrill|starry|yay|ecstatic)").containsMatchIn(n) -> EXCITED
+                Regex("(happy|smile|joy|glad|sparkle|beam|cheerful|delight|bright|grin|greet|wav|approv|agree|reliev)").containsMatchIn(n) -> HAPPY
+                Regex("(frustrat|sigh|groan|facepalm|exasperat|headache|fed_up)").containsMatchIn(n) -> FRUSTRATED
                 Regex("(angry|mad|rage|furious|fume|yell|shout|explode|steam|fire|wrath)").containsMatchIn(n) -> ANGRY
-                Regex("(annoy|irritat|sigh|eyeroll|roll|unimpress|done|meh|ugh|judg|bored)").containsMatchIn(n) -> ANNOYED
-                Regex("(worr|care|concern|comfort|gentle|pat|hug|sorry|soft|sympath|warm|kind)").containsMatchIn(n) -> WORRIED
+                Regex("(annoy|irritat|eyeroll|roll|unimpress|done|meh|ugh|judg|bored)").containsMatchIn(n) -> ANNOYED
+                Regex("(worr|nervous|care|concern|comfort|gentle|pat|hug|sorry|soft|sympath|warm|kind)").containsMatchIn(n) -> WORRIED
                 Regex("(sad|cry|tear|depress|disappoint|sob|gloom|down|hurt|lonely|broken)").containsMatchIn(n) -> SAD
                 Regex("(surpris|shock|gasp|whoa|omg|stunn|wide|panic|alarm|ehh|wow|jaw)").containsMatchIn(n) -> SURPRISED
                 Regex("(curious|intrigu|interest|peek|inspect|investigat|ooh)").containsMatchIn(n) -> CURIOUS
                 Regex("(confus|question|huh|what|tilt|puzzle|wonder|lost)").containsMatchIn(n) -> CONFUSED
-                Regex("(think|hmm|explain|smart|glasses|idea|read|book|study|note|ponder|analyz)").containsMatchIn(n) -> THINKING
+                Regex("(think|pensive|hmm|explain|smart|glasses|idea|read|book|study|note|ponder|analyz)").containsMatchIn(n) -> THINKING
                 Regex("(sleep|tired|yawn|zzz|nap|drowsy|exhaust|bed|blanket|lazy|snooze)").containsMatchIn(n) -> SLEEPY
                 else -> NEUTRAL
             }
@@ -227,6 +227,21 @@ data class YukiProposedAction(
     val state: String = "pending" // pending, confirmed, cancelled
 )
 
+enum class YukiEmojiDisplayMode(val key: String) {
+    NONE("none"),
+    INLINE("inline"),
+    STICKER("sticker");
+
+    companion object {
+        fun fromKey(raw: String?): YukiEmojiDisplayMode? = when (raw?.trim()?.lowercase()) {
+            "none", "off" -> NONE
+            "inline", "sentence", "text" -> INLINE
+            "sticker", "normal", "reaction", "standalone" -> STICKER
+            else -> null
+        }
+    }
+}
+
 data class YukiChatMessage(
     val id: String,
     val isUser: Boolean,
@@ -234,6 +249,7 @@ data class YukiChatMessage(
     val expressionId: String = "neutral",
     val expressionUrl: String? = null,
     val showExpression: Boolean = false,
+    val inlineEmojis: Map<String, String> = emptyMap(),
     val emotion: YukiEmotionCategory = YukiEmotionCategory.NEUTRAL,
     val spoilerWarning: Boolean = false,
     val animeCards: List<YukiAnimeCard> = emptyList(),
@@ -258,6 +274,7 @@ data class YukiReplyResult(
     val expressionId: String = "neutral",
     val expressionUrl: String? = null,
     val showExpression: Boolean = false,
+    val inlineEmojis: Map<String, String> = emptyMap(),
     val emotion: YukiEmotionCategory = YukiEmotionCategory.NEUTRAL,
     val spoilerWarning: Boolean = false,
     val animeCards: List<YukiAnimeCard> = emptyList(),

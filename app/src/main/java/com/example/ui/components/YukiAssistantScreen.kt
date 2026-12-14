@@ -43,8 +43,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.Icons
@@ -90,7 +92,10 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,9 +109,12 @@ import com.example.R
 import com.example.model.YukiAnimeCard
 import com.example.model.YukiChatMessage
 import com.example.model.YukiEmotionCategory
+import com.example.model.YukiExpression
 import com.example.model.YukiLanguageHelper
 import com.example.model.YukiLanguagePreset
 import com.example.model.YukiProposedAction
+import com.example.service.YukiConversationEngine
+import com.example.service.YukiTextSegment
 import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
 import com.example.ui.widgets.ObsidianAmbientBackground
@@ -274,6 +282,119 @@ private fun YukiInlineExpressionSticker(
             }
         )
     }
+}
+
+/**
+ * Renders Yuki's message text with real `yuki_bot_emojis` images embedded cleanly inline inside
+ * sentences via Compose `InlineTextContent`. Any missing or failed image URL is silently skipped
+ * so raw `[[emoji:...]]` markup never appears to the user.
+ */
+@Composable
+private fun YukiRichMessageText(
+    text: String,
+    inlineEmojis: Map<String, String>,
+    expressionsCatalog: List<YukiExpression>,
+    animate: Boolean,
+    color: Color,
+    onExpressionLoadFailed: ((String) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var failedUrls by remember(text, inlineEmojis) { mutableStateOf<Set<String>>(emptySet()) }
+
+    val segments = remember(text, inlineEmojis, expressionsCatalog, failedUrls) {
+        YukiConversationEngine.parseTextSegments(
+            text = text,
+            inlineEmojis = inlineEmojis,
+            catalog = expressionsCatalog,
+            brokenUrls = failedUrls
+        )
+    }
+
+    val hasInlineEmoji = remember(segments) {
+        segments.any { it is YukiTextSegment.Emoji }
+    }
+
+    if (!hasInlineEmoji) {
+        val plainText = remember(segments, text) {
+            if (segments.isEmpty()) YukiConversationEngine.stripEmojiTokensForPrompt(text)
+            else segments.filterIsInstance<YukiTextSegment.Text>().joinToString("") { it.value }
+        }
+        Text(
+            text = plainText,
+            color = color,
+            fontSize = 14.5.sp,
+            lineHeight = 21.sp,
+            modifier = modifier
+        )
+        return
+    }
+
+    val inlineContentMap = remember(segments, animate) {
+        val map = LinkedHashMap<String, InlineTextContent>()
+        segments.forEachIndexed { idx, seg ->
+            if (seg is YukiTextSegment.Emoji) {
+                val slotKey = "yuki_inline_${idx}_${seg.expressionId}"
+                map[slotKey] = InlineTextContent(
+                    placeholder = Placeholder(
+                        width = 26.sp,
+                        height = 26.sp,
+                        placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                    )
+                ) {
+                    val req = remember(seg.url, seg.expressionId) {
+                        ImageRequest.Builder(context)
+                            .data(seg.url)
+                            .memoryCacheKey("yuki_expr_${seg.expressionId}")
+                            .diskCacheKey("yuki_expr_${seg.expressionId}")
+                            .memoryCachePolicy(CachePolicy.ENABLED)
+                            .diskCachePolicy(CachePolicy.ENABLED)
+                            .crossfade(animate)
+                            .build()
+                    }
+                    SubcomposeAsyncImage(
+                        model = req,
+                        contentDescription = "Yuki emoji",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 1.dp)
+                            .testTag("yuki_sentence_emoji_${seg.expressionId}"),
+                        error = {
+                            LaunchedEffect(seg.url) {
+                                failedUrls = failedUrls + seg.url
+                                onExpressionLoadFailed?.invoke(seg.url)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        map
+    }
+
+    val annotatedText = remember(segments) {
+        buildAnnotatedString {
+            segments.forEachIndexed { idx, seg ->
+                when (seg) {
+                    is YukiTextSegment.Text -> append(seg.value)
+                    is YukiTextSegment.Emoji -> appendInlineContent(
+                        id = "yuki_inline_${idx}_${seg.expressionId}",
+                        alternateText = " "
+                    )
+                }
+            }
+        }
+    }
+
+    Text(
+        text = annotatedText,
+        inlineContent = inlineContentMap,
+        color = color,
+        fontSize = 14.5.sp,
+        lineHeight = 26.sp,
+        modifier = modifier
+    )
 }
 
 /**
@@ -463,6 +584,7 @@ fun YukiAssistantScreen(
     val currentEmotion by viewModel.yukiCurrentEmotion.collectAsState()
     val currentExpressionId by viewModel.yukiCurrentExpressionId.collectAsState()
     val currentExpressionUrl by viewModel.yukiCurrentExpressionUrl.collectAsState()
+    val expressionsCatalog by viewModel.yukiExpressions.collectAsState()
 
     val listState = rememberLazyListState()
     val focusManager = LocalFocusManager.current
@@ -672,6 +794,7 @@ fun YukiAssistantScreen(
                 items(messages, key = { it.id }) { msg ->
                     YukiMessageRow(
                         msg = msg,
+                        expressionsCatalog = expressionsCatalog,
                         animate = settings.animateExpressions,
                         onSelectAnime = onSelectAnime,
                         onConfirmAction = { action -> viewModel.confirmYukiAction(msg.id, action) },
@@ -833,6 +956,7 @@ private fun YukiTypingIndicatorRow(
 @Composable
 private fun YukiMessageRow(
     msg: YukiChatMessage,
+    expressionsCatalog: List<YukiExpression>,
     animate: Boolean,
     onSelectAnime: (Int) -> Unit,
     onConfirmAction: (YukiProposedAction) -> Unit,
@@ -931,11 +1055,13 @@ private fun YukiMessageRow(
                             )
                         }
                     } else {
-                        Text(
+                        YukiRichMessageText(
                             text = msg.text,
+                            inlineEmojis = msg.inlineEmojis,
+                            expressionsCatalog = expressionsCatalog,
+                            animate = animate,
                             color = colors.textPrimary,
-                            fontSize = 14.5.sp,
-                            lineHeight = 21.sp
+                            onExpressionLoadFailed = onExpressionLoadFailed
                         )
                     }
                 }

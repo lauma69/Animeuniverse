@@ -11108,6 +11108,30 @@ html[data-theme="light"] .yuki-icon-btn {
   height: 48px;
 }
 
+.yuki-sentence-emoji {
+  display: inline-block;
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+  vertical-align: -7px;
+  margin: 0 2px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.28));
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.yuki-sentence-emoji.is-animated {
+  animation: yukiStickerPop 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.yuki-bubble-bot .comm-bot-bubble-text.has-inline-emoji {
+  line-height: 1.72;
+}
+
 @keyframes yukiStickerPop {
   0% { opacity: 0.4; transform: scale(0.88); }
   100% { opacity: 1; transform: scale(1); }
@@ -11122,6 +11146,11 @@ html[data-theme="light"] .yuki-icon-btn {
   .yuki-inline-sticker {
     width: 54px;
     height: 54px;
+  }
+  .yuki-sentence-emoji {
+    width: 24px;
+    height: 24px;
+    vertical-align: -6px;
   }
 }
 

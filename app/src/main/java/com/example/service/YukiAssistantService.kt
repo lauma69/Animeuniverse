@@ -11,6 +11,7 @@ import com.example.model.CommunityReview
 import com.example.model.YukiAnimeCard
 import com.example.model.YukiChatMessage
 import com.example.model.YukiConversationTurn
+import com.example.model.YukiEmojiDisplayMode
 import com.example.model.YukiEmotionCategory
 import com.example.model.YukiExpression
 import com.example.model.YukiLanguageHelper
@@ -117,6 +118,17 @@ class YukiAssistantService(private val context: Context) {
                     val id = o.optString("id").trim()
                     val text = o.optString("text").trim()
                     if (id.isEmpty() || text.isEmpty()) continue
+                    val inlineObj = o.optJSONObject("inline_emojis")
+                    val inlineMap = buildMap<String, String> {
+                        if (inlineObj != null) {
+                            val keys = inlineObj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                val v = inlineObj.optString(k).trim()
+                                if (k.isNotBlank() && v.isNotBlank() && v != "null") put(k, v)
+                            }
+                        }
+                    }
                     add(
                         YukiChatMessage(
                             id = id,
@@ -125,6 +137,7 @@ class YukiAssistantService(private val context: Context) {
                             expressionId = o.optString("expression_id", "neutral"),
                             expressionUrl = o.optString("expression_url").takeIf { it.isNotBlank() && it != "null" },
                             showExpression = o.optBoolean("show_expression", false),
+                            inlineEmojis = inlineMap,
                             emotion = YukiEmotionCategory.fromKey(o.optString("emotion")),
                             spoilerWarning = o.optBoolean("spoiler_warning", false),
                             isProactive = o.optBoolean("is_proactive", false),
@@ -140,6 +153,10 @@ class YukiAssistantService(private val context: Context) {
     fun persistMessages(messages: List<YukiChatMessage>) {
         val arr = JSONArray()
         messages.takeLast(MAX_PERSISTED_MESSAGES).forEach { msg ->
+            val inlineJson = JSONObject()
+            msg.inlineEmojis.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) inlineJson.put(k, v)
+            }
             arr.put(
                 JSONObject()
                     .put("id", msg.id)
@@ -148,6 +165,7 @@ class YukiAssistantService(private val context: Context) {
                     .put("expression_id", msg.expressionId)
                     .put("expression_url", msg.expressionUrl ?: JSONObject.NULL)
                     .put("show_expression", msg.showExpression)
+                    .put("inline_emojis", inlineJson)
                     .put("emotion", msg.emotion.key)
                     .put("spoiler_warning", msg.spoilerWarning)
                     .put("is_proactive", msg.isProactive)
@@ -394,11 +412,14 @@ class YukiAssistantService(private val context: Context) {
                 .filterNot { it.showLanguagePicker }
                 .takeLast(18)
                 .forEach { m ->
-                    historyArray.put(
-                        JSONObject()
-                            .put("role", if (m.isUser) "user" else "model")
-                            .put("text", m.text.take(550))
-                    )
+                    val plainText = YukiConversationEngine.stripEmojiTokensForPrompt(m.text).take(550)
+                    if (plainText.isNotEmpty()) {
+                        historyArray.put(
+                            JSONObject()
+                                .put("role", if (m.isUser) "user" else "model")
+                                .put("text", plainText)
+                        )
+                    }
                 }
             val recentExprArray = JSONArray()
             snapshotRecentExpressions().takeLast(4).forEach { recentExprArray.put(it) }
@@ -509,23 +530,55 @@ class YukiAssistantService(private val context: Context) {
                 val serverExprUrl = json.optString("expression_url")
                     .takeIf { it.isNotBlank() && it != "null" && it !in brokenUrls }
                 val serverShowFlag = if (json.has("show_expression")) json.optBoolean("show_expression", true) else null
-
-                val (pickedId, pickedUrl) = if (serverExprUrl != null && reqExprId != null) {
-                    recordExpressionUse(reqExprId)
-                    reqExprId to serverExprUrl
+                val serverEmojiMode = YukiEmojiDisplayMode.fromKey(json.optString("emoji_mode"))
+                val serverInlineMap = buildMap<String, String> {
+                    val obj = json.optJSONObject("inline_emojis")
+                    if (obj != null) {
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val v = obj.optString(k).trim()
+                            if (k.isNotBlank() && v.isNotBlank() && v != "null" && v !in brokenUrls) put(k, v)
+                        }
+                    }
+                }
+                val mergedCatalog = if (serverInlineMap.isNotEmpty()) {
+                    val existingIds = cachedExpressions.map { it.id.lowercase(Locale.US) }.toSet()
+                    val extras = serverInlineMap.entries
+                        .filter { it.key.lowercase(Locale.US) !in existingIds }
+                        .map { (k, url) ->
+                            YukiExpression(
+                                id = k,
+                                storagePath = "$k.png",
+                                fileName = "$k.png",
+                                category = YukiEmotionCategory.inferFromPath(k),
+                                url = url
+                            )
+                        }
+                    cachedExpressions + extras
                 } else {
-                    pickExpressionForConversation(userMessage, rawReplyText, emotion, reqExprId)
+                    cachedExpressions
                 }
 
-                val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
+                val resolved = YukiConversationEngine.resolveMessageWithBucketEmojis(
+                    rawText = rawReplyText,
                     emotion = emotion,
                     userMessage = userMessage,
-                    replyText = rawReplyText,
                     history = conversationHistory,
-                    hasRealBucketAsset = !pickedUrl.isNullOrBlank(),
-                    modelSuggestedInclude = serverShowFlag
+                    catalog = mergedCatalog,
+                    recentExpressionIds = snapshotRecentExpressions(),
+                    preferredExpressionId = reqExprId,
+                    brokenUrls = brokenUrls,
+                    modelSuggestedInclude = serverShowFlag ?: (serverInlineMap.isNotEmpty() || serverEmojiMode != YukiEmojiDisplayMode.NONE),
+                    modelSuggestedMode = serverEmojiMode,
+                    serverResolvedUrl = serverExprUrl
                 )
-                val replyText = YukiConversationEngine.stripRedundantUnicodeEmojis(rawReplyText, showExpr)
+                recordExpressionUse(resolved.expressionId)
+                resolved.inlineEmojis.keys.forEach { recordExpressionUse(it) }
+                val finalInlineEmojis = LinkedHashMap<String, String>().apply {
+                    putAll(serverInlineMap)
+                    putAll(resolved.inlineEmojis)
+                }
 
                 val cards = buildList {
                     val arr = json.optJSONArray("anime_cards")
@@ -574,10 +627,11 @@ class YukiAssistantService(private val context: Context) {
 
                 YukiReplyResult(
                     ok = true,
-                    message = replyText,
-                    expressionId = pickedId,
-                    expressionUrl = pickedUrl,
-                    showExpression = showExpr,
+                    message = resolved.text,
+                    expressionId = resolved.expressionId,
+                    expressionUrl = resolved.expressionUrl,
+                    showExpression = resolved.showExpression,
+                    inlineEmojis = finalInlineEmojis,
                     emotion = emotion,
                     spoilerWarning = json.optBoolean("spoiler_warning", false),
                     animeCards = cards,
@@ -649,14 +703,19 @@ class YukiAssistantService(private val context: Context) {
                 add("ANTI-REPETITION (NEVER reuse these recent replies or openings):\n" + recentAssistant.joinToString("\n") { "- $it" })
             }
             if (catalogPreview.isNotEmpty()) {
-                add("Available real yuki_bot_emojis IDs (NEVER invent IDs): $catalogPreview")
-                add("Recently used expressions (avoid repeating): ${snapshotRecentExpressions().joinToString(", ").ifBlank { "none" }}.")
+                add("DYNAMIC YUKI_BOT_EMOJIS USAGE (INLINE IN SENTENCE OR NORMAL STICKER):")
+                add("- Choose emoji_mode based on the situation & reaction:")
+                add("  * emoji_mode='inline': Embed 1 (max 2) exact IDs right inside your message sentence using [[emoji:<exact_id>]] where an emoji naturally fits in speech/banter/teasing/smug/sarcastic/playful replies (e.g., \"It's 100 [[emoji:smug_1]] saved you opening a calculator.\").")
+                add("  * emoji_mode='sticker': Do NOT put [[emoji:...]] in message; set expression to the exact ID for big standalone visual reactions (anger, shock, crying/sad, sleepy yawn, proud celebration, heartfelt comfort, dramatic blush).")
+                add("  * emoji_mode='none' (and include_emoji=false): Clean text with no emoji for heavy technical/factual answers or plain neutral turns.")
+                add("- Available real yuki_bot_emojis IDs (NEVER invent IDs): $catalogPreview")
+                add("- Recently used expressions (avoid repeating): ${snapshotRecentExpressions().joinToString(", ").ifBlank { "none" }}.")
+                add("- NEVER use standard Unicode face emojis (😂🔥😊😏) — use [[emoji:<exact_id>]] instead.")
             } else {
-                add("No yuki_bot_emojis assets are currently loaded; set include_emoji to false.")
+                add("No yuki_bot_emojis assets are currently loaded; set include_emoji to false and emoji_mode to 'none'.")
             }
-            add("NEVER include Unicode face emojis in message text when include_emoji is true.")
             add("NEVER invent anime scores/episodes. If recommending anime, list exact real titles in suggested_anime_queries (max 3), otherwise [].")
-            add("Return ONLY valid JSON: {\"message\": string, \"emotion\": \"neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief\", \"expression\": string, \"include_emoji\": boolean, \"spoiler_warning\": boolean, \"suggested_anime_queries\": string[]}.")
+            add("Return ONLY valid JSON: {\"message\": string, \"emotion\": \"neutral|happy|excited|laughing|embarrassed|tsundere|annoyed|angry|frustrated|sad|worried|surprised|confused|curious|thinking|sleepy|celebrating|sarcastic|smug|mischievous|disbelief\", \"expression\": string, \"include_emoji\": boolean, \"emoji_mode\": \"inline|sticker|none\", \"spoiler_warning\": boolean, \"suggested_anime_queries\": string[]}.")
         }.joinToString("\n")
 
         // Build strictly alternating user/model multi-turn contents
@@ -666,7 +725,7 @@ class YukiAssistantService(private val context: Context) {
             .takeLast(18)
             .forEach { msg ->
                 val role = if (msg.isUser) "user" else "model"
-                val txt = msg.text.trim().take(650)
+                val txt = YukiConversationEngine.stripEmojiTokensForPrompt(msg.text).take(650)
                 if (txt.isNotEmpty()) {
                     if (turns.isNotEmpty() && turns.last().first == role) {
                         val last = turns.removeAt(turns.lastIndex)
@@ -750,17 +809,22 @@ class YukiAssistantService(private val context: Context) {
         val rawReply = parsed.optString("message").trim()
         val reqExprId = parsed.optString("expression").trim().ifBlank { null }
         val modelIncludeEmoji = if (parsed.has("include_emoji")) parsed.optBoolean("include_emoji", false) else null
+        val modelMode = YukiEmojiDisplayMode.fromKey(parsed.optString("emoji_mode"))
 
-        val (pickedId, pickedUrl) = pickExpressionForConversation(clean, rawReply, emotion, reqExprId)
-        val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
+        val resolved = YukiConversationEngine.resolveMessageWithBucketEmojis(
+            rawText = rawReply,
             emotion = emotion,
             userMessage = clean,
-            replyText = rawReply,
             history = conversationHistory,
-            hasRealBucketAsset = !pickedUrl.isNullOrBlank(),
-            modelSuggestedInclude = modelIncludeEmoji
+            catalog = cachedExpressions,
+            recentExpressionIds = snapshotRecentExpressions(),
+            preferredExpressionId = reqExprId,
+            brokenUrls = brokenUrls,
+            modelSuggestedInclude = modelIncludeEmoji,
+            modelSuggestedMode = modelMode
         )
-        val cleanReply = YukiConversationEngine.stripRedundantUnicodeEmojis(rawReply, showExpr)
+        recordExpressionUse(resolved.expressionId)
+        resolved.inlineEmojis.keys.forEach { recordExpressionUse(it) }
 
         val animeCards = buildList<YukiAnimeCard> {
             val queries = parsed.optJSONArray("suggested_anime_queries")
@@ -779,10 +843,11 @@ class YukiAssistantService(private val context: Context) {
 
         return YukiReplyResult(
             ok = true,
-            message = cleanReply,
-            expressionId = pickedId,
-            expressionUrl = pickedUrl,
-            showExpression = showExpr,
+            message = resolved.text,
+            expressionId = resolved.expressionId,
+            expressionUrl = resolved.expressionUrl,
+            showExpression = resolved.showExpression,
+            inlineEmojis = resolved.inlineEmojis,
             emotion = emotion,
             spoilerWarning = parsed.optBoolean("spoiler_warning", false),
             animeCards = animeCards
@@ -804,6 +869,36 @@ class YukiAssistantService(private val context: Context) {
         val lower = raw.lowercase(Locale.US)
         val lang = YukiLanguageHelper.normalizeLanguage(preferredLanguage).ifBlank { "en" }
 
+        fun finalizeLocalReply(
+            replyText: String,
+            emotion: YukiEmotionCategory,
+            animeCards: List<YukiAnimeCard> = emptyList(),
+            proposedAction: YukiProposedAction? = null
+        ): YukiReplyResult {
+            val resolved = YukiConversationEngine.resolveMessageWithBucketEmojis(
+                rawText = replyText,
+                emotion = emotion,
+                userMessage = raw,
+                history = conversationHistory,
+                catalog = cachedExpressions,
+                recentExpressionIds = snapshotRecentExpressions(),
+                brokenUrls = brokenUrls
+            )
+            recordExpressionUse(resolved.expressionId)
+            resolved.inlineEmojis.keys.forEach { recordExpressionUse(it) }
+            return YukiReplyResult(
+                ok = true,
+                message = resolved.text,
+                expressionId = resolved.expressionId,
+                expressionUrl = resolved.expressionUrl,
+                showExpression = resolved.showExpression,
+                inlineEmojis = resolved.inlineEmojis,
+                emotion = emotion,
+                animeCards = animeCards,
+                proposedAction = proposedAction
+            )
+        }
+
         // A. Explicit user library / watchlist query (ONLY when user asks!)
         if (Regex("\\b(my list|my library|my watchlist|what am i watching|how many anime|my stats|my favorites|unfinished|meri list|meri watchlist|kya dekh raha|kitne anime|mi lista)\\b").containsMatchIn(lower) ||
             Regex("(मेरी लिस्ट|वॉचलिस्ट|ウォッチリスト)").containsMatchIn(raw)
@@ -814,14 +909,7 @@ class YukiAssistantService(private val context: Context) {
                 item.titleEnglish?.takeIf { it.isNotBlank() } ?: item.titleRomaji
             }
             val reply = YukiLanguageHelper.librarySummaryReply(lang, userLibrary.size, completed.size, topWatch)
-            val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.THINKING)
-            return YukiReplyResult(
-                ok = true,
-                message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, !url.isNullOrBlank()),
-                expressionId = id,
-                expressionUrl = url,
-                emotion = YukiEmotionCategory.THINKING
-            )
+            return finalizeLocalReply(reply, YukiEmotionCategory.THINKING)
         }
 
         // B. Explicit add-to-library action request (confirmation-gated)
@@ -837,12 +925,8 @@ class YukiAssistantService(private val context: Context) {
                     else -> "plan_to_watch"
                 }
                 val reply = YukiLanguageHelper.addFoundReply(lang, top.title)
-                val (id, url) = pickExpressionForConversation(raw, reply, YukiEmotionCategory.HAPPY)
-                return YukiReplyResult(
-                    ok = true,
-                    message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, !url.isNullOrBlank()),
-                    expressionId = id,
-                    expressionUrl = url,
+                return finalizeLocalReply(
+                    replyText = reply,
                     emotion = YukiEmotionCategory.HAPPY,
                     animeCards = listOf(top),
                     proposedAction = YukiProposedAction(
@@ -906,45 +990,14 @@ class YukiAssistantService(private val context: Context) {
             if (cards.isNotEmpty()) {
                 val reply = YukiLanguageHelper.discoveryReply(lang, detectedGenre, cards.first().title)
                 val emotion = if (cards.size >= 2) YukiEmotionCategory.EXCITED else YukiEmotionCategory.THINKING
-                val (id, url) = pickExpressionForConversation(raw, reply, emotion)
-                val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
-                    emotion = emotion,
-                    userMessage = raw,
-                    replyText = reply,
-                    history = conversationHistory,
-                    hasRealBucketAsset = !url.isNullOrBlank()
-                )
-                return YukiReplyResult(
-                    ok = true,
-                    message = YukiConversationEngine.stripRedundantUnicodeEmojis(reply, showExpr),
-                    expressionId = id,
-                    expressionUrl = url,
-                    showExpression = showExpr,
-                    emotion = emotion,
-                    animeCards = cards
-                )
+                return finalizeLocalReply(reply, emotion, animeCards = cards)
             }
         }
 
         val finalText = generated.text.ifBlank {
             "Not sure what angle you want there—say it plainly and I'll answer straight."
         }
-        val (id, url) = pickExpressionForConversation(raw, finalText, generated.emotion)
-        val showExpr = YukiConversationEngine.shouldAttachInlineExpression(
-            emotion = generated.emotion,
-            userMessage = raw,
-            replyText = finalText,
-            history = conversationHistory,
-            hasRealBucketAsset = !url.isNullOrBlank()
-        )
-        return YukiReplyResult(
-            ok = true,
-            message = YukiConversationEngine.stripRedundantUnicodeEmojis(finalText, showExpr),
-            expressionId = id,
-            expressionUrl = url,
-            showExpression = showExpr,
-            emotion = generated.emotion
-        )
+        return finalizeLocalReply(finalText, generated.emotion)
     }
 
     private fun searchVerifiedAniList(search: String?, genre: String?, limit: Int): List<YukiAnimeCard> {

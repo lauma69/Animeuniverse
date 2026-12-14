@@ -2,6 +2,7 @@ package com.example.service
 
 import com.example.model.YukiChatMessage
 import com.example.model.YukiEmotionCategory
+import com.example.model.YukiEmojiDisplayMode
 import com.example.model.YukiExpression
 import com.example.model.YukiLanguageHelper
 import com.example.model.YukiPersonalityIntensity
@@ -267,16 +268,29 @@ class YukiConversationEngineTest {
             )
         )
 
-        // Skip after 2 consecutive sticker turns for non-peak emotion
+        // Step down from sticker to inline after 2 consecutive sticker turns for non-peak emotion
         val twoStickerHistory = listOf(
             yukiMsg("b1", "One", YukiEmotionCategory.SMUG, showExpression = true),
             yukiMsg("b2", "Two", YukiEmotionCategory.SARCASTIC, showExpression = true)
         )
-        assertFalse(
-            YukiConversationEngine.shouldAttachInlineExpression(
+        assertEquals(
+            YukiEmojiDisplayMode.INLINE,
+            YukiConversationEngine.decideEmojiDisplayMode(
                 emotion = YukiEmotionCategory.SMUG,
                 userMessage = "again",
                 replyText = "Sure.",
+                history = twoStickerHistory,
+                hasRealBucketAsset = true,
+                modelSuggestedMode = YukiEmojiDisplayMode.STICKER
+            )
+        )
+        // Peak standalone emotions like ANGRY still get a reaction sticker
+        assertEquals(
+            YukiEmojiDisplayMode.STICKER,
+            YukiConversationEngine.decideEmojiDisplayMode(
+                emotion = YukiEmotionCategory.ANGRY,
+                userMessage = "you're useless",
+                replyText = "Excuse me?!",
                 history = twoStickerHistory,
                 hasRealBucketAsset = true
             )
@@ -392,5 +406,99 @@ class YukiConversationEngineTest {
             assertFalse(welcome.lowercase().contains("still watching"))
             assertFalse(confirmed.lowercase().contains("still watching"))
         }
+    }
+
+    // Scenario 11: Dynamic inline sentence emojis + standalone reaction stickers from yuki_bot_emojis
+    @Test
+    fun scenario11_inlineSentenceEmojisStickersAndSafeFallback() {
+        val smugUrl = "https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/yuki_smug.png"
+        val angryUrl = "https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/yuki_angry.png"
+        val laughUrl = "https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/yuki_laugh.png"
+        val brokenUrl = "https://example.supabase.co/storage/v1/object/public/yuki_bot_emojis/broken.png"
+
+        val catalog = listOf(
+            YukiExpression(id = "yuki_smug", fileName = "yuki_smug.png", storagePath = "yuki_smug.png", category = YukiEmotionCategory.SMUG, url = smugUrl),
+            YukiExpression(id = "yuki_angry", fileName = "yuki_angry.png", storagePath = "yuki_angry.png", category = YukiEmotionCategory.ANGRY, url = angryUrl),
+            YukiExpression(id = "yuki_laugh", fileName = "yuki_laugh.png", storagePath = "yuki_laugh.png", category = YukiEmotionCategory.LAUGHING, url = laughUrl),
+            YukiExpression(id = "yuki_broken", fileName = "broken.png", storagePath = "broken.png", category = YukiEmotionCategory.HAPPY, url = brokenUrl)
+        )
+        val brokenSet = setOf(brokenUrl)
+
+        // 1. Playful smug banter embeds real bucket emoji inline inside sentence
+        val inlineRes = YukiConversationEngine.resolveMessageWithBucketEmojis(
+            rawText = "Obviously I knew that — did you actually doubt me?",
+            emotion = YukiEmotionCategory.SMUG,
+            userMessage = "you got it right",
+            history = emptyList(),
+            catalog = catalog,
+            recentExpressionIds = emptyList(),
+            brokenUrls = brokenSet
+        )
+        assertEquals(YukiEmojiDisplayMode.INLINE, inlineRes.displayMode)
+        assertFalse("Inline mode should not duplicate a big standalone sticker", inlineRes.showExpression)
+        assertTrue("Expected [[emoji:yuki_smug]] inside text: ${inlineRes.text}", inlineRes.text.contains("[[emoji:yuki_smug]]"))
+        assertEquals(smugUrl, inlineRes.inlineEmojis["yuki_smug"])
+
+        // 2. Explicit Unicode emojis are automatically upgraded to real bucket inline tokens
+        val unicodeUpgrade = YukiConversationEngine.resolveMessageWithBucketEmojis(
+            rawText = "Haha nice try 😂 you really thought that would work 😏",
+            emotion = YukiEmotionCategory.LAUGHING,
+            userMessage = "gotcha",
+            history = emptyList(),
+            catalog = catalog,
+            recentExpressionIds = emptyList(),
+            brokenUrls = brokenSet
+        )
+        assertEquals(YukiEmojiDisplayMode.INLINE, unicodeUpgrade.displayMode)
+        assertTrue(unicodeUpgrade.text.contains("[[emoji:yuki_laugh]]"))
+        assertTrue(unicodeUpgrade.text.contains("[[emoji:yuki_smug]]"))
+        assertFalse("Unicode emojis must be replaced with real bucket tokens", unicodeUpgrade.text.contains("😂"))
+
+        // 3. Big dramatic reaction (ANGRY) uses normal standalone reaction sticker cleanly
+        val stickerRes = YukiConversationEngine.resolveMessageWithBucketEmojis(
+            rawText = "Excuse me?! Don't test my patience right now.",
+            emotion = YukiEmotionCategory.ANGRY,
+            userMessage = "you are dumb",
+            history = emptyList(),
+            catalog = catalog,
+            recentExpressionIds = emptyList(),
+            brokenUrls = brokenSet
+        )
+        assertEquals(YukiEmojiDisplayMode.STICKER, stickerRes.displayMode)
+        assertTrue("Sticker mode should show standalone sticker", stickerRes.showExpression)
+        assertEquals(angryUrl, stickerRes.expressionUrl)
+        assertFalse("Sticker mode text should not contain inline tokens", stickerRes.text.contains("[[emoji:"))
+
+        // 4. Heavy neutral factual answer stays clean plain text (NONE)
+        val factual = "Kotlin coroutines suspend execution without blocking the underlying OS thread, allowing thousands of concurrent operations on a small thread pool while structured concurrency ensures child jobs cancel automatically when their parent scope ends. This avoids callback hell and simplifies error propagation across async boundaries."
+        val noneRes = YukiConversationEngine.resolveMessageWithBucketEmojis(
+            rawText = factual,
+            emotion = YukiEmotionCategory.THINKING,
+            userMessage = "explain kotlin coroutines",
+            history = emptyList(),
+            catalog = catalog,
+            recentExpressionIds = emptyList(),
+            brokenUrls = brokenSet
+        )
+        assertEquals(YukiEmojiDisplayMode.NONE, noneRes.displayMode)
+        assertFalse(noneRes.showExpression)
+        assertTrue(noneRes.inlineEmojis.isEmpty())
+
+        // 5. parseTextSegments resolves valid inline tokens and silently strips broken/missing tokens
+        val segs = YukiConversationEngine.parseTextSegments(
+            text = "Nice [[emoji:yuki_smug]] try [[emoji:yuki_broken]] buddy!",
+            inlineEmojis = mapOf("yuki_smug" to smugUrl, "yuki_broken" to brokenUrl),
+            catalog = catalog,
+            brokenUrls = brokenSet
+        )
+        val emojiSegs = segs.filterIsInstance<YukiTextSegment.Emoji>()
+        assertEquals(1, emojiSegs.size)
+        assertEquals("yuki_smug", emojiSegs[0].expressionId)
+        assertEquals(smugUrl, emojiSegs[0].url)
+        val joinedText = segs.filterIsInstance<YukiTextSegment.Text>().joinToString("") { it.value }
+        assertFalse("Raw markup must never leak into rendered text", joinedText.contains("[[emoji:"))
+
+        // 6. Prompt history stripper cleanly removes inline tokens
+        assertEquals("Obviously I knew that — nice!", YukiConversationEngine.stripEmojiTokensForPrompt("Obviously I knew that [[emoji:yuki_smug]] — nice!"))
     }
 }

@@ -1,6 +1,7 @@
 package com.example.service
 
 import com.example.model.YukiChatMessage
+import com.example.model.YukiEmojiDisplayMode
 import com.example.model.YukiEmotionCategory
 import com.example.model.YukiExpression
 import com.example.model.YukiLanguageHelper
@@ -25,20 +26,62 @@ data class YukiLocalGenerationResult(
     val animeSearchQuery: String = ""
 )
 
+sealed class YukiTextSegment {
+    data class Text(val value: String) : YukiTextSegment()
+    data class Emoji(val expressionId: String, val url: String) : YukiTextSegment()
+}
+
+data class YukiResolvedEmojiMessage(
+    val text: String,
+    val expressionId: String,
+    val expressionUrl: String?,
+    val showExpression: Boolean,
+    val inlineEmojis: Map<String, String>,
+    val displayMode: YukiEmojiDisplayMode
+)
+
 /**
  * Pure-Kotlin conversational intelligence, anti-repetition guard, topic tracker,
- * and dynamic `yuki_bot_emojis` expression selector.
- *
- * Designed to work both:
- *  - As post-processing / expression matching for Gemini backend replies, AND
- *  - As a genuinely context-aware, non-repetitive local companion engine when offline or unconfigured.
+ * and dynamic `yuki_bot_emojis` expression selector (supporting both inline sentence emojis
+ * and standalone reaction stickers based on situation and emotion).
  */
 object YukiConversationEngine {
 
-    private val UNICODE_EMOJI_REGEX = Regex("[\\x{1F300}-\\x{1FAFF}\\x{2600}-\\x{27BF}]")
+    private val UNICODE_EMOJI_REGEX = Regex("[\\x{1F300}-\\x{1FAFF}\\x{2600}-\\x{27BF}\\x{FE0F}]")
+    private val INLINE_EMOJI_TOKEN_REGEX = Regex("\\[\\[emoji:([a-zA-Z0-9_-]{1,96})\\]\\]")
+    private val LOOSE_EMOJI_TOKEN_REGEX = Regex("(?:\\[\\[emoji:([a-zA-Z0-9_-]{1,96})\\]\\]|\\[emoji:([a-zA-Z0-9_-]{1,96})\\]|:(yuki_[a-zA-Z0-9_-]{1,80}):)")
+
+    private val UNICODE_TO_EMOTION: List<Pair<Regex, YukiEmotionCategory>> = listOf(
+        Regex("[😏😎😌]") to YukiEmotionCategory.SMUG,
+        Regex("[😈😜😝😉]") to YukiEmotionCategory.MISCHIEVOUS,
+        Regex("[🙄😒😑😐]") to YukiEmotionCategory.DISBELIEF,
+        Regex("[😂🤣😆😁]") to YukiEmotionCategory.LAUGHING,
+        Regex("[😳😊🥺🫶❤💕💗]") to YukiEmotionCategory.EMBARRASSED,
+        Regex("[😤😠😡🤬💢]") to YukiEmotionCategory.ANGRY,
+        Regex("[😣😖😩😫]") to YukiEmotionCategory.FRUSTRATED,
+        Regex("[😮😲😱🤯😨]") to YukiEmotionCategory.SURPRISED,
+        Regex("[🤔🧐💭]") to YukiEmotionCategory.THINKING,
+        Regex("[🤨😕❓]") to YukiEmotionCategory.CONFUSED,
+        Regex("[😴🥱💤]") to YukiEmotionCategory.SLEEPY,
+        Regex("[😢😭😔😞💔]") to YukiEmotionCategory.SAD,
+        Regex("[🤗💛🫂]") to YukiEmotionCategory.WORRIED,
+        Regex("[🎉🥳🏆👑✨🌟🔥]") to YukiEmotionCategory.CELEBRATING,
+        Regex("[😄😃😀🙂]") to YukiEmotionCategory.HAPPY,
+        Regex("[🤩😍]") to YukiEmotionCategory.EXCITED,
+        Regex("[😅😬]") to YukiEmotionCategory.TSUNDERE
+    )
+
+    fun stripEmojiTokensForPrompt(text: String): String {
+        return text.replace(LOOSE_EMOJI_TOKEN_REGEX, " ")
+            .replace(Regex("[ \\t]{2,}"), " ")
+            .replace(Regex(" +([,.!?])"), "$1")
+            .trim()
+    }
+
+    fun containsInlineEmojiToken(text: String): Boolean = LOOSE_EMOJI_TOKEN_REGEX.containsMatchIn(text)
 
     fun tokenize(text: String): Set<String> {
-        return text.lowercase(Locale.US)
+        return stripEmojiTokensForPrompt(text).lowercase(Locale.US)
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .split(Regex("\\s+"))
             .filter { it.length >= 2 }
@@ -46,7 +89,7 @@ object YukiConversationEngine {
     }
 
     fun openingPrefix(text: String, words: Int = 4): String {
-        return text.lowercase(Locale.US)
+        return stripEmojiTokensForPrompt(text).lowercase(Locale.US)
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .trim()
             .split(Regex("\\s+"))
@@ -79,17 +122,17 @@ object YukiConversationEngine {
     )
 
     fun isGenericChatbotFiller(text: String): Boolean {
-        val norm = text.trim().lowercase(Locale.US)
+        val norm = stripEmojiTokensForPrompt(text).lowercase(Locale.US)
         if (norm.isBlank()) return true
         return GENERIC_FILLER_PATTERNS.any { it.containsMatchIn(norm) }
     }
 
     fun isTooSimilarToRecent(candidate: String, recentReplies: List<String>): Boolean {
-        val norm = candidate.trim().lowercase(Locale.US)
+        val norm = stripEmojiTokensForPrompt(candidate).lowercase(Locale.US)
         if (norm.isBlank() || isGenericChatbotFiller(norm)) return true
         val pref = openingPrefix(norm, 4)
         for (prev in recentReplies.takeLast(6)) {
-            val prevNorm = prev.trim().lowercase(Locale.US)
+            val prevNorm = stripEmojiTokensForPrompt(prev).lowercase(Locale.US)
             if (prevNorm.isBlank()) continue
             if (norm == prevNorm) return true
             if (pref.split(" ").size >= 3 && pref == openingPrefix(prevNorm, 4)) return true
@@ -114,9 +157,118 @@ object YukiConversationEngine {
     }
 
     /**
-     * Selective inline sticker attachment: never attach an emoji to every message,
-     * never attach when no real Supabase `yuki_bot_emojis` asset is available,
-     * and skip stickers on plain neutral or heavy factual explanations.
+     * Decides how Yuki should use her `yuki_bot_emojis` bucket images for this turn:
+     *  - `INLINE`: crisp custom emoji embedded naturally inside her sentence
+     *  - `STICKER`: larger standalone reaction sticker next to her reply for big emotional beats
+     *  - `NONE`: clean text without emoji clutter (e.g. heavy factual/technical answers or no bucket assets)
+     */
+    fun decideEmojiDisplayMode(
+        emotion: YukiEmotionCategory,
+        userMessage: String,
+        replyText: String,
+        history: List<YukiChatMessage>,
+        hasRealBucketAsset: Boolean,
+        modelSuggestedInclude: Boolean? = null,
+        modelSuggestedMode: YukiEmojiDisplayMode? = null,
+        hasInlineTokensInText: Boolean = containsInlineEmojiToken(replyText)
+    ): YukiEmojiDisplayMode {
+        if (!hasRealBucketAsset) return YukiEmojiDisplayMode.NONE
+
+        // If model explicitly embedded valid inline emoji tokens in the sentence, honor INLINE mode
+        if (hasInlineTokensInText && modelSuggestedMode != YukiEmojiDisplayMode.NONE) {
+            return YukiEmojiDisplayMode.INLINE
+        }
+
+        if (modelSuggestedInclude == false || modelSuggestedMode == YukiEmojiDisplayMode.NONE) {
+            return YukiEmojiDisplayMode.NONE
+        }
+
+        val plainLen = stripEmojiTokensForPrompt(replyText).length
+        val isHeavyFactual = plainLen > 280 && emotion in setOf(
+            YukiEmotionCategory.THINKING,
+            YukiEmotionCategory.CURIOUS,
+            YukiEmotionCategory.NEUTRAL
+        )
+        if (isHeavyFactual) return YukiEmojiDisplayMode.NONE
+
+        if (emotion == YukiEmotionCategory.NEUTRAL && modelSuggestedInclude != true && modelSuggestedMode == null) {
+            return YukiEmojiDisplayMode.NONE
+        }
+
+        // Honor explicit model choice when it fits the situation
+        if (modelSuggestedMode == YukiEmojiDisplayMode.INLINE) return YukiEmojiDisplayMode.INLINE
+        if (modelSuggestedMode == YukiEmojiDisplayMode.STICKER) {
+            // Avoid 3 giant side stickers in a row — gracefully step down to inline emoji
+            val recentStickers = history.filter { !it.isUser }.takeLast(2)
+            if (recentStickers.size == 2 && recentStickers.all { it.showExpression }) {
+                return YukiEmojiDisplayMode.INLINE
+            }
+            return YukiEmojiDisplayMode.STICKER
+        }
+
+        val recentBot = history.filter { !it.isUser }.takeLast(2)
+        val recentConsecutiveStickers = recentBot.size == 2 && recentBot.all { it.showExpression }
+        val lastWasInline = recentBot.lastOrNull()?.inlineEmojis?.isNotEmpty() == true
+
+        // Dramatic standalone reaction moments -> normal reaction sticker
+        val stickerFavoredEmotions = setOf(
+            YukiEmotionCategory.ANGRY,
+            YukiEmotionCategory.SURPRISED,
+            YukiEmotionCategory.WORRIED,
+            YukiEmotionCategory.SAD,
+            YukiEmotionCategory.CELEBRATING,
+            YukiEmotionCategory.SLEEPY,
+            YukiEmotionCategory.FRUSTRATED
+        )
+
+        // Sentence-flow / banter / witty emotions -> crisp inline emoji inside the sentence
+        val inlineFavoredEmotions = setOf(
+            YukiEmotionCategory.SMUG,
+            YukiEmotionCategory.SARCASTIC,
+            YukiEmotionCategory.MISCHIEVOUS,
+            YukiEmotionCategory.TSUNDERE,
+            YukiEmotionCategory.LAUGHING,
+            YukiEmotionCategory.EMBARRASSED,
+            YukiEmotionCategory.HAPPY,
+            YukiEmotionCategory.EXCITED,
+            YukiEmotionCategory.ANNOYED,
+            YukiEmotionCategory.DISBELIEF,
+            YukiEmotionCategory.CURIOUS,
+            YukiEmotionCategory.CONFUSED
+        )
+
+        if (emotion in stickerFavoredEmotions) {
+            // Alternate to inline if we just showed 2 normal stickers back-to-back (except peak anger/worried/surprised)
+            val isPeak = emotion in setOf(YukiEmotionCategory.ANGRY, YukiEmotionCategory.WORRIED, YukiEmotionCategory.SURPRISED)
+            return if (recentConsecutiveStickers && !isPeak) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.STICKER
+        }
+
+        if (emotion in inlineFavoredEmotions) {
+            val hash = (userMessage.hashCode() * 31 + replyText.hashCode()).let { if (it < 0) -it else it }
+            // Short punchy dramatic reactions (~30% of turns when previous was inline) use normal reaction sticker for natural variety
+            val wantsStickerVariety = !recentConsecutiveStickers &&
+                emotion in setOf(
+                    YukiEmotionCategory.EMBARRASSED,
+                    YukiEmotionCategory.LAUGHING,
+                    YukiEmotionCategory.MISCHIEVOUS,
+                    YukiEmotionCategory.ANNOYED,
+                    YukiEmotionCategory.DISBELIEF,
+                    YukiEmotionCategory.EXCITED
+                ) &&
+                (plainLen <= 95 || (lastWasInline && hash % 3 == 0))
+            return if (wantsStickerVariety) YukiEmojiDisplayMode.STICKER else YukiEmojiDisplayMode.INLINE
+        }
+
+        // Calm THINKING replies: inline emoji only when brief or model explicitly asked
+        if (emotion == YukiEmotionCategory.THINKING) {
+            return if (modelSuggestedInclude == true || plainLen <= 140) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.NONE
+        }
+
+        return if (modelSuggestedInclude == true) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.NONE
+    }
+
+    /**
+     * Backward-compatible helper retained for tests/callers checking standalone sticker mode.
      */
     fun shouldAttachInlineExpression(
         emotion: YukiEmotionCategory,
@@ -126,54 +278,281 @@ object YukiConversationEngine {
         hasRealBucketAsset: Boolean,
         modelSuggestedInclude: Boolean? = null
     ): Boolean {
-        if (!hasRealBucketAsset) return false
-        if (modelSuggestedInclude == false) return false
-        if (emotion == YukiEmotionCategory.NEUTRAL) return false
-
-        val isLongFactual = replyText.length > 260 && emotion in setOf(
-            YukiEmotionCategory.THINKING,
-            YukiEmotionCategory.CURIOUS,
-            YukiEmotionCategory.NEUTRAL
+        val mode = decideEmojiDisplayMode(
+            emotion = emotion,
+            userMessage = userMessage,
+            replyText = replyText,
+            history = history,
+            hasRealBucketAsset = hasRealBucketAsset,
+            modelSuggestedInclude = modelSuggestedInclude,
+            modelSuggestedMode = null,
+            hasInlineTokensInText = false
         )
-        if (isLongFactual) return false
+        return mode != YukiEmojiDisplayMode.NONE
+    }
 
-        val highImpactEmotions = setOf(
-            YukiEmotionCategory.SMUG,
-            YukiEmotionCategory.SARCASTIC,
-            YukiEmotionCategory.MISCHIEVOUS,
-            YukiEmotionCategory.LAUGHING,
-            YukiEmotionCategory.EMBARRASSED,
-            YukiEmotionCategory.ANGRY,
-            YukiEmotionCategory.ANNOYED,
-            YukiEmotionCategory.FRUSTRATED,
-            YukiEmotionCategory.DISBELIEF,
-            YukiEmotionCategory.WORRIED,
-            YukiEmotionCategory.SAD,
-            YukiEmotionCategory.SURPRISED,
-            YukiEmotionCategory.CELEBRATING,
-            YukiEmotionCategory.SLEEPY,
-            YukiEmotionCategory.EXCITED
-        )
-
-        val recentBotMsgs = history.filter { !it.isUser }.takeLast(2)
-        val recentConsecutiveStickers = recentBotMsgs.size == 2 && recentBotMsgs.all { it.showExpression }
-        if (recentConsecutiveStickers && emotion !in setOf(
-                YukiEmotionCategory.ANGRY,
-                YukiEmotionCategory.EMBARRASSED,
-                YukiEmotionCategory.SURPRISED,
-                YukiEmotionCategory.WORRIED,
-                YukiEmotionCategory.LAUGHING
+    /**
+     * Resolves a Yuki reply so real `yuki_bot_emojis` images are seamlessly used either:
+     *  - Inline inside the sentence (`[[emoji:<id>]]` + `inlineEmojis` URL map), OR
+     *  - As a normal reaction sticker (`showExpression = true`), OR
+     *  - Clean text (`NONE`).
+     * Never leaks raw `[[emoji:...]]` markup if the bucket has no usable image.
+     */
+    fun resolveMessageWithBucketEmojis(
+        rawText: String,
+        emotion: YukiEmotionCategory,
+        userMessage: String,
+        history: List<YukiChatMessage>,
+        catalog: List<YukiExpression>,
+        recentExpressionIds: List<String>,
+        preferredExpressionId: String? = null,
+        brokenUrls: Set<String> = emptySet(),
+        modelSuggestedInclude: Boolean? = null,
+        modelSuggestedMode: YukiEmojiDisplayMode? = null,
+        serverResolvedUrl: String? = null
+    ): YukiResolvedEmojiMessage {
+        val usable = catalog.filter { it.url.isNotBlank() && it.url !in brokenUrls }
+        val effectiveCatalog = if (usable.isNotEmpty()) {
+            usable
+        } else if (!serverResolvedUrl.isNullOrBlank() && serverResolvedUrl !in brokenUrls) {
+            val id = preferredExpressionId?.takeIf { it.isNotBlank() } ?: emotion.key
+            listOf(
+                YukiExpression(
+                    id = id,
+                    storagePath = "$id.png",
+                    fileName = "$id.png",
+                    category = emotion,
+                    url = serverResolvedUrl
+                )
             )
-        ) {
-            return false
+        } else {
+            emptyList()
         }
 
-        if (modelSuggestedInclude == true) return true
-        if (emotion in highImpactEmotions) return true
+        val hasRealBucket = effectiveCatalog.isNotEmpty()
+        if (!hasRealBucket) {
+            val stripped = stripEmojiTokensForPrompt(rawText)
+            return YukiResolvedEmojiMessage(
+                text = stripped,
+                expressionId = preferredExpressionId ?: emotion.key,
+                expressionUrl = null,
+                showExpression = false,
+                inlineEmojis = emptyMap(),
+                displayMode = YukiEmojiDisplayMode.NONE
+            )
+        }
 
-        // For calm/analytical emotions (THINKING, CURIOUS, HAPPY, TSUNDERE), attach only occasionally
-        val hash = (userMessage.hashCode() * 31 + replyText.hashCode()).let { if (it < 0) -it else it }
-        return emotion == YukiEmotionCategory.TSUNDERE && (hash % 2 == 0)
+        val usedInThisMsg = mutableListOf<String>()
+        val inlineMap = LinkedHashMap<String, String>()
+
+        fun pickForToken(token: String?, fallbackEmotion: YukiEmotionCategory): Pair<String, String?> {
+            val cleanTok = token?.trim()?.lowercase(Locale.US).orEmpty()
+            // 1. Direct exact ID or substring match in real bucket catalog
+            if (cleanTok.isNotEmpty()) {
+                effectiveCatalog.firstOrNull { it.id.equals(cleanTok, ignoreCase = true) }?.let {
+                    return it.id to it.url
+                }
+                effectiveCatalog.firstOrNull {
+                    it.id.contains(cleanTok, ignoreCase = true) || it.fileName.substringBeforeLast('.').equals(cleanTok, ignoreCase = true)
+                }?.let {
+                    return it.id to it.url
+                }
+            }
+            // 2. Map token name as emotion category if recognized, else fallbackEmotion
+            val tokEmotion = if (cleanTok.isNotEmpty()) {
+                val parsed = YukiEmotionCategory.fromKey(cleanTok)
+                if (parsed != YukiEmotionCategory.NEUTRAL || cleanTok == "neutral") parsed else fallbackEmotion
+            } else fallbackEmotion
+            return pickExpression(
+                userMessage = userMessage,
+                replyText = rawText,
+                emotion = tokEmotion,
+                catalog = effectiveCatalog,
+                recentExpressionIds = recentExpressionIds + usedInThisMsg,
+                preferredId = cleanTok.ifBlank { preferredExpressionId },
+                brokenUrls = brokenUrls
+            )
+        }
+
+        // Step 1: Resolve any explicit `[[emoji:...]]` / `[emoji:...]` / `:yuki_...:` tokens already inside the sentence
+        var working = rawText.trim()
+        var inlineCount = 0
+        if (LOOSE_EMOJI_TOKEN_REGEX.containsMatchIn(working)) {
+            working = LOOSE_EMOJI_TOKEN_REGEX.replace(working) { match ->
+                val rawTok = match.groupValues.drop(1).firstOrNull { it.isNotBlank() }.orEmpty()
+                if (inlineCount >= 2) {
+                    ""
+                } else {
+                    val (resolvedId, resolvedUrl) = pickForToken(rawTok, emotion)
+                    if (!resolvedUrl.isNullOrBlank()) {
+                        inlineCount++
+                        usedInThisMsg.add(resolvedId)
+                        inlineMap[resolvedId] = resolvedUrl
+                        "[[emoji:$resolvedId]]"
+                    } else {
+                        ""
+                    }
+                }
+            }
+        }
+
+        // Step 2: Replace up to (2 - inlineCount) Unicode emojis with matching real `yuki_bot_emojis` inline tokens
+        if (inlineCount < 2 && UNICODE_EMOJI_REGEX.containsMatchIn(working)) {
+            working = UNICODE_EMOJI_REGEX.replace(working) { match ->
+                val ch = match.value
+                if (ch == "\uFE0F") return@replace ""
+                if (inlineCount >= 2) return@replace ""
+                val mappedEmotion = UNICODE_TO_EMOTION.firstOrNull { it.first.containsMatchIn(ch) }?.second ?: emotion
+                val (resolvedId, resolvedUrl) = pickForToken(null, mappedEmotion)
+                if (!resolvedUrl.isNullOrBlank()) {
+                    inlineCount++
+                    usedInThisMsg.add(resolvedId)
+                    inlineMap[resolvedId] = resolvedUrl
+                    " [[emoji:$resolvedId]] "
+                } else {
+                    ""
+                }
+            }
+        }
+
+        working = working
+            .replace(Regex("[ \\t]{2,}"), " ")
+            .replace(Regex(" +([,.!?])"), "$1")
+            .trim()
+
+        // Step 3: Decide display mode (INLINE vs STICKER vs NONE)
+        val hasResolvedInline = inlineMap.isNotEmpty()
+        val mode = decideEmojiDisplayMode(
+            emotion = emotion,
+            userMessage = userMessage,
+            replyText = working,
+            history = history,
+            hasRealBucketAsset = true,
+            modelSuggestedInclude = modelSuggestedInclude,
+            modelSuggestedMode = modelSuggestedMode,
+            hasInlineTokensInText = hasResolvedInline
+        )
+
+        // Pick primary header/reaction expression
+        val (primaryId, primaryUrl) = if (usedInThisMsg.isNotEmpty()) {
+            val firstId = usedInThisMsg.first()
+            firstId to inlineMap[firstId]
+        } else if (!serverResolvedUrl.isNullOrBlank() && !preferredExpressionId.isNullOrBlank() && serverResolvedUrl !in brokenUrls) {
+            preferredExpressionId to serverResolvedUrl
+        } else {
+            pickExpression(
+                userMessage = userMessage,
+                replyText = working,
+                emotion = emotion,
+                catalog = effectiveCatalog,
+                recentExpressionIds = recentExpressionIds,
+                preferredId = preferredExpressionId,
+                brokenUrls = brokenUrls
+            )
+        }
+
+        return when (mode) {
+            YukiEmojiDisplayMode.INLINE -> {
+                if (inlineMap.isEmpty() && !primaryUrl.isNullOrBlank()) {
+                    inlineMap[primaryId] = primaryUrl
+                    working = insertInlineEmojiNaturally(working, primaryId)
+                }
+                val cleanText = stripRedundantUnicodeEmojis(working, true)
+                YukiResolvedEmojiMessage(
+                    text = cleanText,
+                    expressionId = primaryId,
+                    expressionUrl = primaryUrl,
+                    showExpression = false, // Already displayed inline inside sentence
+                    inlineEmojis = inlineMap,
+                    displayMode = YukiEmojiDisplayMode.INLINE
+                )
+            }
+            YukiEmojiDisplayMode.STICKER -> {
+                val cleanText = stripRedundantUnicodeEmojis(stripEmojiTokensForPrompt(working), true)
+                YukiResolvedEmojiMessage(
+                    text = cleanText,
+                    expressionId = primaryId,
+                    expressionUrl = primaryUrl,
+                    showExpression = !primaryUrl.isNullOrBlank(),
+                    inlineEmojis = emptyMap(),
+                    displayMode = YukiEmojiDisplayMode.STICKER
+                )
+            }
+            YukiEmojiDisplayMode.NONE -> {
+                val cleanText = stripEmojiTokensForPrompt(working)
+                YukiResolvedEmojiMessage(
+                    text = cleanText,
+                    expressionId = primaryId,
+                    expressionUrl = primaryUrl,
+                    showExpression = false,
+                    inlineEmojis = emptyMap(),
+                    displayMode = YukiEmojiDisplayMode.NONE
+                )
+            }
+        }
+    }
+
+    /**
+     * Inserts an inline `[[emoji:<id>]]` token at a natural beat in Yuki's sentence:
+     * after the opening reaction clause when there are 2+ sentences (so it feels mid-conversation),
+     * or right at the end for single-sentence lines.
+     */
+    fun insertInlineEmojiNaturally(text: String, expressionId: String): String {
+        val clean = text.trim()
+        if (clean.isEmpty()) return "[[emoji:$expressionId]]"
+        val token = "[[emoji:$expressionId]]"
+
+        // If there are two clear sentences and the first is a short punchy reaction (<= 85 chars), place mid-message
+        val sentenceSplit = Regex("^([^.!?।。]{8,85}[.!?।。])(\\s+.+)$").find(clean)
+        if (sentenceSplit != null) {
+            val first = sentenceSplit.groupValues[1].trimEnd()
+            val rest = sentenceSplit.groupValues[2].trimStart()
+            val hash = clean.hashCode().let { if (it < 0) -it else it }
+            if (hash % 2 == 0) {
+                return "$first $token $rest"
+            }
+        }
+        return "$clean $token"
+    }
+
+    /**
+     * Parses a Yuki message into alternating text runs and verified inline emoji images.
+     * Any token whose URL is missing or broken is silently dropped so raw markup never appears.
+     */
+    fun parseTextSegments(
+        text: String,
+        inlineEmojis: Map<String, String> = emptyMap(),
+        catalog: List<YukiExpression> = emptyList(),
+        brokenUrls: Set<String> = emptySet()
+    ): List<YukiTextSegment> {
+        if (!INLINE_EMOJI_TOKEN_REGEX.containsMatchIn(text)) {
+            return if (text.isNotEmpty()) listOf(YukiTextSegment.Text(text)) else emptyList()
+        }
+        val usableCatalog = catalog.filter { it.url.isNotBlank() && it.url !in brokenUrls }
+        val result = ArrayList<YukiTextSegment>()
+        var cursor = 0
+        for (match in INLINE_EMOJI_TOKEN_REGEX.findAll(text)) {
+            if (match.range.first > cursor) {
+                val chunk = text.substring(cursor, match.range.first)
+                if (chunk.isNotEmpty()) result.add(YukiTextSegment.Text(chunk))
+            }
+            val key = match.groupValues[1]
+            val directUrl = inlineEmojis[key]?.takeIf { it.isNotBlank() && it !in brokenUrls }
+            val resolvedUrl = directUrl ?: usableCatalog.firstOrNull { it.id.equals(key, ignoreCase = true) }?.url
+                ?: run {
+                    val cat = YukiEmotionCategory.fromKey(key)
+                    usableCatalog.firstOrNull { it.category == cat }?.url
+                }
+            if (!resolvedUrl.isNullOrBlank()) {
+                result.add(YukiTextSegment.Emoji(expressionId = key, url = resolvedUrl))
+            }
+            cursor = match.range.last + 1
+        }
+        if (cursor < text.length) {
+            val tail = text.substring(cursor)
+            if (tail.isNotEmpty()) result.add(YukiTextSegment.Text(tail))
+        }
+        return result
     }
 
     /**
