@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.content.MutableContextWrapper
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabColorSchemeParams
@@ -186,8 +185,7 @@ fun AuthScreen(
         coroutineScope.launch {
             val rawNonce = SupabaseAuthService.generatePkceVerifier()
             val hashedNonce = SupabaseAuthService.sha256HexExact(rawNonce)
-            val credentialManager = CredentialManager.create(context)
-            val activityContext = MutableContextWrapper(activity)
+            val credentialManager = CredentialManager.create(activity)
 
             val response = runCatching {
                 val authorizedOption = GetGoogleIdOption.Builder()
@@ -200,7 +198,7 @@ fun AuthScreen(
                     request = GetCredentialRequest.Builder()
                         .addCredentialOption(authorizedOption)
                         .build(),
-                    context = activityContext
+                    context = activity
                 )
             }.recoverCatching { firstErr ->
                 if (firstErr is NoCredentialException) {
@@ -211,7 +209,7 @@ fun AuthScreen(
                         request = GetCredentialRequest.Builder()
                             .addCredentialOption(signInOption)
                             .build(),
-                        context = activityContext
+                        context = activity
                     )
                 } else {
                     throw firstErr
@@ -326,17 +324,17 @@ fun AuthScreen(
                                     .verticalScroll(rememberScrollState())
                                     .heightIn(min = viewportHeight)
                                     .padding(
-                                        start = 32.dp,
-                                        end = 32.dp,
-                                        top = 24.dp,
-                                        bottom = 24.dp
+                                        start = 30.dp,
+                                        end = 30.dp,
+                                        top = 20.dp,
+                                        bottom = 20.dp
                                     ),
                                 verticalArrangement = Arrangement.Center
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     AuthDynamicHeader(activeView = activeView)
 
-                                    Spacer(modifier = Modifier.height(24.dp))
+                                    Spacer(modifier = Modifier.height(20.dp))
 
                                     AnimatedContent(
                                         targetState = activeView,
@@ -639,7 +637,7 @@ private fun LoginSubViewContent(
             modifier = Modifier.testTag("auth_email_input")
         )
 
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(18.dp))
 
         SeamlessUnderlineField(
             label = "Password",
@@ -672,11 +670,11 @@ private fun LoginSubViewContent(
         )
 
         if (!error.isNullOrBlank() || !info.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             AuthFeedbackBanner(error = error, info = info)
         }
 
-        Spacer(modifier = Modifier.height(28.dp))
+        Spacer(modifier = Modifier.height(22.dp))
 
         AuthGoldPillButton(
             text = "Sign In",
@@ -687,7 +685,7 @@ private fun LoginSubViewContent(
         )
 
         AuthContinueWithDivider(
-            modifier = Modifier.padding(vertical = 26.dp)
+            modifier = Modifier.padding(vertical = 20.dp)
         )
 
         Row(

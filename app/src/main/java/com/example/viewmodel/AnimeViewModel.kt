@@ -77,6 +77,8 @@ import okhttp3.WebSocket
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -2446,31 +2448,36 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 checkAndNotifyCustomizationUnlock(loaded.id, loaded.xp)
                 supabaseAuth.cacheProfileSnapshot(loaded.username, loaded.avatarKey)
                 _needsInviteRedemption.value = false
-                supabaseDb.fetchPrivacySettings(session).onSuccess {
-                    if (_authSession.value?.userId == capturedUserId) _privacySettings.value = it
-                }
-                val cloudWatchlistRes = supabaseDb.fetchUserWatchlist(session)
-                cloudWatchlistRes.onSuccess { cloudItems ->
-                    if (_authSession.value?.userId != capturedUserId) return@onSuccess
-                    repository.syncCloudWatchlistEntries(
-                        cloudItems = cloudItems,
-                        replaceMissingFromCloud = true,
-                        protectedPendingIds = dirtyPendingSyncIds.toSet()
-                    )
-                    migrateGuestVaultToAccountIfNeeded(session)
-                    persistCurrentOwnerVaultSnapshot()
-                    syncDisplayedCatalogPersonalFlags()
-                }.onFailure {
-                    migrateGuestVaultToAccountIfNeeded(session)
-                    persistCurrentOwnerVaultSnapshot()
-                }
-                supabaseDb.fetchCollections(session, creatorUserId = capturedUserId).onSuccess {
-                    if (_authSession.value?.userId == capturedUserId) _collections.value = it
-                }
                 if (loaded.memberStatus == MemberStatus.ACTIVE) {
                     refreshCommunityData()
                     if (loaded.isInviteCreator) {
                         fetchInvitations()
+                    }
+                }
+                coroutineScope {
+                    val privacyDeferred = async { supabaseDb.fetchPrivacySettings(session) }
+                    val watchlistDeferred = async { supabaseDb.fetchUserWatchlist(session) }
+                    val collectionsDeferred = async { supabaseDb.fetchCollections(session, creatorUserId = capturedUserId) }
+
+                    privacyDeferred.await().onSuccess {
+                        if (_authSession.value?.userId == capturedUserId) _privacySettings.value = it
+                    }
+                    collectionsDeferred.await().onSuccess {
+                        if (_authSession.value?.userId == capturedUserId) _collections.value = it
+                    }
+                    watchlistDeferred.await().onSuccess { cloudItems ->
+                        if (_authSession.value?.userId != capturedUserId) return@onSuccess
+                        repository.syncCloudWatchlistEntries(
+                            cloudItems = cloudItems,
+                            replaceMissingFromCloud = true,
+                            protectedPendingIds = dirtyPendingSyncIds.toSet()
+                        )
+                        migrateGuestVaultToAccountIfNeeded(session)
+                        persistCurrentOwnerVaultSnapshot()
+                        syncDisplayedCatalogPersonalFlags()
+                    }.onFailure {
+                        migrateGuestVaultToAccountIfNeeded(session)
+                        persistCurrentOwnerVaultSnapshot()
                     }
                 }
             }
@@ -3430,8 +3437,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isCommunityLoading.value = true
             _communityError.value = null
-            supabaseDb.fetchCommunityCapacity(session).onSuccess { _communityCapacity.value = it }
-            val membersRes = supabaseDb.fetchCommunityMembers(session)
+            refreshUnseenDiscussionAnime()
+            val (capacityRes, membersRes) = coroutineScope {
+                val capacityDeferred = async { supabaseDb.fetchCommunityCapacity(session) }
+                val membersDeferred = async { supabaseDb.fetchCommunityMembers(session) }
+                capacityDeferred.await() to membersDeferred.await()
+            }
+            capacityRes.onSuccess { _communityCapacity.value = it }
             membersRes.onSuccess { members ->
                 _communityMembers.value = members
                 supabaseDb.fetchCommunityFeed(session, members).onSuccess { (reviews, activity) ->
@@ -3443,7 +3455,6 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 _communityError.value = ErrorSanitizer.sanitize(err, "Unable to load community members.")
             }
-            refreshUnseenDiscussionAnime()
             _isCommunityLoading.value = false
         }
     }

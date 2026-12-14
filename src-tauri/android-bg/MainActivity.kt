@@ -9,18 +9,34 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
+import androidx.credentials.CredentialManagerCallback
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetCredentialResponse
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -53,6 +69,7 @@ class MainActivity : TauriActivity() {
     private var lastFcmSyncAtMs: Long = 0L
     @Volatile
     private var pendingOAuthCallbackUrl: String = ""
+    private val credentialExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -168,6 +185,7 @@ class MainActivity : TauriActivity() {
             activeInstanceRef = null
         }
         APP_IN_FOREGROUND.set(false)
+        runCatching { credentialExecutor.shutdownNow() }
         super.onDestroy()
     }
 
@@ -665,12 +683,170 @@ class MainActivity : TauriActivity() {
         return current
     }
 
+    fun resolveGoogleWebClientId(): String {
+        val resId = resources.getIdentifier("default_web_client_id", "string", packageName)
+        if (resId == 0) return ""
+        val value = runCatching { getString(resId).trim() }.getOrDefault("")
+        return if (
+            value.endsWith(".apps.googleusercontent.com", ignoreCase = true) &&
+            !value.contains("your-", ignoreCase = true)
+        ) value else ""
+    }
+
+    private fun generateRawNonce(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    private fun sha256HexExact(raw: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun dispatchNativeGoogleIdTokenResult(payload: JSONObject) {
+        val quoted = JSONObject.quote(payload.toString())
+        runOnUiThread {
+            activeWebView?.evaluateJavascript(
+                "window.__onAnimeNativeGoogleIdToken && window.__onAnimeNativeGoogleIdToken(JSON.parse($quoted));",
+                null
+            )
+        }
+    }
+
+    private fun extractGoogleIdToken(result: GetCredentialResponse): String? {
+        val cred = result.credential
+        return if (
+            cred is CustomCredential &&
+            cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+        ) {
+            runCatching { GoogleIdTokenCredential.createFrom(cred.data).idToken }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    fun launchNativeGoogleSignIn(): Boolean {
+        val webClientId = resolveGoogleWebClientId()
+        if (webClientId.isBlank()) return false
+
+        val rawNonce = generateRawNonce()
+        val hashedNonce = sha256HexExact(rawNonce)
+
+        runOnUiThread {
+            val credentialManager = CredentialManager.create(this)
+
+            fun launchAllAccountsPicker() {
+                runCatching {
+                    val signInOption = GetSignInWithGoogleOption.Builder(webClientId)
+                        .setNonce(hashedNonce)
+                        .build()
+                    val fallbackRequest = GetCredentialRequest.Builder()
+                        .addCredentialOption(signInOption)
+                        .build()
+                    credentialManager.getCredentialAsync(
+                        context = this,
+                        request = fallbackRequest,
+                        cancellationSignal = null,
+                        executor = credentialExecutor,
+                        callback = object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                            override fun onResult(result: GetCredentialResponse) {
+                                val idToken = extractGoogleIdToken(result)
+                                if (!idToken.isNullOrBlank()) {
+                                    dispatchNativeGoogleIdTokenResult(
+                                        JSONObject()
+                                            .put("idToken", idToken)
+                                            .put("rawNonce", rawNonce)
+                                    )
+                                } else {
+                                    dispatchNativeGoogleIdTokenResult(
+                                        JSONObject().put("fallback", true).put("reason", "empty_id_token")
+                                    )
+                                }
+                            }
+
+                            override fun onError(e: GetCredentialException) {
+                                if (e is GetCredentialCancellationException) {
+                                    dispatchNativeGoogleIdTokenResult(JSONObject().put("cancelled", true))
+                                } else {
+                                    dispatchNativeGoogleIdTokenResult(
+                                        JSONObject()
+                                            .put("fallback", true)
+                                            .put("reason", e.message ?: "credential_error")
+                                    )
+                                }
+                            }
+                        }
+                    )
+                }.onFailure { err ->
+                    dispatchNativeGoogleIdTokenResult(
+                        JSONObject().put("fallback", true).put("reason", err.message ?: "picker_failed")
+                    )
+                }
+            }
+
+            runCatching {
+                val authorizedOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(true)
+                    .setServerClientId(webClientId)
+                    .setAutoSelectEnabled(false)
+                    .setNonce(hashedNonce)
+                    .build()
+                val primaryRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(authorizedOption)
+                    .build()
+                credentialManager.getCredentialAsync(
+                    context = this,
+                    request = primaryRequest,
+                    cancellationSignal = null,
+                    executor = credentialExecutor,
+                    callback = object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                        override fun onResult(result: GetCredentialResponse) {
+                            val idToken = extractGoogleIdToken(result)
+                            if (!idToken.isNullOrBlank()) {
+                                dispatchNativeGoogleIdTokenResult(
+                                    JSONObject()
+                                        .put("idToken", idToken)
+                                        .put("rawNonce", rawNonce)
+                                )
+                            } else {
+                                launchAllAccountsPicker()
+                            }
+                        }
+
+                        override fun onError(e: GetCredentialException) {
+                            when (e) {
+                                is GetCredentialCancellationException -> {
+                                    dispatchNativeGoogleIdTokenResult(JSONObject().put("cancelled", true))
+                                }
+                                else -> {
+                                    launchAllAccountsPicker()
+                                }
+                            }
+                        }
+                    }
+                )
+            }.onFailure {
+                launchAllAccountsPicker()
+            }
+        }
+        return true
+    }
+
     fun launchOAuthInCustomTab(authUrl: String): Boolean {
         val trimmed = authUrl.trim()
         val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
         val scheme = parsed.scheme?.lowercase().orEmpty()
         if (scheme != "https" && scheme != "http") return false
         pendingOAuthCallbackUrl = ""
+        val preferredPkg = runCatching {
+            CustomTabsClient.getPackageName(
+                this,
+                listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.sec.android.app.sbrowser"),
+                true
+            ) ?: CustomTabsClient.getPackageName(this, null, false)
+        }.getOrNull()
         return runCatching {
             runOnUiThread {
                 val customTabLaunched = runCatching {
@@ -679,9 +855,14 @@ class MainActivity : TauriActivity() {
                         .setNavigationBarColor(0xFF08090D.toInt())
                         .build()
                     val customTabsIntent = CustomTabsIntent.Builder()
+                        .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
                         .setDefaultColorSchemeParams(colorParams)
                         .setShowTitle(true)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
                         .build()
+                    if (!preferredPkg.isNullOrBlank()) {
+                        customTabsIntent.intent.`package` = preferredPkg
+                    }
                     customTabsIntent.launchUrl(this, parsed)
                 }.isSuccess
                 if (!customTabLaunched) {
@@ -807,6 +988,16 @@ class AnimeAndroidNotifBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun markSeenIds(idsJson: String): Boolean {
         return activity.mergeSeenIdsInFilesDir(idsJson)
+    }
+
+    @JavascriptInterface
+    fun hasNativeGoogleSignIn(): Boolean {
+        return activity.resolveGoogleWebClientId().isNotBlank()
+    }
+
+    @JavascriptInterface
+    fun launchNativeGoogleSignIn(): Boolean {
+        return activity.launchNativeGoogleSignIn()
     }
 
     @JavascriptInterface

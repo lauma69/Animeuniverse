@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.89.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.89.0';
+import { createUnifiedFeed } from './feed.js?v=2.91.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.91.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.89.0';
+} from './anime-taste.js?v=2.91.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.89.0';
+} from './community-bot.js?v=2.91.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.89.0';
+} from './yuki-assistant.js?v=2.91.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -49,7 +49,9 @@ let deferredInstallPrompt = null;
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   deferredInstallPrompt = e;
-  renderApp();
+  if (!isAuthScreenActive()) {
+    renderApp();
+  }
 });
 
 // Hardened 4-Shard Bit-Rotated Vault Material (Matches Android & Desktop VaultMaterial)
@@ -199,6 +201,16 @@ function isTauriAppEnvironment() {
     return true;
   }
   return false;
+}
+
+function isAuthScreenActive() {
+  const needsOnboarding = Boolean(
+    state.session &&
+      (state.authMode === 'onboard_username' ||
+        state.authMode === 'onboard_avatar' ||
+        state.session.onboardingCompleted === false)
+  );
+  return ((!state.session && !state.isGuestMode) || needsOnboarding) && state.tab !== 'downloads';
 }
 
 function isPcSandroneEnvironment() {
@@ -2666,8 +2678,30 @@ function maskEmailAddress(email) {
   return `${maskedLocal}@${domain}`;
 }
 
-// Supabase Transport Helper: direct fetch with fast timeout + automatic /api/supabase edge proxy fallback
+// Supabase Transport Helper: direct fetch with cached edge-proxy preference & fast hedged failover
+const SUPABASE_PROXY_PREF_KEY = 'au_supabase_proxy_pref_v1';
 let preferSupabaseProxy = false;
+try {
+  const rawPref = localStorage.getItem(SUPABASE_PROXY_PREF_KEY);
+  if (rawPref) {
+    const parsedPref = JSON.parse(rawPref);
+    if (parsedPref && parsedPref.proxy === true && Date.now() - Number(parsedPref.ts || 0) < 6 * 60 * 60 * 1000) {
+      preferSupabaseProxy = true;
+    }
+  }
+} catch (_) {}
+
+function setPreferSupabaseProxy(enabled) {
+  preferSupabaseProxy = Boolean(enabled);
+  try {
+    if (preferSupabaseProxy) {
+      localStorage.setItem(SUPABASE_PROXY_PREF_KEY, JSON.stringify({ proxy: true, ts: Date.now() }));
+    } else {
+      localStorage.removeItem(SUPABASE_PROXY_PREF_KEY);
+    }
+  } catch (_) {}
+}
+
 function getSupabaseProxyEndpoints() {
   const endpoints = [];
   try {
@@ -2692,9 +2726,9 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
   const upperMethod = String(method || 'GET').toUpperCase();
   const payload = body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined;
 
-  const tryDirect = async () => {
+  const tryDirect = async (timeoutMs = 2400) => {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       const headers = {
         apikey: anonKey,
@@ -2719,7 +2753,7 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
     for (const proxyUrl of endpoints) {
       try {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
         try {
           const resp = await fetch(proxyUrl, {
             method: 'POST',
@@ -2752,13 +2786,66 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
   };
 
   if (preferSupabaseProxy) {
-    return await tryProxy();
+    try {
+      return await tryProxy();
+    } catch (proxyErr) {
+      // Fallback to direct once if proxy itself failed
+      return await tryDirect(3000).catch(() => {
+        throw proxyErr;
+      });
+    }
+  }
+
+  // Hedge safe idempotent reads after 950ms so throttled/blocked direct connections fail over immediately
+  const isSafeToHedge =
+    upperMethod === 'GET' ||
+    (upperMethod === 'POST' && String(path || '').startsWith('/rest/v1/rpc/resolve_login_email'));
+
+  if (isSafeToHedge) {
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let directError = null;
+      let proxyStarted = false;
+      let hedgeTimer = null;
+
+      const finishOk = (resp, fromProxy) => {
+        if (settled) return;
+        settled = true;
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        if (fromProxy) {
+          setPreferSupabaseProxy(true);
+        }
+        resolve(resp);
+      };
+
+      const startProxyHedge = () => {
+        if (settled || proxyStarted) return;
+        proxyStarted = true;
+        tryProxy()
+          .then((resp) => finishOk(resp, true))
+          .catch((proxyErr) => {
+            if (!settled && directError) {
+              settled = true;
+              reject(directError || proxyErr);
+            }
+          });
+      };
+
+      hedgeTimer = setTimeout(startProxyHedge, 950);
+
+      tryDirect(2400)
+        .then((resp) => finishOk(resp, false))
+        .catch((err) => {
+          directError = err;
+          startProxyHedge();
+        });
+    });
   }
 
   try {
-    return await tryDirect();
+    return await tryDirect(2600);
   } catch (directErr) {
-    preferSupabaseProxy = true;
+    setPreferSupabaseProxy(true);
     try {
       return await tryProxy();
     } catch (_) {
@@ -2836,7 +2923,10 @@ function adoptFresherLocalStorageSession() {
   }
 }
 
-async function adoptFresherNativeSession() {
+let adoptNativeSessionPromise = null;
+let lastNativeAdoptCheckAt = 0;
+
+async function adoptFresherNativeSession(forceCheck = false) {
   if (!state.session?.userId) return false;
   let adopted = adoptFresherLocalStorageSession();
   try {
@@ -2850,16 +2940,29 @@ async function adoptFresherNativeSession() {
     }
   } catch (_) {}
 
-  if (!adopted && typeof NativeNotificationBridge !== 'undefined') {
-    try {
-      const invoke = NativeNotificationBridge.getTauriInvoke();
-      if (invoke) {
-        const nativeCfg = await invoke('get_notification_auth').catch(() => null);
-        if (nativeCfg && applyNativeRotatedSessionIfNewer(nativeCfg)) {
-          adopted = true;
-        }
+  const now = Date.now();
+  if (!adopted && (forceCheck || now - lastNativeAdoptCheckAt >= 3000) && typeof NativeNotificationBridge !== 'undefined') {
+    const invoke = NativeNotificationBridge.getTauriInvoke();
+    if (invoke) {
+      if (adoptNativeSessionPromise) {
+        return (await adoptNativeSessionPromise) || adopted;
       }
-    } catch (_) {}
+      lastNativeAdoptCheckAt = now;
+      adoptNativeSessionPromise = (async () => {
+        try {
+          const nativeCfg = await invoke('get_notification_auth').catch(() => null);
+          if (nativeCfg && applyNativeRotatedSessionIfNewer(nativeCfg)) {
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      })().finally(() => {
+        adoptNativeSessionPromise = null;
+      });
+      if (await adoptNativeSessionPromise) {
+        adopted = true;
+      }
+    }
   }
   return adopted;
 }
@@ -2895,10 +2998,17 @@ let refreshTokenPromise = null;
 async function refreshSessionTokenIfNeeded(force = false) {
   if (!state.session) return false;
 
+  const nowSecFast = Math.floor(Date.now() / 1000);
+  const jwtExpFast = decodeJwtExp(state.session.accessToken);
+  const effectiveExpFast = jwtExpFast > 0 ? jwtExpFast : Number(state.session.expiresAt || 0);
+  if (!force && effectiveExpFast > nowSecFast + 600 && Date.now() - lastNativeAdoptCheckAt < 15000) {
+    return true;
+  }
+
   const tokenBeforeAdopt = state.session.accessToken;
 
   // Always check if another tab or native background worker rotated the single-use refresh token first
-  await adoptFresherNativeSession();
+  await adoptFresherNativeSession(force);
 
   const nowSec = Math.floor(Date.now() / 1000);
   const jwtExp = decodeJwtExp(state.session.accessToken);
@@ -3275,7 +3385,7 @@ function scheduleTauriOAuthCancelRecovery() {
   }, 1500);
 }
 
-async function startWebOAuthSignIn(provider) {
+async function startWebOAuthSignIn(provider, skipNativeCredential = false) {
   if (state.loading) return;
   clearTauriOAuthPendingState(true);
   state.authError = '';
@@ -3283,7 +3393,23 @@ async function startWebOAuthSignIn(provider) {
   state.loading = true;
   renderApp();
   try {
-    // 1. Tauri Android APK: launch Chrome Custom Tabs so Chrome's Google/Discord sessions are reused cleanly
+    // 0. Tauri Android APK with GOOGLE_WEB_CLIENT_ID: native 1-Tap Google Credential Manager (no Supabase URL)
+    if (
+      !skipNativeCredential &&
+      provider === 'google' &&
+      typeof window !== 'undefined' &&
+      window.AnimeNativeBridge &&
+      typeof window.AnimeNativeBridge.hasNativeGoogleSignIn === 'function' &&
+      typeof window.AnimeNativeBridge.launchNativeGoogleSignIn === 'function' &&
+      window.AnimeNativeBridge.hasNativeGoogleSignIn()
+    ) {
+      const startedNative = window.AnimeNativeBridge.launchNativeGoogleSignIn();
+      if (startedNative) {
+        return;
+      }
+    }
+
+    // 1. Tauri Android APK fallback (or Discord): Chrome Custom Tabs so Chrome's Google/Discord sessions are reused cleanly
     if (
       typeof window !== 'undefined' &&
       window.AnimeNativeBridge &&
@@ -3306,7 +3432,8 @@ async function startWebOAuthSignIn(provider) {
 
     // 2. Tauri Desktop (Windows / macOS / Linux): open system browser + localhost loopback callback
     const invoke = typeof NativeNotificationBridge !== 'undefined' ? NativeNotificationBridge.getTauriInvoke() : null;
-    if (isTauriAppEnvironment() && invoke && !/android/i.test(String(navigator.userAgent || ''))) {
+    const isAndroidRuntime = /android/i.test(String(navigator.userAgent || ''));
+    if (isTauriAppEnvironment() && invoke && !isAndroidRuntime) {
       try {
         const listenerInfo = await invoke('prepare_desktop_oauth_listener');
         const loopbackRedirect = String(listenerInfo?.redirectUrl || '').trim();
@@ -3320,19 +3447,20 @@ async function startWebOAuthSignIn(provider) {
         }
       } catch (tauriErr) {
         clearTauriOAuthPendingState(true);
-        const msg = String(tauriErr?.message || tauriErr || '').toLowerCase();
-        const isMissingNativeCmd =
-          msg.includes('not found') ||
-          msg.includes('unknown command') ||
-          msg.includes('not allowed') ||
-          msg.includes('permission');
-        if (!isMissingNativeCmd) {
-          throw tauriErr;
-        }
+        throw new Error(tauriErr?.message || 'Unable to launch system browser for sign-in.');
       }
     }
 
-    // 3. Standard Web / PWA / Legacy wrapper fallback
+    // Never hijack a Tauri WebView by navigating window.location to an external website/OAuth page
+    if (isTauriAppEnvironment()) {
+      throw new Error(
+        isAndroidRuntime
+          ? 'Please install the latest app APK update so Google and Discord sign-in stay inside the app.'
+          : 'Desktop sign-in bridge is unavailable. Restart the app and try again.'
+      );
+    }
+
+    // 3. Standard Web / PWA only
     const url = await buildWebOAuthAuthorizeUrl(provider);
     window.location.assign(url);
   } catch (err) {
@@ -3411,6 +3539,162 @@ function extractPendingWebOAuthCallback() {
   return parsed;
 }
 
+async function finalizeExternalSupabaseAuthSession({
+  accessToken,
+  refreshToken = '',
+  expiresIn = 3600,
+  userObj = null
+}) {
+  if (!accessToken) {
+    throw new Error('Authentication could not be completed. Please try again.');
+  }
+
+  let resolvedUser = userObj;
+  if (!resolvedUser || !resolvedUser.id) {
+    const userResp = await fetchViaSupabaseTransport('/auth/v1/user', 'GET', undefined, accessToken, '');
+    const userText = await userResp.text().catch(() => '');
+    let parsedUser = {};
+    try { parsedUser = JSON.parse(userText); } catch (_) {}
+    if (!userResp.ok || !parsedUser?.id) {
+      const msg = parsedUser?.msg || parsedUser?.error_description || parsedUser?.message || 'Unable to verify your account session.';
+      throw new Error(msg);
+    }
+    resolvedUser = parsedUser;
+  }
+
+  if (resolvedUser?.user_metadata?.account_deleted === true) {
+    saveSession(null);
+    throw new Error('This account has been permanently deleted.');
+  }
+
+  const userId = String(resolvedUser.id || '').trim();
+  const userEmail = String(resolvedUser.email || '').trim().toLowerCase();
+  const jwtExp = decodeJwtExp(accessToken) || (Math.floor(Date.now() / 1000) + (Number(expiresIn) || 3600));
+  const metaUsername = String(resolvedUser?.user_metadata?.username || '').trim();
+  const metaAlreadyOnboarded =
+    resolvedUser?.user_metadata?.onboarding_completed === true && !isPlaceholderOrEmailName(metaUsername);
+
+  let resolvedUsername = metaAlreadyOnboarded ? metaUsername : '';
+  let needsOnboarding = !metaAlreadyOnboarded;
+
+  if (!metaAlreadyOnboarded) {
+    const profResp = await fetchViaSupabaseTransport(
+      `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,avatar_key`,
+      'GET',
+      undefined,
+      accessToken,
+      ''
+    ).catch(() => null);
+    let existingProfileRow = null;
+    if (profResp && profResp.ok) {
+      const rows = await profResp.json().catch(() => []);
+      if (Array.isArray(rows) && rows.length > 0) {
+        existingProfileRow = rows[0];
+      }
+    }
+    const loadedProfileName = String(existingProfileRow?.username || '').trim();
+    const hasCompletedProfile = !isPlaceholderOrEmailName(loadedProfileName);
+    resolvedUsername = hasCompletedProfile
+      ? loadedProfileName
+      : (!isPlaceholderOrEmailName(metaUsername) ? metaUsername : '');
+    needsOnboarding = !hasCompletedProfile;
+  }
+
+  saveSession({
+    accessToken,
+    refreshToken: refreshToken || '',
+    expiresAt: jwtExp,
+    userId,
+    email: userEmail,
+    username: resolvedUsername,
+    onboardingCompleted: !needsOnboarding
+  });
+
+  if (needsOnboarding) {
+    state.onboardUsername = '';
+    state.onboardAvatarKey = 'avatar_1';
+    state.authMode = 'onboard_username';
+    state.authInfo = 'Account verified! Choose your username and profile picture.';
+  } else {
+    state.authMode = 'signin';
+    // Enter Home immediately and hydrate cloud workspace asynchronously
+    loadCloudData(false).catch(() => {});
+    NativeNotificationBridge.syncAuthToTauri(state.session);
+    NativeNotificationBridge.ensurePermissionSilently();
+    NotificationRealtimeManager.ensureConnected();
+    refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+    getUnifiedFeedInstance().syncAuthSession();
+    ensureYukiInitialized(true);
+    if (resolvedUsername) {
+      showToast(`Welcome back, ${resolvedUsername}!`);
+    }
+  }
+}
+
+async function handleNativeGoogleIdTokenResult(payload) {
+  clearTauriOAuthPendingState(false);
+  if (!payload || payload.cancelled) {
+    state.loading = false;
+    state.authInfo = '';
+    renderApp();
+    return;
+  }
+
+  const idToken = String(payload.idToken || '').trim();
+  const rawNonce = String(payload.rawNonce || '').trim();
+  if (payload.fallback || !idToken) {
+    state.loading = false;
+    state.authInfo = '';
+    await startWebOAuthSignIn('google', true);
+    return;
+  }
+
+  state.isGuestMode = false;
+  state.loading = true;
+  state.authError = '';
+  state.authInfo = '';
+  renderApp();
+
+  try {
+    const reqBody = { provider: 'google', id_token: idToken };
+    if (rawNonce) reqBody.nonce = rawNonce;
+    const tokenResp = await fetchViaSupabaseTransport(
+      '/auth/v1/token?grant_type=id_token',
+      'POST',
+      reqBody,
+      '',
+      ''
+    );
+    const tokenText = await tokenResp.text().catch(() => '');
+    let tokenData = {};
+    try { tokenData = JSON.parse(tokenText); } catch (_) {}
+    const sessObj = tokenData.session || tokenData;
+    const accessToken = sessObj?.access_token || '';
+    if (!tokenResp.ok || !accessToken) {
+      const msg =
+        tokenData?.error_description || tokenData?.msg || tokenData?.message || 'Unable to sign in with Google.';
+      if (String(msg).toLowerCase().includes('permanently deleted')) {
+        throw new Error(msg);
+      }
+      state.loading = false;
+      await startWebOAuthSignIn('google', true);
+      return;
+    }
+
+    await finalizeExternalSupabaseAuthSession({
+      accessToken,
+      refreshToken: sessObj.refresh_token || '',
+      expiresIn: Number(sessObj.expires_in || 3600) || 3600,
+      userObj: tokenData.user || sessObj.user || null
+    });
+  } catch (err) {
+    state.authError = err?.message || 'Unable to complete Google sign-in.';
+  } finally {
+    state.loading = false;
+    renderApp();
+  }
+}
+
 async function completePendingWebOAuthCallback(cb) {
   if (!cb) return;
   try {
@@ -3455,85 +3739,12 @@ async function completePendingWebOAuthCallback(cb) {
       userObj = pkceData.user || sessObj.user || null;
     }
 
-    if (!accessToken) {
-      throw new Error('Authentication could not be completed. Please try again.');
-    }
-
-    if (!userObj || !userObj.id) {
-      const userResp = await fetchViaSupabaseTransport('/auth/v1/user', 'GET', undefined, accessToken, '');
-      const userText = await userResp.text().catch(() => '');
-      let parsedUser = {};
-      try { parsedUser = JSON.parse(userText); } catch (_) {}
-      if (!userResp.ok || !parsedUser?.id) {
-        const msg = parsedUser?.msg || parsedUser?.error_description || parsedUser?.message || 'Unable to verify your account session.';
-        throw new Error(msg);
-      }
-      userObj = parsedUser;
-    }
-
-    if (userObj?.user_metadata?.account_deleted === true) {
-      saveSession(null);
-      throw new Error('This account has been permanently deleted.');
-    }
-
-    const userId = String(userObj.id || '').trim();
-    const userEmail = String(userObj.email || '').trim().toLowerCase();
-    const jwtExp = decodeJwtExp(accessToken) || (Math.floor(Date.now() / 1000) + expiresIn);
-
-    const profResp = await fetchViaSupabaseTransport(
-      `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,avatar_key`,
-      'GET',
-      undefined,
+    await finalizeExternalSupabaseAuthSession({
       accessToken,
-      ''
-    ).catch(() => null);
-    let existingProfileRow = null;
-    if (profResp && profResp.ok) {
-      const rows = await profResp.json().catch(() => []);
-      if (Array.isArray(rows) && rows.length > 0) {
-        existingProfileRow = rows[0];
-      }
-    }
-
-    const loadedProfileName = String(existingProfileRow?.username || '').trim();
-    const hasCompletedProfile = !isPlaceholderOrEmailName(loadedProfileName);
-    const metaUsername = String(userObj?.user_metadata?.username || '').trim();
-    const resolvedUsername = hasCompletedProfile
-      ? loadedProfileName
-      : (!isPlaceholderOrEmailName(metaUsername) ? metaUsername : '');
-
-    const needsOnboarding = !hasCompletedProfile && !(
-      !profResp && userObj?.user_metadata?.onboarding_completed === true && !isPlaceholderOrEmailName(metaUsername)
-    );
-
-    saveSession({
-      accessToken,
-      refreshToken: refreshToken || '',
-      expiresAt: jwtExp,
-      userId,
-      email: userEmail,
-      username: resolvedUsername,
-      onboardingCompleted: !needsOnboarding
+      refreshToken,
+      expiresIn,
+      userObj
     });
-
-    if (needsOnboarding) {
-      state.onboardUsername = '';
-      state.onboardAvatarKey = 'avatar_1';
-      state.authMode = 'onboard_username';
-      state.authInfo = 'Account verified! Choose your username and profile picture.';
-    } else {
-      state.authMode = 'signin';
-      await loadCloudData(false);
-      NativeNotificationBridge.syncAuthToTauri(state.session);
-      NativeNotificationBridge.ensurePermissionSilently();
-      NotificationRealtimeManager.ensureConnected();
-      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
-      getUnifiedFeedInstance().syncAuthSession();
-      ensureYukiInitialized(true);
-      if (resolvedUsername) {
-        showToast(`Welcome back, ${resolvedUsername}!`);
-      }
-    }
   } catch (err) {
     state.authError = err?.message || 'Unable to complete sign-in.';
   } finally {
@@ -4340,7 +4551,6 @@ async function loadCloudData(silent = false) {
       }
     }
 
-    await Promise.all([loadCommunityReviews(), refreshUnreadNotificationCount()]);
     const hasUnsavedDetailDraft = Boolean(
       state.tab === 'detail' &&
         state.detailAnime &&
@@ -4368,11 +4578,23 @@ async function loadCloudData(silent = false) {
       Boolean(state.discussion.contextMenu) ||
       window.scrollY > 80 ||
       (document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName));
+
     if (!silent || !hasActiveUserWork) {
       renderApp();
     } else {
       updateCommunityRedDotsInPlace();
     }
+
+    // Hydrate community reviews and unread badges asynchronously without blocking Home/library display
+    Promise.all([loadCommunityReviews(), refreshUnreadNotificationCount()])
+      .then(() => {
+        if (!state.session || state.session.userId !== activeUserId) return;
+        updateCommunityRedDotsInPlace();
+        if (state.tab === 'community' || state.tab === 'taste') {
+          renderApp();
+        }
+      })
+      .catch(() => {});
   } catch (_) {}
 }
 
@@ -4536,7 +4758,7 @@ async function loadCommunityReviews() {
 
     const [profRows, noteLikeRows] = await Promise.all([
       userIds.length > 0
-        ? supabaseRequest(`/rest/v1/profiles?id=in.(${userIds.join(',')})&select=*`).catch(() => [])
+        ? supabaseRequest(`/rest/v1/profiles?id=in.(${userIds.join(',')})&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id`).catch(() => [])
         : Promise.resolve([]),
       noteIds.length > 0
         ? supabaseRequest(`/rest/v1/community_note_likes?note_id=in.(${noteIds.join(',')})&select=note_id,user_id`).catch(() => [])
@@ -7615,7 +7837,7 @@ async function fetchDiscoverCatalog(loadMore = false, options = {}) {
     state.discoverHasNextPage = true;
     state.discoverLoadingMore = false;
     state.discoverLastPageStartIndex = 0;
-    if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom())) {
+    if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom()) && !isAuthScreenActive()) {
       renderApp();
     }
   }
@@ -7682,7 +7904,7 @@ async function fetchDiscoverCatalog(loadMore = false, options = {}) {
         state.discoverHasNextPage = cached.hasNext;
         state.discoverLastPageStartIndex = 0;
         state.isSearching = false;
-        if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom())) {
+        if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom()) && !isAuthScreenActive()) {
           renderApp();
         }
         requestAnimationFrame(() => checkDiscoverInfiniteScroll());
@@ -7976,7 +8198,7 @@ async function fetchDiscoverCatalog(loadMore = false, options = {}) {
           }
           grid.appendChild(frag);
           updateDiscoverFooterDom();
-        } else if (state.tab === 'discover') {
+        } else if (state.tab === 'discover' && !isAuthScreenActive()) {
           renderApp();
         }
       } else {
@@ -7991,7 +8213,7 @@ async function fetchDiscoverCatalog(loadMore = false, options = {}) {
       state.discoverHasNextPage = hasNext;
       state.discoverLastPageStartIndex = 0;
       state.isSearching = false;
-      if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom())) {
+      if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom()) && !isAuthScreenActive()) {
         renderApp();
       }
       if (sourceSucceeded) {
@@ -8006,7 +8228,7 @@ async function fetchDiscoverCatalog(loadMore = false, options = {}) {
     } else {
       state.discoverError = 'Unable to reach the anime catalog right now. Tap Retry to try again.';
       state.isSearching = false;
-      if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom())) {
+      if (!(inPlace && state.tab === 'discover' && updateDiscoverResultsShellDom()) && !isAuthScreenActive()) {
         renderApp();
       }
     }
@@ -18027,9 +18249,10 @@ function getEditorialAuthHeader(mode) {
   };
 }
 
-function renderAuthScreen() {
+function renderAuthScreen({ animateEnter = true, animateView = true } = {}) {
   const mode = state.authMode || 'signin';
   const hdr = getEditorialAuthHeader(mode);
+  const viewAnimCls = animateView ? 'au-animate-view' : '';
   const bannersHtml = `
     ${state.authError ? `<div class="au-auth-banner error">${escapeHtml(state.authError)}</div>` : ''}
     ${state.authInfo ? `<div class="au-auth-banner info">${escapeHtml(state.authInfo)}</div>` : ''}
@@ -18384,8 +18607,12 @@ function renderAuthScreen() {
     `;
   }
 
+  if (viewAnimCls) {
+    bodyHtml = bodyHtml.replace('class="au-auth-view"', `class="au-auth-view ${viewAnimCls}"`);
+  }
+
   return `
-    <div class="au-auth-shell">
+    <div class="au-auth-shell ${animateEnter ? 'au-animate-enter' : ''}">
       <div class="au-auth-phone">
         <div class="au-auth-bg-layer">
           <img
@@ -19922,6 +20149,8 @@ function openFeedChatNotification(messageId = null) {
 
 var appRouterBridge = null;
 
+let lastAuthRenderState = { onAuth: false, mode: null };
+
 function renderApp() {
   if (activeRatingSliderDragCount > 0) {
     deferredRenderAfterSliderDrag = true;
@@ -19973,10 +20202,47 @@ function renderApp() {
   if (((!state.session && !state.isGuestMode) || needsOnboarding) && state.tab !== 'downloads') {
     if (unifiedFeedInstance) unifiedFeedInstance.unmount();
     syncFirstTimeNotifPopupOverlayDOM(true);
-    root.innerHTML = renderAuthScreen();
+    const currentAuthMode = state.authMode || 'signin';
+    const prevAuthScrollTop = document.querySelector('.au-auth-content')?.scrollTop ?? 0;
+    const activeEl = document.activeElement;
+    const focusedAuthInputId =
+      activeEl &&
+      activeEl.id &&
+      activeEl.tagName === 'INPUT' &&
+      activeEl.closest &&
+      activeEl.closest('.au-auth-shell')
+        ? activeEl.id
+        : '';
+    const focusedSelStart = focusedAuthInputId ? activeEl.selectionStart : null;
+    const focusedSelEnd = focusedAuthInputId ? activeEl.selectionEnd : null;
+
+    const animateEnter = !lastAuthRenderState.onAuth;
+    const animateView = !lastAuthRenderState.onAuth || lastAuthRenderState.mode !== currentAuthMode;
+    lastAuthRenderState = { onAuth: true, mode: currentAuthMode };
+
+    root.innerHTML = renderAuthScreen({ animateEnter, animateView });
     bindAuthEvents();
+
+    if (!animateView) {
+      const authContentAfter = document.querySelector('.au-auth-content');
+      if (authContentAfter && prevAuthScrollTop > 0) {
+        authContentAfter.scrollTop = prevAuthScrollTop;
+      }
+    }
+    if (focusedAuthInputId) {
+      const nextInput = document.getElementById(focusedAuthInputId);
+      if (nextInput) {
+        try {
+          nextInput.focus({ preventScroll: true });
+          if (typeof focusedSelStart === 'number' && typeof focusedSelEnd === 'number' && typeof nextInput.setSelectionRange === 'function') {
+            nextInput.setSelectionRange(focusedSelStart, focusedSelEnd);
+          }
+        } catch (_) {}
+      }
+    }
     return;
   }
+  lastAuthRenderState = { onAuth: false, mode: null };
 
   // Preserve live mounted Feed DOM (active YouTube player & chat composer) during background sync renders
   if (state.tab === 'feed' && sameTab && document.getElementById('au-unified-feed-root')) {
@@ -20249,33 +20515,72 @@ function bindAuthEvents() {
     };
   }
 
+  const toggleEditorialPasswordInPlace = (inputId, btnId, stateKey) => {
+    const nextVisible = !state[stateKey];
+    state[stateKey] = nextVisible;
+    const inp = document.getElementById(inputId);
+    const btn = document.getElementById(btnId);
+    if (!inp || !btn) {
+      renderApp();
+      return;
+    }
+    const wrap = inp.closest('.au-input-wrap');
+    const wasFocused = document.activeElement === inp;
+    const selStart = inp.selectionStart;
+    const selEnd = inp.selectionEnd;
+
+    inp.type = nextVisible ? 'text' : 'password';
+    if (nextVisible) {
+      inp.classList.remove('pw-stealth-input');
+      inp.removeAttribute('data-stealth-password');
+      if (wrap) {
+        wrap.classList.remove('pw-stealth-wrap');
+        wrap.querySelector('.pw-stealth-mask')?.remove();
+      }
+    } else {
+      inp.classList.add('pw-stealth-input');
+      inp.setAttribute('data-stealth-password', '1');
+      if (wrap) {
+        wrap.classList.add('pw-stealth-wrap');
+        if (!wrap.querySelector(`.pw-stealth-mask[data-stealth-mask-for="${inputId}"]`)) {
+          const maskEl = document.createElement('div');
+          maskEl.className = 'pw-stealth-mask';
+          maskEl.setAttribute('data-stealth-mask-for', inputId);
+          maskEl.setAttribute('aria-hidden', 'true');
+          maskEl.textContent = '•'.repeat(String(inp.value || '').length);
+          wrap.insertBefore(maskEl, inp);
+        }
+      }
+    }
+    btn.title = nextVisible ? 'Hide Password' : 'Show Password';
+    btn.setAttribute('aria-label', btn.title);
+    btn.innerHTML = nextVisible ? AUTH_ICON_EYE_HIDE_SVG : AUTH_ICON_EYE_SHOW_SVG;
+
+    if (wasFocused) {
+      try {
+        inp.focus({ preventScroll: true });
+        if (typeof selStart === 'number' && typeof selEnd === 'number' && typeof inp.setSelectionRange === 'function') {
+          inp.setSelectionRange(selStart, selEnd);
+        }
+      } catch (_) {}
+    }
+  };
+
   const btnTogglePass = document.getElementById('btn-toggle-pass');
   if (btnTogglePass) {
-    btnTogglePass.onclick = () => {
-      state.showPassword = !state.showPassword;
-      renderApp();
-    };
+    btnTogglePass.onclick = () => toggleEditorialPasswordInPlace('inp-pass', 'btn-toggle-pass', 'showPassword');
   }
   const btnToggleConfirmPass = document.getElementById('btn-toggle-confirm-pass');
   if (btnToggleConfirmPass) {
-    btnToggleConfirmPass.onclick = () => {
-      state.showConfirmPassword = !state.showConfirmPassword;
-      renderApp();
-    };
+    btnToggleConfirmPass.onclick = () => toggleEditorialPasswordInPlace('inp-confirm-pass', 'btn-toggle-confirm-pass', 'showConfirmPassword');
   }
   const btnToggleResetPass = document.getElementById('btn-toggle-reset-pass');
   if (btnToggleResetPass) {
-    btnToggleResetPass.onclick = () => {
-      state.showResetPassword = !state.showResetPassword;
-      renderApp();
-    };
+    btnToggleResetPass.onclick = () => toggleEditorialPasswordInPlace('inp-reset-new-pass', 'btn-toggle-reset-pass', 'showResetPassword');
   }
   const btnToggleResetConfirmPass = document.getElementById('btn-toggle-reset-confirm-pass');
   if (btnToggleResetConfirmPass) {
-    btnToggleResetConfirmPass.onclick = () => {
-      state.showResetConfirmPassword = !state.showResetConfirmPassword;
-      renderApp();
-    };
+    btnToggleResetConfirmPass.onclick = () => toggleEditorialPasswordInPlace('inp-reset-confirm-pass', 'btn-toggle-reset-confirm-pass', 'showResetConfirmPassword');
   }
 
   const btnSwitchMode = document.getElementById('btn-switch-auth-mode');
@@ -20644,7 +20949,13 @@ function bindAuthEvents() {
               state.onboardAvatarKey = 'avatar_1';
               state.authMode = 'onboard_username';
             } else {
-              await loadCloudData();
+              // Enter Home immediately and hydrate cloud workspace asynchronously
+              loadCloudData(false).catch(() => {});
+              NativeNotificationBridge.syncAuthToTauri(state.session);
+              NativeNotificationBridge.ensurePermissionSilently();
+              NotificationRealtimeManager.ensureConnected();
+              getUnifiedFeedInstance().syncAuthSession();
+              ensureYukiInitialized(true);
             }
           } catch (signInErr) {
             const msg = String(signInErr.message || '');
@@ -26466,6 +26777,9 @@ if (typeof window !== 'undefined') {
 
   window.__onAnimeNativeOAuthCallback = (callbackUrl) => {
     handleNativeOAuthCallbackUrl(callbackUrl);
+  };
+  window.__onAnimeNativeGoogleIdToken = (payload) => {
+    handleNativeGoogleIdTokenResult(payload);
   };
   window.__onAnimeNativeNotifPermChanged = (statusStr) => {
     handleNativePermissionStateSync(statusStr);
