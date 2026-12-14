@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
@@ -1905,11 +1907,99 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         return urlRes
     }
 
+    fun beginNativeGoogleSignIn() {
+        _authError.value = null
+        _pendingEmailVerification.value = null
+        isAwaitingExternalOAuth = false
+        _isAuthLoading.value = true
+    }
+
+    fun cancelExternalOAuth(message: String? = null) {
+        isAwaitingExternalOAuth = false
+        isProcessingAuthCallback = false
+        _isAuthLoading.value = false
+        if (!message.isNullOrBlank()) {
+            _authError.value = message
+        }
+    }
+
     fun reportOAuthLaunchFailure(message: String) {
         isAwaitingExternalOAuth = false
         isProcessingAuthCallback = false
         _isAuthLoading.value = false
         _authError.value = message
+    }
+
+    fun completeGoogleIdTokenSignIn(
+        idToken: String,
+        rawNonce: String,
+        onFallbackToBrowser: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            isProcessingAuthCallback = true
+            _isAuthLoading.value = true
+            _authError.value = null
+            try {
+                supabaseAuth.signInWithGoogleIdToken(idToken, rawNonce).onSuccess { session ->
+                    finalizeVerifiedExternalSession(session)
+                }.onFailure { err ->
+                    val clean = ErrorSanitizer.sanitize(err, "")
+                    if (clean.contains("permanently deleted", ignoreCase = true)) {
+                        _authError.value = clean
+                    } else {
+                        onFallbackToBrowser()
+                    }
+                }
+            } finally {
+                isProcessingAuthCallback = false
+                if (!isAwaitingExternalOAuth) {
+                    _isAuthLoading.value = false
+                }
+            }
+        }
+    }
+
+    private suspend fun finalizeVerifiedExternalSession(session: AuthSession) {
+        _pendingEmailVerification.value = null
+        _isLocalPreviewMode.value = false
+        _needsInviteRedemption.value = false
+        val profileRes = supabaseDb.fetchCurrentProfile(session)
+        val existingProfile = profileRes.getOrNull()
+        val needsOnboarding = if (profileRes.isSuccess) {
+            !hasCompletedProfile(existingProfile)
+        } else {
+            !session.onboardingCompleted || !hasCompletedProfile(existingProfile)
+        }
+        if (needsOnboarding) {
+            _authSession.value = session.copy(onboardingCompleted = false)
+            _pendingOnboardingUsername.value = ""
+            _userProfile.value = existingProfile
+            _onboardingStage.value = OnboardingStage.USERNAME
+            _userMessage.value = "Account verified! Choose your unique username."
+        } else {
+            val resolvedName = existingProfile?.username.orEmpty().ifBlank { session.pendingUsername }
+            val resolvedAvatar = existingProfile?.avatarKey.orEmpty().ifBlank { session.pendingAvatarKey.ifBlank { BuiltInAvatar.AVATAR_1.key } }
+            val completedSession = session.copy(
+                pendingUsername = resolvedName,
+                pendingAvatarKey = resolvedAvatar,
+                onboardingCompleted = true
+            )
+            supabaseAuth.saveSession(completedSession)
+            if (existingProfile != null) {
+                supabaseAuth.cacheProfileSnapshot(existingProfile.username, existingProfile.avatarKey)
+            }
+            _authSession.value = completedSession
+            _onboardingStage.value = OnboardingStage.NONE
+            _userProfile.value = existingProfile
+            pendingSignUpEmail = null
+            pendingSignUpPassword = null
+            loadAuthenticatedWorkspace(completedSession)
+            _userMessage.value = if (resolvedName.isNotBlank()) {
+                "Welcome back, $resolvedName!"
+            } else {
+                "Welcome to ANIME UNIVERSE."
+            }
+        }
     }
 
     fun handleDeepLinkUri(uri: Uri?, allowAnyScheme: Boolean = false) {
@@ -1932,47 +2022,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 supabaseAuth.handleAuthCallbackUri(uri).onSuccess { outcome ->
                     when (outcome) {
                         is AuthCallbackOutcome.VerifiedSession -> {
-                            val session = outcome.session
-                            _pendingEmailVerification.value = null
-                            _isLocalPreviewMode.value = false
-                            _needsInviteRedemption.value = false
-                            val profileRes = supabaseDb.fetchCurrentProfile(session)
-                            val existingProfile = profileRes.getOrNull()
-                            val needsOnboarding = if (profileRes.isSuccess) {
-                                !hasCompletedProfile(existingProfile)
-                            } else {
-                                !session.onboardingCompleted || !hasCompletedProfile(existingProfile)
-                            }
-                            if (needsOnboarding) {
-                                _authSession.value = session.copy(onboardingCompleted = false)
-                                _pendingOnboardingUsername.value = ""
-                                _userProfile.value = existingProfile
-                                _onboardingStage.value = OnboardingStage.USERNAME
-                                _userMessage.value = "Account verified! Choose your unique username."
-                            } else {
-                                val resolvedName = existingProfile?.username.orEmpty().ifBlank { session.pendingUsername }
-                                val resolvedAvatar = existingProfile?.avatarKey.orEmpty().ifBlank { session.pendingAvatarKey.ifBlank { BuiltInAvatar.AVATAR_1.key } }
-                                val completedSession = session.copy(
-                                    pendingUsername = resolvedName,
-                                    pendingAvatarKey = resolvedAvatar,
-                                    onboardingCompleted = true
-                                )
-                                supabaseAuth.saveSession(completedSession)
-                                if (existingProfile != null) {
-                                    supabaseAuth.cacheProfileSnapshot(existingProfile.username, existingProfile.avatarKey)
-                                }
-                                _authSession.value = completedSession
-                                _onboardingStage.value = OnboardingStage.NONE
-                                _userProfile.value = existingProfile
-                                pendingSignUpEmail = null
-                                pendingSignUpPassword = null
-                                loadAuthenticatedWorkspace(completedSession)
-                                _userMessage.value = if (resolvedName.isNotBlank()) {
-                                    "Welcome back, $resolvedName!"
-                                } else {
-                                    "Welcome to ANIME UNIVERSE."
-                                }
-                            }
+                            finalizeVerifiedExternalSession(outcome.session)
                         }
                         is AuthCallbackOutcome.PasswordRecoverySession -> {
                             _authSession.value = outcome.session
@@ -2031,6 +2081,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { supabaseDb.unregisterDeviceToken(current, deviceId) }
             }
             supabaseAuth.signOut(current)
+            runCatching {
+                CredentialManager.create(getApplication()).clearCredentialState(ClearCredentialStateRequest())
+            }
             repository.clearUserTrackingStateOnly()
             dirtyPendingSyncIds.clear()
             activeOwnerKey = null

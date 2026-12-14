@@ -18236,13 +18236,15 @@ function renderAuthScreen() {
           <div class="au-auth-bg-fade"></div>
         </div>
         <main class="au-auth-content">
-          <div class="au-auth-header">
-            <h1 class="au-welcome-title">
-              <span>${hdr.titleHtml}</span>
-            </h1>
-            <p class="au-welcome-sub">${hdr.sub}</p>
+          <div class="au-auth-inner">
+            <div class="au-auth-header">
+              <h1 class="au-welcome-title">
+                <span>${hdr.titleHtml}</span>
+              </h1>
+              <p class="au-welcome-sub">${hdr.sub}</p>
+            </div>
+            ${bodyHtml}
           </div>
-          ${bodyHtml}
         </main>
       </div>
     </div>

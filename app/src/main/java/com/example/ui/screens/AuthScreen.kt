@@ -1,8 +1,15 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.MutableContextWrapper
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -39,11 +46,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +67,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
+import com.example.auth.SupabaseAuthService
+import com.example.config.AppConfig
 import com.example.model.BuiltInAvatar
 import com.example.ui.theme.AuthCanvasBlack
 import com.example.ui.theme.AuthGoldAccent
@@ -69,7 +85,11 @@ import com.example.ui.theme.SoraDisplayFamily
 import com.example.util.ErrorSanitizer
 import com.example.viewmodel.AnimeViewModel
 import com.example.viewmodel.OnboardingStage
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class AuthSubView {
     LOGIN,
@@ -143,16 +163,84 @@ fun AuthScreen(
         }
     }
 
+    val coroutineScope = rememberCoroutineScope()
+    val googleWebClientId = remember(context) { AppConfig.resolveGoogleWebClientId(context) }
+
     fun launchOAuthProvider(provider: String) {
         localValidationError = null
         viewModel.beginOAuthSignIn(provider).onSuccess { authUrl ->
-            runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-            }.onFailure {
+            if (!launchOAuthCustomTab(context, authUrl)) {
                 viewModel.reportOAuthLaunchFailure("No browser app found to complete sign-in.")
+            }
+        }
+    }
+
+    fun launchGoogleSignIn() {
+        localValidationError = null
+        val activity = context.findActivity()
+        if (googleWebClientId.isBlank() || activity == null) {
+            launchOAuthProvider("google")
+            return
+        }
+        viewModel.beginNativeGoogleSignIn()
+        coroutineScope.launch {
+            val rawNonce = SupabaseAuthService.generatePkceVerifier()
+            val hashedNonce = SupabaseAuthService.sha256HexExact(rawNonce)
+            val credentialManager = CredentialManager.create(context)
+            val activityContext = MutableContextWrapper(activity)
+
+            val response = runCatching {
+                val authorizedOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(true)
+                    .setServerClientId(googleWebClientId)
+                    .setAutoSelectEnabled(false)
+                    .setNonce(hashedNonce)
+                    .build()
+                credentialManager.getCredential(
+                    request = GetCredentialRequest.Builder()
+                        .addCredentialOption(authorizedOption)
+                        .build(),
+                    context = activityContext
+                )
+            }.recoverCatching { firstErr ->
+                if (firstErr is NoCredentialException) {
+                    val signInOption = GetSignInWithGoogleOption.Builder(googleWebClientId)
+                        .setNonce(hashedNonce)
+                        .build()
+                    credentialManager.getCredential(
+                        request = GetCredentialRequest.Builder()
+                            .addCredentialOption(signInOption)
+                            .build(),
+                        context = activityContext
+                    )
+                } else {
+                    throw firstErr
+                }
+            }
+
+            response.onSuccess { credResponse ->
+                val cred = credResponse.credential
+                val idToken = if (cred is CustomCredential &&
+                    cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    runCatching { GoogleIdTokenCredential.createFrom(cred.data).idToken }.getOrNull()
+                } else null
+
+                if (!idToken.isNullOrBlank()) {
+                    viewModel.completeGoogleIdTokenSignIn(
+                        idToken = idToken,
+                        rawNonce = rawNonce,
+                        onFallbackToBrowser = { launchOAuthProvider("google") }
+                    )
+                } else {
+                    launchOAuthProvider("google")
+                }
+            }.onFailure { err ->
+                if (err is GetCredentialCancellationException) {
+                    viewModel.cancelExternalOAuth()
+                } else {
+                    launchOAuthProvider("google")
+                }
             }
         }
     }
@@ -240,15 +328,15 @@ fun AuthScreen(
                                     .padding(
                                         start = 32.dp,
                                         end = 32.dp,
-                                        top = 36.dp,
+                                        top = 24.dp,
                                         bottom = 24.dp
                                     ),
-                                verticalArrangement = Arrangement.SpaceBetween
+                                verticalArrangement = Arrangement.Center
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     AuthDynamicHeader(activeView = activeView)
 
-                                    Spacer(modifier = Modifier.height(30.dp))
+                                    Spacer(modifier = Modifier.height(24.dp))
 
                                     AnimatedContent(
                                         targetState = activeView,
@@ -293,7 +381,7 @@ fun AuthScreen(
                                                             }
                                                         }
                                                     },
-                                                    onGoogleSignIn = { launchOAuthProvider("google") },
+                                                    onGoogleSignIn = { launchGoogleSignIn() },
                                                     onDiscordSignIn = { launchOAuthProvider("discord") }
                                                 )
                                             }
@@ -955,7 +1043,7 @@ private fun AuthFooterSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 28.dp),
+            .padding(top = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         when (activeView) {
@@ -1043,5 +1131,51 @@ private fun AuthFooterSection(
                 )
             }
         }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun launchOAuthCustomTab(context: Context, authUrl: String): Boolean {
+    val uri = Uri.parse(authUrl)
+    val preferredPkg = runCatching {
+        CustomTabsClient.getPackageName(
+            context,
+            listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.sec.android.app.sbrowser"),
+            true
+        ) ?: CustomTabsClient.getPackageName(context, null, false)
+    }.getOrNull()
+
+    return runCatching {
+        val darkScheme = CustomTabColorSchemeParams.Builder()
+            .setToolbarColor(AuthCanvasBlack.toArgb())
+            .setNavigationBarColor(AuthCanvasBlack.toArgb())
+            .build()
+        val customTabsIntent = CustomTabsIntent.Builder()
+            .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+            .setDefaultColorSchemeParams(darkScheme)
+            .setShowTitle(true)
+            .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+            .build()
+        if (!preferredPkg.isNullOrBlank()) {
+            customTabsIntent.intent.`package` = preferredPkg
+        }
+        if (context !is Activity) {
+            customTabsIntent.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        customTabsIntent.launchUrl(context, uri)
+        true
+    }.getOrElse {
+        runCatching {
+            val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(fallbackIntent)
+            true
+        }.getOrDefault(false)
     }
 }

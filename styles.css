@@ -1710,7 +1710,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   flex: 1;
   display: flex;
   flex-direction: column;
-  padding: max(48px, env(safe-area-inset-top, 24px) + 28px) 32px max(24px, env(safe-area-inset-bottom, 16px) + 12px);
+  padding: max(28px, env(safe-area-inset-top, 16px) + 14px) 32px max(24px, env(safe-area-inset-bottom, 16px) + 12px);
   overflow-y: auto;
   scrollbar-width: none;
 }
@@ -1719,8 +1719,15 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   display: none;
 }
 
+.au-auth-inner {
+  margin: auto 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
 .au-auth-header {
-  margin-bottom: 34px;
+  margin-bottom: 24px;
   animation: auFadeDown 0.8s var(--au-ease) both;
 }
 
@@ -1752,7 +1759,6 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 .au-auth-view {
   display: flex;
   flex-direction: column;
-  flex: 1;
   animation: auFadeInView 0.35s var(--au-ease) both;
 }
 
@@ -2014,13 +2020,13 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 }
 
 .au-auth-spacer {
-  flex: 1;
-  min-height: 28px;
+  height: 24px;
+  flex: 0 0 auto;
 }
 
 .au-auth-footer {
   text-align: center;
-  padding-top: 8px;
+  padding-top: 4px;
 }
 
 .au-signup-row {

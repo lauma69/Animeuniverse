@@ -1,5 +1,6 @@
 package com.example.config
 
+import android.content.Context
 import com.example.BuildConfig
 
 object AppConfig {
@@ -52,4 +53,21 @@ object AppConfig {
 
     val isSupabaseConfigured: Boolean
         get() = isValidUrl(supabaseUrl) && isValidKey(supabaseAnonKey)
+
+    fun resolveGoogleWebClientId(context: Context): String {
+        val fromEnv = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
+        if (fromEnv.endsWith(".apps.googleusercontent.com", ignoreCase = true) &&
+            !fromEnv.contains("your-", ignoreCase = true)
+        ) {
+            return fromEnv
+        }
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (resId != 0) {
+            val fromRes = runCatching { context.getString(resId).trim() }.getOrDefault("")
+            if (fromRes.endsWith(".apps.googleusercontent.com", ignoreCase = true)) {
+                return fromRes
+            }
+        }
+        return ""
+    }
 }

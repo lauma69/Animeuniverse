@@ -70,6 +70,12 @@ class SupabaseAuthService(context: Context) {
             return digest.joinToString("") { "%02x".format(it) }
         }
 
+        fun sha256HexExact(raw: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(raw.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
         fun formatRemainingMinutes(seconds: Long): String {
             val mins = ((seconds + 59L) / 60L).coerceAtLeast(1L)
             return if (mins == 1L) "1 minute" else "$mins minutes"
@@ -104,7 +110,7 @@ class SupabaseAuthService(context: Context) {
             }
         }
 
-        internal fun generatePkceVerifier(): String {
+        fun generatePkceVerifier(): String {
             val bytes = ByteArray(32)
             SecureRandom().nextBytes(bytes)
             return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
@@ -547,6 +553,54 @@ class SupabaseAuthService(context: Context) {
             }
         } catch (e: Exception) {
             Result.failure(Exception(ErrorSanitizer.sanitize(e, "Unable to sign in right now. Please try again.")))
+        }
+    }
+
+    suspend fun signInWithGoogleIdToken(
+        idToken: String,
+        rawNonce: String
+    ): Result<AuthSession> = withContext(Dispatchers.IO) {
+        if (!AppConfig.isSupabaseConfigured) {
+            return@withContext Result.failure(
+                IllegalStateException("Cloud account service is currently unavailable.")
+            )
+        }
+        try {
+            val payload = JSONObject()
+                .put("provider", "google")
+                .put("id_token", idToken)
+                .apply {
+                    if (rawNonce.isNotBlank()) put("nonce", rawNonce)
+                }
+
+            val request = Request.Builder()
+                .url("${AppConfig.supabaseUrl}/auth/v1/token?grant_type=id_token")
+                .addHeader("apikey", AppConfig.supabaseAnonKey)
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        Exception(parseErrorMessage(body, "Unable to sign in with Google right now."))
+                    )
+                }
+                val json = JSONObject(body)
+                val userObj = json.optJSONObject("user") ?: json.optJSONObject("session")?.optJSONObject("user")
+                val meta = userObj?.optJSONObject("user_metadata")
+                if (meta?.optBoolean("account_deleted", false) == true) {
+                    return@withContext Result.failure(
+                        Exception("This account has been permanently deleted.")
+                    )
+                }
+                val session = parseSession(json, userObj?.optString("email", "").orEmpty())
+                saveSession(session)
+                Result.success(session)
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(ErrorSanitizer.sanitize(e, "Unable to sign in with Google right now. Please try again.")))
         }
     }
 
