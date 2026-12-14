@@ -512,9 +512,22 @@ function slugFromPath(path) {
   return base.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 96) || 'yuki_neutral';
 }
 
-function readLocalSettings() {
+function getActiveYukiUserId() {
   try {
-    const raw = safeStorageGet(YUKI_SETTINGS_LOCAL_KEY);
+    return String(yukiStore?.bridge?.getSession?.()?.userId || yukiStore?.initializedForUserId || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function getScopedStorageKey(baseKey, userId = getActiveYukiUserId()) {
+  const cleanId = String(userId || '').trim();
+  return cleanId ? `${baseKey}:${cleanId}` : `${baseKey}:guest`;
+}
+
+function readLocalSettings(userId = getActiveYukiUserId()) {
+  try {
+    const raw = safeStorageGet(getScopedStorageKey(YUKI_SETTINGS_LOCAL_KEY, userId));
     if (!raw) return { ...DEFAULT_SETTINGS };
     return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) || {}) };
   } catch {
@@ -522,15 +535,15 @@ function readLocalSettings() {
   }
 }
 
-function writeLocalSettings(settings) {
+function writeLocalSettings(settings, userId = getActiveYukiUserId()) {
   try {
-    safeStorageSet(YUKI_SETTINGS_LOCAL_KEY, JSON.stringify(settings));
+    safeStorageSet(getScopedStorageKey(YUKI_SETTINGS_LOCAL_KEY, userId), JSON.stringify(settings));
   } catch (_) {}
 }
 
-function readPersistedChatMessages() {
+function readPersistedChatMessages(userId = getActiveYukiUserId()) {
   try {
-    const raw = safeStorageGet(YUKI_CHAT_HISTORY_KEY);
+    const raw = safeStorageGet(getScopedStorageKey(YUKI_CHAT_HISTORY_KEY, userId));
     if (!raw) return [];
     const arr = JSON.parse(raw);
     if (!Array.isArray(arr) || !arr.length) return [];
@@ -558,7 +571,7 @@ function readPersistedChatMessages() {
   }
 }
 
-function persistChatMessages(messages) {
+function persistChatMessages(messages, userId = getActiveYukiUserId()) {
   try {
     const compact = (messages || []).slice(-YUKI_MAX_PERSISTED_MESSAGES).map((m) => ({
       id: m.id,
@@ -576,11 +589,13 @@ function persistChatMessages(messages) {
       isProactive: Boolean(m.isProactive),
       showLanguagePicker: Boolean(m.showLanguagePicker)
     }));
-    safeStorageSet(YUKI_CHAT_HISTORY_KEY, JSON.stringify(compact));
+    safeStorageSet(getScopedStorageKey(YUKI_CHAT_HISTORY_KEY, userId), JSON.stringify(compact));
   } catch (_) {}
 }
 
-function clearPersistedChatMessages() {
+function clearPersistedChatMessages(userId = getActiveYukiUserId()) {
+  safeStorageRemove(getScopedStorageKey(YUKI_CHAT_HISTORY_KEY, userId));
+  // Ensure legacy unscoped key cannot leak between accounts
   safeStorageRemove(YUKI_CHAT_HISTORY_KEY);
 }
 
@@ -1307,8 +1322,40 @@ export function dismissYukiProactiveBanner() {
   yukiStore.proactiveBanner = null;
 }
 
+export function resetYukiUserSessionState(nextUserId = null) {
+  const cleanId = nextUserId ? String(nextUserId).trim() : null;
+  yukiStore.initializedForUserId = cleanId;
+  yukiStore.checkedProactiveThisSession = false;
+  yukiStore.proactiveBanner = null;
+  yukiStore.isSending = false;
+  yukiStore.lastSentText = '';
+  yukiStore.lastSentAt = 0;
+  yukiStore.memory = normalizeStructuredMemory(DEFAULT_MEMORY);
+  const nextSettings = readLocalSettings(cleanId || '');
+  yukiStore.settings = nextSettings;
+  const restored = readPersistedChatMessages(cleanId || '');
+  const nextMessages = restored.length ? restored : buildInitialYukiMessages(nextSettings.preferred_language);
+  yukiStore.messages = nextMessages;
+  const tailBot = [...nextMessages].reverse().find((m) => !m.isUser);
+  yukiStore.emotion = tailBot?.emotion || (nextSettings.preferred_language ? 'smug' : 'curious');
+  yukiStore.expressionId = tailBot?.expressionId || (nextSettings.preferred_language ? 'smug' : 'curious');
+  yukiStore.expressionUrl = tailBot?.expressionUrl || resolveYukiExpressionUrl(yukiStore.expressionId, yukiStore.emotion);
+  safeStorageRemove(YUKI_CHAT_HISTORY_KEY);
+  safeStorageRemove(YUKI_SETTINGS_LOCAL_KEY);
+}
+
+export function syncYukiUserIsolation() {
+  const currentUserId = String(yukiStore.bridge?.getSession?.()?.userId || '').trim() || null;
+  if ((yukiStore.initializedForUserId || null) !== currentUserId) {
+    resetYukiUserSessionState(currentUserId);
+    return true;
+  }
+  return false;
+}
+
 export function registerYukiBridge(bridge) {
   yukiStore.bridge = bridge;
+  syncYukiUserIsolation();
 }
 
 async function listBucketRecursive(baseUrl, anonKey, token, bucket, prefix = '', depth = 0, out = [], seen = new Set()) {
@@ -1452,6 +1499,7 @@ export function ensureYukiInitialized(force = false) {
     const baseUrl = bridge.getBaseUrl?.() || '';
     const anonKey = bridge.getAnonKey?.() || '';
     const session = bridge.getSession?.() || null;
+    syncYukiUserIsolation();
 
     // 1. Hydrate expression catalog from localStorage first (zero Supabase calls!)
     if (!yukiStore.expressions.length) {
@@ -1531,7 +1579,8 @@ export function ensureYukiInitialized(force = false) {
     yukiStore.expressionUrl = resolveYukiExpressionUrl(yukiStore.expressionId, yukiStore.emotion);
 
     // 2. Fetch user's private settings, memory & server recent_context when online
-    if (session?.accessToken && isBrowserOnline() && (force || yukiStore.initializedForUserId !== session.userId)) {
+    const shouldFetchUserState = Boolean(session?.accessToken && isBrowserOnline() && (force || yukiStore.initializedForUserId !== session.userId || (yukiStore.messages.length <= 1 && yukiStore.memory.last_updated === '')));
+    if (shouldFetchUserState) {
       yukiStore.initializedForUserId = session.userId;
       try {
         const stateRes = await fetchWithTimeout(
@@ -1629,12 +1678,12 @@ export async function checkYukiProactive() {
   const bridge = yukiStore.bridge;
   const session = bridge?.getSession?.();
   if (!session?.accessToken || !yukiStore.settings.enabled || !yukiStore.settings.proactive_enabled || !isBrowserOnline()) return;
-  const lastCheck = Number(safeStorageGet(YUKI_PROACTIVE_TS_KEY) || 0);
+  const lastCheck = Number(safeStorageGet(getScopedStorageKey(YUKI_PROACTIVE_TS_KEY, session.userId)) || 0);
   if (Date.now() - lastCheck < YUKI_PROACTIVE_COOLDOWN_MS) return;
   const baseUrl = bridge.getBaseUrl?.() || '';
   const anonKey = bridge.getAnonKey?.() || '';
   if (!baseUrl) return;
-  safeStorageSet(YUKI_PROACTIVE_TS_KEY, String(Date.now()));
+  safeStorageSet(getScopedStorageKey(YUKI_PROACTIVE_TS_KEY, session.userId), String(Date.now()));
 
   try {
     const res = await fetchWithTimeout(
@@ -3261,6 +3310,7 @@ async function sendYukiChatMessage(rawText) {
 
   const bridge = yukiStore.bridge;
   const session = bridge?.getSession?.();
+  syncYukiUserIsolation();
 
   if (!yukiStore.expressions.length) {
     ensureYukiInitialized(false);
@@ -4372,6 +4422,8 @@ export const __yukiTestExports = {
   isBrowserOnline,
   warmYukiExpressionCache,
   ensureYukiInitialized,
+  resetYukiUserSessionState,
+  syncYukiUserIsolation,
   sendYukiChatMessage,
   updateYukiMemory,
   normalizeStructuredMemory,

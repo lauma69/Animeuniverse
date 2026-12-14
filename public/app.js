@@ -1120,11 +1120,13 @@ const state = {
   },
 
   // Auth State
-  authMode: 'signin', // 'signin' | 'signup' | 'verify_otp' | 'forgot_otp' | 'onboard_username' | 'onboard_avatar'
+  authMode: 'signin', // 'signin' | 'signup' | 'verify_otp' | 'forgot_email' | 'forgot_otp' | 'onboard_username' | 'onboard_avatar'
   identifier: '',
+  forgotEmail: '',
   password: '',
   confirmPassword: '',
   showPassword: false,
+  showConfirmPassword: false,
   showResetPassword: false,
   showResetConfirmPassword: false,
   pendingVerifyEmail: '',
@@ -3089,6 +3091,296 @@ async function resolveLoginIdentifier(identifier) {
   return text;
 }
 
+const WEB_OAUTH_PKCE_STORAGE_KEY = 'au_oauth_pkce_v1';
+
+function base64UrlEncodeBytes(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function generateWebPkceVerifier() {
+  const bytes = new Uint8Array(32);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return base64UrlEncodeBytes(bytes);
+}
+
+async function computeWebPkceChallenge(verifier) {
+  if (typeof window === 'undefined' || !window.crypto?.subtle) return '';
+  const encoded = new TextEncoder().encode(String(verifier || ''));
+  const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+  return base64UrlEncodeBytes(new Uint8Array(digest));
+}
+
+function buildWebOAuthRedirectTo() {
+  if (typeof window === 'undefined' || !window.location) return '';
+  const origin = String(window.location.origin || '').trim();
+  const pathname = String(window.location.pathname || '/').trim() || '/';
+  const curParams = new URLSearchParams(window.location.search || '');
+  const cleanParams = new URLSearchParams();
+  if (curParams.get('tauri') === '1') {
+    cleanParams.set('tauri', '1');
+  }
+  const qs = cleanParams.toString();
+  return `${origin}${pathname}${qs ? `?${qs}` : ''}`;
+}
+
+async function buildWebOAuthAuthorizeUrl(provider) {
+  const cleanProvider = String(provider || '').trim().toLowerCase();
+  if (cleanProvider !== 'google' && cleanProvider !== 'discord') {
+    throw new Error('Unsupported sign-in provider.');
+  }
+  const baseUrl = getVaultBaseUrl();
+  const redirectTo = buildWebOAuthRedirectTo();
+  const params = new URLSearchParams({
+    provider: cleanProvider,
+    redirect_to: redirectTo
+  });
+
+  try {
+    if (typeof window !== 'undefined' && window.crypto?.subtle) {
+      const verifier = generateWebPkceVerifier();
+      const challenge = await computeWebPkceChallenge(verifier);
+      if (challenge) {
+        const record = JSON.stringify({
+          verifier,
+          provider: cleanProvider,
+          createdAt: Date.now()
+        });
+        try { sessionStorage.setItem(WEB_OAUTH_PKCE_STORAGE_KEY, record); } catch (_) {}
+        try { localStorage.setItem(WEB_OAUTH_PKCE_STORAGE_KEY, record); } catch (_) {}
+        params.set('code_challenge', challenge);
+        params.set('code_challenge_method', 'S256');
+      }
+    }
+  } catch (_) {}
+
+  return `${baseUrl}/auth/v1/authorize?${params.toString()}`;
+}
+
+async function startWebOAuthSignIn(provider) {
+  if (state.loading) return;
+  state.authError = '';
+  state.authInfo = '';
+  state.loading = true;
+  renderApp();
+  try {
+    const url = await buildWebOAuthAuthorizeUrl(provider);
+    window.location.assign(url);
+  } catch (err) {
+    state.loading = false;
+    state.authError = err?.message || 'Unable to start sign-in right now.';
+    renderApp();
+  }
+}
+
+function consumeStoredWebPkceVerifier() {
+  let raw = '';
+  try { raw = sessionStorage.getItem(WEB_OAUTH_PKCE_STORAGE_KEY) || ''; } catch (_) {}
+  if (!raw) {
+    try { raw = localStorage.getItem(WEB_OAUTH_PKCE_STORAGE_KEY) || ''; } catch (_) {}
+  }
+  try { sessionStorage.removeItem(WEB_OAUTH_PKCE_STORAGE_KEY); } catch (_) {}
+  try { localStorage.removeItem(WEB_OAUTH_PKCE_STORAGE_KEY); } catch (_) {}
+  if (!raw) return '';
+  try {
+    const parsed = JSON.parse(raw);
+    const createdAt = Number(parsed?.createdAt || 0);
+    if (createdAt && Date.now() - createdAt > 15 * 60 * 1000) return '';
+    return String(parsed?.verifier || '').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+function parseOAuthCallbackLocation(searchStr, hashStr) {
+  const query = new URLSearchParams(String(searchStr || '').replace(/^\?/, ''));
+  const rawHash = String(hashStr || '').replace(/^#/, '');
+  const hashParams =
+    rawHash && !rawHash.startsWith('/') ? new URLSearchParams(rawHash) : new URLSearchParams();
+
+  const errorCode = hashParams.get('error') || query.get('error') || '';
+  const errorDesc = hashParams.get('error_description') || query.get('error_description') || '';
+  const code = query.get('code') || hashParams.get('code') || '';
+  const accessToken = hashParams.get('access_token') || query.get('access_token') || '';
+  const refreshToken = hashParams.get('refresh_token') || query.get('refresh_token') || '';
+  const expiresIn = Number(hashParams.get('expires_in') || query.get('expires_in') || 3600) || 3600;
+  const type = hashParams.get('type') || query.get('type') || '';
+
+  const hasCallback = Boolean(errorCode || errorDesc || code || accessToken);
+  if (!hasCallback) return null;
+  return {
+    errorCode,
+    errorDesc,
+    code,
+    accessToken,
+    refreshToken,
+    expiresIn,
+    type
+  };
+}
+
+function extractPendingWebOAuthCallback() {
+  if (typeof window === 'undefined' || !window.location) return null;
+  const parsed = parseOAuthCallbackLocation(window.location.search, window.location.hash);
+  if (!parsed) return null;
+
+  try {
+    const cleanParams = new URLSearchParams(window.location.search || '');
+    ['code', 'error', 'error_code', 'error_description', 'access_token', 'refresh_token', 'expires_in', 'expires_at', 'token_type', 'provider_token', 'provider_refresh_token', 'type', 'state'].forEach((k) => {
+      cleanParams.delete(k);
+    });
+    const qs = cleanParams.toString();
+    const cleanUrl = `${window.location.pathname || '/'}${qs ? `?${qs}` : ''}`;
+    window.history.replaceState(null, '', cleanUrl);
+  } catch (_) {}
+
+  state.isGuestMode = false;
+  state.loading = true;
+  state.authError = '';
+  state.authInfo = '';
+  return parsed;
+}
+
+async function completePendingWebOAuthCallback(cb) {
+  if (!cb) return;
+  try {
+    if (cb.errorCode || cb.errorDesc) {
+      const lowerCode = String(cb.errorCode || '').toLowerCase();
+      const lowerDesc = String(cb.errorDesc || '').toLowerCase();
+      if (lowerCode === 'access_denied' || lowerDesc.includes('access_denied') || lowerDesc.includes('cancel')) {
+        throw new Error('Sign-in was cancelled.');
+      }
+      throw new Error(String(cb.errorDesc || cb.errorCode).replace(/\+/g, ' '));
+    }
+
+    let accessToken = cb.accessToken;
+    let refreshToken = cb.refreshToken;
+    let expiresIn = cb.expiresIn || 3600;
+    let userObj = null;
+
+    if (!accessToken && cb.code) {
+      const codeVerifier = consumeStoredWebPkceVerifier();
+      if (!codeVerifier) {
+        throw new Error('Your sign-in session expired before completion. Please try Google or Discord again.');
+      }
+      const pkceResp = await fetchViaSupabaseTransport(
+        '/auth/v1/token?grant_type=pkce',
+        'POST',
+        { auth_code: cb.code, code_verifier: codeVerifier },
+        '',
+        ''
+      );
+      const pkceText = await pkceResp.text().catch(() => '');
+      let pkceData = {};
+      try { pkceData = JSON.parse(pkceText); } catch (_) {}
+      if (!pkceResp.ok || !(pkceData?.access_token || pkceData?.session?.access_token)) {
+        const msg =
+          pkceData?.error_description || pkceData?.msg || pkceData?.message || 'Unable to complete sign-in.';
+        throw new Error(msg);
+      }
+      const sessObj = pkceData.session || pkceData;
+      accessToken = sessObj.access_token || '';
+      refreshToken = sessObj.refresh_token || refreshToken;
+      expiresIn = Number(sessObj.expires_in || expiresIn) || 3600;
+      userObj = pkceData.user || sessObj.user || null;
+    }
+
+    if (!accessToken) {
+      throw new Error('Authentication could not be completed. Please try again.');
+    }
+
+    if (!userObj || !userObj.id) {
+      const userResp = await fetchViaSupabaseTransport('/auth/v1/user', 'GET', undefined, accessToken, '');
+      const userText = await userResp.text().catch(() => '');
+      let parsedUser = {};
+      try { parsedUser = JSON.parse(userText); } catch (_) {}
+      if (!userResp.ok || !parsedUser?.id) {
+        const msg = parsedUser?.msg || parsedUser?.error_description || parsedUser?.message || 'Unable to verify your account session.';
+        throw new Error(msg);
+      }
+      userObj = parsedUser;
+    }
+
+    if (userObj?.user_metadata?.account_deleted === true) {
+      saveSession(null);
+      throw new Error('This account has been permanently deleted.');
+    }
+
+    const userId = String(userObj.id || '').trim();
+    const userEmail = String(userObj.email || '').trim().toLowerCase();
+    const jwtExp = decodeJwtExp(accessToken) || (Math.floor(Date.now() / 1000) + expiresIn);
+
+    const profResp = await fetchViaSupabaseTransport(
+      `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,avatar_key`,
+      'GET',
+      undefined,
+      accessToken,
+      ''
+    ).catch(() => null);
+    let existingProfileRow = null;
+    if (profResp && profResp.ok) {
+      const rows = await profResp.json().catch(() => []);
+      if (Array.isArray(rows) && rows.length > 0) {
+        existingProfileRow = rows[0];
+      }
+    }
+
+    const loadedProfileName = String(existingProfileRow?.username || '').trim();
+    const hasCompletedProfile = !isPlaceholderOrEmailName(loadedProfileName);
+    const metaUsername = String(userObj?.user_metadata?.username || '').trim();
+    const resolvedUsername = hasCompletedProfile
+      ? loadedProfileName
+      : (!isPlaceholderOrEmailName(metaUsername) ? metaUsername : '');
+
+    const needsOnboarding = !hasCompletedProfile && !(
+      !profResp && userObj?.user_metadata?.onboarding_completed === true && !isPlaceholderOrEmailName(metaUsername)
+    );
+
+    saveSession({
+      accessToken,
+      refreshToken: refreshToken || '',
+      expiresAt: jwtExp,
+      userId,
+      email: userEmail,
+      username: resolvedUsername,
+      onboardingCompleted: !needsOnboarding
+    });
+
+    if (needsOnboarding) {
+      state.onboardUsername = '';
+      state.onboardAvatarKey = 'avatar_1';
+      state.authMode = 'onboard_username';
+      state.authInfo = 'Account verified! Choose your username and profile picture.';
+    } else {
+      state.authMode = 'signin';
+      await loadCloudData(false);
+      NativeNotificationBridge.syncAuthToTauri(state.session);
+      NativeNotificationBridge.ensurePermissionSilently();
+      NotificationRealtimeManager.ensureConnected();
+      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+      getUnifiedFeedInstance().syncAuthSession();
+      ensureYukiInitialized(true);
+      if (resolvedUsername) {
+        showToast(`Welcome back, ${resolvedUsername}!`);
+      }
+    }
+  } catch (err) {
+    state.authError = err?.message || 'Unable to complete sign-in.';
+  } finally {
+    state.loading = false;
+    renderApp();
+  }
+}
+
 // ============================================================================
 // ENGLISH & ALTERNATE ENGLISH TITLE MAPPER (DONGHUA + ANIME) & KEYWORD SEARCH
 // ============================================================================
@@ -3741,7 +4033,7 @@ async function loadCloudData(silent = false) {
       supabaseRequest(`/rest/v1/user_anime?user_id=eq.${uid}&select=${watchlistSelect}&order=updated_at.desc`).catch(() => null),
       supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id,airing_day_of_week`).catch(() => null),
       supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=*,collection_anime(anime_id)&order=updated_at.desc`).catch(() => null),
-      supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=*`).catch(() => []),
+      supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=*`).catch(() => null),
       supabaseRequest(`/rest/v1/community_members?user_id=eq.${uid}&select=status,role`).catch(() => [])
     ]);
 
@@ -3852,8 +4144,7 @@ async function loadCloudData(silent = false) {
       const p = prof.find((row) => !row.id || row.id === activeUserId) || prof[0];
       const loadedName = String(p.username || '').trim();
       const effectiveRole = String(p.role || cmRole || 'member').trim().toLowerCase();
-      const needsProfileSetup =
-        state.session?.onboardingCompleted === false || isPlaceholderOrEmailName(loadedName);
+      const needsProfileSetup = isPlaceholderOrEmailName(loadedName);
       state.profile = {
         userId: activeUserId,
         username: isPlaceholderOrEmailName(loadedName) ? 'Member' : loadedName,
@@ -3875,8 +4166,16 @@ async function loadCloudData(silent = false) {
           state.onboardUsername = '';
           state.authMode = 'onboard_username';
         }
-      } else if (state.session && !isPlaceholderOrEmailName(loadedName) && state.session.username !== loadedName) {
+      } else if (state.session && !isPlaceholderOrEmailName(loadedName) && (state.session.username !== loadedName || state.session.onboardingCompleted === false)) {
         saveSession({ ...state.session, username: loadedName, onboardingCompleted: true });
+      }
+    } else if (Array.isArray(prof) && prof.length === 0 && state.session) {
+      if (state.session.onboardingCompleted !== false) {
+        saveSession({ ...state.session, onboardingCompleted: false, username: '' });
+      }
+      if (state.authMode !== 'onboard_username' && state.authMode !== 'onboard_avatar') {
+        state.onboardUsername = '';
+        state.authMode = 'onboard_username';
       }
     }
 
@@ -17462,247 +17761,489 @@ function renderNotificationsScreen() {
 }
 
 // ============================================================================
-// AUTH SCREEN WITH MASCOT (Matches Screenshot 1 1:1)
+// ANIMEUNIVERSE EDITORIAL AUTH UI + GOOGLE & DISCORD OAUTH (1:1 DESIGN MATCH)
 // ============================================================================
 
-function renderAuthScreen() {
-  const isSignup = state.authMode === 'signup';
-  const mascotSrc = getMascotImgUrl();
+const AUTH_ARTWORK_URL = 'https://lh3.googleusercontent.com/d/15zE0LUEZJxIr1gYwghwwETxyHLscviBK';
+const AUTH_ICON_USER_SVG =
+  '<svg viewBox="0 0 24 24"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>';
+const AUTH_ICON_KEY_SVG =
+  '<svg viewBox="0 0 24 24"><path d="M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>';
+const AUTH_ICON_EMAIL_SVG =
+  '<svg viewBox="0 0 24 24"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z"/></svg>';
+const AUTH_ICON_SHIELD_SVG =
+  '<svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>';
+const AUTH_ICON_EYE_SHOW_SVG =
+  '<svg viewBox="0 0 24 24"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>';
+const AUTH_ICON_EYE_HIDE_SVG =
+  '<svg viewBox="0 0 24 24"><path d="M12 7c2.76 0 5 2.24 5 5 0 .65-.13 1.26-.36 1.83l2.92 2.92c1.51-1.26 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-3.98.7l2.16 2.16C10.74 7.13 11.35 7 12 7zM2 4.27l2.28 2.28.46.46C3.08 8.3 1.78 10.02 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.42.42L19.73 22 21 20.73 3.27 3 2 4.27zM7.53 9.8l1.55 1.55c-.05.21-.08.43-.08.65 0 1.66 1.34 3 3 3 .22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53-2.76 0-5-2.24-5-5 0-.79.2-1.53.53-2.2zm4.31-.78l3.15 3.15.02-.16c0-1.66-1.34-3-3-3l-.17.01z"/></svg>';
+const AUTH_ICON_GOOGLE_SVG =
+  '<svg viewBox="0 0 24 24"><path fill="#EA4335" d="M12 10.2v3.9h5.5c-.24 1.25-.96 2.3-2.04 3.02l3.3 2.56c1.92-1.77 3.02-4.38 3.02-7.48 0-.72-.06-1.42-.19-2.1H12z"/><path fill="#34A853" d="M12 21.9c2.74 0 5.04-.9 6.72-2.44l-3.3-2.56c-.9.61-2.06.98-3.42.98-2.64 0-4.87-1.78-5.67-4.17H2.92v2.64C4.6 19.9 8.05 21.9 12 21.9z"/><path fill="#4A90E2" d="M6.33 13.71A5.98 5.98 0 0 1 6 12c0-.59.11-1.17.32-1.71V7.65H2.92A9.96 9.96 0 0 0 2 12c0 1.61.39 3.13 1.08 4.46l3.25-2.75z"/><path fill="#FBBC05" d="M12 6.02c1.49 0 2.83.51 3.88 1.52l2.9-2.9C17.03 2.99 14.73 2.1 12 2.1 8.05 2.1 4.6 4.1 2.92 7.65l3.4 2.64c.8-2.39 3.03-4.27 5.68-4.27z"/></svg>';
+const AUTH_ICON_DISCORD_SVG =
+  '<svg viewBox="0 0 24 24" fill="#5865F2"><path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189z"/></svg>';
+
+function renderEditorialPasswordInput({
+  id,
+  value = '',
+  placeholder = 'Enter your password',
+  visible = false,
+  toggleBtnId = '',
+  autocomplete = 'current-password'
+}) {
+  const strVal = String(value || '');
+  const stealthCls = visible ? '' : 'pw-stealth-input';
   return `
-    <div class="auth-viewport">
-      <div class="auth-mascot-stack">
-        <img class="auth-mascot-img" src="${mascotSrc}" alt="" onerror="${AVATAR_IMG_ONERROR}" />
-        <div class="glass-auth-card">
-          ${
-            state.authMode === 'verify_otp'
-              ? `
-                <div style="display:flex;flex-direction:column;align-items:center;gap:12px;">
-                  <div style="width:48px;height:48px;border-radius:50%;background:rgba(216,183,120,0.14);border:1px solid var(--accent-border);display:flex;align-items:center;justify-content:center;color:var(--accent-primary);">
-                    <svg viewBox="0 0 24 24" fill="currentColor" style="width:22px;height:22px;"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z"/></svg>
-                  </div>
-                  <h2 class="serif-heading" style="font-size:28px;text-align:center;">Check Your Inbox</h2>
-                  <div style="padding:5px 14px;border-radius:999px;background:rgba(216,183,120,0.12);border:1px solid var(--accent-border);color:var(--highlight);font-size:12.5px;font-weight:600;">
-                    ${escapeHtml(maskEmailAddress(state.pendingVerifyEmail || state.identifier))}
-                  </div>
-                  <p style="font-size:13px;color:var(--text-secondary);text-align:center;line-height:1.5;">
-                    Enter the 8-digit verification code from your email to continue.
-                  </p>
-                </div>
+    <div class="au-input-wrap ${visible ? '' : 'pw-stealth-wrap'}">
+      <div class="au-input-icon">${AUTH_ICON_KEY_SVG}</div>
+      ${
+        !visible
+          ? `<div class="pw-stealth-mask" data-stealth-mask-for="${escapeHtml(id)}" aria-hidden="true">${'•'.repeat(strVal.length)}</div>`
+          : ''
+      }
+      <input
+        id="${escapeHtml(id)}"
+        class="${stealthCls}"
+        type="${visible ? 'text' : 'password'}"
+        autocomplete="${escapeHtml(autocomplete)}"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        ${!visible ? 'data-stealth-password="1"' : ''}
+        placeholder="${escapeHtml(placeholder)}"
+        value="${escapeHtml(strVal)}"
+      />
+      ${
+        toggleBtnId
+          ? `<button type="button" class="au-eye-btn" id="${escapeHtml(toggleBtnId)}" title="${visible ? 'Hide Password' : 'Show Password'}" aria-label="${visible ? 'Hide Password' : 'Show Password'}">
+               ${visible ? AUTH_ICON_EYE_HIDE_SVG : AUTH_ICON_EYE_SHOW_SVG}
+             </button>`
+          : ''
+      }
+    </div>
+  `;
+}
 
-                ${state.authError ? `<div style="color:var(--error);font-size:12.5px;text-align:center;">${escapeHtml(state.authError)}</div>` : ''}
-                ${state.authInfo ? `<div style="color:var(--accent-primary);font-size:12.5px;text-align:center;">${escapeHtml(state.authInfo)}</div>` : ''}
+function getEditorialAuthHeader(mode) {
+  if (mode === 'signup') {
+    return {
+      titleHtml: 'Join the<br><span class="white">Anime</span><span class="gold">Universe</span>',
+      sub: 'Create an account to start tracking your ultimate watchlist.'
+    };
+  }
+  if (mode === 'verify_otp') {
+    return {
+      titleHtml: 'Verify <span class="gold">Email</span>',
+      sub: 'Enter the 8-digit verification code sent to your email to continue.'
+    };
+  }
+  if (mode === 'forgot_email') {
+    return {
+      titleHtml: 'Reset <span class="gold">Password</span>',
+      sub: 'Enter your email to receive a secure verification code.'
+    };
+  }
+  if (mode === 'forgot_otp') {
+    return {
+      titleHtml: 'Verify <span class="gold">Code</span>',
+      sub: 'Enter the OTP sent to your email and create a new password.'
+    };
+  }
+  if (mode === 'onboard_username') {
+    return {
+      titleHtml: 'Claim Your<br><span class="gold">Identity</span>',
+      sub: 'Pick a unique handle so your email stays private in Community.'
+    };
+  }
+  if (mode === 'onboard_avatar') {
+    return {
+      titleHtml: 'Royal <span class="gold">Portrait</span>',
+      sub: `Select your official portrait for @${escapeHtml(state.onboardUsername || 'Member')}.`
+    };
+  }
+  return {
+    titleHtml: 'Welcome to<br><span class="white">Anime</span><span class="gold">Universe</span>',
+    sub: 'Access your anime vault, track progress, and discover new worlds.'
+  };
+}
 
-                <label class="auth-field-label">8-Digit Verification Code</label>
-                <div class="auth-input-wrap">
-                  <span class="auth-input-icon">${SVG_ICONS.key}</span>
-                  <input
-                    id="inp-signup-otp"
-                    class="auth-input with-left-icon tabular-num"
-                    type="text"
-                    inputmode="numeric"
-                    maxlength="8"
-                    placeholder="ex-12345678"
-                    value="${escapeHtml(state.signupOtpCode)}"
-                    style="letter-spacing:3px;font-weight:700;font-size:16px;"
-                  />
-                </div>
+function renderAuthScreen() {
+  const mode = state.authMode || 'signin';
+  const hdr = getEditorialAuthHeader(mode);
+  const bannersHtml = `
+    ${state.authError ? `<div class="au-auth-banner error">${escapeHtml(state.authError)}</div>` : ''}
+    ${state.authInfo ? `<div class="au-auth-banner info">${escapeHtml(state.authInfo)}</div>` : ''}
+  `;
 
-                <button class="btn-primary" id="btn-verify-signup-otp" style="width:100%;margin-top:4px;" ${state.loading ? 'disabled' : ''}>
-                  ${state.loading ? 'VERIFYING...' : 'CONFIRM & CONTINUE'}
-                </button>
+  let bodyHtml = '';
 
-                <div style="display:flex;gap:10px;width:100%;">
-                  <button type="button" class="btn-secondary" id="btn-resend-signup-otp" style="flex:1;height:42px;font-size:12.5px;" ${state.loading ? 'disabled' : ''}>
-                    Resend Code
-                  </button>
-                  <button type="button" class="btn-secondary" id="btn-change-signup-email" style="flex:1;height:42px;font-size:12.5px;" ${state.loading ? 'disabled' : ''}>
-                    Change Email
-                  </button>
-                </div>
-              `
-              : state.authMode === 'forgot_otp'
-              ? `
-                <div class="pw-vault-header">
-                  <div class="pw-vault-crest">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z"/></svg>
-                  </div>
-                  <div class="pw-vault-title-wrap">
-                    <div class="micro-label" style="color:var(--accent-primary);letter-spacing:1.8px;">STEP 2 OF 2 • 8-DIGIT CODE</div>
-                    <h2 class="serif-heading" style="font-size:27px;line-height:1.12;margin:0;">Verify &amp; Reset</h2>
-                    <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-                      Enter the 8-digit code from your inbox and create a strong new password.
-                    </div>
-                  </div>
-                </div>
+  if (mode === 'verify_otp') {
+    bodyHtml = `
+      <div class="au-auth-view">
+        <p class="au-otp-notice">
+          A verification code has been sent to<br>
+          <strong>${escapeHtml(maskEmailAddress(state.pendingVerifyEmail || state.identifier))}</strong>
+        </p>
 
-                <div class="auth-recovery-stepper">
-                  <span class="auth-step-pill done"><span class="auth-step-num">✓</span><span>Account</span></span>
-                  <span class="auth-step-line done"></span>
-                  <span class="auth-step-pill active"><span class="auth-step-num">2</span><span>8-Digit OTP</span></span>
-                </div>
+        ${bannersHtml}
 
-                <div class="pw-vault-email-pill">
-                  <div class="pw-vault-email-meta">
-                    <span style="color:var(--accent-primary);display:inline-flex;">
-                      <svg viewBox="0 0 24 24" fill="currentColor" style="width:18px;height:18px;"><path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z"/></svg>
-                    </span>
-                    <div style="display:flex;flex-direction:column;min-width:0;">
-                      <span class="micro-label" style="font-size:9px;letter-spacing:1.4px;color:var(--accent-primary);">SENT TO</span>
-                      <strong>${escapeHtml(maskEmailAddress(state.pendingVerifyEmail || state.identifier))}</strong>
-                    </div>
-                  </div>
-                  <button type="button" class="auth-forgot-btn" id="btn-resend-reset-otp" style="font-size:12px;color:var(--accent-primary);font-weight:700;flex-shrink:0;" ${state.loading ? 'disabled' : ''}>
-                    Resend Code
-                  </button>
-                </div>
-
-                ${state.authError ? `<div class="pw-vault-banner error"><span>!</span><span>${escapeHtml(state.authError)}</span></div>` : ''}
-                ${state.authInfo ? `<div class="pw-vault-banner success"><span>✓</span><span>${escapeHtml(state.authInfo)}</span></div>` : ''}
-
-                ${renderEightDigitOtpField({
-                  id: 'inp-reset-otp',
-                  value: state.resetOtpCode,
-                  label: '8-DIGIT RECOVERY CODE',
-                  disabled: state.loading,
-                  isError: Boolean(state.authError)
-                })}
-
-                <label class="auth-field-label" for="inp-reset-new-pass">New Password (8+ characters)</label>
-                ${renderZeroFlashPasswordField({
-                  id: 'inp-reset-new-pass',
-                  value: state.resetNewPassword,
-                  placeholder: 'Create a strong new password',
-                  visible: state.showResetPassword,
-                  toggleBtnId: 'btn-toggle-reset-pass',
-                  hasLeftIcon: true,
-                  autocomplete: 'new-password'
-                })}
-
-                ${renderPasswordStrengthMeterHtml('meter-auth-reset-password', state.resetNewPassword, state.resetConfirmPassword)}
-
-                <label class="auth-field-label" for="inp-reset-confirm-pass">Confirm New Password</label>
-                ${renderZeroFlashPasswordField({
-                  id: 'inp-reset-confirm-pass',
-                  value: state.resetConfirmPassword,
-                  placeholder: 'Re-enter your new password',
-                  visible: state.showResetConfirmPassword,
-                  toggleBtnId: 'btn-toggle-reset-confirm-pass',
-                  hasLeftIcon: true,
-                  autocomplete: 'new-password'
-                })}
-
-                <button class="btn-primary" id="btn-confirm-reset-otp" style="width:100%;height:50px;margin-top:4px;" ${state.loading ? 'disabled' : ''}>
-                  ${state.loading ? 'UPDATING PASSWORD...' : 'VERIFY 8-DIGIT OTP & SAVE'}
-                </button>
-                <button type="button" class="btn-secondary" id="btn-cancel-reset-otp" style="width:100%;height:44px;font-size:13px;">
-                  Back to Sign In
-                </button>
-              `
-              : state.authMode === 'onboard_username'
-              ? `
-                <div class="micro-label" style="color:var(--accent-primary);text-align:center;">STEP 1 OF 2 • USERNAME</div>
-                <h2 class="serif-heading" style="font-size:26px;text-align:center;">Choose Your Username</h2>
-                <p style="font-size:12.5px;color:var(--text-secondary);text-align:center;">Pick a unique display name so your email stays private in Community.</p>
-                ${state.authError ? `<div style="color:var(--error);font-size:12.5px;text-align:center;">${escapeHtml(state.authError)}</div>` : ''}
-                ${state.authInfo ? `<div style="color:var(--accent-primary);font-size:12.5px;text-align:center;">${escapeHtml(state.authInfo)}</div>` : ''}
-                <input id="inp-onboard-user" class="auth-input" maxlength="32" placeholder="Choose a username (e.g. GojoFan)" value="${escapeHtml(state.onboardUsername)}" />
-                <button class="btn-primary" id="btn-onboard-next" ${state.loading ? 'disabled' : ''}>
-                  ${state.loading ? 'CHECKING...' : 'CONTINUE TO PROFILE PICTURE ›'}
-                </button>
-              `
-              : state.authMode === 'onboard_avatar'
-              ? `
-                <div class="micro-label" style="color:var(--accent-primary);text-align:center;">STEP 2 OF 2 • PROFILE PICTURE</div>
-                <h2 class="serif-heading" style="font-size:26px;text-align:center;">Choose Your Profile Picture</h2>
-                <p style="font-size:12.5px;color:var(--text-secondary);text-align:center;">Pick an avatar for <strong style="color:var(--text-primary);">${escapeHtml(state.onboardUsername)}</strong>.</p>
-                ${state.authError ? `<div style="color:var(--error);font-size:12.5px;text-align:center;">${escapeHtml(state.authError)}</div>` : ''}
-                <div class="round-avatar-carousel">
-                  ${BUILT_IN_AVATARS.map(
-                    (av) => `
-                    <div class="avatar-carousel-item ${state.onboardAvatarKey === av.key ? 'selected' : ''}" data-onboard-avatar="${av.key}">
-                      <div class="avatar-ring-wrap" style="background:linear-gradient(135deg,${av.c1},${av.c2});">
-                        <img src="${av.img}" alt="" onerror="${AVATAR_IMG_ONERROR}" />
-                        ${state.onboardAvatarKey === av.key ? `<div class="avatar-check-badge">✓</div>` : ''}
-                      </div>
-                      <span style="font-size:11px;color:${state.onboardAvatarKey === av.key ? 'var(--highlight)' : 'var(--text-secondary)'};text-align:center;">
-                        ${escapeHtml(av.name)}
-                      </span>
-                    </div>`
-                  ).join('')}
-                </div>
-                <button class="btn-primary" id="btn-onboard-finish" ${state.loading ? 'disabled' : ''}>
-                  ${state.loading ? 'SAVING PROFILE...' : 'ENTER ANIME UNIVERSE'}
-                </button>
-                <button type="button" class="btn-secondary" id="btn-onboard-back" style="width:100%;height:42px;font-size:12.5px;" ${state.loading ? 'disabled' : ''}>
-                  ‹ Change Username
-                </button>
-              `
-              : `
-                ${state.authError ? `<div style="color:var(--error);font-size:12.5px;text-align:center;">${escapeHtml(state.authError)}</div>` : ''}
-                ${state.authInfo ? `<div style="color:var(--accent-primary);font-size:12.5px;text-align:center;">${escapeHtml(state.authInfo)}</div>` : ''}
-
-                <label class="auth-field-label">${isSignup ? 'Email Address' : 'Email or Username'}</label>
-                <div class="auth-input-wrap">
-                  <span class="auth-input-icon">${SVG_ICONS.profile}</span>
-                  <input id="inp-identifier" class="auth-input with-left-icon" type="text" placeholder="${isSignup ? 'you@example.com' : 'you@example.com or username'}" value="${escapeHtml(state.identifier)}" />
-                </div>
-
-                <label class="auth-field-label">Password</label>
-                ${renderZeroFlashPasswordField({
-                  id: 'inp-pass',
-                  value: state.password,
-                  placeholder: '••••••••',
-                  visible: state.showPassword,
-                  toggleBtnId: 'btn-toggle-pass',
-                  hasLeftIcon: true,
-                  autocomplete: isSignup ? 'new-password' : 'current-password'
-                })}
-
-                ${
-                  isSignup
-                    ? `
-                      <label class="auth-field-label">Confirm Password</label>
-                      ${renderZeroFlashPasswordField({
-                        id: 'inp-confirm-pass',
-                        value: state.confirmPassword,
-                        placeholder: 'Re-enter password',
-                        visible: state.showPassword,
-                        toggleBtnId: 'btn-toggle-confirm-pass',
-                        hasLeftIcon: true,
-                        autocomplete: 'new-password'
-                      })}
-                    `
-                    : `
-                      <div class="auth-forgot-row">
-                        <button type="button" class="auth-forgot-btn" id="btn-forgot-pass">Forgot Password?</button>
-                      </div>
-                    `
-                }
-
-                <button class="btn-primary" id="btn-auth-submit" style="width:100%;margin-top:4px;" ${state.loading ? 'disabled' : ''}>
-                  ${state.loading ? 'PLEASE WAIT...' : isSignup ? 'CREATE ACCOUNT' : 'SIGN IN'}
-                </button>
-              `
-          }
+        <div class="au-input-group">
+          <div class="au-input-header">
+            <label class="au-field-label" for="inp-signup-otp">8-Digit Code</label>
+            <button type="button" class="au-forgot-link" id="btn-resend-signup-otp" ${state.loading ? 'disabled' : ''}>Resend</button>
+          </div>
+          <div class="au-input-wrap">
+            <div class="au-input-icon">${AUTH_ICON_SHIELD_SVG}</div>
+            <input
+              id="inp-signup-otp"
+              class="au-otp-input"
+              type="text"
+              inputmode="numeric"
+              maxlength="8"
+              placeholder="00000000"
+              autocomplete="one-time-code"
+              value="${escapeHtml(state.signupOtpCode)}"
+            />
+          </div>
         </div>
 
-        ${
-          state.authMode === 'signin' || state.authMode === 'signup'
-            ? `
-              <div class="auth-footer-links">
-                <div style="font-size:14.5px;color:var(--text-secondary);">
-                  ${isSignup ? 'Already have an account?' : "Don't have an account?"}
-                  <button type="button" id="btn-switch-auth-mode" style="background:none;border:none;color:var(--accent-primary);font-weight:700;font-size:14.5px;margin-left:6px;cursor:pointer;font-family:inherit;">
-                    ${isSignup ? 'Sign In' : 'Sign Up'}
-                  </button>
-                </div>
-                <button type="button" id="btn-guest-preview" style="background:none;border:none;color:var(--text-secondary);font-size:13.5px;cursor:pointer;font-family:inherit;">
-                  Continue without an account
-                </button>
+        <button type="button" class="au-btn-signin" id="btn-verify-signup-otp" ${state.loading ? 'disabled' : ''}>
+          ${state.loading ? 'VERIFYING...' : 'Confirm &amp; Continue'}
+        </button>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <button type="button" class="au-back-link" id="btn-change-signup-email" ${state.loading ? 'disabled' : ''}>
+            ← Change Email Address
+          </button>
+        </div>
+      </div>
+    `;
+  } else if (mode === 'forgot_email') {
+    bodyHtml = `
+      <div class="au-auth-view">
+        <form id="form-forgot-email">
+          <div class="au-input-group">
+            <div class="au-input-header">
+              <label class="au-field-label" for="inp-forgot-email">Email Address</label>
+            </div>
+            <div class="au-input-wrap">
+              <div class="au-input-icon">${AUTH_ICON_EMAIL_SVG}</div>
+              <input
+                id="inp-forgot-email"
+                type="text"
+                placeholder="you@example.com"
+                autocomplete="email"
+                value="${escapeHtml(state.forgotEmail)}"
+              />
+            </div>
+          </div>
+
+          ${bannersHtml}
+
+          <button type="submit" class="au-btn-signin" id="btn-send-forgot-otp" ${state.loading ? 'disabled' : ''}>
+            ${state.loading ? 'SENDING CODE...' : 'Send OTP'}
+          </button>
+        </form>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <button type="button" class="au-back-link" id="btn-cancel-forgot" ${state.loading ? 'disabled' : ''}>
+            ← Back to Sign In
+          </button>
+        </div>
+      </div>
+    `;
+  } else if (mode === 'forgot_otp') {
+    bodyHtml = `
+      <div class="au-auth-view">
+        <p class="au-otp-notice">
+          A verification code has been sent to<br>
+          <strong>${escapeHtml(maskEmailAddress(state.pendingVerifyEmail || state.forgotEmail || state.identifier || 'your email'))}</strong>
+        </p>
+
+        <div class="au-input-group">
+          <div class="au-input-header">
+            <label class="au-field-label" for="inp-reset-otp">8-Digit Code</label>
+            <button type="button" class="au-forgot-link" id="btn-resend-reset-otp" ${state.loading ? 'disabled' : ''}>Resend</button>
+          </div>
+          <div class="au-input-wrap">
+            <div class="au-input-icon">${AUTH_ICON_SHIELD_SVG}</div>
+            <input
+              id="inp-reset-otp"
+              class="au-otp-input"
+              type="text"
+              inputmode="numeric"
+              maxlength="8"
+              placeholder="00000000"
+              autocomplete="one-time-code"
+              value="${escapeHtml(state.resetOtpCode)}"
+            />
+          </div>
+        </div>
+
+        <div class="au-input-group">
+          <div class="au-input-header">
+            <label class="au-field-label" for="inp-reset-new-pass">New Password</label>
+          </div>
+          ${renderEditorialPasswordInput({
+            id: 'inp-reset-new-pass',
+            value: state.resetNewPassword,
+            placeholder: 'Create a strong password',
+            visible: state.showResetPassword,
+            toggleBtnId: 'btn-toggle-reset-pass',
+            autocomplete: 'new-password'
+          })}
+        </div>
+
+        <div class="au-input-group">
+          <div class="au-input-header">
+            <label class="au-field-label" for="inp-reset-confirm-pass">Confirm Password</label>
+          </div>
+          ${renderEditorialPasswordInput({
+            id: 'inp-reset-confirm-pass',
+            value: state.resetConfirmPassword,
+            placeholder: 'Re-enter your password',
+            visible: state.showResetConfirmPassword,
+            toggleBtnId: 'btn-toggle-reset-confirm-pass',
+            autocomplete: 'new-password'
+          })}
+        </div>
+
+        ${bannersHtml}
+
+        <button type="button" class="au-btn-signin" id="btn-confirm-reset-otp" ${state.loading ? 'disabled' : ''}>
+          ${state.loading ? 'UPDATING PASSWORD...' : 'Update Password'}
+        </button>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <button type="button" class="au-back-link" id="btn-cancel-reset-otp" ${state.loading ? 'disabled' : ''}>
+            ← Back to Sign In
+          </button>
+        </div>
+      </div>
+    `;
+  } else if (mode === 'onboard_username') {
+    bodyHtml = `
+      <div class="au-auth-view">
+        <div class="au-input-group">
+          <div class="au-input-header">
+            <label class="au-field-label" for="inp-onboard-user">Unique Username</label>
+            <span class="au-field-label" style="color:var(--au-gold-text);">Step 1 of 2</span>
+          </div>
+          <div class="au-input-wrap">
+            <div class="au-input-icon">${AUTH_ICON_USER_SVG}</div>
+            <input
+              id="inp-onboard-user"
+              type="text"
+              maxlength="32"
+              placeholder="Choose a username (e.g. GojoFan)"
+              value="${escapeHtml(state.onboardUsername)}"
+            />
+          </div>
+        </div>
+
+        ${bannersHtml}
+
+        <button type="button" class="au-btn-signin" id="btn-onboard-next" ${state.loading ? 'disabled' : ''}>
+          ${state.loading ? 'CHECKING...' : 'Continue'}
+        </button>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <button type="button" class="au-back-link" id="btn-onboard-signout" ${state.loading ? 'disabled' : ''}>
+            Sign Out
+          </button>
+        </div>
+      </div>
+    `;
+  } else if (mode === 'onboard_avatar') {
+    bodyHtml = `
+      <div class="au-auth-view">
+        ${bannersHtml}
+        <div class="round-avatar-carousel" style="margin-bottom:24px;">
+          ${BUILT_IN_AVATARS.map(
+            (av) => `
+            <div class="avatar-carousel-item ${state.onboardAvatarKey === av.key ? 'selected' : ''}" data-onboard-avatar="${av.key}">
+              <div class="avatar-ring-wrap" style="background:linear-gradient(135deg,${av.c1},${av.c2});">
+                <img src="${av.img}" alt="${escapeHtml(av.name)}" onerror="${AVATAR_IMG_ONERROR}" />
+                ${state.onboardAvatarKey === av.key ? `<div class="avatar-check-badge">✓</div>` : ''}
               </div>
-            `
-            : ''
-        }
+              <span style="font-size:11px;color:${state.onboardAvatarKey === av.key ? '#FDE1A6' : '#9E9EA9'};text-align:center;">
+                ${escapeHtml(av.name)}
+              </span>
+            </div>`
+          ).join('')}
+        </div>
+
+        <button type="button" class="au-btn-signin" id="btn-onboard-finish" ${state.loading ? 'disabled' : ''}>
+          ${state.loading ? 'SAVING PROFILE...' : 'Enter Realm'}
+        </button>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <button type="button" class="au-back-link" id="btn-onboard-back" ${state.loading ? 'disabled' : ''}>
+            ← Change Username
+          </button>
+        </div>
+      </div>
+    `;
+  } else if (mode === 'signup') {
+    bodyHtml = `
+      <div class="au-auth-view">
+        <form id="form-auth-main">
+          <div class="au-input-group">
+            <div class="au-input-header">
+              <label class="au-field-label" for="inp-identifier">Email Address</label>
+            </div>
+            <div class="au-input-wrap">
+              <div class="au-input-icon">${AUTH_ICON_USER_SVG}</div>
+              <input
+                id="inp-identifier"
+                type="email"
+                placeholder="you@example.com"
+                autocomplete="email"
+                value="${escapeHtml(state.identifier)}"
+              />
+            </div>
+          </div>
+
+          <div class="au-input-group">
+            <div class="au-input-header">
+              <label class="au-field-label" for="inp-pass">Password (8+ characters)</label>
+            </div>
+            ${renderEditorialPasswordInput({
+              id: 'inp-pass',
+              value: state.password,
+              placeholder: 'Create a strong password',
+              visible: state.showPassword,
+              toggleBtnId: 'btn-toggle-pass',
+              autocomplete: 'new-password'
+            })}
+          </div>
+
+          <div class="au-input-group">
+            <div class="au-input-header">
+              <label class="au-field-label" for="inp-confirm-pass">Confirm Password</label>
+            </div>
+            ${renderEditorialPasswordInput({
+              id: 'inp-confirm-pass',
+              value: state.confirmPassword,
+              placeholder: 'Re-enter your password',
+              visible: state.showConfirmPassword,
+              toggleBtnId: 'btn-toggle-confirm-pass',
+              autocomplete: 'new-password'
+            })}
+          </div>
+
+          ${bannersHtml}
+
+          <button type="submit" class="au-btn-signin" id="btn-auth-submit" ${state.loading ? 'disabled' : ''}>
+            ${state.loading ? 'CREATING ACCOUNT...' : 'Create Account'}
+          </button>
+        </form>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <div class="au-signup-row">
+            Already have an account? <button type="button" id="btn-switch-auth-mode">Sign In</button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else {
+    bodyHtml = `
+      <div class="au-auth-view">
+        <form id="form-auth-main">
+          <div class="au-input-group">
+            <div class="au-input-header">
+              <label class="au-field-label" for="inp-identifier">Email or Username</label>
+            </div>
+            <div class="au-input-wrap">
+              <div class="au-input-icon">${AUTH_ICON_USER_SVG}</div>
+              <input
+                id="inp-identifier"
+                type="text"
+                placeholder="you@example.com or username"
+                autocomplete="username"
+                value="${escapeHtml(state.identifier)}"
+              />
+            </div>
+          </div>
+
+          <div class="au-input-group">
+            <div class="au-input-header">
+              <label class="au-field-label" for="inp-pass">Password</label>
+              <button type="button" class="au-forgot-link" id="btn-forgot-pass">Forgot Password?</button>
+            </div>
+            ${renderEditorialPasswordInput({
+              id: 'inp-pass',
+              value: state.password,
+              placeholder: 'Enter your password',
+              visible: state.showPassword,
+              toggleBtnId: 'btn-toggle-pass',
+              autocomplete: 'current-password'
+            })}
+          </div>
+
+          ${bannersHtml}
+
+          <button type="submit" class="au-btn-signin" id="btn-auth-submit" ${state.loading ? 'disabled' : ''}>
+            ${state.loading ? 'PROCESSING...' : 'Sign In'}
+          </button>
+        </form>
+
+        <div class="au-auth-separator">
+          <div class="au-divider">or continue with</div>
+          <div class="au-social-row">
+            <button type="button" class="au-social-btn" id="btn-google-oauth" title="Continue with Google" aria-label="Continue with Google" ${state.loading ? 'disabled' : ''}>
+              ${AUTH_ICON_GOOGLE_SVG}
+            </button>
+            <button type="button" class="au-social-btn" id="btn-discord-oauth" title="Continue with Discord" aria-label="Continue with Discord" ${state.loading ? 'disabled' : ''}>
+              ${AUTH_ICON_DISCORD_SVG}
+            </button>
+          </div>
+        </div>
+
+        <div class="au-auth-spacer"></div>
+
+        <div class="au-auth-footer">
+          <div class="au-signup-row">
+            Don't have an account? <button type="button" id="btn-switch-auth-mode">Sign Up</button>
+          </div>
+          <button type="button" class="au-guest-row" id="btn-guest-preview">Continue without an account</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="au-auth-shell">
+      <div class="au-auth-phone">
+        <div class="au-auth-bg-layer">
+          <img
+            class="au-auth-bg-image"
+            src="${AUTH_ARTWORK_URL}"
+            alt=""
+            onerror="this.style.display='none'"
+          />
+          <div class="au-auth-bg-fade"></div>
+        </div>
+        <main class="au-auth-content">
+          <div class="au-auth-header">
+            <h1 class="au-welcome-title">
+              <span>${hdr.titleHtml}</span>
+            </h1>
+            <p class="au-welcome-sub">${hdr.sub}</p>
+          </div>
+          ${bodyHtml}
+        </main>
       </div>
     </div>
   `;
@@ -19501,10 +20042,37 @@ function renderApp() {
 }
 
 function bindAuthEvents() {
+  const formAuthMain = document.getElementById('form-auth-main');
+  if (formAuthMain) {
+    formAuthMain.onsubmit = (e) => {
+      e.preventDefault();
+      document.getElementById('btn-auth-submit')?.click();
+    };
+  }
+
+  const formForgotEmail = document.getElementById('form-forgot-email');
+  if (formForgotEmail) {
+    formForgotEmail.onsubmit = (e) => {
+      e.preventDefault();
+      document.getElementById('btn-send-forgot-otp')?.click();
+    };
+  }
+
+  const btnGoogleOAuth = document.getElementById('btn-google-oauth');
+  if (btnGoogleOAuth) {
+    btnGoogleOAuth.onclick = () => startWebOAuthSignIn('google');
+  }
+  const btnDiscordOAuth = document.getElementById('btn-discord-oauth');
+  if (btnDiscordOAuth) {
+    btnDiscordOAuth.onclick = () => startWebOAuthSignIn('discord');
+  }
+
   const inpIdentifier = document.getElementById('inp-identifier');
   const inpPass = document.getElementById('inp-pass');
   const inpConfirmPass = document.getElementById('inp-confirm-pass');
+  const inpForgotEmail = document.getElementById('inp-forgot-email');
   if (inpIdentifier) inpIdentifier.oninput = (e) => { state.identifier = e.target.value; };
+  if (inpForgotEmail) inpForgotEmail.oninput = (e) => { state.forgotEmail = e.target.value; };
   if (inpPass) {
     inpPass.oninput = (e) => { state.password = e.target.value; };
     inpPass.onkeydown = (e) => {
@@ -19528,7 +20096,7 @@ function bindAuthEvents() {
   const btnToggleConfirmPass = document.getElementById('btn-toggle-confirm-pass');
   if (btnToggleConfirmPass) {
     btnToggleConfirmPass.onclick = () => {
-      state.showPassword = !state.showPassword;
+      state.showConfirmPassword = !state.showConfirmPassword;
       renderApp();
     };
   }
@@ -19559,8 +20127,30 @@ function bindAuthEvents() {
 
   const btnForgot = document.getElementById('btn-forgot-pass');
   if (btnForgot) {
-    btnForgot.onclick = async () => {
-      if (!state.identifier.trim()) {
+    btnForgot.onclick = () => {
+      state.forgotEmail = state.identifier.trim();
+      state.authError = '';
+      state.authInfo = '';
+      state.authMode = 'forgot_email';
+      renderApp();
+    };
+  }
+
+  const btnCancelForgot = document.getElementById('btn-cancel-forgot');
+  if (btnCancelForgot) {
+    btnCancelForgot.onclick = () => {
+      state.authMode = 'signin';
+      state.authError = '';
+      state.authInfo = '';
+      renderApp();
+    };
+  }
+
+  const btnSendForgotOtp = document.getElementById('btn-send-forgot-otp');
+  if (btnSendForgotOtp) {
+    btnSendForgotOtp.onclick = async () => {
+      const cleanId = (state.forgotEmail || '').trim();
+      if (!cleanId) {
         state.authError = 'Enter your email address or username first.';
         renderApp();
         return;
@@ -19570,7 +20160,7 @@ function bindAuthEvents() {
       state.authInfo = '';
       renderApp();
       try {
-        const targetEmail = await resolveLoginIdentifier(state.identifier);
+        const targetEmail = await resolveLoginIdentifier(cleanId);
         await supabaseRequest('/auth/v1/recover', 'POST', { email: targetEmail });
         state.pendingVerifyEmail = targetEmail;
         state.resetOtpCode = '';
@@ -19579,7 +20169,6 @@ function bindAuthEvents() {
         state.showResetPassword = false;
         state.showResetConfirmPassword = false;
         state.authMode = 'forgot_otp';
-        state.authInfo = `8-digit recovery code sent to ${maskEmailAddress(targetEmail)}.`;
       } catch (err) {
         state.authError = err.message;
       } finally {
@@ -19593,7 +20182,9 @@ function bindAuthEvents() {
   if (btnResendResetOtp) {
     btnResendResetOtp.onclick = async () => {
       if (state.loading) return;
-      const targetEmail = state.pendingVerifyEmail || (await resolveLoginIdentifier(state.identifier).catch(() => ''));
+      const targetEmail =
+        state.pendingVerifyEmail ||
+        (await resolveLoginIdentifier(state.forgotEmail || state.identifier).catch(() => ''));
       if (!targetEmail) {
         state.authError = 'Unable to resolve your account email.';
         renderApp();
@@ -19623,19 +20214,16 @@ function bindAuthEvents() {
       const clean = e.target.value.replace(/\D/g, '').slice(0, 8);
       state.resetOtpCode = clean;
       if (e.target.value !== clean) e.target.value = clean;
-      syncEightDigitOtpField(inpResetOtp);
     };
   }
   if (inpResetNewPass) {
     inpResetNewPass.oninput = (e) => {
       state.resetNewPassword = e.target.value;
-      syncPasswordStrengthMeter('meter-auth-reset-password', state.resetNewPassword, state.resetConfirmPassword);
     };
   }
   if (inpResetConfirmPass) {
     inpResetConfirmPass.oninput = (e) => {
       state.resetConfirmPassword = e.target.value;
-      syncPasswordStrengthMeter('meter-auth-reset-password', state.resetNewPassword, state.resetConfirmPassword);
     };
     inpResetConfirmPass.onkeydown = (e) => {
       if (e.key === 'Enter') document.getElementById('btn-confirm-reset-otp')?.click();
@@ -19835,7 +20423,7 @@ function bindAuthEvents() {
           if (state.password.length < 8) {
             throw new Error('Password must be at least 8 characters.');
           }
-          if (state.confirmPassword && state.password !== state.confirmPassword) {
+          if (state.password !== state.confirmPassword) {
             throw new Error('Passwords do not match.');
           }
           const data = await supabaseRequest('/auth/v1/signup', 'POST', {
@@ -19978,6 +20566,17 @@ function bindAuthEvents() {
     btnOnboardBack.onclick = () => {
       state.authError = '';
       state.authMode = 'onboard_username';
+      renderApp();
+    };
+  }
+
+  const btnOnboardSignout = document.getElementById('btn-onboard-signout');
+  if (btnOnboardSignout) {
+    btnOnboardSignout.onclick = () => {
+      saveSession(null);
+      state.authMode = 'signin';
+      state.authError = '';
+      state.authInfo = '';
       renderApp();
     };
   }
@@ -24006,10 +24605,15 @@ appRouterBridge = {
     }
   }
 };
+const pendingWebOAuthCallback = extractPendingWebOAuthCallback();
 useAndroidBack(appRouterBridge);
 renderApp();
 const runPostPaintStartupFetches = () => {
   fetchDiscoverCatalog();
+  if (pendingWebOAuthCallback) {
+    completePendingWebOAuthCallback(pendingWebOAuthCallback);
+    return;
+  }
   if (state.session) {
     adoptFresherNativeSession()
       .then(() => refreshSessionTokenIfNeeded(false))

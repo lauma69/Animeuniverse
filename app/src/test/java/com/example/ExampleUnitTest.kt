@@ -448,5 +448,33 @@ class ExampleUnitTest {
             url
         )
     }
+
+    @Test
+    fun buildOAuthUrl_supportsDiscordAndPkceChallenge() {
+        val url = com.example.auth.SupabaseAuthService.buildOAuthUrl(
+            provider = "discord",
+            baseUrl = "https://demo.supabase.co/",
+            redirectUri = "animeuniverse://auth-callback",
+            codeChallenge = "abcXYZ_123"
+        )
+        assertTrue(url.startsWith("https://demo.supabase.co/auth/v1/authorize?"))
+        assertTrue(url.contains("provider=discord"))
+        assertTrue(url.contains("redirect_to=animeuniverse%3A%2F%2Fauth-callback"))
+        assertTrue(url.contains("code_challenge=abcXYZ_123"))
+        assertTrue(url.contains("code_challenge_method=S256"))
+    }
+
+    @Test
+    fun pkceVerifierAndChallenge_areValidBase64UrlWithoutPadding() {
+        val verifier = com.example.auth.SupabaseAuthService.generatePkceVerifier()
+        val challenge = com.example.auth.SupabaseAuthService.computePkceChallenge(verifier)
+        assertTrue(verifier.length in 43..128)
+        assertFalse(verifier.contains("="))
+        assertFalse(verifier.contains("+"))
+        assertFalse(verifier.contains("/"))
+        assertEquals(43, challenge.length)
+        assertFalse(challenge.contains("="))
+        assertEquals(challenge, com.example.auth.SupabaseAuthService.computePkceChallenge(verifier))
+    }
 }
 

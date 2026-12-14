@@ -371,6 +371,15 @@ class YukiAssistantService(private val context: Context) {
         prefs.edit().remove(KEY_CHAT_HISTORY_JSON).apply()
     }
 
+    fun clearUserSessionLocalState() {
+        synchronized(recentExpressionIds) { recentExpressionIds.clear() }
+        prefs.edit()
+            .remove(KEY_CHAT_HISTORY_JSON)
+            .remove(KEY_SETTINGS_JSON)
+            .remove(KEY_PROACTIVE_CHECKED_AT)
+            .apply()
+    }
+
     fun readCachedExpressionsSync(): List<YukiExpression> {
         if (cachedExpressions.isNotEmpty()) return cachedExpressions
         val raw = prefs.getString(KEY_EXPR_JSON, null) ?: return emptyList()

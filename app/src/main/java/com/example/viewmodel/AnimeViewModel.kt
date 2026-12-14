@@ -443,6 +443,18 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingSignUpPassword: String? = null
     private var verificationPollJob: Job? = null
     private var notificationPollJob: Job? = null
+    @Volatile
+    private var isAwaitingExternalOAuth = false
+    @Volatile
+    private var isProcessingAuthCallback = false
+
+    private fun hasCompletedProfile(profile: UserProfile?): Boolean {
+        if (profile == null) return false
+        val cleanName = profile.username.trim()
+        return cleanName.length >= 2 &&
+            !cleanName.startsWith("traveler_", ignoreCase = true) &&
+            !cleanName.contains("@")
+    }
 
     private val _privacySettings = MutableStateFlow(PrivacySettings())
     val privacySettings = _privacySettings.asStateFlow()
@@ -689,6 +701,23 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var lastSentYukiAtMs: Long = 0L
     private val yukiRequestSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
+    private fun resetYukiUserSessionState() {
+        yukiRequestSeq.incrementAndGet()
+        yukiService.clearUserSessionLocalState()
+        hasInitializedYukiForUserId = null
+        hasCheckedYukiProactiveThisSession = false
+        lastSentYukiText = ""
+        lastSentYukiAtMs = 0L
+        _isYukiSending.value = false
+        _yukiProactiveBanner.value = null
+        _yukiMemory.value = YukiMemoryProfile()
+        _yukiSettings.value = YukiUserSettings()
+        _yukiCurrentEmotion.value = YukiEmotionCategory.NEUTRAL
+        _yukiCurrentExpressionId.value = "neutral"
+        _yukiCurrentExpressionUrl.value = yukiService.resolveExpressionUrl(null, YukiEmotionCategory.NEUTRAL, _yukiExpressions.value)
+        _yukiMessages.value = buildInitialYukiMessages("")
+    }
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             _commentDecorationDisplayMode.value = com.example.model.CommentDecorationDisplayMode.fromStorage(
@@ -847,14 +876,28 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                         val refreshed = supabaseAuth.refreshSessionIfNeeded(currentSaved)
                         if (refreshed.isSuccess) {
                             val activeSession = refreshed.getOrThrow()
-                            _authSession.value = activeSession
-                            val loaded = supabaseDb.fetchCurrentProfile(activeSession).getOrNull()
+                            val profileRes = supabaseDb.fetchCurrentProfile(activeSession)
+                            val loaded = profileRes.getOrNull()
+                            val completed = if (profileRes.isSuccess) {
+                                hasCompletedProfile(loaded)
+                            } else {
+                                activeSession.onboardingCompleted &&
+                                    (loaded == null || hasCompletedProfile(loaded))
+                            }
                             if (loaded != null) {
                                 supabaseAuth.cacheProfileSnapshot(loaded.username, loaded.avatarKey)
                             }
-                            val needsOnboarding = !activeSession.onboardingCompleted ||
-                                (loaded != null && loaded.username.startsWith("traveler_", ignoreCase = true))
-                            if (needsOnboarding) {
+                            val finalizedSession = if (completed && !activeSession.onboardingCompleted && loaded != null) {
+                                activeSession.copy(
+                                    pendingUsername = loaded.username,
+                                    pendingAvatarKey = loaded.avatarKey,
+                                    onboardingCompleted = true
+                                ).also { supabaseAuth.saveSession(it) }
+                            } else {
+                                activeSession
+                            }
+                            _authSession.value = finalizedSession
+                            if (!completed) {
                                 _userProfile.value = loaded
                                 _onboardingStage.value = OnboardingStage.USERNAME
                             } else {
@@ -863,7 +906,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                                     _userProfile.value = loaded
                                     checkAndNotifyCustomizationUnlock(loaded.id, loaded.xp)
                                 }
-                                loadAuthenticatedWorkspace(activeSession)
+                                loadAuthenticatedWorkspace(finalizedSession)
                             }
                         } else if (refreshed.exceptionOrNull() is SupabaseAuthService.SessionRevokedException) {
                             supabaseAuth.clearSession()
@@ -952,6 +995,10 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppForegrounded() {
+        if (isAwaitingExternalOAuth && !isProcessingAuthCallback && _authSession.value == null) {
+            isAwaitingExternalOAuth = false
+            _isAuthLoading.value = false
+        }
         val current = _authSession.value
         if (current != null && AppConfig.isSupabaseConfigured) {
             ensureNotificationRealtimeConnected(current)
@@ -1384,22 +1431,28 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 val res = supabaseAuth.signInWithEmail(email, password)
                 if (res.isSuccess) {
                     val session = res.getOrThrow()
-                    _authSession.value = session
                     _pendingEmailVerification.value = null
                     _isLocalPreviewMode.value = false
                     _needsInviteRedemption.value = false
                     val existingProfile = supabaseDb.fetchCurrentProfile(session).getOrNull()
-                    val needsOnboarding = !session.onboardingCompleted ||
-                        existingProfile == null ||
-                        existingProfile.username.startsWith("traveler_", ignoreCase = true)
-                    if (needsOnboarding) {
+                    val needsOnboarding = !hasCompletedProfile(existingProfile) && !session.onboardingCompleted
+                    val needsOnboardingStrict = !hasCompletedProfile(existingProfile)
+                    if (needsOnboarding || needsOnboardingStrict) {
+                        _authSession.value = session
                         _userProfile.value = existingProfile
                         _onboardingStage.value = OnboardingStage.USERNAME
                         _userMessage.value = "Email verified! Choose your unique username."
                     } else {
+                        val completedSession = session.copy(
+                            pendingUsername = existingProfile!!.username,
+                            pendingAvatarKey = existingProfile.avatarKey,
+                            onboardingCompleted = true
+                        )
+                        supabaseAuth.saveSession(completedSession)
+                        _authSession.value = completedSession
                         _onboardingStage.value = OnboardingStage.NONE
                         _userProfile.value = existingProfile
-                        loadAuthenticatedWorkspace(session)
+                        loadAuthenticatedWorkspace(completedSession)
                     }
                     return@launch
                 }
@@ -1446,25 +1499,29 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         val res = supabaseAuth.signInWithEmail(targetEmail, targetPassword)
         if (res.isSuccess) {
             val session = res.getOrThrow()
-            _authSession.value = session
             _pendingEmailVerification.value = null
             _authError.value = null
             _isLocalPreviewMode.value = false
             _needsInviteRedemption.value = false
             val loadedProfile = supabaseDb.fetchCurrentProfile(session).getOrNull()
-            val needsOnboarding = !session.onboardingCompleted ||
-                loadedProfile == null ||
-                loadedProfile.username.startsWith("traveler_", ignoreCase = true)
-            if (needsOnboarding) {
+            if (!hasCompletedProfile(loadedProfile)) {
+                _authSession.value = session
                 _userProfile.value = loadedProfile
                 _onboardingStage.value = OnboardingStage.USERNAME
                 _userMessage.value = "Email verified! Claim your unique username."
             } else {
+                val completedSession = session.copy(
+                    pendingUsername = loadedProfile!!.username,
+                    pendingAvatarKey = loadedProfile.avatarKey,
+                    onboardingCompleted = true
+                )
+                supabaseAuth.saveSession(completedSession)
+                _authSession.value = completedSession
                 _onboardingStage.value = OnboardingStage.NONE
                 _userProfile.value = loadedProfile
                 pendingSignUpEmail = null
                 pendingSignUpPassword = null
-                loadAuthenticatedWorkspace(session)
+                loadAuthenticatedWorkspace(completedSession)
             }
             return true
         }
@@ -1513,24 +1570,39 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             val resolvedEmail = resolvedEmailRes.getOrThrow()
             val res = supabaseAuth.signInWithEmail(resolvedEmail, password)
             res.onSuccess { session ->
-                _authSession.value = session
                 _isLocalPreviewMode.value = false
                 _needsInviteRedemption.value = false
-                val existingProfile = supabaseDb.fetchCurrentProfile(session).getOrNull()
-                val needsOnboarding = !session.onboardingCompleted ||
-                    existingProfile == null ||
-                    existingProfile.username.startsWith("traveler_", ignoreCase = true)
+                val profileRes = supabaseDb.fetchCurrentProfile(session)
+                val existingProfile = profileRes.getOrNull()
+                val needsOnboarding = if (profileRes.isSuccess) {
+                    !hasCompletedProfile(existingProfile)
+                } else {
+                    !session.onboardingCompleted || !hasCompletedProfile(existingProfile)
+                }
 
                 if (needsOnboarding) {
+                    _authSession.value = session
                     _userProfile.value = existingProfile
                     _onboardingStage.value = OnboardingStage.USERNAME
                 } else {
+                    val completedSession = if (existingProfile != null && !session.onboardingCompleted) {
+                        session.copy(
+                            pendingUsername = existingProfile.username,
+                            pendingAvatarKey = existingProfile.avatarKey,
+                            onboardingCompleted = true
+                        ).also { supabaseAuth.saveSession(it) }
+                    } else {
+                        session
+                    }
+                    _authSession.value = completedSession
                     _onboardingStage.value = OnboardingStage.NONE
                     _userProfile.value = existingProfile
-                    supabaseAuth.cacheProfileSnapshot(existingProfile.username, existingProfile.avatarKey)
+                    if (existingProfile != null) {
+                        supabaseAuth.cacheProfileSnapshot(existingProfile.username, existingProfile.avatarKey)
+                    }
                     pendingSignUpEmail = null
                     pendingSignUpPassword = null
-                    loadAuthenticatedWorkspace(session)
+                    loadAuthenticatedWorkspace(completedSession)
                 }
             }.onFailure { err ->
                 _authError.value = ErrorSanitizer.sanitize(err, "Incorrect email/username or password.")
@@ -1818,56 +1890,107 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun beginOAuthSignIn(provider: String): Result<String> {
+        _authError.value = null
+        _pendingEmailVerification.value = null
+        val urlRes = supabaseAuth.startOAuthSignInUrl(provider)
+        urlRes.onSuccess {
+            isAwaitingExternalOAuth = true
+            _isAuthLoading.value = true
+        }.onFailure { err ->
+            isAwaitingExternalOAuth = false
+            _isAuthLoading.value = false
+            _authError.value = ErrorSanitizer.sanitize(err, "Unable to open sign-in right now.")
+        }
+        return urlRes
+    }
+
+    fun reportOAuthLaunchFailure(message: String) {
+        isAwaitingExternalOAuth = false
+        isProcessingAuthCallback = false
+        _isAuthLoading.value = false
+        _authError.value = message
+    }
+
     fun handleDeepLinkUri(uri: Uri?, allowAnyScheme: Boolean = false) {
         if (uri == null) return
         val isCustomScheme = uri.scheme == "animeuniverse" && uri.host == "auth-callback"
         val hasAuthTokens = uri.fragment?.contains("access_token") == true ||
+            uri.fragment?.contains("error") == true ||
             uri.getQueryParameter("access_token") != null ||
+            uri.getQueryParameter("code") != null ||
+            uri.getQueryParameter("error") != null ||
             uri.getQueryParameter("token_hash") != null ||
             uri.getQueryParameter("token") != null
         if (!isCustomScheme && !(allowAnyScheme && hasAuthTokens)) return
+        isAwaitingExternalOAuth = false
+        isProcessingAuthCallback = true
         viewModelScope.launch {
-            _isAuthLoading.value = true
-            _authError.value = null
-            supabaseAuth.handleAuthCallbackUri(uri).onSuccess { outcome ->
-                when (outcome) {
-                    is AuthCallbackOutcome.VerifiedSession -> {
-                        val session = outcome.session
-                        _authSession.value = session
-                        _pendingEmailVerification.value = null
-                        _isLocalPreviewMode.value = false
-                        _needsInviteRedemption.value = false
-                        val existingProfile = supabaseDb.fetchCurrentProfile(session).getOrNull()
-                        val needsOnboarding = !session.onboardingCompleted ||
-                            existingProfile == null ||
-                            existingProfile.username.startsWith("traveler_", ignoreCase = true)
-                        if (needsOnboarding) {
-                            _userProfile.value = existingProfile
-                            _onboardingStage.value = OnboardingStage.USERNAME
-                            _userMessage.value = "Email verified! Claim your unique username."
-                        } else {
-                            _onboardingStage.value = OnboardingStage.NONE
-                            _userProfile.value = existingProfile
-                            pendingSignUpEmail = null
-                            pendingSignUpPassword = null
-                            loadAuthenticatedWorkspace(session)
-                            _userMessage.value = "Email verified! Welcome to ANIME UNIVERSE."
+            try {
+                _isAuthLoading.value = true
+                _authError.value = null
+                supabaseAuth.handleAuthCallbackUri(uri).onSuccess { outcome ->
+                    when (outcome) {
+                        is AuthCallbackOutcome.VerifiedSession -> {
+                            val session = outcome.session
+                            _pendingEmailVerification.value = null
+                            _isLocalPreviewMode.value = false
+                            _needsInviteRedemption.value = false
+                            val profileRes = supabaseDb.fetchCurrentProfile(session)
+                            val existingProfile = profileRes.getOrNull()
+                            val needsOnboarding = if (profileRes.isSuccess) {
+                                !hasCompletedProfile(existingProfile)
+                            } else {
+                                !session.onboardingCompleted || !hasCompletedProfile(existingProfile)
+                            }
+                            if (needsOnboarding) {
+                                _authSession.value = session.copy(onboardingCompleted = false)
+                                _pendingOnboardingUsername.value = ""
+                                _userProfile.value = existingProfile
+                                _onboardingStage.value = OnboardingStage.USERNAME
+                                _userMessage.value = "Account verified! Choose your unique username."
+                            } else {
+                                val resolvedName = existingProfile?.username.orEmpty().ifBlank { session.pendingUsername }
+                                val resolvedAvatar = existingProfile?.avatarKey.orEmpty().ifBlank { session.pendingAvatarKey.ifBlank { BuiltInAvatar.AVATAR_1.key } }
+                                val completedSession = session.copy(
+                                    pendingUsername = resolvedName,
+                                    pendingAvatarKey = resolvedAvatar,
+                                    onboardingCompleted = true
+                                )
+                                supabaseAuth.saveSession(completedSession)
+                                if (existingProfile != null) {
+                                    supabaseAuth.cacheProfileSnapshot(existingProfile.username, existingProfile.avatarKey)
+                                }
+                                _authSession.value = completedSession
+                                _onboardingStage.value = OnboardingStage.NONE
+                                _userProfile.value = existingProfile
+                                pendingSignUpEmail = null
+                                pendingSignUpPassword = null
+                                loadAuthenticatedWorkspace(completedSession)
+                                _userMessage.value = if (resolvedName.isNotBlank()) {
+                                    "Welcome back, $resolvedName!"
+                                } else {
+                                    "Welcome to ANIME UNIVERSE."
+                                }
+                            }
+                        }
+                        is AuthCallbackOutcome.PasswordRecoverySession -> {
+                            _authSession.value = outcome.session
+                            _isPasswordRecoveryPending.value = true
                         }
                     }
-                    is AuthCallbackOutcome.PasswordRecoverySession -> {
-                        _authSession.value = outcome.session
-                        _isPasswordRecoveryPending.value = true
+                }.onFailure { err ->
+                    val clean = ErrorSanitizer.sanitize(err, "Authentication could not be completed. Please try again.")
+                    if (clean.contains("confirmed", ignoreCase = true) && clean.contains("continue", ignoreCase = true)) {
+                        _pendingEmailVerification.value = clean
+                    } else {
+                        _authError.value = clean
                     }
                 }
-            }.onFailure { err ->
-                val clean = ErrorSanitizer.sanitize(err, "Email confirmed! Sign in below to continue.")
-                if (clean.contains("confirmed", ignoreCase = true)) {
-                    _pendingEmailVerification.value = clean
-                } else {
-                    _authError.value = clean
-                }
+            } finally {
+                isProcessingAuthCallback = false
+                _isAuthLoading.value = false
             }
-            _isAuthLoading.value = false
         }
     }
 
@@ -1937,7 +2060,10 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             _deleteAccountError.value = null
             pendingSignUpEmail = null
             pendingSignUpPassword = null
+            isAwaitingExternalOAuth = false
+            isProcessingAuthCallback = false
             _isLocalPreviewMode.value = false
+            resetYukiUserSessionState()
             syncDisplayedCatalogPersonalFlags()
             _userMessage.value = "Signed out."
         }
@@ -2201,6 +2327,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             pendingSignUpEmail = null
             pendingSignUpPassword = null
             _isLocalPreviewMode.value = false
+            resetYukiUserSessionState()
             syncDisplayedCatalogPersonalFlags()
             _isDeletingAccount.value = false
             _userMessage.value = "Account deleted. Your email can re-register after 5 minutes and your username after 24 hours."
@@ -4668,7 +4795,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     yukiService.persistMessages(updatedMsgs)
                 }
             }
-            if (session != null && (forceRefresh || hasInitializedYukiForUserId != session.userId)) {
+            if (session == null) {
+                if (hasInitializedYukiForUserId != null) {
+                    resetYukiUserSessionState()
+                }
+            } else if (forceRefresh || hasInitializedYukiForUserId != session.userId) {
+                if (hasInitializedYukiForUserId != null && hasInitializedYukiForUserId != session.userId) {
+                    resetYukiUserSessionState()
+                }
                 hasInitializedYukiForUserId = session.userId
                 yukiService.fetchUserState(session).onSuccess { state ->
                     _yukiMemory.value = state.memory

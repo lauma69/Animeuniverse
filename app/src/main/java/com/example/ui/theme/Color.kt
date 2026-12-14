@@ -149,3 +149,24 @@ val LightAppColors = AppColors(
     error = LightCrimson,
     onAccentPrimary = Color(0xFFFFFFFF)
 )
+
+// ============================================================================
+// AUTH SCREEN EDITORIAL PALETTE (AnimeUniverse Auth Design)
+// ============================================================================
+val AuthCanvasBlack = Color(0xFF08090D)
+val AuthPanelDark = Color(0xFF0D0E14)
+val AuthPanelHover = Color(0xFF15161D)
+val AuthBackdropTop = Color(0xFF10141F)
+val AuthGoldAccent = Color(0xFFD5AB5C)
+val AuthGoldStart = Color(0xFFFDE1A6)
+val AuthGoldEnd = Color(0xFFD7A859)
+val AuthTextWhite = Color(0xFFFFFFFF)
+val AuthTextGrey = Color(0xFF9E9EA9)
+val AuthTextMuted = Color(0xFF5A5A6A)
+val AuthHairline = Color(0x14FFFFFF) // rgba(255, 255, 255, 0.08)
+val AuthDiscordBlurple = Color(0xFF5865F2)
+val AuthGoogleRed = Color(0xFFEA4335)
+val AuthGoogleGreen = Color(0xFF34A853)
+val AuthGoogleBlue = Color(0xFF4A90E2)
+val AuthGoogleYellow = Color(0xFFFBBC05)
+

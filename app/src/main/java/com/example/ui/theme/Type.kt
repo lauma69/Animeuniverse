@@ -24,6 +24,13 @@ val InterUiFamily = FontFamily(
     Font(R.font.inter, FontWeight.ExtraBold)
 )
 
+val SoraDisplayFamily = FontFamily(
+    Font(R.font.sora, FontWeight.Normal),
+    Font(R.font.sora, FontWeight.Medium),
+    Font(R.font.sora, FontWeight.SemiBold),
+    Font(R.font.sora, FontWeight.Bold)
+)
+
 // Backward-compatible aliases
 val ManropeHeadingFamily = CormorantSerifFamily
 val OutfitDisplayFamily = CormorantSerifFamily

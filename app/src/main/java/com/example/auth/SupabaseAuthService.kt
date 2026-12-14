@@ -24,6 +24,8 @@ import org.json.JSONObject
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 private val Context.authDataStore by preferencesDataStore(name = "anime_universe_auth_session")
@@ -76,10 +78,42 @@ class SupabaseAuthService(context: Context) {
         fun buildGoogleOAuthUrl(
             baseUrl: String = AppConfig.supabaseUrl,
             redirectUri: String = AUTH_REDIRECT_URI
+        ): String = buildOAuthUrl(
+            provider = "google",
+            baseUrl = baseUrl,
+            redirectUri = redirectUri
+        )
+
+        fun buildOAuthUrl(
+            provider: String,
+            baseUrl: String = AppConfig.supabaseUrl,
+            redirectUri: String = AUTH_REDIRECT_URI,
+            codeChallenge: String? = null
         ): String {
             val cleanBase = baseUrl.trim().trimEnd('/')
+            val cleanProvider = provider.trim().lowercase()
+            val encodedProvider = URLEncoder.encode(cleanProvider, "UTF-8")
             val encodedRedirect = URLEncoder.encode(redirectUri.trim(), "UTF-8")
-            return "$cleanBase/auth/v1/authorize?provider=google&redirect_to=$encodedRedirect"
+            val baseAuthorize = "$cleanBase/auth/v1/authorize?provider=$encodedProvider&redirect_to=$encodedRedirect"
+            val cleanChallenge = codeChallenge?.trim().orEmpty()
+            return if (cleanChallenge.isNotBlank()) {
+                val encodedChallenge = URLEncoder.encode(cleanChallenge, "UTF-8")
+                "$baseAuthorize&code_challenge=$encodedChallenge&code_challenge_method=S256"
+            } else {
+                baseAuthorize
+            }
+        }
+
+        internal fun generatePkceVerifier(): String {
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        }
+
+        internal fun computePkceChallenge(verifier: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(verifier.toByteArray(Charsets.US_ASCII))
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
         }
     }
 
@@ -115,6 +149,51 @@ class SupabaseAuthService(context: Context) {
         val PENDING_AVATAR_KEY = stringPreferencesKey("pending_avatar_key")
         val DELETED_EMAIL_COOLDOWNS = stringPreferencesKey("deleted_email_cooldowns")
         val DELETED_USERNAME_COOLDOWNS = stringPreferencesKey("deleted_username_cooldowns")
+        const val FAST_PKCE_VERIFIER = "pkce_code_verifier"
+        const val FAST_PKCE_PROVIDER = "pkce_provider"
+        const val FAST_PKCE_TS = "pkce_started_at_ms"
+    }
+
+    fun startOAuthSignInUrl(provider: String): Result<String> {
+        val cleanProvider = provider.trim().lowercase()
+        if (cleanProvider != "google" && cleanProvider != "discord") {
+            return Result.failure(IllegalArgumentException("Unsupported sign-in provider."))
+        }
+        if (!AppConfig.isSupabaseConfigured) {
+            return Result.failure(IllegalStateException("Cloud account service is currently unavailable. Please try again later."))
+        }
+        val verifier = generatePkceVerifier()
+        val challenge = computePkceChallenge(verifier)
+        fastPrefs.edit()
+            .putString(Keys.FAST_PKCE_VERIFIER, verifier)
+            .putString(Keys.FAST_PKCE_PROVIDER, cleanProvider)
+            .putLong(Keys.FAST_PKCE_TS, System.currentTimeMillis())
+            .commit()
+        return Result.success(
+            buildOAuthUrl(
+                provider = cleanProvider,
+                baseUrl = AppConfig.supabaseUrl,
+                redirectUri = AUTH_REDIRECT_URI,
+                codeChallenge = challenge
+            )
+        )
+    }
+
+    private fun consumePendingPkceVerifier(): String? {
+        return try {
+            val verifier = fastPrefs.getString(Keys.FAST_PKCE_VERIFIER, null)?.trim()
+            val startedAt = fastPrefs.getLong(Keys.FAST_PKCE_TS, 0L)
+            fastPrefs.edit()
+                .remove(Keys.FAST_PKCE_VERIFIER)
+                .remove(Keys.FAST_PKCE_PROVIDER)
+                .remove(Keys.FAST_PKCE_TS)
+                .commit()
+            if (verifier.isNullOrBlank()) null
+            else if (startedAt > 0L && System.currentTimeMillis() - startedAt > 15L * 60L * 1000L) null
+            else verifier
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**
@@ -789,20 +868,58 @@ class SupabaseAuthService(context: Context) {
         }
         try {
             val fragmentParams = parseKeyValueParams(uri.fragment)
+            val errorCode = fragmentParams["error"] ?: uri.getQueryParameter("error")
             val errorDesc = fragmentParams["error_description"]
                 ?: uri.getQueryParameter("error_description")
-                ?: fragmentParams["error"]
-                ?: uri.getQueryParameter("error")
+                ?: errorCode
             if (!errorDesc.isNullOrBlank()) {
-                return@withContext Result.failure(
-                    Exception(ErrorSanitizer.sanitize(errorDesc.replace("+", " "), "The verification link has expired or was already used."))
-                )
+                val friendly = if (errorCode.equals("access_denied", ignoreCase = true) ||
+                    errorDesc.contains("access_denied", ignoreCase = true) ||
+                    errorDesc.contains("cancel", ignoreCase = true)
+                ) {
+                    "Sign-in was cancelled."
+                } else {
+                    ErrorSanitizer.sanitize(errorDesc.replace("+", " "), "Authentication could not be completed. Please try again.")
+                }
+                return@withContext Result.failure(Exception(friendly))
             }
 
             val type = fragmentParams["type"] ?: uri.getQueryParameter("type") ?: "signup"
             var accessToken = fragmentParams["access_token"] ?: uri.getQueryParameter("access_token")
             var refreshToken = fragmentParams["refresh_token"] ?: uri.getQueryParameter("refresh_token") ?: ""
             var expiresIn = (fragmentParams["expires_in"] ?: uri.getQueryParameter("expires_in"))?.toLongOrNull() ?: 3600L
+
+            val pkceCode = uri.getQueryParameter("code") ?: fragmentParams["code"]
+            if (accessToken.isNullOrBlank() && !pkceCode.isNullOrBlank()) {
+                val codeVerifier = consumePendingPkceVerifier()
+                if (codeVerifier.isNullOrBlank()) {
+                    return@withContext Result.failure(
+                        Exception("Your sign-in session expired before completion. Please tap Google or Discord to try again.")
+                    )
+                }
+                val pkcePayload = JSONObject()
+                    .put("auth_code", pkceCode)
+                    .put("code_verifier", codeVerifier)
+                val pkceReq = Request.Builder()
+                    .url("${AppConfig.supabaseUrl}/auth/v1/token?grant_type=pkce")
+                    .addHeader("apikey", AppConfig.supabaseAnonKey)
+                    .addHeader("Content-Type", "application/json")
+                    .post(pkcePayload.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                client.newCall(pkceReq).execute().use { pkceResp ->
+                    val pkceBody = pkceResp.body?.string().orEmpty()
+                    if (!pkceResp.isSuccessful) {
+                        return@withContext Result.failure(
+                            Exception(parseErrorMessage(pkceBody, "Unable to complete sign-in. Please try again."))
+                        )
+                    }
+                    val pkceJson = JSONObject(pkceBody)
+                    val sessionObj = pkceJson.optJSONObject("session") ?: pkceJson
+                    accessToken = sessionObj.optString("access_token").takeIf { it.isNotBlank() }
+                    refreshToken = sessionObj.optString("refresh_token", refreshToken)
+                    expiresIn = sessionObj.optLong("expires_in", expiresIn)
+                }
+            }
 
             val tokenHash = fragmentParams["token_hash"]
                 ?: uri.getQueryParameter("token_hash")
@@ -872,13 +989,18 @@ class SupabaseAuthService(context: Context) {
                 JSONObject(body)
             }
             val meta = userObj.optJSONObject("user_metadata")
+            if (meta?.optBoolean("account_deleted", false) == true) {
+                clearSession()
+                return@withContext Result.failure(Exception("This account has been permanently deleted."))
+            }
             val now = System.currentTimeMillis() / 1000L
+            val jwtExp = decodeJwtExp(accessToken)
             val session = AuthSession(
                 accessToken = accessToken!!,
                 refreshToken = refreshToken,
                 userId = userObj.optString("id", ""),
                 email = userObj.optString("email", ""),
-                expiresAtEpochSec = now + expiresIn,
+                expiresAtEpochSec = if (jwtExp > 0L) jwtExp else (now + expiresIn),
                 pendingUsername = meta?.optString("username", "").orEmpty(),
                 pendingInviteCode = meta?.optString("invite_code", "").orEmpty(),
                 pendingAvatarKey = meta?.optString("avatar_key", "").orEmpty(),
@@ -891,7 +1013,7 @@ class SupabaseAuthService(context: Context) {
                 Result.success(AuthCallbackOutcome.VerifiedSession(session, type))
             }
         } catch (e: Exception) {
-            Result.failure(Exception(ErrorSanitizer.sanitize(e, "Unable to process verification link. Try signing in below.")))
+            Result.failure(Exception(ErrorSanitizer.sanitize(e, "Unable to process sign-in response. Try signing in below.")))
         }
     }
 
