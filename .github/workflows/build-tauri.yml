@@ -308,8 +308,13 @@ jobs:
             printf "%s" "${FIREBASE_GOOGLE_SERVICES_JSON}" > src-tauri/gen/android/app/google-services.json
             HAS_FCM=1
           fi
-          if [ "${HAS_FCM}" = "1" ] && [ -d "${ANDROID_PKG_DIR}" ] && [ -f "src-tauri/android-bg/AnimeFirebaseMessagingService.kt" ]; then
+          if [ -d "${ANDROID_PKG_DIR}" ] && [ -f "src-tauri/android-bg/AnimeFirebaseMessagingService.kt" ]; then
             cp src-tauri/android-bg/AnimeFirebaseMessagingService.kt "${ANDROID_PKG_DIR}/AnimeFirebaseMessagingService.kt"
+            if ! grep -q "firebase-messaging" src-tauri/gen/android/app/build.gradle.kts; then
+              printf '\ndependencies {\n    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))\n    implementation("com.google.firebase:firebase-common")\n    implementation("com.google.firebase:firebase-messaging")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
+            fi
+          fi
+          if [ "${HAS_FCM}" = "1" ]; then
             python3 -c '
           import json
           from pathlib import Path
@@ -324,8 +329,6 @@ jobs:
               sender_id = pinfo.get("project_number", "")
               project_id = pinfo.get("project_id", "")
               bucket = pinfo.get("storage_bucket", "")
-              oauth_clients = client.get("oauth_client") or []
-              web_client_id = next((c.get("client_id", "") for c in oauth_clients if c.get("client_type") == 3 and c.get("client_id")), "")
               res_values = Path("src-tauri/gen/android/app/src/main/res/values")
               res_values.mkdir(parents=True, exist_ok=True)
               xml_lines = [
@@ -340,9 +343,6 @@ jobs:
               ]
               (res_values / "google_services.xml").write_text("\n".join(xml_lines + ["</resources>", ""]), encoding="utf-8")
           '
-            if ! grep -q "firebase-messaging" src-tauri/gen/android/app/build.gradle.kts; then
-              printf '\ndependencies {\n    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))\n    implementation("com.google.firebase:firebase-common")\n    implementation("com.google.firebase:firebase-messaging")\n    implementation("com.google.android.gms:play-services-tasks:18.2.0")\n}\n' >> src-tauri/gen/android/app/build.gradle.kts
-            fi
           fi
           python3 -c '
           import json, os, html
@@ -438,7 +438,7 @@ jobs:
           )
           if "AnimeNotifBootReceiver" not in txt:
               txt = txt.replace("</application>", f"{receiver}\n    </application>", 1)
-          if os.environ.get("HAS_FCM") == "1" and "AnimeFirebaseMessagingService" not in txt:
+          if "AnimeFirebaseMessagingService" not in txt:
               fcm_svc = (
                   "        <service\n"
                   "            android:name=\".AnimeFirebaseMessagingService\"\n"
