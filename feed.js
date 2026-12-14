@@ -4,7 +4,7 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.73.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.95.0';
 import { createFeedChatController } from './feed-chat.js?v=2.73.0';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
@@ -350,6 +350,30 @@ export function createUnifiedFeed(bridge) {
         switchSubTab('reels', { forceRefresh: true });
       } else if (activeSubTab === 'reels') {
         reelsCtrl.refreshReels();
+      }
+    },
+
+    controlReels(command = 'open') {
+      const cmd = String(command || 'open').trim().toLowerCase();
+      saveSubTab('reels');
+      if (mountedRoot && activeSubTab !== 'reels') {
+        switchSubTab('reels', {});
+      }
+      const runCmd = () => {
+        if (cmd === 'play') reelsCtrl.play();
+        else if (cmd === 'pause') reelsCtrl.pause();
+        else if (cmd === 'toggle_play_pause') reelsCtrl.togglePlayPause();
+        else if (cmd === 'next') reelsCtrl.nextReel();
+        else if (cmd === 'previous') reelsCtrl.prevReel();
+        else if (cmd === 'mute') reelsCtrl.setMuted(true);
+        else if (cmd === 'unmute') reelsCtrl.setMuted(false);
+        else if (cmd === 'toggle_mute') reelsCtrl.toggleMute();
+        else if (cmd === 'open') reelsCtrl.play();
+      };
+      if (mountedRoot) {
+        setTimeout(runCmd, 120);
+      } else {
+        setTimeout(runCmd, 380);
       }
     },
 

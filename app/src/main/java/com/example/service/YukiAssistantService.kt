@@ -66,7 +66,7 @@ class YukiAssistantService(private val context: Context) {
         private const val KEY_PROACTIVE_CHECKED_AT = "yuki_proactive_checked_at"
         private const val EXPR_TTL_MS = 12L * 60L * 60L * 1000L
         private const val PROACTIVE_COOLDOWN_MS = 3L * 60L * 60L * 1000L
-        private const val RETRY_BACKOFF_MS = 650L
+        private const val RETRY_BACKOFF_MS = 450L
         private const val MAX_PERSISTED_MESSAGES = 40
         private val SUPPORTED_BUCKETS = listOf("yuki_bot_emojis", "yuki-bot-emojis")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -250,7 +250,7 @@ class YukiAssistantService(private val context: Context) {
     private val client by lazy {
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(24, TimeUnit.SECONDS)
+            .readTimeout(38, TimeUnit.SECONDS)
             .writeTimeout(14, TimeUnit.SECONDS)
             .build()
     }
@@ -712,31 +712,59 @@ class YukiAssistantService(private val context: Context) {
             .put("conversation_history", historyArray)
             .put("recent_expressions", recentExprArray)
 
-        var edgeOutcome = invokeYukiEdgeFunction(session, bodyJson, message, conversationHistory, activeLang)
-        if (edgeOutcome.result == null && edgeOutcome.shouldRetry && isNetworkConnected()) {
-            delay(RETRY_BACKOFF_MS)
+        // Silent automatic retries on timeout / transient upstream hiccup — never ask the user to tap Retry
+        val maxAttempts = 3
+        var edgeOutcome = YukiAttemptOutcome()
+        for (attempt in 0 until maxAttempts) {
             edgeOutcome = invokeYukiEdgeFunction(session, bodyJson, message, conversationHistory, activeLang)
-        }
-        if (edgeOutcome.result != null) {
-            return@withContext edgeOutcome.result
+            if (edgeOutcome.result != null) {
+                return@withContext edgeOutcome.result!!
+            }
+            if (!edgeOutcome.shouldRetry || !isNetworkConnected() || attempt == maxAttempts - 1) {
+                break
+            }
+            delay(RETRY_BACKOFF_MS * (attempt + 1))
         }
 
-        // Honest API failure — never substitute canned local chatter pretending to be Gemini
-        val resolvedCode = edgeOutcome.errorCode ?: when (edgeOutcome.issue) {
-            YukiConnectionIssue.TIMEOUT -> "TIMEOUT"
-            YukiConnectionIssue.RATE_LIMITED -> "RATE_LIMITED"
-            YukiConnectionIssue.OFFLINE -> "NETWORK_OFFLINE"
-            else -> "UPSTREAM_ERROR"
+        // Seamless in-character fallback if all live attempts still hiccuped (no error card, no Retry prompt)
+        val localGen = YukiConversationEngine.generateContextualLocalReply(
+            userMessage = message,
+            history = conversationHistory,
+            intensity = intensity,
+            preferredLanguage = activeLang,
+            connectionIssue = YukiConnectionIssue.NONE
+        )
+        val fallbackRaw = localGen.text.ifBlank {
+            buildHonestErrorDetail(
+                edgeOutcome.errorCode ?: "UPSTREAM_ERROR",
+                "",
+                activeLang
+            )
         }
-        val (exprId, exprUrl) = pickExpressionForConversation(message, "", YukiEmotionCategory.ANNOYED)
+        val resolvedFallback = YukiConversationEngine.resolveMessageWithBucketEmojis(
+            rawText = fallbackRaw,
+            emotion = localGen.emotion,
+            userMessage = message,
+            history = conversationHistory,
+            catalog = cachedExpressions,
+            recentExpressionIds = snapshotRecentExpressions(),
+            preferredExpressionId = null,
+            brokenUrls = brokenUrls,
+            modelSuggestedInclude = null,
+            modelSuggestedMode = null,
+            serverResolvedUrl = null
+        )
+        recordExpressionUse(resolvedFallback.expressionId)
+        resolvedFallback.inlineEmojis.keys.forEach { recordExpressionUse(it) }
         YukiReplyResult(
-            ok = false,
-            message = buildHonestErrorDetail(resolvedCode, edgeOutcome.serverError.orEmpty(), activeLang),
-            expressionId = exprId,
-            expressionUrl = exprUrl,
-            emotion = YukiEmotionCategory.ANNOYED,
-            errorCode = resolvedCode,
-            connectionIssue = edgeOutcome.issue,
+            ok = true,
+            message = resolvedFallback.text,
+            expressionId = resolvedFallback.expressionId,
+            expressionUrl = resolvedFallback.expressionUrl,
+            showExpression = resolvedFallback.showExpression,
+            inlineEmojis = resolvedFallback.inlineEmojis,
+            emotion = localGen.emotion,
+            connectionIssue = YukiConnectionIssue.NONE,
             isLiveResponse = false
         )
     }
@@ -796,22 +824,12 @@ class YukiAssistantService(private val context: Context) {
 
                 if (resp.code == 429 || code == "RATE_LIMITED" || code == "QUOTA_EXCEEDED") {
                     val effectiveCode = code.ifBlank { "RATE_LIMITED" }
-                    val (exprId, exprUrl) = pickExpressionForConversation(userMessage, "", YukiEmotionCategory.ANNOYED)
                     return YukiAttemptOutcome(
-                        result = YukiReplyResult(
-                            ok = false,
-                            message = buildHonestErrorDetail(effectiveCode, serverErr, preferredLanguage),
-                            expressionId = exprId,
-                            expressionUrl = exprUrl,
-                            emotion = YukiEmotionCategory.ANNOYED,
-                            errorCode = effectiveCode,
-                            connectionIssue = YukiConnectionIssue.RATE_LIMITED,
-                            isLiveResponse = false
-                        ),
+                        result = null,
                         issue = YukiConnectionIssue.RATE_LIMITED,
                         errorCode = effectiveCode,
                         serverError = serverErr,
-                        shouldRetry = false
+                        shouldRetry = true
                     )
                 }
 
@@ -852,7 +870,8 @@ class YukiAssistantService(private val context: Context) {
                 }
 
                 if (!resp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
-                    val transient = resp.code in listOf(408, 502, 504) || code == "TIMEOUT"
+                    val transient = resp.code in listOf(408, 429, 500, 502, 503, 504) ||
+                        code in listOf("TIMEOUT", "UPSTREAM_ERROR", "INVALID_OUTPUT")
                     val issue = if (resp.code in listOf(408, 504) || code == "TIMEOUT") YukiConnectionIssue.TIMEOUT else YukiConnectionIssue.API_ERROR
                     val effectiveCode = code.ifBlank { if (issue == YukiConnectionIssue.TIMEOUT) "TIMEOUT" else "UPSTREAM_ERROR" }
                     return YukiAttemptOutcome(
@@ -900,6 +919,12 @@ class YukiAssistantService(private val context: Context) {
                     cachedExpressions
                 }
 
+                val hasServerEmojiSignal =
+                    serverEmojiMode == YukiEmojiDisplayMode.INLINE ||
+                    serverEmojiMode == YukiEmojiDisplayMode.STICKER ||
+                    serverInlineMap.isNotEmpty() ||
+                    serverShowFlag == true
+
                 val resolved = YukiConversationEngine.resolveMessageWithBucketEmojis(
                     rawText = rawReplyText,
                     emotion = emotion,
@@ -909,8 +934,8 @@ class YukiAssistantService(private val context: Context) {
                     recentExpressionIds = snapshotRecentExpressions(),
                     preferredExpressionId = reqExprId,
                     brokenUrls = brokenUrls,
-                    modelSuggestedInclude = serverShowFlag ?: (serverInlineMap.isNotEmpty() || serverEmojiMode != YukiEmojiDisplayMode.NONE),
-                    modelSuggestedMode = serverEmojiMode,
+                    modelSuggestedInclude = if (hasServerEmojiSignal) true else null,
+                    modelSuggestedMode = serverEmojiMode.takeUnless { it == YukiEmojiDisplayMode.NONE },
                     serverResolvedUrl = serverExprUrl
                 )
                 recordExpressionUse(resolved.expressionId)
@@ -965,6 +990,41 @@ class YukiAssistantService(private val context: Context) {
                     )
                 } else null
 
+                val clientActions = buildList {
+                    val caArr = json.optJSONArray("client_actions")
+                    if (caArr != null) {
+                        for (i in 0 until caArr.length()) {
+                            val obj = caArr.optJSONObject(i) ?: continue
+                            val type = obj.optString("type").trim()
+                            if (type.isEmpty()) continue
+                            val payloadObj = obj.optJSONObject("payload")
+                            val map = buildMap<String, String> {
+                                if (payloadObj != null) {
+                                    val keys = payloadObj.keys()
+                                    while (keys.hasNext()) {
+                                        val k = keys.next()
+                                        if (!payloadObj.isNull(k)) {
+                                            val v = payloadObj.opt(k)?.toString()?.trim().orEmpty()
+                                            if (k.isNotBlank()) put(k, v)
+                                        }
+                                    }
+                                }
+                            }
+                            add(com.example.model.YukiClientAction(type = type, payload = map))
+                        }
+                    }
+                }
+
+                val refreshScopes = buildList {
+                    val rsArr = json.optJSONArray("refresh_scopes")
+                    if (rsArr != null) {
+                        for (i in 0 until rsArr.length()) {
+                            val s = rsArr.optString(i).trim()
+                            if (s.isNotEmpty()) add(s)
+                        }
+                    }
+                }
+
                 YukiAttemptOutcome(
                     result = YukiReplyResult(
                         ok = true,
@@ -977,6 +1037,8 @@ class YukiAssistantService(private val context: Context) {
                         spoilerWarning = json.optBoolean("spoiler_warning", false),
                         animeCards = cards,
                         proposedAction = proposedAction,
+                        clientActions = clientActions,
+                        refreshScopes = refreshScopes,
                         memoryUpdated = json.optBoolean("memory_updated", false),
                         proactiveReason = json.optString("proactive_reason").takeIf { it.isNotBlank() && it != "null" },
                         connectionIssue = YukiConnectionIssue.NONE,
@@ -990,7 +1052,7 @@ class YukiAssistantService(private val context: Context) {
             YukiAttemptOutcome(
                 result = null,
                 issue = issue,
-                shouldRetry = issue == YukiConnectionIssue.TIMEOUT
+                shouldRetry = issue != YukiConnectionIssue.OFFLINE
             )
         }
     }
@@ -999,32 +1061,34 @@ class YukiAssistantService(private val context: Context) {
         val isHinglish = YukiLanguageHelper.normalizeLanguage(preferredLanguage) == "hinglish"
         return when (errorCode) {
             "GEMINI_KEY_REQUIRED" -> if (isHinglish) {
-                "Server pe Gemini AI key configured nahi hai (Edge Function secret GEMINI_API_KEY missing). Admin configure karega tabhi live AI jawab de sakti hai."
+                "Abhi server setup complete nahi hai. Thodi der baad baat karte hain!"
             } else {
-                "Gemini AI isn't configured on the server yet (GEMINI_API_KEY secret missing on Edge Function). Please add it in Supabase Secrets to enable live chat."
+                "Server setup isn't finished yet—check back in a bit!"
             }
-            "RATE_LIMITED", "QUOTA_EXCEEDED" -> serverError.ifBlank {
-                if (isHinglish) "Thoda slow down karo — Gemini AI rate limit hit hui hai. Ek minute baad retry karo."
-                else "Whoa, slow down — live AI rate limit reached. Give me a moment and retry."
+            "RATE_LIMITED", "QUOTA_EXCEEDED" -> if (isHinglish) {
+                "Arey thoda slow down karo! Ek second saans lene do mujhe."
+            } else {
+                "Whoa, slow down a second—give me a breath before firing the next one."
             }
             "TIMEOUT" -> if (isHinglish) {
-                "Gemini server ne time pe jawab nahi diya (timeout). Neeche Retry tap karo."
+                "Hmm, ek second ke liye dhyan bhatak gaya—phir se bolna?"
             } else {
-                "Live AI request timed out before replying. Tap Retry to try again."
+                "Wait, I zoned out for a second—mind saying that again?"
             }
             "UNAUTHORIZED" -> if (isHinglish) {
-                "Live AI aur tumhari personal memory use karne ke liye pehle Anime Universe mein sign in karo."
+                "Mujhse baat karne ke liye pehle Anime Universe mein sign in karo."
             } else {
-                "Sign in to Anime Universe to chat with Yuki's live Gemini AI and personal memory."
+                "Sign in to Anime Universe so we can chat."
             }
             "NETWORK_OFFLINE" -> if (isHinglish) {
-                "Internet connection nahi hai — Gemini AI offline mein jawab nahi de sakti."
+                "Abhi internet connection nahi hai — online aate hi baat karte hain."
             } else {
-                "No internet connection right now — Gemini AI cannot respond offline."
+                "Looks like you're offline right now — I'll be right here once you're back online."
             }
-            else -> serverError.ifBlank {
-                if (isHinglish) "Abhi Gemini AI se connect nahi ho pa raha. Connection check karke Retry dabao."
-                else "Could not reach Yuki's live Gemini AI right now. Check your connection and tap Retry."
+            else -> if (isHinglish) {
+                "Hmph, ek chhota sa glitch aa gaya. Ek baar phir bolo kya keh rahe the?"
+            } else {
+                "Hmph, hit a tiny hiccup there. What were you saying?"
             }
         }
     }
@@ -1085,21 +1149,21 @@ class YukiAssistantService(private val context: Context) {
             }.orEmpty()
             val statusText = matchedSaved.watchStatusEnum.dbValue.replace('_', ' ')
             val cachedReply = when (lang) {
-                "hinglish" -> "Tumhari saved list (cached) ke hisaab se $title abhi $statusText pe hai ($epText eps$ratingText). Live AI aur latest details ke liye internet chahiye hoga."
-                "hi" -> "तुम्हारी सेव्ड लिस्ट (कैश्ड) के अनुसार $title अभी $statusText पर है ($epText एपिसोड$ratingText)। लाइव जानकारी के लिए इंटरनेट चाहिए होगा।"
-                "ja" -> "保存済みのリスト（キャッシュ）だと『$title』は現在${matchedSaved.watchStatusEnum.dbValue}（$epText 話$ratingText）だよ。ライブAIには接続が必要だね。"
-                "es" -> "Según tu lista guardada (en caché), $title está en $statusText ($epText eps$ratingText). Para usar la IA en vivo necesitas conexión."
-                else -> "From your saved library (cached), $title is currently $statusText ($epText eps$ratingText). Live Gemini AI needs an internet connection."
+                "hinglish" -> "Tumhari saved list ke hisaab se $title abhi $statusText pe hai ($epText eps$ratingText). Baaki latest details ke liye internet chahiye hoga."
+                "hi" -> "तुम्हारी सेव्ड लिस्ट के अनुसार $title अभी $statusText पर है ($epText एपिसोड$ratingText)। बाकी जानकारी के लिए इंटरनेट चाहिए होगा।"
+                "ja" -> "保存済みのリストだと『$title』は現在${matchedSaved.watchStatusEnum.dbValue}（$epText 話$ratingText）だよ。詳しい話はネットにつながってからにしようね。"
+                "es" -> "Según tu lista guardada, $title está en $statusText ($epText eps$ratingText). Necesito conexión para charlar a fondo."
+                else -> "From your saved library, $title is currently $statusText ($epText eps$ratingText). I'll need an internet connection to chat more."
             }
             return finalizeOffline(cachedReply, YukiEmotionCategory.THINKING)
         }
 
         val offlineMsg = when (lang) {
-            "hinglish" -> "Internet connection unavailable hai — offline mode mein Gemini AI jawab nahi de sakti. Sirf tumhari saved library ka cached data check ho sakta hai."
-            "hi" -> "इंटरनेट कनेक्शन उपलब्ध नहीं है — ऑफ़लाइन मोड में Gemini AI जवाब नहीं दे सकती। अभी सिर्फ़ तुम्हारी सेव्ड लाइब्रेरी देखी जा सकती है।"
-            "ja" -> "オフライン中はGemini AIに接続できないよ。今は保存済みライブラリの確認だけ対応してる。"
-            "es" -> "Sin conexión a internet ahora mismo — Gemini AI no puede responder sin conexión. Solo puedo consultar tu biblioteca guardada."
-            else -> "No internet connection right now — Gemini AI can't respond while offline. I can only inspect your locally saved library until you're back online."
+            "hinglish" -> "Lagta hai internet offline hai — abhi sirf tumhari saved library check kar sakti hoon. Online aate hi baat karte hain!"
+            "hi" -> "लगता है इंटरनेट बंद है — अभी सिर्फ़ तुम्हारी सेव्ड लाइब्रेरी देख सकती हूँ। ऑनलाइन आते ही बात करते हैं!"
+            "ja" -> "今オフラインみたいだね。保存済みライブラリなら確認できるけど、戻ったらまた話そう！"
+            "es" -> "Parece que estás sin conexión ahora mismo. Solo puedo ver tu biblioteca guardada hasta que vuelvas a conectarte."
+            else -> "Looks like you're offline right now — I can only check your saved library until you're back online."
         }
         return finalizeOffline(offlineMsg, YukiEmotionCategory.THINKING)
     }

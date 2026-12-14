@@ -486,6 +486,29 @@ private fun AnimeUniverseMainScaffold(
         }
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.yukiClientActions.collect { action ->
+            if (action.type.equals("open_page", ignoreCase = true)) {
+                val dest = action.payload["destination"]?.lowercase().orEmpty()
+                kotlinx.coroutines.delay(550)
+                when (dest) {
+                    "home" -> navigateToTab(MainNavTab.Home)
+                    "discover", "search" -> navigateToTab(MainNavTab.Discover)
+                    "library" -> navigateToTab(MainNavTab.MyList)
+                    "community", "my_shuffle", "daily_pick", "top_anime" -> navigateToTab(MainNavTab.Community)
+                    "profile" -> navigateToTab(MainNavTab.Profile)
+                    "settings" -> navController.navigate("settings") { launchSingleTop = true }
+                    "anime_detail" -> {
+                        val id = action.payload["anime_id"]?.toIntOrNull() ?: 0
+                        if (id > 0) {
+                            navController.navigate("detail/$id") { launchSingleTop = true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()

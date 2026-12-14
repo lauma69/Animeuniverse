@@ -124,7 +124,6 @@ import com.example.ui.components.AnimeDiscussionSection
 import com.example.ui.components.CommunityAnimeBotDialog
 import com.example.ui.components.RandomAnimeOfTheDaySection
 import com.example.ui.components.TopAnimeCommunitySection
-import com.example.ui.components.YukiCommunityFloatingButton
 import com.example.ui.components.YukiCommunityInlineButton
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
@@ -1481,21 +1480,6 @@ fun CommunityScreen(
             )
         }
 
-        // Outer-gutter Sleepy Yuki Orb only on wide desktop screens (never overlaps mobile/tablet card Rate or speech-bubble buttons)
-        if (yukiSettings.enabled) {
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                if (maxWidth >= 1260.dp) {
-                    YukiCommunityFloatingButton(
-                        sleepyUrl = yukiSleepyUrl,
-                        animate = yukiSettings.animateExpressions,
-                        onWakeAndOpen = onOpenAnimeBot,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 24.dp, bottom = 28.dp)
-                    )
-                }
-            }
-        }
     }
 }
 

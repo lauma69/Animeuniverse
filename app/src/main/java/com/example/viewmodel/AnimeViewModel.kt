@@ -81,9 +81,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -5120,13 +5122,11 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 if (yukiRequestSeq.get() != requestToken) return@launch
 
                 val isOfflineMsg = res.isLimitedOffline || res.connectionIssue == YukiConnectionIssue.OFFLINE
-                val isErrMsg = !res.ok && !isOfflineMsg
 
-                _yukiConnectionIssue.value = when {
-                    res.isLiveResponse -> YukiConnectionIssue.NONE
-                    isOfflineMsg -> YukiConnectionIssue.OFFLINE
-                    res.connectionIssue != YukiConnectionIssue.NONE -> res.connectionIssue
-                    else -> YukiConnectionIssue.API_ERROR
+                _yukiConnectionIssue.value = if (isOfflineMsg) {
+                    YukiConnectionIssue.OFFLINE
+                } else {
+                    YukiConnectionIssue.NONE
                 }
 
                 val resolvedUrl = res.expressionUrl
@@ -5137,7 +5137,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 _yukiCurrentExpressionUrl.value = resolvedUrl
 
                 val replyText = res.message.ifBlank {
-                    "Could not reach Yuki's live Gemini AI right now. Check your connection and tap Retry."
+                    "Wait, I zoned out for a second—mind saying that again?"
                 }
                 val botMsg = YukiChatMessage(
                     id = "y_${System.currentTimeMillis()}",
@@ -5145,20 +5145,24 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     text = replyText,
                     expressionId = res.expressionId,
                     expressionUrl = resolvedUrl,
-                    showExpression = !isErrMsg && !isOfflineMsg && res.showExpression && !resolvedUrl.isNullOrBlank(),
-                    inlineEmojis = if (isErrMsg || isOfflineMsg) emptyMap() else res.inlineEmojis,
+                    showExpression = !isOfflineMsg && res.showExpression && !resolvedUrl.isNullOrBlank(),
+                    inlineEmojis = if (isOfflineMsg) emptyMap() else res.inlineEmojis,
                     emotion = res.emotion,
                     spoilerWarning = res.spoilerWarning,
                     animeCards = res.animeCards,
                     proposedAction = res.proposedAction,
                     isLimitedOffline = isOfflineMsg,
-                    isError = isErrMsg,
-                    errorCode = res.errorCode,
-                    retryQuery = if (isErrMsg || isOfflineMsg) clean else null
+                    isError = false,
+                    errorCode = null,
+                    retryQuery = null
                 )
                 val next = (_yukiMessages.value + botMsg).takeLast(40)
                 _yukiMessages.value = next
                 yukiService.persistMessages(next)
+
+                if (res.clientActions.isNotEmpty() || res.refreshScopes.isNotEmpty()) {
+                    handleYukiBackendActions(res.clientActions, res.refreshScopes)
+                }
 
                 if (res.memoryUpdated && session != null) {
                     yukiService.fetchUserState(session).onSuccess { state ->
@@ -5170,6 +5174,109 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     _isYukiSending.value = false
                 }
             }
+        }
+    }
+
+    private val _yukiClientActions = MutableSharedFlow<com.example.model.YukiClientAction>(extraBufferCapacity = 8)
+    val yukiClientActions = _yukiClientActions.asSharedFlow()
+
+    private fun handleYukiBackendActions(
+        clientActions: List<com.example.model.YukiClientAction>,
+        refreshScopes: List<String>
+    ) {
+        val scopes = refreshScopes.map { it.lowercase() }.toSet()
+
+        for (action in clientActions) {
+            val type = action.type.lowercase()
+            val p = action.payload
+            when (type) {
+                "update_settings" -> {
+                    when (p["theme_mode"]?.uppercase()) {
+                        "DARK" -> setThemeMode(ThemeModePreference.DARK)
+                        "LIGHT" -> setThemeMode(ThemeModePreference.LIGHT)
+                        "SYSTEM" -> setThemeMode(ThemeModePreference.SYSTEM)
+                    }
+                    val preset = p["accent_preset"]?.uppercase()
+                    val hex = p["accent_hex"]?.trim()
+                    if (!preset.isNullOrBlank()) {
+                        val accentKey = when {
+                            preset == "CUSTOM" && !hex.isNullOrBlank() -> "CUSTOM:${hex.removePrefix("#").uppercase()}"
+                            else -> preset
+                        }
+                        setAccentTheme(accentKey)
+                    }
+                    p["title_language"]?.uppercase()?.takeIf { it in setOf("ENGLISH", "ROMAJI", "NATIVE") }?.let {
+                        setTitleLanguage(it)
+                    }
+                    when (p["watchlist_layout"]?.uppercase()) {
+                        "GRID" -> setWatchlistLayout(WatchlistLayoutMode.GRID)
+                        "LIST" -> setWatchlistLayout(WatchlistLayoutMode.LIST)
+                    }
+                    p["safe_mode"]?.lowercase()?.let {
+                        if (it == "true" || it == "false") setSafeModeEnabled(it == "true")
+                    }
+                    var nextYuki = _yukiSettings.value
+                    var yukiChanged = false
+                    p["yuki_language"]?.takeIf { it.isNotBlank() }?.let {
+                        nextYuki = nextYuki.copy(preferredLanguage = com.example.model.YukiLanguageHelper.normalizeLanguage(it))
+                        yukiChanged = true
+                    }
+                    p["yuki_animate_expressions"]?.lowercase()?.let {
+                        if (it == "true" || it == "false") {
+                            nextYuki = nextYuki.copy(animateExpressions = it == "true")
+                            yukiChanged = true
+                        }
+                    }
+                    p["yuki_personality_intensity"]?.lowercase()?.takeIf { it in setOf("mild", "classic", "spicy") }?.let {
+                        nextYuki = nextYuki.copy(personalityIntensity = com.example.model.YukiPersonalityIntensity.fromKey(it))
+                        yukiChanged = true
+                    }
+                    if (yukiChanged) {
+                        _yukiSettings.value = nextYuki
+                        yukiService.persistLocalSettings(nextYuki)
+                    }
+                }
+
+                "sync_profile" -> {
+                    val cur = _userProfile.value
+                    if (cur != null) {
+                        _userProfile.value = cur.copy(
+                            username = p["username"]?.takeIf { it.isNotBlank() } ?: cur.username,
+                            bio = p["bio"] ?: cur.bio,
+                            avatarKey = p["avatar_key"]?.takeIf { it.isNotBlank() } ?: cur.avatarKey
+                        )
+                    }
+                }
+
+                "open_page" -> {
+                    val dest = p["destination"]?.lowercase().orEmpty()
+                    when (dest) {
+                        "my_shuffle" -> {
+                            setRandomSectionCategory(RandomSectionCategory.MY_SHUFFLE)
+                            if (p["trigger_shuffle"] == "true") shuffleMyAnime()
+                        }
+                        "daily_pick" -> {
+                            setRandomSectionCategory(RandomSectionCategory.DAILY_PICK)
+                            loadDailyRandomAnime(false)
+                        }
+                        "search", "discover" -> {
+                            p["search_query"]?.takeIf { it.isNotBlank() }?.let { updateSearchQuery(it) }
+                        }
+                    }
+                    _yukiClientActions.tryEmit(action)
+                }
+
+                "control_reels" -> {
+                    _yukiClientActions.tryEmit(action)
+                }
+            }
+        }
+
+        if (scopes.any { it in setOf("library", "home", "profile", "collections") }) {
+            triggerSilentCloudSync()
+        }
+        if (scopes.any { it in setOf("reviews", "profile", "collections") }) {
+            refreshCommunityData()
         }
     }
 

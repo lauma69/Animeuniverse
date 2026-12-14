@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.91.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.91.0';
+import { createUnifiedFeed } from './feed.js?v=2.95.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.95.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.91.0';
+} from './anime-taste.js?v=2.95.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.91.0';
+} from './community-bot.js?v=2.95.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.91.0';
+} from './yuki-assistant.js?v=2.95.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -16580,7 +16580,6 @@ function renderCommunityScreen() {
     `
     }
     </div>
-    ${renderYukiCommunityFabHtml()}
   `;
 }
 
@@ -16813,7 +16812,7 @@ function renderSettingsScreen() {
                 { id: 'PREFERENCES', title: 'Preferences', sub: `Title Language (${state.prefs.titleLanguage})` },
                 {
                   id: 'YUKI',
-                  title: 'Yuki AI Assistant',
+                  title: 'Yuki',
                   sub: getYukiSettings().enabled
                     ? 'Active • Community & Check-ins'
                     : 'Disabled • Tap to configure'
@@ -18613,16 +18612,16 @@ function renderAuthScreen({ animateEnter = true, animateView = true } = {}) {
 
   return `
     <div class="au-auth-shell ${animateEnter ? 'au-animate-enter' : ''}">
+      <div class="au-auth-bg-layer">
+        <img
+          class="au-auth-bg-image"
+          src="${AUTH_ARTWORK_URL}"
+          alt=""
+          onerror="this.style.display='none'"
+        />
+        <div class="au-auth-bg-fade"></div>
+      </div>
       <div class="au-auth-phone">
-        <div class="au-auth-bg-layer">
-          <img
-            class="au-auth-bg-image"
-            src="${AUTH_ARTWORK_URL}"
-            alt=""
-            onerror="this.style.display='none'"
-          />
-          <div class="au-auth-bg-fade"></div>
-        </div>
         <main class="au-auth-content">
           <div class="au-auth-inner">
             <div class="au-auth-header">
@@ -25033,6 +25032,152 @@ async function executeYukiLibraryAction(action) {
   }
 }
 
+async function handleYukiActionResult({ clientActions = [], executedActions = [], refreshScopes = [] } = {}) {
+  const scopes = new Set((refreshScopes || []).map((s) => String(s || '').toLowerCase()));
+  let needsRender = false;
+  let shouldCloseYuki = false;
+
+  for (const act of clientActions || []) {
+    const type = String(act?.type || '').toLowerCase();
+    const p = act?.payload && typeof act.payload === 'object' ? act.payload : {};
+
+    if (type === 'update_settings') {
+      let prefsChanged = false;
+      if (['DARK', 'LIGHT', 'SYSTEM'].includes(String(p.theme_mode || '').toUpperCase())) {
+        state.prefs.themeMode = String(p.theme_mode).toUpperCase();
+        prefsChanged = true;
+      }
+      if (p.accent_preset) {
+        const preset = String(p.accent_preset).toUpperCase();
+        if (['GOLD', 'ROSE', 'EMERALD', 'INDIGO', 'CUSTOM'].includes(preset)) {
+          state.prefs.accentTheme = preset;
+          if (preset === 'CUSTOM' && typeof p.accent_hex === 'string' && sanitizeWebHexColor(p.accent_hex)) {
+            state.prefs.customAccentHex = sanitizeWebHexColor(p.accent_hex);
+          }
+          prefsChanged = true;
+        }
+      }
+      if (['ENGLISH', 'ROMAJI', 'NATIVE'].includes(String(p.title_language || '').toUpperCase())) {
+        state.prefs.titleLanguage = String(p.title_language).toUpperCase();
+        prefsChanged = true;
+      }
+      if (['GRID', 'LIST'].includes(String(p.watchlist_layout || '').toUpperCase())) {
+        state.prefs.watchlistLayout = String(p.watchlist_layout).toUpperCase();
+        prefsChanged = true;
+      }
+      if (typeof p.safe_mode === 'boolean') {
+        state.prefs.showAdultContent = !p.safe_mode;
+        prefsChanged = true;
+      }
+      if (prefsChanged) {
+        savePrefs();
+        needsRender = true;
+      }
+    } else if (type === 'sync_profile') {
+      if (state.profile) {
+        if (typeof p.username === 'string' && p.username.trim()) state.profile.username = p.username.trim();
+        if (typeof p.bio === 'string') state.profile.bio = p.bio;
+        if (typeof p.avatar_key === 'string' && p.avatar_key.trim()) state.profile.avatarKey = p.avatar_key.trim();
+        if (typeof saveLocalProfile === 'function') saveLocalProfile();
+        needsRender = true;
+      }
+    } else if (type === 'control_reels') {
+      const cmd = String(p.command || 'open').toLowerCase();
+      shouldCloseYuki = true;
+      state.tab = 'feed';
+      const feed = getUnifiedFeedInstance();
+      renderApp();
+      feed.controlReels(cmd);
+      needsRender = false;
+    } else if (type === 'open_page') {
+      const dest = String(p.destination || '').toLowerCase();
+      shouldCloseYuki = true;
+      if (dest === 'home') {
+        state.tab = 'home';
+        needsRender = true;
+      } else if (dest === 'discover' || dest === 'search') {
+        state.tab = 'discover';
+        if (typeof p.search_query === 'string' && p.search_query.trim()) {
+          state.searchQuery = p.search_query.trim();
+          renderApp();
+          fetchDiscoverCatalog(false, { forceRefresh: true });
+          needsRender = false;
+        } else {
+          needsRender = true;
+        }
+      } else if (dest === 'library') {
+        state.tab = 'mylist';
+        if (typeof p.library_filter_status === 'string' && p.library_filter_status.trim()) {
+          state.myListStatusFilter = p.library_filter_status.trim().toUpperCase();
+        }
+        needsRender = true;
+      } else if (dest === 'community') {
+        state.tab = 'community';
+        state.communityViewTab = 'feed';
+        needsRender = true;
+      } else if (dest === 'my_shuffle') {
+        state.tab = 'community';
+        state.communityViewTab = 'random';
+        renderApp();
+        switchRandomSectionCategoryWeb('my_shuffle');
+        if (p.trigger_shuffle) {
+          setTimeout(() => triggerMyShuffleAgainWeb(), 80);
+        }
+        needsRender = false;
+      } else if (dest === 'daily_pick') {
+        state.tab = 'community';
+        state.communityViewTab = 'random';
+        renderApp();
+        switchRandomSectionCategoryWeb('daily_pick');
+        needsRender = false;
+      } else if (dest === 'top_anime') {
+        state.tab = 'community';
+        state.communityViewTab = 'top';
+        renderApp();
+        loadTopAnimeCatalog(false);
+        needsRender = false;
+      } else if (dest === 'profile') {
+        state.tab = 'profile';
+        needsRender = true;
+      } else if (dest === 'settings') {
+        state.tab = 'settings';
+        state.settingsCategory = null;
+        needsRender = true;
+      } else if (dest === 'anime_detail' && Number(p.anime_id) > 0) {
+        openAnimeDetail(Number(p.anime_id));
+        needsRender = false;
+      }
+    }
+  }
+
+  if (shouldCloseYuki && isYukiModalOpen()) {
+    // Brief delay so user sees Yuki's confirmation before modal smoothly closes to the destination
+    setTimeout(() => {
+      if (isYukiModalOpen()) closeYukiModal({ skipHistoryBack: true });
+    }, 650);
+  }
+
+  if (needsRender) {
+    renderApp();
+  }
+
+  if (
+    scopes.has('library') ||
+    scopes.has('home') ||
+    scopes.has('profile') ||
+    scopes.has('reviews') ||
+    scopes.has('collections')
+  ) {
+    try {
+      await loadCloudData(true);
+    } catch (_) {}
+  }
+
+  if (Array.isArray(executedActions) && executedActions.some((a) => a?.ok) && scopes.size > 0) {
+    renderApp();
+  }
+}
+
 registerYukiBridge({
   getBaseUrl: getVaultBaseUrl,
   getAnonKey: getVaultPublicKey,
@@ -25042,7 +25187,8 @@ registerYukiBridge({
   openAnimeDetail: (id) => openAnimeDetail(id),
   showToast: (msg, isErr) => showToast(msg, isErr),
   onStateUpdated: () => renderApp(),
-  executeLibraryAction: (action) => executeYukiLibraryAction(action)
+  executeLibraryAction: (action) => executeYukiLibraryAction(action),
+  handleYukiActionResult: (result) => handleYukiActionResult(result)
 });
 
 // Initial Boot, HashRouter & Tauri 2 Android Back Gesture Hook (useAndroidBack)

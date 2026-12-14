@@ -3549,6 +3549,57 @@ export function createFeedReelsController(bridge) {
       releaseAllPreloadedPlayers();
       pausePlayback();
     },
+    play() {
+      if (!state.active) state.active = true;
+      state.userPaused = false;
+      state.autoplayBlocked = false;
+      if (state.player && state.playerReady) {
+        try {
+          state.player.playVideo();
+          syncLandscapeBgPlayerPlayback('play');
+          flashCenterFeedback('play');
+        } catch (_) {}
+        syncControlsDom();
+      } else {
+        mountActivePlayer();
+      }
+    },
+    togglePlayPause() {
+      togglePlayPause();
+    },
+    nextReel() {
+      if (!state.reels.length) return;
+      const target = Math.min(state.reels.length - 1, state.currentIndex + 1);
+      if (target !== state.currentIndex) {
+        activateSlide(target, { scroll: true });
+      } else if (state.hasMore && !state.loadingMore) {
+        fetchReelsPage(false).then(() => {
+          if (state.currentIndex + 1 < state.reels.length) {
+            activateSlide(state.currentIndex + 1, { scroll: true });
+          }
+        });
+      }
+    },
+    prevReel() {
+      if (!state.reels.length) return;
+      const target = Math.max(0, state.currentIndex - 1);
+      if (target !== state.currentIndex) {
+        activateSlide(target, { scroll: true });
+      }
+    },
+    toggleMute() {
+      toggleMute();
+    },
+    setMuted(flag) {
+      persistMute(Boolean(flag));
+      if (state.player && state.playerReady) {
+        try {
+          if (state.isMuted) state.player.mute();
+          else state.player.unMute();
+        } catch (_) {}
+      }
+      syncControlsDom();
+    },
     setOpenedFromChat(flag) {
       const next = Boolean(flag);
       if (state.openedFromChat !== next) {

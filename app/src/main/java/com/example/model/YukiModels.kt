@@ -304,6 +304,11 @@ enum class YukiConnectionIssue(val key: String) {
     API_ERROR("api_error")
 }
 
+data class YukiClientAction(
+    val type: String,
+    val payload: Map<String, String> = emptyMap()
+)
+
 data class YukiReplyResult(
     val ok: Boolean,
     val message: String,
@@ -315,6 +320,8 @@ data class YukiReplyResult(
     val spoilerWarning: Boolean = false,
     val animeCards: List<YukiAnimeCard> = emptyList(),
     val proposedAction: YukiProposedAction? = null,
+    val clientActions: List<YukiClientAction> = emptyList(),
+    val refreshScopes: List<String> = emptyList(),
     val memoryUpdated: Boolean = false,
     val skipped: Boolean = false,
     val errorCode: String? = null,

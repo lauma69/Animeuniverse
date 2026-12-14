@@ -157,11 +157,35 @@ object YukiConversationEngine {
             .trim()
     }
 
+    private fun fallbackUnicodeEmojiForEmotion(emotion: YukiEmotionCategory): String = when (emotion) {
+        YukiEmotionCategory.SMUG -> "😏"
+        YukiEmotionCategory.SARCASTIC -> "🙄"
+        YukiEmotionCategory.MISCHIEVOUS -> "😈"
+        YukiEmotionCategory.TSUNDERE -> "😤"
+        YukiEmotionCategory.LAUGHING -> "😂"
+        YukiEmotionCategory.EMBARRASSED -> "😳"
+        YukiEmotionCategory.HAPPY -> "😊"
+        YukiEmotionCategory.EXCITED -> "✨"
+        YukiEmotionCategory.ANNOYED -> "😒"
+        YukiEmotionCategory.ANGRY -> "💢"
+        YukiEmotionCategory.SURPRISED -> "😲"
+        YukiEmotionCategory.WORRIED -> "😟"
+        YukiEmotionCategory.SAD -> "🥺"
+        YukiEmotionCategory.CELEBRATING -> "🎉"
+        YukiEmotionCategory.SLEEPY -> "😴"
+        YukiEmotionCategory.FRUSTRATED -> "😫"
+        YukiEmotionCategory.DISBELIEF -> "🤨"
+        YukiEmotionCategory.CURIOUS -> "🤔"
+        YukiEmotionCategory.CONFUSED -> "😕"
+        YukiEmotionCategory.THINKING -> "🤔"
+        YukiEmotionCategory.NEUTRAL -> "😌"
+    }
+
     /**
-     * Decides how Yuki should use her `yuki_bot_emojis` bucket images for this turn:
+     * Decides how Yuki should use her `yuki_bot_emojis` bucket images for this turn (~80% of replies):
      *  - `INLINE`: crisp custom emoji embedded naturally inside her sentence
      *  - `STICKER`: larger standalone reaction sticker next to her reply for big emotional beats
-     *  - `NONE`: clean text without emoji clutter (e.g. heavy factual/technical answers or no bucket assets)
+     *  - `NONE`: clean text without emoji (~20% breathing room or very long dry explanations)
      */
     fun decideEmojiDisplayMode(
         emotion: YukiEmotionCategory,
@@ -175,41 +199,31 @@ object YukiConversationEngine {
     ): YukiEmojiDisplayMode {
         if (!hasRealBucketAsset) return YukiEmojiDisplayMode.NONE
 
-        // If model explicitly embedded valid inline emoji tokens in the sentence, honor INLINE mode
-        if (hasInlineTokensInText && modelSuggestedMode != YukiEmojiDisplayMode.NONE) {
+        // Check inline tokens / inline mode FIRST so `show_expression: false` never strips inline emojis
+        if (hasInlineTokensInText || modelSuggestedMode == YukiEmojiDisplayMode.INLINE) {
             return YukiEmojiDisplayMode.INLINE
         }
 
-        if (modelSuggestedInclude == false || modelSuggestedMode == YukiEmojiDisplayMode.NONE) {
-            return YukiEmojiDisplayMode.NONE
-        }
-
         val plainLen = stripEmojiTokensForPrompt(replyText).length
-        val isHeavyFactual = plainLen > 280 && emotion in setOf(
+        val hash = (userMessage.hashCode() * 31 + replyText.hashCode() * 17 + history.size * 13)
+            .let { if (it < 0) -it else it }
+        val emojiRoll = hash % 100
+
+        val isVeryLongDry = plainLen > 420 && emotion in setOf(
             YukiEmotionCategory.THINKING,
-            YukiEmotionCategory.CURIOUS,
             YukiEmotionCategory.NEUTRAL
         )
-        if (isHeavyFactual) return YukiEmojiDisplayMode.NONE
-
-        if (emotion == YukiEmotionCategory.NEUTRAL && modelSuggestedInclude != true && modelSuggestedMode == null) {
+        if (modelSuggestedMode != YukiEmojiDisplayMode.STICKER && modelSuggestedInclude != true && (isVeryLongDry || emojiRoll >= 80)) {
             return YukiEmojiDisplayMode.NONE
-        }
-
-        // Honor explicit model choice when it fits the situation
-        if (modelSuggestedMode == YukiEmojiDisplayMode.INLINE) return YukiEmojiDisplayMode.INLINE
-        if (modelSuggestedMode == YukiEmojiDisplayMode.STICKER) {
-            // Avoid 3 giant side stickers in a row — gracefully step down to inline emoji
-            val recentStickers = history.filter { !it.isUser }.takeLast(2)
-            if (recentStickers.size == 2 && recentStickers.all { it.showExpression }) {
-                return YukiEmojiDisplayMode.INLINE
-            }
-            return YukiEmojiDisplayMode.STICKER
         }
 
         val recentBot = history.filter { !it.isUser }.takeLast(2)
         val recentConsecutiveStickers = recentBot.size == 2 && recentBot.all { it.showExpression }
         val lastWasInline = recentBot.lastOrNull()?.inlineEmojis?.isNotEmpty() == true
+
+        if (modelSuggestedMode == YukiEmojiDisplayMode.STICKER) {
+            return if (recentConsecutiveStickers) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.STICKER
+        }
 
         // Dramatic standalone reaction moments -> normal reaction sticker
         val stickerFavoredEmotions = setOf(
@@ -222,50 +236,23 @@ object YukiConversationEngine {
             YukiEmotionCategory.FRUSTRATED
         )
 
-        // Sentence-flow / banter / witty emotions -> crisp inline emoji inside the sentence
-        val inlineFavoredEmotions = setOf(
-            YukiEmotionCategory.SMUG,
-            YukiEmotionCategory.SARCASTIC,
-            YukiEmotionCategory.MISCHIEVOUS,
-            YukiEmotionCategory.TSUNDERE,
-            YukiEmotionCategory.LAUGHING,
-            YukiEmotionCategory.EMBARRASSED,
-            YukiEmotionCategory.HAPPY,
-            YukiEmotionCategory.EXCITED,
-            YukiEmotionCategory.ANNOYED,
-            YukiEmotionCategory.DISBELIEF,
-            YukiEmotionCategory.CURIOUS,
-            YukiEmotionCategory.CONFUSED
-        )
-
         if (emotion in stickerFavoredEmotions) {
-            // Alternate to inline if we just showed 2 normal stickers back-to-back (except peak anger/worried/surprised)
             val isPeak = emotion in setOf(YukiEmotionCategory.ANGRY, YukiEmotionCategory.WORRIED, YukiEmotionCategory.SURPRISED)
             return if (recentConsecutiveStickers && !isPeak) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.STICKER
         }
 
-        if (emotion in inlineFavoredEmotions) {
-            val hash = (userMessage.hashCode() * 31 + replyText.hashCode()).let { if (it < 0) -it else it }
-            // Short punchy dramatic reactions (~30% of turns when previous was inline) use normal reaction sticker for natural variety
-            val wantsStickerVariety = !recentConsecutiveStickers &&
-                emotion in setOf(
-                    YukiEmotionCategory.EMBARRASSED,
-                    YukiEmotionCategory.LAUGHING,
-                    YukiEmotionCategory.MISCHIEVOUS,
-                    YukiEmotionCategory.ANNOYED,
-                    YukiEmotionCategory.DISBELIEF,
-                    YukiEmotionCategory.EXCITED
-                ) &&
-                (plainLen <= 95 || (lastWasInline && hash % 3 == 0))
-            return if (wantsStickerVariety) YukiEmojiDisplayMode.STICKER else YukiEmojiDisplayMode.INLINE
-        }
+        val wantsStickerVariety = !recentConsecutiveStickers &&
+            emotion in setOf(
+                YukiEmotionCategory.EMBARRASSED,
+                YukiEmotionCategory.LAUGHING,
+                YukiEmotionCategory.MISCHIEVOUS,
+                YukiEmotionCategory.ANNOYED,
+                YukiEmotionCategory.DISBELIEF,
+                YukiEmotionCategory.EXCITED
+            ) &&
+            (plainLen <= 95 || (lastWasInline && hash % 3 == 0))
 
-        // Calm THINKING replies: inline emoji only when brief or model explicitly asked
-        if (emotion == YukiEmotionCategory.THINKING) {
-            return if (modelSuggestedInclude == true || plainLen <= 140) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.NONE
-        }
-
-        return if (modelSuggestedInclude == true) YukiEmojiDisplayMode.INLINE else YukiEmojiDisplayMode.NONE
+        return if (wantsStickerVariety) YukiEmojiDisplayMode.STICKER else YukiEmojiDisplayMode.INLINE
     }
 
     /**
@@ -332,7 +319,12 @@ object YukiConversationEngine {
 
         val hasRealBucket = effectiveCatalog.isNotEmpty()
         if (!hasRealBucket) {
-            val stripped = stripEmojiTokensForPrompt(rawText)
+            var stripped = stripEmojiTokensForPrompt(rawText)
+            val roll = (userMessage.hashCode() * 31 + stripped.hashCode() * 17 + history.size * 13)
+                .let { if (it < 0) -it else it } % 100
+            if (stripped.isNotBlank() && !UNICODE_EMOJI_REGEX.containsMatchIn(stripped) && roll < 80) {
+                stripped = "$stripped ${fallbackUnicodeEmojiForEmotion(emotion)}"
+            }
             return YukiResolvedEmojiMessage(
                 text = stripped,
                 expressionId = preferredExpressionId ?: emotion.key,
@@ -756,7 +748,7 @@ object YukiConversationEngine {
         ) {
             val reply = choose(
                 en = listOf(
-                    "You literally walked into an anime app and begged an AI to roast you—honestly, your browser history already did half my job.",
+                    "You literally walked into an anime app and begged me to roast you—honestly, your browser history already did half my job.",
                     "Bold of you to ask for a roast when your biggest daily achievement is opening three apps, staring at them, and still saying you're bored.",
                     "Fine, you asked for it: you have the confidence of a main character and the decision-making speed of a background NPC buffering on 2G.",
                     "Asking me to roast you is brave for someone whose sleep schedule looks like a crime scene and whose watchlist is 90% 'I'll start it tomorrow.'"
@@ -1387,15 +1379,15 @@ object YukiConversationEngine {
                 )
                 YukiConnectionIssue.RATE_LIMITED -> choose(
                     en = listOf(
-                        "Slow down a notch—we hit the live AI rate limit. Give me a moment before firing more questions.",
-                        "Whoa, easy on the spam—the request limit throttled me. Wait a few seconds and ask again."
+                        "Slow down a notch—you're firing messages way too fast. Give me a second to catch up.",
+                        "Whoa, easy on the spam—wait a couple seconds and hit me with the next one."
                     ),
                     hinglish = listOf(
-                        "Thoda slow down karo—live AI rate limit hit ho gayi hai. Ek second ruk ke dobara pucho.",
-                        "Arey itni jaldi mat bhejo—limit lag gayi hai. Thoda break deke retry karo."
+                        "Thoda slow down karo—itni fast mat bhejo! Ek second saans lene do.",
+                        "Arey itni jaldi mat bhejo—thoda break deke bolo."
                     ),
                     hi = listOf(
-                        "थोड़ा धीरे—लाइव AI की सीमा पूरी हो गई है। एक पल रुककर फिर पूछो।"
+                        "थोड़ा धीरे—इतनी तेज़ी से मत भेजो! एक पल रुककर फिर पूछो।"
                     ),
                     ja = listOf(
                         "ちょっとペース速すぎ！レート制限にかかったから、少し待ってからもう一回聞いて。"

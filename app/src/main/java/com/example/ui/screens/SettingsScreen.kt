@@ -144,7 +144,7 @@ enum class SettingsCategory(
     val testTag: String
 ) {
     ACCOUNT("Account", Icons.Filled.Person, "settings_category_account"),
-    YUKI("Yuki AI Assistant", Icons.Filled.AutoAwesome, "settings_category_yuki"),
+    YUKI("Yuki", Icons.Filled.AutoAwesome, "settings_category_yuki"),
     APPEARANCE("Appearance", Icons.Filled.Palette, "settings_category_appearance"),
     PREFERENCES("Preferences", Icons.Filled.Tune, "settings_category_preferences")
 }
@@ -582,7 +582,7 @@ fun SettingsScreen(
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 item {
-                                    SettingsSectionCard(title = "Yuki Assistant", icon = Icons.Filled.AutoAwesome) {
+                                    SettingsSectionCard(title = "Yuki", icon = Icons.Filled.AutoAwesome) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween,

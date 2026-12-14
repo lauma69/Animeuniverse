@@ -138,7 +138,7 @@ fun YukiExpressionAvatar(
 ) {
     val colors = AppTheme.colors
     val context = LocalContext.current
-    val shape = RoundedCornerShape(size * 0.34f)
+    val shape = CircleShape
 
     Box(
         modifier = modifier
@@ -164,16 +164,15 @@ fun YukiExpressionAvatar(
                 )
             )
             .border(
-                width = 1.dp,
+                width = 1.2.dp,
                 brush = Brush.linearGradient(
                     listOf(
-                        colors.accentPrimary.copy(alpha = 0.65f),
+                        colors.accentPrimary.copy(alpha = 0.68f),
                         colors.borderSubtle.copy(alpha = 0.45f)
                     )
                 ),
                 shape = shape
-            )
-            .padding(3.dp),
+            ),
         contentAlignment = Alignment.Center
     ) {
         val renderContent: @Composable (Pair<String?, YukiEmotionCategory>) -> Unit = { (url, em) ->
@@ -191,23 +190,29 @@ fun YukiExpressionAvatar(
                 SubcomposeAsyncImage(
                     model = req,
                     contentDescription = "Yuki",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .scale(1.18f),
                     error = {
                         LaunchedEffect(url) { onLoadFailed?.invoke(url) }
                         Image(
                             painter = painterResource(id = em.fallbackDrawable),
                             contentDescription = "Yuki",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .scale(1.18f)
                         )
                     },
                     loading = {
                         Image(
                             painter = painterResource(id = em.fallbackDrawable),
                             contentDescription = "Yuki",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .scale(1.18f)
                         )
                     }
                 )
@@ -215,8 +220,10 @@ fun YukiExpressionAvatar(
                 Image(
                     painter = painterResource(id = em.fallbackDrawable),
                     contentDescription = "Yuki",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .scale(1.18f)
                 )
             }
         }
@@ -424,11 +431,11 @@ fun YukiCommunityInlineButton(
 
     Surface(
         shape = CircleShape,
-        color = colors.elevatedSurface.copy(alpha = 0.88f),
-        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.58f)),
+        color = colors.elevatedSurface.copy(alpha = 0.90f),
+        border = BorderStroke(1.1.dp, colors.accentPrimary.copy(alpha = 0.60f)),
         shadowElevation = 6.dp,
         modifier = modifier
-            .height(46.dp)
+            .height(52.dp)
             .scale(wakeScale)
             .clip(CircleShape)
             .clickable {
@@ -444,17 +451,16 @@ fun YukiCommunityInlineButton(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.padding(start = 7.dp, end = 13.dp, top = 5.dp, bottom = 5.dp)
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            modifier = Modifier.padding(start = 7.dp, end = 15.dp, top = 5.dp, bottom = 5.dp)
         ) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(colors.cardBackground)
-                    .border(1.dp, colors.accentPrimary.copy(alpha = 0.48f), CircleShape)
-                    .padding(2.dp)
+                    .border(1.2.dp, colors.accentPrimary.copy(alpha = 0.54f), CircleShape)
             ) {
                 if (!sleepyUrl.isNullOrBlank() && !isWaking) {
                     val req = remember(sleepyUrl) {
@@ -468,14 +474,18 @@ fun YukiCommunityInlineButton(
                     SubcomposeAsyncImage(
                         model = req,
                         contentDescription = "Chat with Yuki",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .scale(1.24f),
                         error = {
                             Image(
                                 painter = painterResource(id = R.drawable.bot_chibi_sleepy),
                                 contentDescription = "Chat with Yuki",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .scale(1.24f)
                             )
                         }
                     )
@@ -485,14 +495,16 @@ fun YukiCommunityInlineButton(
                             id = if (isWaking) R.drawable.bot_chibi_surprised else R.drawable.bot_chibi_sleepy
                         ),
                         contentDescription = "Chat with Yuki",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .scale(1.24f)
                     )
                 }
             }
             Text(
                 text = "YUKI",
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 1.4.sp,
                 color = colors.highlight,
@@ -500,7 +512,7 @@ fun YukiCommunityInlineButton(
             )
             Box(
                 modifier = Modifier
-                    .size(6.dp)
+                    .size(6.5.dp)
                     .clip(CircleShape)
                     .background(colors.accentPrimary)
             )
@@ -808,14 +820,12 @@ fun YukiAssistantScreen(
                             val statusDotColor = when {
                                 isSending -> colors.accentPrimary
                                 connectionIssue == YukiConnectionIssue.OFFLINE -> Color(0xFF94A3B8)
-                                connectionIssue != YukiConnectionIssue.NONE -> Color(0xFFFBBF24)
                                 else -> Color(0xFF4ADE80)
                             }
                             val statusLabel = when {
-                                isSending -> "Thinking…"
-                                connectionIssue == YukiConnectionIssue.OFFLINE -> "Offline • Limited Mode"
-                                connectionIssue != YukiConnectionIssue.NONE -> "AI Connection Issue"
-                                else -> "Online • Gemini AI"
+                                isSending -> "Typing…"
+                                connectionIssue == YukiConnectionIssue.OFFLINE -> "Offline"
+                                else -> "Online"
                             }
                             Box(
                                 modifier = Modifier
@@ -1166,24 +1176,10 @@ private fun YukiMessageRow(
                             modifier = Modifier.testTag("yuki_offline_mode_badge")
                         ) {
                             Text(
-                                text = "Offline • Limited Mode",
+                                text = "Offline",
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFFCBD5E1),
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-                            )
-                        }
-                    } else if (msg.isError) {
-                        Surface(
-                            color = Color(0xFFF87171).copy(alpha = 0.18f),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier.testTag("yuki_error_mode_badge")
-                        ) {
-                            Text(
-                                text = "⚠ Live AI Error",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFFFCA5A5),
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
                             )
                         }
@@ -1229,32 +1225,6 @@ private fun YukiMessageRow(
                             color = colors.textPrimary,
                             onExpressionLoadFailed = onExpressionLoadFailed
                         )
-                    }
-
-                    val retryQ = msg.retryQuery?.takeIf { it.isNotBlank() && (msg.isError || msg.isLimitedOffline) }
-                    if (retryQ != null) {
-                        OutlinedButton(
-                            onClick = { onRetryQuery(retryQ) },
-                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.55f)),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .height(36.dp)
-                                .testTag("yuki_retry_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "Retry with Gemini",
-                                tint = colors.accentPrimary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Retry with Gemini",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.accentPrimary
-                            )
-                        }
                     }
                 }
             }
