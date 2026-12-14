@@ -11,6 +11,8 @@ import android.os.Bundle
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -27,6 +29,9 @@ class MainActivity : TauriActivity() {
         private const val REQ_CODE_POST_NOTIFICATIONS = 7001
         private const val PREFS_NAME = "anime_universe_notif_bridge"
         private const val KEY_HAS_USER_RESPONDED_ONCE = "has_user_responded_post_notifications_v2"
+        const val OAUTH_REDIRECT_SCHEME = "com.animeuniverse.app"
+        const val OAUTH_REDIRECT_HOST = "auth-callback"
+        const val OAUTH_REDIRECT_URI = "$OAUTH_REDIRECT_SCHEME://$OAUTH_REDIRECT_HOST"
         private val NEXT_NOTIF_ID = AtomicInteger(10000)
         private val APP_IN_FOREGROUND = AtomicBoolean(false)
         @Volatile
@@ -46,16 +51,20 @@ class MainActivity : TauriActivity() {
     private var lastReportedPermissionStatus: String? = null
     private var lastFcmSyncKey: String = ""
     private var lastFcmSyncAtMs: Long = 0L
+    @Volatile
+    private var pendingOAuthCallbackUrl: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         activeInstanceRef = WeakReference(this)
         runCatching { captureNotificationClickIntent(intent) }
+        runCatching { captureOAuthCallbackIntent(intent) }
         runCatching {
             addOnNewIntentListener { newIntent ->
                 runCatching {
                     setIntent(newIntent)
                     captureNotificationClickIntent(newIntent)
+                    captureOAuthCallbackIntent(newIntent)
                 }
             }
         }
@@ -119,6 +128,10 @@ class MainActivity : TauriActivity() {
         APP_IN_FOREGROUND.set(true)
         // Immediately notify WebView if background workers rotated the JWT or user changed OS notification settings
         runCatching {
+            val oauthCallback = pendingOAuthCallbackUrl
+            if (oauthCallback.isNotEmpty()) {
+                dispatchOAuthCallbackToWebView(oauthCallback)
+            }
             notifyWebViewNativeSessionIfPresent()
             AnimeNotifScheduler.ensureChannels(applicationContext)
             refreshFcmPushTokenIfAvailable()
@@ -622,6 +635,66 @@ class MainActivity : TauriActivity() {
         }.getOrDefault("")
     }
 
+    fun captureOAuthCallbackIntent(incomingIntent: Intent?) {
+        val dataUri = incomingIntent?.data ?: return
+        val scheme = dataUri.scheme?.lowercase().orEmpty()
+        val host = dataUri.host?.lowercase().orEmpty()
+        if (scheme != OAUTH_REDIRECT_SCHEME || host != OAUTH_REDIRECT_HOST) return
+        val callbackUrl = dataUri.toString().trim()
+        if (callbackUrl.isEmpty()) return
+        pendingOAuthCallbackUrl = callbackUrl
+        runCatching { incomingIntent.data = null }
+        dispatchOAuthCallbackToWebView(callbackUrl)
+    }
+
+    private fun dispatchOAuthCallbackToWebView(callbackUrl: String) {
+        val clean = callbackUrl.trim()
+        if (clean.isEmpty()) return
+        val quoted = JSONObject.quote(clean)
+        runOnUiThread {
+            activeWebView?.evaluateJavascript(
+                "window.__onAnimeNativeOAuthCallback && window.__onAnimeNativeOAuthCallback($quoted);",
+                null
+            )
+        }
+    }
+
+    fun consumePendingOAuthCallbackUrl(): String {
+        val current = pendingOAuthCallbackUrl.trim()
+        pendingOAuthCallbackUrl = ""
+        return current
+    }
+
+    fun launchOAuthInCustomTab(authUrl: String): Boolean {
+        val trimmed = authUrl.trim()
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase().orEmpty()
+        if (scheme != "https" && scheme != "http") return false
+        pendingOAuthCallbackUrl = ""
+        return runCatching {
+            runOnUiThread {
+                val customTabLaunched = runCatching {
+                    val colorParams = CustomTabColorSchemeParams.Builder()
+                        .setToolbarColor(0xFF08090D.toInt())
+                        .setNavigationBarColor(0xFF08090D.toInt())
+                        .build()
+                    val customTabsIntent = CustomTabsIntent.Builder()
+                        .setDefaultColorSchemeParams(colorParams)
+                        .setShowTitle(true)
+                        .build()
+                    customTabsIntent.launchUrl(this, parsed)
+                }.isSuccess
+                if (!customTabLaunched) {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                    }
+                    startActivity(browserIntent)
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     fun refreshFcmPushTokenIfAvailable() {
         runCatching {
             AnimeFirebaseMessagingService.fetchAndSyncFcmToken(applicationContext) { cleanToken ->
@@ -734,5 +807,20 @@ class AnimeAndroidNotifBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun markSeenIds(idsJson: String): Boolean {
         return activity.mergeSeenIdsInFilesDir(idsJson)
+    }
+
+    @JavascriptInterface
+    fun getOAuthRedirectUri(): String {
+        return MainActivity.OAUTH_REDIRECT_URI
+    }
+
+    @JavascriptInterface
+    fun launchOAuthInBrowser(authUrl: String): Boolean {
+        return activity.launchOAuthInCustomTab(authUrl)
+    }
+
+    @JavascriptInterface
+    fun consumePendingOAuthCallback(): String {
+        return activity.consumePendingOAuthCallbackUrl()
     }
 }

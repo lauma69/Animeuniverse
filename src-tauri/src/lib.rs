@@ -1199,6 +1199,329 @@ fn save_shared_template_png(
     Ok(target_path.to_string_lossy().to_string())
 }
 
+static DESKTOP_OAUTH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PENDING_OAUTH_CALLBACK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn pending_oauth_callback_slot() -> &'static Mutex<Option<String>> {
+    PENDING_OAUTH_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+fn push_oauth_callback_to_main_webview(app: &AppHandle, callback_url: &str) {
+    let clean = callback_url.trim().to_string();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = pending_oauth_callback_slot().lock() {
+        *slot = Some(clean.clone());
+    }
+    if let Ok(json_literal) = serde_json::to_string(&clean) {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+            let script = format!(
+                "window.__onAnimeNativeOAuthCallback && window.__onAnimeNativeOAuthCallback({});",
+                json_literal
+            );
+            let _ = win.eval(&script);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_in_os_browser(url: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op_wide: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let url_wide: Vec<u16> = OsStr::new(url)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            op_wide.as_ptr(),
+            url_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(format!("Unable to open browser (ShellExecuteW code {res})"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_in_os_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open macOS browser: {e}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn open_url_in_os_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open system browser: {e}"))
+}
+
+#[cfg(desktop)]
+fn oauth_loopback_html() -> &'static str {
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Anime Universe — Sign-In</title>\
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#08090D;\
+color:#F5F2EB;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;text-align:center;padding:24px;}\
+.card{max-width:420px;padding:32px 28px;border-radius:24px;background:#0D0E14;border:1px solid rgba(213,171,92,0.28);\
+box-shadow:0 24px 60px rgba(0,0,0,0.65);}\
+h1{margin:0 0 10px;font-size:22px;color:#FDE1A6;font-weight:600;}\
+p{margin:0;font-size:14px;line-height:1.55;color:#9E9EA9;}</style></head>\
+<body><div class=\"card\"><h1 id=\"t\">Returning to Anime Universe…</h1>\
+<p id=\"m\">Sign-in received. You can close this browser tab now.</p></div>\
+<script>(function(){try{var h=window.location.hash||'';if(h&&h.length>1){\
+fetch('/auth-complete',{method:'POST',headers:{'Content-Type':'text/plain'},body:window.location.href}).catch(function(){});}\
+setTimeout(function(){try{window.close();}catch(e){}},900);}catch(e){}})();</script></body></html>"
+}
+
+#[cfg(desktop)]
+fn bind_desktop_oauth_listener() -> Result<(std::net::TcpListener, u16), String> {
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+    for port in [43821u16, 43822u16, 43823u16, 0u16] {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        if let Ok(listener) = TcpListener::bind(addr) {
+            if let Ok(local) = listener.local_addr() {
+                let _ = listener.set_nonblocking(true);
+                return Ok((listener, local.port()));
+            }
+        }
+    }
+    Err("Unable to start local sign-in callback listener.".to_string())
+}
+
+#[cfg(desktop)]
+fn read_loopback_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, String)> {
+    use std::io::Read;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1200)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    for _ in 0..8 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(8192);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(hend) = header_end {
+                    if buf.len() >= hend + content_len {
+                        break;
+                    }
+                }
+                if buf.len() >= 16384 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let hend = header_end?;
+    let header_str = String::from_utf8_lossy(&buf[..hend]);
+    let first_line = header_str.lines().next()?.trim();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?.to_uppercase();
+    let target = parts.next()?.to_string();
+    let body_end = (hend + content_len).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[hend..body_end]).trim().to_string();
+    Some((method, target, body))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopOAuthListenerInfo {
+    #[serde(rename = "redirectUrl")]
+    redirect_url: String,
+}
+
+#[tauri::command]
+fn prepare_desktop_oauth_listener(app: AppHandle) -> Result<DesktopOAuthListenerInfo, String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        return Err("Desktop OAuth listener is only available on desktop targets.".to_string());
+    }
+
+    #[cfg(desktop)]
+    {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let prev_gen = DESKTOP_OAUTH_GENERATION.fetch_add(1, Ordering::SeqCst);
+        if prev_gen > 0 {
+            std::thread::sleep(Duration::from_millis(110));
+        }
+        let my_gen = DESKTOP_OAUTH_GENERATION.load(Ordering::SeqCst);
+
+        if let Ok(mut slot) = pending_oauth_callback_slot().lock() {
+            *slot = None;
+        }
+
+        let (listener, port) = bind_desktop_oauth_listener()?;
+        let redirect_url = format!("http://127.0.0.1:{port}/auth-callback");
+
+        std::thread::spawn(move || {
+            let mut deadline = Instant::now() + Duration::from_secs(300);
+            while Instant::now() < deadline {
+                if DESKTOP_OAUTH_GENERATION.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let Some((method, target, body)) = read_loopback_http_request(&mut stream) else {
+                            continue;
+                        };
+                        if target.starts_with("/favicon.ico") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        if method == "POST" && target.starts_with("/auth-complete") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nok",
+                            );
+                            let _ = stream.flush();
+                            if body.starts_with(&format!("http://127.0.0.1:{port}/"))
+                                && body.len() <= 4096
+                            {
+                                push_oauth_callback_to_main_webview(&app, &body);
+                                break;
+                            }
+                            continue;
+                        }
+                        if method == "GET" && target.starts_with("/auth-callback") {
+                            let html = oauth_loopback_html();
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                html.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(html.as_bytes());
+                            let _ = stream.flush();
+
+                            let query_part = target.split_once('?').map(|x| x.1).unwrap_or("");
+                            let has_query_payload = query_part.contains("code=")
+                                || query_part.contains("error=")
+                                || query_part.contains("error_description=")
+                                || query_part.contains("access_token=");
+
+                            if has_query_payload {
+                                let full_url = format!("http://127.0.0.1:{port}{target}");
+                                push_oauth_callback_to_main_webview(&app, &full_url);
+                                break;
+                            } else {
+                                // Implicit / fragment callback: wait briefly for POST /auth-complete
+                                let short_deadline = Instant::now() + Duration::from_secs(6);
+                                if short_deadline < deadline {
+                                    deadline = short_deadline;
+                                }
+                            }
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(DesktopOAuthListenerInfo { redirect_url })
+    }
+}
+
+#[tauri::command]
+fn open_external_browser(url: String) -> Result<bool, String> {
+    let clean = url.trim();
+    if clean.is_empty()
+        || clean.contains('\r')
+        || clean.contains('\n')
+        || !(clean.starts_with("https://")
+            || clean.starts_with("http://127.0.0.1:")
+            || clean.starts_with("http://localhost:"))
+    {
+        return Err("Blocked unsupported external sign-in URL.".to_string());
+    }
+    #[cfg(desktop)]
+    {
+        open_url_in_os_browser(clean)?;
+        return Ok(true);
+    }
+    #[cfg(not(desktop))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn consume_pending_oauth_callback() -> Option<String> {
+    let Ok(mut slot) = pending_oauth_callback_slot().lock() else {
+        return None;
+    };
+    slot.take()
+}
+
+#[tauri::command]
+fn cancel_desktop_oauth() -> bool {
+    DESKTOP_OAUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut slot) = pending_oauth_callback_slot().lock() {
+        *slot = None;
+    }
+    true
+}
+
 #[cfg(desktop)]
 fn setup_desktop_tray_and_autostart(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
@@ -1277,7 +1600,11 @@ pub fn run() {
             open_os_notification_settings,
             consume_pending_notification_click,
             send_native_notification,
-            save_shared_template_png
+            save_shared_template_png,
+            prepare_desktop_oauth_listener,
+            open_external_browser,
+            consume_pending_oauth_callback,
+            cancel_desktop_oauth
         ])
         .setup(|app| {
             let _ = get_or_create_persistent_device_id(app.handle());

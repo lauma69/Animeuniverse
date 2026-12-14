@@ -642,6 +642,43 @@ export function createAndroidBackPressHandler(options = {}) {
       return 'closed-modal';
     }
 
+    // 1b. If user is on an unauthenticated / onboarding auth sub-view, step back to the previous auth step
+    if (bridge?.state && (!bridge.state.session || bridge.state.authMode === 'onboard_avatar') && !bridge.state.isGuestMode) {
+      const am = String(bridge.state.authMode || 'signin');
+      if (am === 'signup' || am === 'forgot_email') {
+        lastBackPressAt = 0;
+        bridge.state.authMode = 'signin';
+        bridge.state.authError = '';
+        bridge.state.authInfo = '';
+        bridge.renderApp?.();
+        return 'navigated-back';
+      }
+      if (am === 'forgot_otp') {
+        lastBackPressAt = 0;
+        bridge.state.authMode = 'forgot_email';
+        bridge.state.authError = '';
+        bridge.state.authInfo = '';
+        bridge.renderApp?.();
+        return 'navigated-back';
+      }
+      if (am === 'verify_otp') {
+        lastBackPressAt = 0;
+        bridge.state.authMode = 'signup';
+        bridge.state.authError = '';
+        bridge.state.authInfo = '';
+        bridge.renderApp?.();
+        return 'navigated-back';
+      }
+      if (am === 'onboard_avatar') {
+        lastBackPressAt = 0;
+        bridge.state.authMode = 'onboard_username';
+        bridge.state.authError = '';
+        bridge.state.authInfo = '';
+        bridge.renderApp?.();
+        return 'navigated-back';
+      }
+    }
+
     // 2. Else if the current route is not the home screen, call navigate(-1).
     const currentHash = typeof window !== 'undefined' ? window.location.hash : '#/home';
     const currentTab = bridge?.state?.tab || 'home';

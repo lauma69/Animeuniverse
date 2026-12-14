@@ -256,6 +256,8 @@ jobs:
               txt += "\n// ANIME_UNIVERSE_NO_MINIFY\nandroid {\n    buildTypes {\n        getByName(\"release\") {\n            isMinifyEnabled = false\n            isShrinkResources = false\n        }\n    }\n}\n"
           if "work-runtime-ktx" not in txt:
               txt += "\ndependencies {\n    implementation(\"androidx.work:work-runtime-ktx:2.9.1\")\n}\n"
+          if "androidx.browser:browser" not in txt:
+              txt += "\ndependencies {\n    implementation(\"androidx.browser:browser:1.8.0\")\n}\n"
           p.write_text(txt, encoding="utf-8")
           '
           fi
@@ -263,6 +265,7 @@ jobs:
           -keep class app.tauri.** { *; }
           -keep class org.tauri.** { *; }
           -keep class com.animeuniverse.app.** { *; }
+          -keep class androidx.browser.** { *; }
           -keep class androidx.work.** { *; }
           -keep class androidx.startup.** { *; }
           -keep public class * extends androidx.work.ListenableWorker { public <init>(android.content.Context, androidx.work.WorkerParameters); }
@@ -341,6 +344,7 @@ jobs:
           if [ -f "${ANDROID_MANIFEST}" ]; then
             HAS_FCM="${HAS_FCM}" python3 -c '
           import os
+          import re
           from pathlib import Path
           p = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           txt = p.read_text(encoding="utf-8")
@@ -352,6 +356,39 @@ jobs:
           ]:
               if perm not in txt:
                   txt = txt.replace("<application", f"    {perm}\n    <application", 1)
+          if "android.support.customtabs.action.CustomTabsService" not in txt:
+              queries_block = (
+                  "    <queries>\n"
+                  "        <intent>\n"
+                  "            <action android:name=\"android.intent.action.VIEW\" />\n"
+                  "            <category android:name=\"android.intent.category.BROWSABLE\" />\n"
+                  "            <data android:scheme=\"https\" />\n"
+                  "        </intent>\n"
+                  "        <intent>\n"
+                  "            <action android:name=\"android.support.customtabs.action.CustomTabsService\" />\n"
+                  "        </intent>\n"
+                  "    </queries>\n"
+              )
+              txt = txt.replace("<application", f"{queries_block}    <application", 1)
+          # Ensure MainActivity uses launchMode="singleTask" and handles com.animeuniverse.app://auth-callback
+          def patch_main_activity(match):
+              act_tag = match.group(0)
+              if "android:launchMode=" in act_tag:
+                  act_tag = re.sub(r"android:launchMode=\"[^\"]+\"", "android:launchMode=\"singleTask\"", act_tag)
+              else:
+                  act_tag = act_tag.replace("<activity", "<activity\n            android:launchMode=\"singleTask\"", 1)
+              return act_tag
+          txt = re.sub(r"<activity\b[^>]*MainActivity[^>]*>", patch_main_activity, txt, count=1, flags=re.DOTALL)
+          if "android:host=\"auth-callback\"" not in txt:
+              oauth_filter = (
+                  "            <intent-filter>\n"
+                  "                <action android:name=\"android.intent.action.VIEW\" />\n"
+                  "                <category android:name=\"android.intent.category.DEFAULT\" />\n"
+                  "                <category android:name=\"android.intent.category.BROWSABLE\" />\n"
+                  "                <data android:scheme=\"com.animeuniverse.app\" android:host=\"auth-callback\" />\n"
+                  "            </intent-filter>\n"
+              )
+              txt = re.sub(r"(</activity>)", oauth_filter + r"        \1", txt, count=1)
           meta_channel = (
               "        <meta-data\n"
               "            android:name=\"com.google.firebase.messaging.default_notification_channel_id\"\n"

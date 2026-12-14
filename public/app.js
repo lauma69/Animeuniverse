@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.88.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.88.0';
+import { createUnifiedFeed } from './feed.js?v=2.89.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.89.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.88.0';
+} from './anime-taste.js?v=2.89.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.88.0';
+} from './community-bot.js?v=2.89.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.88.0';
+} from './yuki-assistant.js?v=2.89.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -174,7 +174,7 @@ function isTauriAppEnvironment() {
       return true;
     }
   } catch (_) {}
-  if (window.__TAURI_INTERNALS__ || window.__TAURI__ || window.__ANIME_UNIVERSE_TAURI__) {
+  if (window.__TAURI_INTERNALS__ || window.__TAURI__ || window.__ANIME_UNIVERSE_TAURI__ || window.AnimeNativeBridge) {
     return true;
   }
   if (window.ipc && typeof window.ipc.postMessage === 'function') {
@@ -3120,7 +3120,28 @@ async function computeWebPkceChallenge(verifier) {
   return base64UrlEncodeBytes(new Uint8Array(digest));
 }
 
-function buildWebOAuthRedirectTo() {
+let tauriOAuthInFlight = null;
+let tauriOAuthRecoveryTimer = null;
+const handledNativeOAuthCallbacks = new Set();
+
+function clearTauriOAuthPendingState(cancelDesktopListener = false) {
+  if (tauriOAuthRecoveryTimer) {
+    clearTimeout(tauriOAuthRecoveryTimer);
+    tauriOAuthRecoveryTimer = null;
+  }
+  const prevMode = tauriOAuthInFlight?.mode || '';
+  tauriOAuthInFlight = null;
+  if (cancelDesktopListener && prevMode === 'desktop_browser') {
+    const invoke = typeof NativeNotificationBridge !== 'undefined' ? NativeNotificationBridge.getTauriInvoke() : null;
+    if (invoke) {
+      invoke('cancel_desktop_oauth').catch(() => {});
+    }
+  }
+}
+
+function buildWebOAuthRedirectTo(overrideRedirectUri = '') {
+  const custom = String(overrideRedirectUri || '').trim();
+  if (custom) return custom;
   if (typeof window === 'undefined' || !window.location) return '';
   const origin = String(window.location.origin || '').trim();
   const pathname = String(window.location.pathname || '/').trim() || '/';
@@ -3133,13 +3154,13 @@ function buildWebOAuthRedirectTo() {
   return `${origin}${pathname}${qs ? `?${qs}` : ''}`;
 }
 
-async function buildWebOAuthAuthorizeUrl(provider) {
+async function buildWebOAuthAuthorizeUrl(provider, overrideRedirectUri = '') {
   const cleanProvider = String(provider || '').trim().toLowerCase();
   if (cleanProvider !== 'google' && cleanProvider !== 'discord') {
     throw new Error('Unsupported sign-in provider.');
   }
   const baseUrl = getVaultBaseUrl();
-  const redirectTo = buildWebOAuthRedirectTo();
+  const redirectTo = buildWebOAuthRedirectTo(overrideRedirectUri);
   const params = new URLSearchParams({
     provider: cleanProvider,
     redirect_to: redirectTo
@@ -3166,16 +3187,156 @@ async function buildWebOAuthAuthorizeUrl(provider) {
   return `${baseUrl}/auth/v1/authorize?${params.toString()}`;
 }
 
+async function handleNativeOAuthCallbackUrl(callbackUrl) {
+  const clean = String(callbackUrl || '').trim();
+  if (!clean || handledNativeOAuthCallbacks.has(clean)) return false;
+  let parsed = null;
+  try {
+    const parsedUrl = new URL(clean);
+    parsed = parseOAuthCallbackLocation(parsedUrl.search, parsedUrl.hash);
+  } catch (_) {
+    const qIdx = clean.indexOf('?');
+    const hIdx = clean.indexOf('#');
+    const searchStr = qIdx >= 0 ? clean.slice(qIdx, hIdx > qIdx ? hIdx : undefined) : '';
+    const hashStr = hIdx >= 0 ? clean.slice(hIdx) : '';
+    parsed = parseOAuthCallbackLocation(searchStr, hashStr);
+  }
+  if (!parsed) return false;
+
+  handledNativeOAuthCallbacks.add(clean);
+  if (handledNativeOAuthCallbacks.size > 20) {
+    const first = handledNativeOAuthCallbacks.values().next().value;
+    if (first) handledNativeOAuthCallbacks.delete(first);
+  }
+
+  clearTauriOAuthPendingState(false);
+
+  // Clear Rust/Android native slot too so resume/focus won't re-deliver
+  try { window.AnimeNativeBridge?.consumePendingOAuthCallback?.(); } catch (_) {}
+  try {
+    const invoke = NativeNotificationBridge?.getTauriInvoke?.();
+    if (invoke) invoke('consume_pending_oauth_callback').catch(() => {});
+  } catch (_) {}
+
+  state.isGuestMode = false;
+  state.loading = true;
+  state.authError = '';
+  state.authInfo = '';
+  renderApp();
+  await completePendingWebOAuthCallback(parsed);
+  return true;
+}
+
+async function checkPendingNativeOAuthCallback() {
+  try {
+    if (typeof window !== 'undefined' && window.AnimeNativeBridge && typeof window.AnimeNativeBridge.consumePendingOAuthCallback === 'function') {
+      const androidPending = String(window.AnimeNativeBridge.consumePendingOAuthCallback() || '').trim();
+      if (androidPending) {
+        const handled = await handleNativeOAuthCallbackUrl(androidPending);
+        if (handled) return true;
+      }
+    }
+  } catch (_) {}
+
+  try {
+    const invoke = typeof NativeNotificationBridge !== 'undefined' ? NativeNotificationBridge.getTauriInvoke() : null;
+    if (invoke) {
+      const desktopPending = String((await invoke('consume_pending_oauth_callback')) || '').trim();
+      if (desktopPending) {
+        const handled = await handleNativeOAuthCallbackUrl(desktopPending);
+        if (handled) return true;
+      }
+    }
+  } catch (_) {}
+
+  return false;
+}
+
+function scheduleTauriOAuthCancelRecovery() {
+  if (!tauriOAuthInFlight) return;
+  if (tauriOAuthRecoveryTimer) {
+    clearTimeout(tauriOAuthRecoveryTimer);
+  }
+  const snapshotStartedAt = tauriOAuthInFlight.startedAt;
+  tauriOAuthRecoveryTimer = setTimeout(async () => {
+    tauriOAuthRecoveryTimer = null;
+    if (!tauriOAuthInFlight || tauriOAuthInFlight.startedAt !== snapshotStartedAt) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const found = await checkPendingNativeOAuthCallback();
+    if (found || !tauriOAuthInFlight || tauriOAuthInFlight.startedAt !== snapshotStartedAt) return;
+    if (Date.now() - snapshotStartedAt >= 1500) {
+      clearTauriOAuthPendingState(true);
+      state.loading = false;
+      if (state.authInfo && state.authInfo.toLowerCase().includes('browser')) {
+        state.authInfo = '';
+      }
+      renderApp();
+    }
+  }, 1500);
+}
+
 async function startWebOAuthSignIn(provider) {
   if (state.loading) return;
+  clearTauriOAuthPendingState(true);
   state.authError = '';
   state.authInfo = '';
   state.loading = true;
   renderApp();
   try {
+    // 1. Tauri Android APK: launch Chrome Custom Tabs so Chrome's Google/Discord sessions are reused cleanly
+    if (
+      typeof window !== 'undefined' &&
+      window.AnimeNativeBridge &&
+      typeof window.AnimeNativeBridge.launchOAuthInBrowser === 'function' &&
+      typeof window.AnimeNativeBridge.getOAuthRedirectUri === 'function'
+    ) {
+      const nativeRedirect = String(window.AnimeNativeBridge.getOAuthRedirectUri() || '').trim();
+      if (nativeRedirect) {
+        const nativeAuthUrl = await buildWebOAuthAuthorizeUrl(provider, nativeRedirect);
+        tauriOAuthInFlight = { startedAt: Date.now(), provider, mode: 'android_custom_tab' };
+        state.authInfo = 'Complete sign-in in your browser to return automatically.';
+        renderApp();
+        const launched = window.AnimeNativeBridge.launchOAuthInBrowser(nativeAuthUrl);
+        if (launched) {
+          return;
+        }
+        clearTauriOAuthPendingState(false);
+      }
+    }
+
+    // 2. Tauri Desktop (Windows / macOS / Linux): open system browser + localhost loopback callback
+    const invoke = typeof NativeNotificationBridge !== 'undefined' ? NativeNotificationBridge.getTauriInvoke() : null;
+    if (isTauriAppEnvironment() && invoke && !/android/i.test(String(navigator.userAgent || ''))) {
+      try {
+        const listenerInfo = await invoke('prepare_desktop_oauth_listener');
+        const loopbackRedirect = String(listenerInfo?.redirectUrl || '').trim();
+        if (loopbackRedirect) {
+          const desktopAuthUrl = await buildWebOAuthAuthorizeUrl(provider, loopbackRedirect);
+          tauriOAuthInFlight = { startedAt: Date.now(), provider, mode: 'desktop_browser' };
+          state.authInfo = 'Continue in your browser to complete sign-in.';
+          renderApp();
+          await invoke('open_external_browser', { url: desktopAuthUrl });
+          return;
+        }
+      } catch (tauriErr) {
+        clearTauriOAuthPendingState(true);
+        const msg = String(tauriErr?.message || tauriErr || '').toLowerCase();
+        const isMissingNativeCmd =
+          msg.includes('not found') ||
+          msg.includes('unknown command') ||
+          msg.includes('not allowed') ||
+          msg.includes('permission');
+        if (!isMissingNativeCmd) {
+          throw tauriErr;
+        }
+      }
+    }
+
+    // 3. Standard Web / PWA / Legacy wrapper fallback
     const url = await buildWebOAuthAuthorizeUrl(provider);
     window.location.assign(url);
   } catch (err) {
+    clearTauriOAuthPendingState(true);
     state.loading = false;
     state.authError = err?.message || 'Unable to start sign-in right now.';
     renderApp();
@@ -24610,10 +24771,13 @@ appRouterBridge = {
 const pendingWebOAuthCallback = extractPendingWebOAuthCallback();
 useAndroidBack(appRouterBridge);
 renderApp();
-const runPostPaintStartupFetches = () => {
+const runPostPaintStartupFetches = async () => {
   fetchDiscoverCatalog();
   if (pendingWebOAuthCallback) {
     completePendingWebOAuthCallback(pendingWebOAuthCallback);
+    return;
+  }
+  if (await checkPendingNativeOAuthCallback()) {
     return;
   }
   if (state.session) {
@@ -26300,6 +26464,9 @@ if (typeof window !== 'undefined') {
     } catch (_) {}
   });
 
+  window.__onAnimeNativeOAuthCallback = (callbackUrl) => {
+    handleNativeOAuthCallbackUrl(callbackUrl);
+  };
   window.__onAnimeNativeNotifPermChanged = (statusStr) => {
     handleNativePermissionStateSync(statusStr);
   };
@@ -26322,6 +26489,8 @@ if (typeof window !== 'undefined') {
 scheduleNextIstMidnightResetWeb();
 
 window.addEventListener('focus', () => {
+  checkPendingNativeOAuthCallback();
+  scheduleTauriOAuthCancelRecovery();
   checkDailyRandomIstRolloverOnResumeWeb();
   reconcileNotificationsOnReturn(true);
   triggerThrottledSilentSync();
@@ -26332,6 +26501,8 @@ window.addEventListener('focus', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
+    checkPendingNativeOAuthCallback();
+    scheduleTauriOAuthCancelRecovery();
     checkDailyRandomIstRolloverOnResumeWeb();
     reconcileNotificationsOnReturn(true);
     triggerThrottledSilentSync();

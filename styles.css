@@ -1646,7 +1646,6 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   max-width: 430px;
   height: 100vh;
   height: 100dvh;
-  max-height: 920px;
   background: var(--au-bg);
   display: flex;
   flex-direction: column;
@@ -1656,6 +1655,7 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 @media (min-width: 480px) {
   .au-auth-phone {
     height: min(900px, 95vh);
+    max-height: 920px;
     border-radius: 40px;
     border: 1px solid #1A1B22;
     box-shadow:
