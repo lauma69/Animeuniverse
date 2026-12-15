@@ -5357,14 +5357,17 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
 }
 
 .chat-messages {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overflow-anchor: auto;
   padding: 14px 16px 10px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  scroll-behavior: smooth;
 }
 
 .chat-messages::-webkit-scrollbar {
@@ -12392,7 +12395,63 @@ body.yuki-modal-open {
   }
 }
 
+/* Rigid Anime Live Chat (Community Hub Modal) Keyboard-Safe Mobile Viewport Lock */
+html.livtrak-modal-open,
+body.livtrak-modal-open {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+}
 
+.livtrak-hub-backdrop {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 
+.livtrak-hub-modal .chat-composer-dock {
+  flex-shrink: 0;
+  z-index: 8;
+}
 
+@media (max-width: 640px) {
+  .livtrak-hub-backdrop {
+    padding: 0 !important;
+    align-items: stretch !important;
+    justify-content: stretch !important;
+  }
 
+  .livtrak-hub-backdrop .livtrak-hub-modal {
+    width: 100% !important;
+    max-width: 100% !important;
+    height: 100% !important;
+    max-height: 100% !important;
+    border-radius: 0 !important;
+    border-left: none !important;
+    border-right: none !important;
+    border-bottom: none !important;
+  }
+
+  .livtrak-hub-backdrop .hub-header {
+    padding-top: max(14px, env(safe-area-inset-top, 0px));
+    padding-bottom: 12px;
+  }
+
+  .livtrak-hub-backdrop.is-keyboard-open .hub-header {
+    padding-top: 10px;
+    padding-bottom: 8px;
+    gap: 10px;
+  }
+
+  .livtrak-hub-backdrop.is-keyboard-open .hub-poster {
+    width: 40px;
+    height: 56px;
+  }
+
+  .livtrak-hub-backdrop.is-keyboard-open .hub-title {
+    font-size: 17px;
+    -webkit-line-clamp: 1;
+  }
+
+  .livtrak-hub-backdrop.is-keyboard-open .hub-tab {
+    padding: 9px 0;
+  }
+}

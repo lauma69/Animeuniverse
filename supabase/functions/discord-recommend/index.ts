@@ -4,7 +4,6 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.7";
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_SITE = "https://animeuniverse.pages.dev";
 const GOLD_COLOR = 0xe5c180;
-const PURPLE_COLOR = 0x7b52ab;
 const IS_COMPONENTS_V2 = 1 << 15; // 32768
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -577,10 +576,26 @@ export function resolveDiscordRatingDisplay(
   };
 }
 
+function toPoster4x3Url(rawUrl: string): string {
+  const clean = cleanUrl(rawUrl);
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    const host = u.hostname.toLowerCase();
+    if (host === "wsrv.nl" || host.endsWith(".wsrv.nl") || host === "weserv.nl" || host.endsWith(".weserv.nl")) {
+      return clean;
+    }
+    return `https://wsrv.nl/?url=${encodeURIComponent(clean)}&w=800&h=600&fit=cover&a=attention&output=jpg&q=88`;
+  } catch {
+    return clean;
+  }
+}
+
 interface RecommendationTemplateData {
   title: string;
   isAdult: boolean;
   posterUrl: string;
+  posterUrl4x3: string;
   ratingValueText: string;
   ratingCountText: string;
   formatDisplay: string;
@@ -596,20 +611,22 @@ interface RecommendationTemplateData {
 function buildDiscordComponentsV2Payload(
   mentionLine: string,
   allowedMentions: Record<string, unknown>,
-  tpl: RecommendationTemplateData
+  tpl: RecommendationTemplateData,
+  useRawPoster = false
 ): Record<string, unknown> {
-  const titleHeading = `## **${escapeDiscordHeadingText(tpl.title).toUpperCase()}${tpl.isAdult ? " [18+]" : ""}**`;
+  const titleHeading = `### **${escapeDiscordHeadingText(tpl.title).toUpperCase()}${tpl.isAdult ? " [18+]" : ""}**`;
+  const effectivePoster = useRawPoster ? tpl.posterUrl : (tpl.posterUrl4x3 || tpl.posterUrl);
 
-  const mainContainerChildren: Array<Record<string, unknown>> = [
+  const containerChildren: Array<Record<string, unknown>> = [
     { type: 10, content: titleHeading },
   ];
 
-  if (tpl.posterUrl) {
-    mainContainerChildren.push({
+  if (effectivePoster) {
+    containerChildren.push({
       type: 12,
       items: [
         {
-          media: { url: tpl.posterUrl },
+          media: { url: effectivePoster },
           description: tpl.title.slice(0, 200),
           spoiler: tpl.isAdult,
         },
@@ -617,17 +634,13 @@ function buildDiscordComponentsV2Payload(
     });
   }
 
-  mainContainerChildren.push(
-    {
-      type: 10,
-      content: `### ★ ${tpl.ratingValueText}\n-# ${tpl.ratingCountText}`,
-    },
+  containerChildren.push(
     {
       type: 10,
       content: [
+        `**★ ${tpl.ratingValueText}**   ·   *${tpl.ratingCountText}*`,
         "-# FORMAT   |   STATUS",
         `**${tpl.formatDisplay}**   |   **${tpl.statusDisplay}**`,
-        "",
         "-# EPISODES   |   GENRES",
         `**${tpl.episodesDisplay}**   |   **${tpl.genresDisplay}**`,
       ].join("\n"),
@@ -639,47 +652,33 @@ function buildDiscordComponentsV2Payload(
     },
     {
       type: 10,
-      content: `### **NOTE**\n${tpl.noteDisplay}`,
+      content: [
+        "**NOTE**",
+        tpl.noteDisplay,
+        "",
+        "> ✦ **RECOMMENDED BY**",
+        `> **${tpl.recommendedByDisplay}**`,
+        "",
+        `[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
+      ].join("\n"),
+    },
+    {
+      type: 14,
+      divider: true,
+      spacing: 1,
+    },
+    {
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 5,
+          label: "Anime Universe",
+          url: tpl.siteUrl,
+        },
+      ],
     }
   );
-
-  const recommendedByContainer: Record<string, unknown> = {
-    type: 17,
-    accent_color: PURPLE_COLOR,
-    components: [
-      {
-        type: 10,
-        content: `-# **✦ RECOMMENDED BY**\n### **${tpl.recommendedByDisplay}**`,
-      },
-    ],
-  };
-
-  const footerContainer: Record<string, unknown> = {
-    type: 17,
-    accent_color: GOLD_COLOR,
-    components: [
-      {
-        type: 10,
-        content: `[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
-      },
-      {
-        type: 14,
-        divider: true,
-        spacing: 1,
-      },
-      {
-        type: 1,
-        components: [
-          {
-            type: 2,
-            style: 5,
-            label: "Anime Universe",
-            url: tpl.siteUrl,
-          },
-        ],
-      },
-    ],
-  };
 
   return {
     flags: IS_COMPONENTS_V2,
@@ -689,10 +688,8 @@ function buildDiscordComponentsV2Payload(
       {
         type: 17,
         accent_color: GOLD_COLOR,
-        components: mainContainerChildren,
+        components: containerChildren,
       },
-      recommendedByContainer,
-      footerContainer,
     ],
   };
 }
@@ -703,40 +700,35 @@ function buildClassicFallbackPayload(
   tpl: RecommendationTemplateData
 ): Record<string, unknown> {
   const titleUpper = `${tpl.title.toUpperCase()}${tpl.isAdult ? " [18+]" : ""}`;
+  const effectivePoster = tpl.posterUrl4x3 || tpl.posterUrl;
 
-  const embeds: Array<Record<string, unknown>> = [];
-
-  if (tpl.posterUrl) {
-    embeds.push({
-      color: GOLD_COLOR,
-      title: titleUpper,
-      image: { url: tpl.posterUrl },
-    });
-  }
-
-  const bodyEmbed: Record<string, unknown> = {
+  const embed: Record<string, unknown> = {
     color: GOLD_COLOR,
-    description: `### ★ ${tpl.ratingValueText}\n-# ${tpl.ratingCountText}`,
+    title: titleUpper,
+    description: [
+      `**★ ${tpl.ratingValueText}**   ·   *${tpl.ratingCountText}*`,
+      "",
+      "**NOTE**",
+      tpl.noteDisplay,
+      "",
+      "> ✦ **RECOMMENDED BY**",
+      `> **${tpl.recommendedByDisplay}**`,
+      "",
+      `[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
+    ].join("\n"),
     fields: [
       { name: "FORMAT", value: `**${tpl.formatDisplay}**`, inline: true },
       { name: "STATUS", value: `**${tpl.statusDisplay}**`, inline: true },
       { name: "EPISODES", value: `**${tpl.episodesDisplay}**`, inline: true },
       { name: "GENRES", value: `**${tpl.genresDisplay}**`, inline: true },
-      { name: "NOTE", value: tpl.noteDisplay, inline: false },
     ],
   };
-  if (!tpl.posterUrl) bodyEmbed.title = titleUpper;
-  embeds.push(bodyEmbed);
-
-  embeds.push({
-    color: PURPLE_COLOR,
-    description: `-# **✦ RECOMMENDED BY**\n### **${tpl.recommendedByDisplay}**\n\n[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
-  });
+  if (effectivePoster) embed.image = { url: effectivePoster };
 
   return {
     content: mentionLine,
     allowed_mentions: allowedMentions,
-    embeds,
+    embeds: [embed],
     components: [
       {
         type: 1,
@@ -992,12 +984,12 @@ serve(async (req: Request) => {
     .slice(0, 3);
   const genresDisplay = genres.length ? genres.join(" · ") : "—";
 
-  const explicitRequestNote = sanitizeNoteText(String(body?.note || body?.recommendation_note || ""), 280);
+  const explicitRequestNote = sanitizeNoteText(String(body?.note || body?.recommendation_note || ""), 180);
   const resolvedNote =
     explicitRequestNote ||
-    sanitizeNoteText(dbInApp.note, 280) ||
-    sanitizeNoteText(String(body?.user_review_note || info?.user_review_note || ""), 280) ||
-    extractShortSynopsis(ani?.description || info?.description, 170) ||
+    sanitizeNoteText(dbInApp.note, 180) ||
+    sanitizeNoteText(String(body?.user_review_note || info?.user_review_note || ""), 180) ||
+    extractShortSynopsis(ani?.description || info?.description, 150) ||
     "Recommended via Anime Universe.";
 
   const explicitSource = String(body?.recommended_by || body?.recommendation_source || "")
@@ -1022,6 +1014,7 @@ serve(async (req: Request) => {
     title,
     isAdult,
     posterUrl,
+    posterUrl4x3: toPoster4x3Url(posterUrl),
     ratingValueText: ratingInfo.ratingValueText,
     ratingCountText: ratingInfo.ratingCountText,
     formatDisplay,
@@ -1071,14 +1064,24 @@ serve(async (req: Request) => {
         matchedMembers.forEach((m) => allDeliveredLabels.add(m.display_name || m.username || m.id));
       }
 
-      const v2Payload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData);
+      const v2Payload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData, false);
       let r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
         method: "POST",
         headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
         body: JSON.stringify(v2Payload),
       });
 
-      // Fallback cleanly to Classic Multi-Embed if Discord rejects Components V2 (e.g. HTTP 400)
+      // Retry single-container Components V2 with raw poster if 4:3 proxy URL was rejected
+      if (!r.ok && r.status === 400 && templateData.posterUrl && templateData.posterUrl4x3 !== templateData.posterUrl) {
+        const v2RawPayload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData, true);
+        r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
+          method: "POST",
+          headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify(v2RawPayload),
+        });
+      }
+
+      // Final fallback to single Classic Embed if Discord rejects Components V2
       if (!r.ok && r.status === 400) {
         const fallbackPayload = buildClassicFallbackPayload(messageContent, allowedMentions, templateData);
         r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {

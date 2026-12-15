@@ -4325,7 +4325,15 @@ function syncYukiModalDom() {
     });
   }
   if (listEl) {
+    const prevCount = Number(listEl.dataset.yukiMsgCount || '0');
+    const nextCount = (yukiStore.messages || []).length + (yukiStore.isSending ? 1 : 0);
+    const hadContent = listEl.childElementCount > 0;
+    const prevScrollTop = listEl.scrollTop;
+    const wasNearBottom = !hadContent || (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 100);
+    const shouldPinBottom = !hadContent || wasNearBottom || nextCount > prevCount;
+
     listEl.innerHTML = renderYukiMessagesHtml();
+    listEl.dataset.yukiMsgCount = String(nextCount);
     attachExpressionErrorGuards(listEl);
     listEl.querySelectorAll('[data-yuki-pick-lang]').forEach((btn) => {
       btn.onclick = () => {
@@ -4382,9 +4390,14 @@ function syncYukiModalDom() {
         }
       };
     });
-    requestAnimationFrame(() => {
+    if (shouldPinBottom) {
       listEl.scrollTop = listEl.scrollHeight;
-    });
+      requestAnimationFrame(() => {
+        listEl.scrollTop = listEl.scrollHeight;
+      });
+    } else {
+      listEl.scrollTop = Math.max(0, Math.min(prevScrollTop, Math.max(0, listEl.scrollHeight - listEl.clientHeight)));
+    }
   }
 }
 
@@ -4419,15 +4432,30 @@ function attachYukiViewportLock(root, input) {
   document.body.classList.add('yuki-modal-open');
 
   const timers = [];
+  const initVv = window.visualViewport;
+  let baselineHeight = Math.max(window.innerHeight || 0, initVv ? initVv.height : 0);
+  let lastWidth = window.innerWidth || 0;
+
   const syncViewport = () => {
     if (!root.isConnected) return;
     const vv = window.visualViewport;
-    const isMobile = window.innerWidth <= 640;
+    const curW = window.innerWidth || 0;
+    const curH = vv ? vv.height : (window.innerHeight || 0);
+    if (Math.abs(curW - lastWidth) > 40) {
+      lastWidth = curW;
+      baselineHeight = Math.max(window.innerHeight || 0, curH);
+    } else if (curH > baselineHeight) {
+      baselineHeight = curH;
+    }
+
+    const isMobile = curW <= 640;
     if (!vv) {
       root.classList.remove('is-keyboard-open');
       return;
     }
-    const kbOpen = window.innerHeight - vv.height > 80;
+    const visualDelta = window.innerHeight - vv.height;
+    const layoutDelta = baselineHeight - curH;
+    const kbOpen = visualDelta > 80 || layoutDelta > 110;
     root.classList.toggle('is-keyboard-open', kbOpen);
     if (isMobile || kbOpen) {
       root.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
@@ -4450,9 +4478,12 @@ function attachYukiViewportLock(root, input) {
       }
       const listEl = document.getElementById('yuki-messages-list');
       if (listEl) {
-        requestAnimationFrame(() => {
-          listEl.scrollTop = listEl.scrollHeight;
-        });
+        const dist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+        if (dist < 140) {
+          requestAnimationFrame(() => {
+            listEl.scrollTop = listEl.scrollHeight;
+          });
+        }
       }
     }
   };

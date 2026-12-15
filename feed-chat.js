@@ -230,6 +230,23 @@ export function createFeedChatController(bridge) {
   let mentionSearchSeq = 0;
   let onlineBound = null;
   let offlineBound = null;
+  let suppressAutoLoadUntil = 0;
+
+  function suppressAutoLoad(ms = 450) {
+    suppressAutoLoadUntil = Math.max(suppressAutoLoadUntil, Date.now() + ms);
+  }
+
+  function focusInputNoScroll(el, selStart = null, selEnd = null) {
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch (_) {
+      try { el.focus(); } catch (__) {}
+    }
+    if (typeof selStart === 'number' && typeof selEnd === 'number') {
+      try { el.setSelectionRange(selStart, selEnd); } catch (_) {}
+    }
+  }
 
   function cacheReelFromMessage(msg) {
     if (!msg || msg.deleted_at) return;
@@ -570,6 +587,7 @@ export function createFeedChatController(bridge) {
       state.loadingInitial = false;
       state.loadingOlder = false;
       if (initial) {
+        suppressAutoLoad(650);
         render();
         if (state.pendingJumpMessageId) {
           const jumpId = state.pendingJumpMessageId;
@@ -580,11 +598,12 @@ export function createFeedChatController(bridge) {
         }
         scheduleMarkRead();
       } else {
-        renderMessagesListInPlace();
+        suppressAutoLoad(500);
+        renderMessagesListInPlace({ skipScrollRestore: true });
         const nextScroller = containerEl?.querySelector('.au-chat-messages');
         if (nextScroller && prevScrollHeight > 0) {
           const delta = nextScroller.scrollHeight - prevScrollHeight;
-          nextScroller.scrollTop = prevScrollTop + delta;
+          nextScroller.scrollTop = Math.max(0, prevScrollTop + delta);
         }
       }
     }
@@ -1191,6 +1210,7 @@ export function createFeedChatController(bridge) {
   function scrollToBottom(smooth = true) {
     const scroller = containerEl?.querySelector('.au-chat-messages');
     if (!scroller) return;
+    suppressAutoLoad(500);
     state.isNearBottom = true;
     state.unseenWhileScrolledUp = 0;
     state.firstUnreadMessageId = null;
@@ -1198,6 +1218,13 @@ export function createFeedChatController(bridge) {
       scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
     } else {
       scroller.scrollTop = scroller.scrollHeight;
+      requestAnimationFrame(() => {
+        const s = containerEl?.querySelector('.au-chat-messages');
+        if (s && state.active && state.isNearBottom) {
+          suppressAutoLoad(350);
+          s.scrollTop = s.scrollHeight;
+        }
+      });
     }
     updateJumpLatestPill();
   }
@@ -1311,14 +1338,17 @@ export function createFeedChatController(bridge) {
       )
       .join('');
     box.querySelectorAll('[data-feed-pick-mention-id]').forEach((btn) => {
-      btn.onmousedown = (e) => {
+      const pick = (e) => {
         e.preventDefault();
+        e.stopPropagation();
         applySelectedMention({
           id: btn.getAttribute('data-feed-pick-mention-id'),
           username: btn.getAttribute('data-feed-pick-mention-name'),
           avatar_key: btn.getAttribute('data-feed-pick-mention-avatar') || 'avatar_1'
         });
       };
+      btn.onpointerdown = pick;
+      btn.onmousedown = (e) => e.preventDefault();
     });
   }
 
@@ -1375,8 +1405,7 @@ export function createFeedChatController(bridge) {
     renderComposerMetaStripsInPlace();
     if (inp) {
       autoResizeComposer(inp);
-      inp.focus();
-      try { inp.setSelectionRange(nextCursor, nextCursor); } catch (_) {}
+      focusInputNoScroll(inp, nextCursor, nextCursor);
     }
   }
 
@@ -1436,8 +1465,7 @@ export function createFeedChatController(bridge) {
       inp.value = next;
       const pos = start + insertion.length;
       autoResizeComposer(inp);
-      inp.focus();
-      try { inp.setSelectionRange(pos, pos); } catch (_) {}
+      focusInputNoScroll(inp, pos, pos);
     }
     renderComposerMetaStripsInPlace();
   }
@@ -1918,14 +1946,27 @@ export function createFeedChatController(bridge) {
     return out;
   }
 
-  function renderMessagesListInPlace() {
+  function renderMessagesListInPlace(options = {}) {
     const listEl = containerEl?.querySelector('.au-chat-messages');
     if (!listEl) {
       render();
       return;
     }
+    const prevScrollTop = listEl.scrollTop;
+    const prevDistFromBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+    const wasNearBottom = state.isNearBottom || prevDistFromBottom < 90;
+
+    suppressAutoLoad(400);
     listEl.innerHTML = renderMessagesInnerHtml();
     bindMessageListEvents();
+    if (!options.skipScrollRestore) {
+      if (wasNearBottom) {
+        listEl.scrollTop = listEl.scrollHeight;
+        state.isNearBottom = true;
+      } else {
+        listEl.scrollTop = Math.max(0, Math.min(prevScrollTop, Math.max(0, listEl.scrollHeight - listEl.clientHeight)));
+      }
+    }
     updateJumpLatestPill();
     hydrateEmojis();
   }
@@ -1961,6 +2002,17 @@ export function createFeedChatController(bridge) {
 
   function render() {
     if (!containerEl) return;
+    const existingScroller = containerEl.querySelector('.au-chat-messages');
+    const hadExistingScroller = Boolean(existingScroller);
+    const prevScrollTop = existingScroller ? existingScroller.scrollTop : null;
+    const prevWasNearBottom = existingScroller
+      ? (existingScroller.scrollHeight - existingScroller.scrollTop - existingScroller.clientHeight < 90)
+      : state.isNearBottom;
+    const activeEl = document.activeElement;
+    const wasComposerFocused = Boolean(activeEl && activeEl.id === 'au-feed-chat-input');
+    const prevSelStart = wasComposerFocused && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+    const prevSelEnd = wasComposerFocused && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+
     const uid = currentUserId();
     const connClass = state.offline ? 'is-offline' : state.wsStatus === 'connected' ? 'is-live' : 'is-syncing';
     const connText = state.offline ? 'Offline' : state.wsStatus === 'connected' ? 'Live' : 'Reconnecting...';
@@ -1973,6 +2025,7 @@ export function createFeedChatController(bridge) {
         ? bridge.renderComposerEmojiPreviewHtml(state.draft)
         : '';
 
+    suppressAutoLoad(450);
     containerEl.innerHTML = `
       <div class="au-chat-shell">
         <div class="au-chat-header">
@@ -2037,6 +2090,21 @@ export function createFeedChatController(bridge) {
     bindMessageListEvents();
     renderMentionDropdownInPlace();
     hydrateEmojis();
+
+    const nextScroller = containerEl.querySelector('.au-chat-messages');
+    if (nextScroller && hadExistingScroller) {
+      if (prevWasNearBottom) {
+        nextScroller.scrollTop = nextScroller.scrollHeight;
+        state.isNearBottom = true;
+      } else if (prevScrollTop !== null) {
+        nextScroller.scrollTop = Math.max(0, Math.min(prevScrollTop, Math.max(0, nextScroller.scrollHeight - nextScroller.clientHeight)));
+      }
+      updateJumpLatestPill();
+    }
+    if (wasComposerFocused) {
+      const nextInput = containerEl.querySelector('#au-feed-chat-input');
+      if (nextInput) focusInputNoScroll(nextInput, prevSelStart, prevSelEnd);
+    }
   }
 
   function autoResizeComposer(textarea) {
@@ -2073,7 +2141,7 @@ export function createFeedChatController(bridge) {
       hasReel: Boolean(msg.shared_reel)
     };
     render();
-    containerEl?.querySelector('#au-feed-chat-input')?.focus();
+    focusInputNoScroll(containerEl?.querySelector('#au-feed-chat-input'));
   }
 
   async function addMentionTagToComposer(uid, uname, avatarKey = 'avatar_1') {
@@ -2328,7 +2396,14 @@ export function createFeedChatController(bridge) {
         }
         updateJumpLatestPill();
 
-        if (scroller.scrollTop < 70 && state.hasMore && !state.loadingOlder && !state.loadingInitial) {
+        if (
+          Date.now() >= suppressAutoLoadUntil &&
+          scroller.scrollHeight > scroller.clientHeight + 80 &&
+          scroller.scrollTop < 70 &&
+          state.hasMore &&
+          !state.loadingOlder &&
+          !state.loadingInitial
+        ) {
           fetchMessagesPage(false);
         }
       };
@@ -2352,7 +2427,7 @@ export function createFeedChatController(bridge) {
         autoResizeComposer(inputEl);
       }
       render();
-      containerEl?.querySelector('#au-feed-chat-input')?.focus();
+      focusInputNoScroll(containerEl?.querySelector('#au-feed-chat-input'));
       await sendMessage({ text, replyTo: replyPayload, taggedUsers: tagsPayload });
     };
 
@@ -2521,22 +2596,111 @@ export function createFeedChatController(bridge) {
 
   function attachMobileKeyboardSupport() {
     if (viewportCleanup) viewportCleanup();
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const vv = window.visualViewport;
-    if (!vv) return;
-    const onResize = () => {
+    const feedRoot = document.getElementById('au-unified-feed-root');
+    document.documentElement.classList.add('au-feed-chat-open');
+    document.body.classList.add('au-feed-chat-open');
+
+    let baselineHeight = Math.max(window.innerHeight || 0, vv ? vv.height : 0);
+    let lastWidth = window.innerWidth || 0;
+    const timers = [];
+
+    const clearRootViewportInline = () => {
+      if (!feedRoot) return;
+      feedRoot.classList.remove('is-chat-keyboard-open');
+      feedRoot.style.position = '';
+      feedRoot.style.top = '';
+      feedRoot.style.left = '';
+      feedRoot.style.width = '';
+      feedRoot.style.height = '';
+      feedRoot.style.right = '';
+      feedRoot.style.bottom = '';
+      feedRoot.style.zIndex = '';
+    };
+
+    const syncViewport = () => {
       if (!containerEl || !state.active) return;
-      const keyboardOffset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
-      containerEl.style.setProperty('--au-keyboard-offset', `${Math.round(keyboardOffset)}px`);
-      if (keyboardOffset > 80 && state.isNearBottom) {
-        requestAnimationFrame(() => scrollToBottom(false));
+      const curW = window.innerWidth || 0;
+      const curH = vv ? vv.height : (window.innerHeight || 0);
+      if (Math.abs(curW - lastWidth) > 40) {
+        lastWidth = curW;
+        baselineHeight = Math.max(window.innerHeight || 0, curH);
+      } else if (curH > baselineHeight) {
+        baselineHeight = curH;
+      }
+
+      const isMobile = curW <= 599;
+      const visualDelta = vv ? (window.innerHeight - vv.height) : 0;
+      const layoutDelta = baselineHeight - curH;
+      const kbOpen = visualDelta > 80 || layoutDelta > 110;
+
+      document.documentElement.classList.toggle('au-chat-keyboard-open', kbOpen);
+      document.body.classList.toggle('au-chat-keyboard-open', kbOpen);
+      containerEl.style.removeProperty('--au-keyboard-offset');
+
+      if (feedRoot && (isMobile || kbOpen)) {
+        if (kbOpen && vv) {
+          feedRoot.classList.add('is-chat-keyboard-open');
+          feedRoot.style.position = 'fixed';
+          feedRoot.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
+          feedRoot.style.left = `${Math.max(0, Math.round(vv.offsetLeft))}px`;
+          feedRoot.style.width = `${Math.round(vv.width)}px`;
+          feedRoot.style.height = `${Math.round(vv.height)}px`;
+          feedRoot.style.right = 'auto';
+          feedRoot.style.bottom = 'auto';
+          feedRoot.style.zIndex = '65';
+        } else {
+          clearRootViewportInline();
+        }
+      } else {
+        clearRootViewportInline();
+      }
+
+      if (kbOpen) {
+        suppressAutoLoad(500);
+        if (window.scrollY !== 0 || window.scrollX !== 0) {
+          try { window.scrollTo(0, 0); } catch (_) {}
+        }
+        if (state.isNearBottom) {
+          requestAnimationFrame(() => scrollToBottom(false));
+        }
       }
     };
-    vv.addEventListener('resize', onResize);
-    vv.addEventListener('scroll', onResize);
-    onResize();
+
+    const onFocusIn = (e) => {
+      if (e.target && e.target.id === 'au-feed-chat-input') {
+        suppressAutoLoad(500);
+        syncViewport();
+        timers.push(setTimeout(syncViewport, 120));
+        timers.push(setTimeout(syncViewport, 300));
+      }
+    };
+    const onFocusOut = () => {
+      timers.push(setTimeout(syncViewport, 140));
+    };
+
+    if (vv) {
+      vv.addEventListener('resize', syncViewport);
+      vv.addEventListener('scroll', syncViewport);
+    }
+    window.addEventListener('resize', syncViewport);
+    containerEl?.addEventListener('focusin', onFocusIn);
+    containerEl?.addEventListener('focusout', onFocusOut);
+    syncViewport();
+
     viewportCleanup = () => {
-      vv.removeEventListener('resize', onResize);
-      vv.removeEventListener('scroll', onResize);
+      timers.forEach((id) => clearTimeout(id));
+      if (vv) {
+        vv.removeEventListener('resize', syncViewport);
+        vv.removeEventListener('scroll', syncViewport);
+      }
+      window.removeEventListener('resize', syncViewport);
+      containerEl?.removeEventListener('focusin', onFocusIn);
+      containerEl?.removeEventListener('focusout', onFocusOut);
+      document.documentElement.classList.remove('au-feed-chat-open', 'au-chat-keyboard-open');
+      document.body.classList.remove('au-feed-chat-open', 'au-chat-keyboard-open');
+      clearRootViewportInline();
       if (containerEl) containerEl.style.removeProperty('--au-keyboard-offset');
     };
   }
@@ -2590,6 +2754,7 @@ export function createFeedChatController(bridge) {
           if (state.active) hydrateEmojis();
         });
       }
+      suppressAutoLoad(650);
       render();
       if (state.messages.length === 0) {
         fetchMessagesPage(true);
@@ -2598,10 +2763,17 @@ export function createFeedChatController(bridge) {
         state.pendingJumpMessageId = null;
         setTimeout(() => scrollToMessageById(jumpId), 80);
         scheduleMarkRead();
-      } else if ((callbacks.preserveScroll || !state.isNearBottom) && state.hasSavedScroll && state.savedScrollTop !== null) {
+      } else if (
+        callbacks.preserveScroll &&
+        !state.isNearBottom &&
+        state.hasSavedScroll &&
+        state.savedScrollTop !== null &&
+        state.savedScrollTop > 40
+      ) {
         const scroller = containerEl?.querySelector('.au-chat-messages');
         if (scroller) {
-          scroller.scrollTop = state.savedScrollTop;
+          suppressAutoLoad(500);
+          scroller.scrollTop = Math.min(state.savedScrollTop, Math.max(0, scroller.scrollHeight - scroller.clientHeight));
           const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
           state.isNearBottom = distFromBottom < 90;
           updateJumpLatestPill();
@@ -2614,9 +2786,12 @@ export function createFeedChatController(bridge) {
     },
     unmount() {
       const scroller = containerEl?.querySelector('.au-chat-messages');
-      if (scroller) {
+      if (scroller && scroller.scrollHeight > scroller.clientHeight && scroller.scrollTop > 40 && !state.isNearBottom) {
         state.savedScrollTop = scroller.scrollTop;
         state.hasSavedScroll = true;
+      } else {
+        state.savedScrollTop = null;
+        state.hasSavedScroll = false;
       }
       state.active = false;
       state.contextMenu = null;

@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.98.1';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.1';
+import { createUnifiedFeed } from './feed.js?v=2.98.2';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.2';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.98.1';
+} from './anime-taste.js?v=2.98.2';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.98.1';
+} from './community-bot.js?v=2.98.2';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.98.1';
+} from './yuki-assistant.js?v=2.98.2';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -12898,6 +12898,156 @@ function formatDiscussionTimestamp(isoStr) {
   }
 }
 
+function focusElementNoScroll(el, selStart = null, selEnd = null) {
+  if (!el) return;
+  try {
+    el.focus({ preventScroll: true });
+  } catch (_) {
+    try { el.focus(); } catch (__) {}
+  }
+  if (typeof selStart === 'number' && typeof selEnd === 'number' && typeof el.setSelectionRange === 'function') {
+    try { el.setSelectionRange(selStart, selEnd); } catch (_) {}
+  }
+}
+
+let livtrakViewportCleanup = null;
+let livtrakBaselineHeight = 0;
+let livtrakBaselineWidth = 0;
+let livtrakSavedScrollY = null;
+
+function detachLivtrakModalViewportLock() {
+  if (typeof livtrakViewportCleanup === 'function') {
+    try { livtrakViewportCleanup(); } catch (_) {}
+    livtrakViewportCleanup = null;
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.remove('livtrak-modal-open');
+    document.body.classList.remove('livtrak-modal-open');
+  }
+  if (typeof window !== 'undefined' && livtrakSavedScrollY !== null) {
+    const restoreY = livtrakSavedScrollY;
+    livtrakSavedScrollY = null;
+    if (restoreY > 0) {
+      requestAnimationFrame(() => {
+        try { window.scrollTo(0, restoreY); } catch (_) {}
+      });
+    }
+  }
+}
+
+function syncLivtrakModalViewportLock() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const backdrop = document.querySelector('.livtrak-hub-backdrop');
+  if (state.communityCommentsAnimeId === null || !backdrop) {
+    detachLivtrakModalViewportLock();
+    return;
+  }
+
+  if (livtrakSavedScrollY === null) {
+    livtrakSavedScrollY = window.scrollY || 0;
+  }
+  document.documentElement.classList.add('livtrak-modal-open');
+  document.body.classList.add('livtrak-modal-open');
+
+  if (typeof livtrakViewportCleanup === 'function') {
+    try { livtrakViewportCleanup(); } catch (_) {}
+    livtrakViewportCleanup = null;
+  }
+
+  const vv = window.visualViewport;
+  const curW = window.innerWidth || 0;
+  const curH = vv ? vv.height : (window.innerHeight || 0);
+  if (!livtrakBaselineHeight || Math.abs(curW - livtrakBaselineWidth) > 40) {
+    livtrakBaselineWidth = curW;
+    livtrakBaselineHeight = Math.max(window.innerHeight || 0, curH);
+  } else if (curH > livtrakBaselineHeight) {
+    livtrakBaselineHeight = curH;
+  }
+
+  const timers = [];
+  const applyViewport = () => {
+    const el = document.querySelector('.livtrak-hub-backdrop');
+    if (!el || !el.isConnected) return;
+    const w = window.innerWidth || 0;
+    const h = vv ? vv.height : (window.innerHeight || 0);
+    if (Math.abs(w - livtrakBaselineWidth) > 40) {
+      livtrakBaselineWidth = w;
+      livtrakBaselineHeight = Math.max(window.innerHeight || 0, h);
+    } else if (h > livtrakBaselineHeight) {
+      livtrakBaselineHeight = h;
+    }
+
+    const isMobile = w <= 640;
+    const visualDelta = vv ? (window.innerHeight - vv.height) : 0;
+    const layoutDelta = livtrakBaselineHeight - h;
+    const kbOpen = visualDelta > 80 || layoutDelta > 110;
+
+    el.classList.toggle('is-keyboard-open', kbOpen);
+    if (vv && (isMobile || kbOpen)) {
+      el.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
+      el.style.left = `${Math.max(0, Math.round(vv.offsetLeft))}px`;
+      el.style.width = `${Math.round(vv.width)}px`;
+      el.style.height = `${Math.round(vv.height)}px`;
+      el.style.right = 'auto';
+      el.style.bottom = 'auto';
+    } else {
+      el.style.top = '';
+      el.style.left = '';
+      el.style.width = '';
+      el.style.height = '';
+      el.style.right = '';
+      el.style.bottom = '';
+    }
+
+    if (kbOpen) {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        try { window.scrollTo(0, 0); } catch (_) {}
+      }
+      const stream = document.getElementById('livtrak-chat-messages');
+      if (stream) {
+        const dist = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+        if (dist < 140) {
+          requestAnimationFrame(() => {
+            const s = document.getElementById('livtrak-chat-messages');
+            if (s) s.scrollTop = s.scrollHeight;
+          });
+        }
+      }
+    }
+  };
+
+  const onFocusIn = (e) => {
+    if (e.target && (e.target.id === 'inp-discussion-comment' || e.target.id === 'inp-discussion-reply')) {
+      applyViewport();
+      timers.push(setTimeout(applyViewport, 120));
+      timers.push(setTimeout(applyViewport, 300));
+    }
+  };
+  const onFocusOut = () => {
+    timers.push(setTimeout(applyViewport, 140));
+  };
+
+  if (vv) {
+    vv.addEventListener('resize', applyViewport);
+    vv.addEventListener('scroll', applyViewport);
+  }
+  window.addEventListener('resize', applyViewport);
+  backdrop.addEventListener('focusin', onFocusIn);
+  backdrop.addEventListener('focusout', onFocusOut);
+  applyViewport();
+
+  livtrakViewportCleanup = () => {
+    timers.forEach((id) => clearTimeout(id));
+    if (vv) {
+      vv.removeEventListener('resize', applyViewport);
+      vv.removeEventListener('scroll', applyViewport);
+    }
+    window.removeEventListener('resize', applyViewport);
+    backdrop.removeEventListener('focusin', onFocusIn);
+    backdrop.removeEventListener('focusout', onFocusOut);
+  };
+}
+
 function scrollChatFeedSmoothly(force = false) {
   setTimeout(() => {
     const stream = document.getElementById('livtrak-chat-messages');
@@ -13246,6 +13396,9 @@ async function loadAnimeDiscussion(animeId, reset = true) {
     state.discussion.loadingMore = true;
   }
   const offset = reset ? 0 : state.discussion.comments.length;
+  const streamBeforeLoad = !reset ? document.getElementById('livtrak-chat-messages') : null;
+  const prevStreamHeight = streamBeforeLoad ? streamBeforeLoad.scrollHeight : 0;
+  const prevStreamTop = streamBeforeLoad ? streamBeforeLoad.scrollTop : 0;
   renderApp();
   try {
     const data = await supabaseRequest('/rest/v1/rpc/get_anime_discussion_page', 'POST', {
@@ -13274,7 +13427,17 @@ async function loadAnimeDiscussion(animeId, reset = true) {
     if (state.pendingNotificationJump && Number(state.pendingNotificationJump.animeId) === aid) {
       applyPendingDiscussionHighlight(aid);
     } else {
+      if (reset) {
+        state.discussion._forceScrollBottom = true;
+      }
       renderApp();
+      if (!reset && prevStreamHeight > 0) {
+        const nextStream = document.getElementById('livtrak-chat-messages');
+        if (nextStream) {
+          const delta = nextStream.scrollHeight - prevStreamHeight;
+          nextStream.scrollTop = Math.max(0, prevStreamTop + delta);
+        }
+      }
     }
     if (reset) {
       markAnimeDiscussionSeen(aid);
@@ -13348,8 +13511,9 @@ function updateDiscordMentionDropdownDom(scope, members, options = {}) {
 
   box.innerHTML = `${headerHtml}${bodyHtml}`;
   box.querySelectorAll('[data-pick-discord-id]').forEach((btn) => {
-    btn.onmousedown = (e) => {
+    const pick = (e) => {
       e.preventDefault();
+      e.stopPropagation();
       applySelectedDiscordMention(btn.getAttribute('data-pick-discord-scope'), {
         id: btn.getAttribute('data-pick-discord-id') || '',
         guild_id: btn.getAttribute('data-pick-discord-guild') || '',
@@ -13357,6 +13521,8 @@ function updateDiscordMentionDropdownDom(scope, members, options = {}) {
         display_name: btn.getAttribute('data-pick-discord-display') || ''
       });
     };
+    btn.onpointerdown = pick;
+    btn.onmousedown = (e) => e.preventDefault();
   });
 }
 
@@ -13392,8 +13558,7 @@ function applySelectedDiscordMention(scope, memberObj) {
   setTimeout(() => {
     const nextEl = document.getElementById('inp-discussion-comment');
     if (nextEl) {
-      nextEl.focus();
-      nextEl.setSelectionRange(nextCursor, nextCursor);
+      focusElementNoScroll(nextEl, nextCursor, nextCursor);
     }
   }, 15);
 }
@@ -13427,14 +13592,17 @@ function updateMentionDropdownDom(scope, suggestions) {
     )
     .join('');
   box.querySelectorAll('[data-pick-mention-name]').forEach((btn) => {
-    btn.onmousedown = (e) => {
+    const pick = (e) => {
       e.preventDefault();
+      e.stopPropagation();
       applySelectedMention(btn.getAttribute('data-pick-mention-scope'), {
         id: btn.getAttribute('data-pick-mention-id'),
         username: btn.getAttribute('data-pick-mention-name'),
         avatar_key: btn.getAttribute('data-pick-mention-avatar') || 'avatar_1'
       });
     };
+    btn.onpointerdown = pick;
+    btn.onmousedown = (e) => e.preventDefault();
   });
 }
 
@@ -13482,8 +13650,7 @@ function applySelectedMention(scope, userObj) {
   setTimeout(() => {
     const nextEl = document.getElementById(inputMap[scope]);
     if (nextEl) {
-      nextEl.focus();
-      nextEl.setSelectionRange(res.cursor, res.cursor);
+      focusElementNoScroll(nextEl, res.cursor, res.cursor);
     }
   }, 20);
 }
@@ -13788,7 +13955,7 @@ function applyPendingCommunityReplyTarget() {
     };
     state.discussion.error = '';
     renderApp();
-    setTimeout(() => document.getElementById('inp-discussion-comment')?.focus(), 40);
+    setTimeout(() => focusElementNoScroll(document.getElementById('inp-discussion-comment')), 40);
   } else if (pending.id) {
     const currentTags = state.discussion.commentTags || [];
     const check = validateContentMentions(state.discussion.draft || '', currentTags.length);
@@ -13802,7 +13969,7 @@ function applyPendingCommunityReplyTarget() {
       ];
     }
     renderApp();
-    setTimeout(() => document.getElementById('inp-discussion-comment')?.focus(), 40);
+    setTimeout(() => focusElementNoScroll(document.getElementById('inp-discussion-comment')), 40);
   }
 }
 
@@ -19720,7 +19887,7 @@ function renderModals() {
         coverImage: grp.anime_cover_image || ''
       };
       overlays += `
-        <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal-backdrop livtrak-hub-backdrop" id="modal-backdrop">
           <div class="modal-sheet livtrak-hub-modal" onclick="event.stopPropagation()">
             <div class="hub-header">
               ${
@@ -20173,6 +20340,21 @@ function renderApp() {
   const prevScrollY = window.scrollY;
   const prevCommListScroll = document.querySelector('.community-comments-list')?.scrollTop ?? null;
   const prevModalDiscScroll = document.querySelector('.community-modal-discussion-scroll')?.scrollTop ?? null;
+  const prevHubReviewsScroll = document.querySelector('.hub-reviews-scroll')?.scrollTop ?? null;
+  const prevLivtrakEl = document.getElementById('livtrak-chat-messages');
+  const prevLivtrakScrollTop = prevLivtrakEl ? prevLivtrakEl.scrollTop : null;
+  const prevLivtrakNearBottom = prevLivtrakEl
+    ? (prevLivtrakEl.scrollHeight - prevLivtrakEl.scrollTop - prevLivtrakEl.clientHeight < 90)
+    : false;
+  const prevLivtrakAnimeId = state.discussion.animeId;
+  const prevActiveEl = document.activeElement;
+  const prevDiscFocusId =
+    prevActiveEl &&
+    (prevActiveEl.id === 'inp-discussion-comment' || prevActiveEl.id === 'inp-discussion-reply')
+      ? prevActiveEl.id
+      : '';
+  const prevDiscSelStart = prevDiscFocusId && typeof prevActiveEl.selectionStart === 'number' ? prevActiveEl.selectionStart : null;
+  const prevDiscSelEnd = prevDiscFocusId && typeof prevActiveEl.selectionEnd === 'number' ? prevActiveEl.selectionEnd : null;
   const prevAvatarFramesGridScroll = document.querySelector('.avatar-frames-modal-grid')?.scrollTop ?? null;
   const prevCommentDecGridScroll = document.querySelector('.comment-dec-gallery-grid')?.scrollTop ?? null;
   const prevHScrollMap = new Map();
@@ -20456,6 +20638,40 @@ function renderApp() {
     const modalDiscEl = document.querySelector('.community-modal-discussion-scroll');
     if (modalDiscEl) modalDiscEl.scrollTop = prevModalDiscScroll;
   }
+  if (prevHubReviewsScroll !== null) {
+    const hubRevEl = document.querySelector('.hub-reviews-scroll');
+    if (hubRevEl) hubRevEl.scrollTop = prevHubReviewsScroll;
+  }
+  const nextLivtrakEl = document.getElementById('livtrak-chat-messages');
+  if (nextLivtrakEl) {
+    if (state.discussion._forceScrollBottom) {
+      state.discussion._forceScrollBottom = false;
+      nextLivtrakEl.scrollTop = nextLivtrakEl.scrollHeight;
+      requestAnimationFrame(() => {
+        const s = document.getElementById('livtrak-chat-messages');
+        if (s) s.scrollTop = s.scrollHeight;
+      });
+    } else if (prevLivtrakScrollTop !== null && Number(prevLivtrakAnimeId) === Number(state.discussion.animeId)) {
+      if (prevLivtrakNearBottom) {
+        nextLivtrakEl.scrollTop = nextLivtrakEl.scrollHeight;
+        requestAnimationFrame(() => {
+          const s = document.getElementById('livtrak-chat-messages');
+          if (s) s.scrollTop = s.scrollHeight;
+        });
+      } else {
+        nextLivtrakEl.scrollTop = Math.max(
+          0,
+          Math.min(prevLivtrakScrollTop, Math.max(0, nextLivtrakEl.scrollHeight - nextLivtrakEl.clientHeight))
+        );
+      }
+    }
+  }
+  if (prevDiscFocusId) {
+    const nextDiscInp = document.getElementById(prevDiscFocusId);
+    if (nextDiscInp && !nextDiscInp.disabled) {
+      focusElementNoScroll(nextDiscInp, prevDiscSelStart, prevDiscSelEnd);
+    }
+  }
   if (prevAvatarFramesGridScroll !== null) {
     const afGridEl = document.querySelector('.avatar-frames-modal-grid');
     if (afGridEl) afGridEl.scrollTop = prevAvatarFramesGridScroll;
@@ -20464,7 +20680,8 @@ function renderApp() {
     const cdGridEl = document.querySelector('.comment-dec-gallery-grid');
     if (cdGridEl) cdGridEl.scrollTop = prevCommentDecGridScroll;
   }
-  if (sameTab && prevScrollY > 0) {
+  syncLivtrakModalViewportLock();
+  if (sameTab && prevScrollY > 0 && state.communityCommentsAnimeId === null) {
     window.scrollTo(0, prevScrollY);
   }
 }
@@ -22467,8 +22684,11 @@ function bindAppEvents() {
       e.stopPropagation();
       const tab = btn.getAttribute('data-comm-modal-tab') === 'discussion' ? 'discussion' : 'notes';
       state.communityCommentsTab = tab;
-      renderApp();
       const aid = Number(state.communityCommentsAnimeId || 0);
+      if (tab === 'discussion' && aid && Number(state.discussion.animeId) === aid) {
+        state.discussion._forceScrollBottom = true;
+      }
+      renderApp();
       if (tab === 'discussion' && aid) {
         if (Number(state.discussion.animeId) !== aid) {
           loadAnimeDiscussion(aid, true).then(() => applyPendingCommunityReplyTarget());
@@ -24060,9 +24280,8 @@ function bindAppEvents() {
       setTimeout(() => {
         const nextEl = document.getElementById(inputId);
         if (nextEl) {
-          nextEl.focus();
           const nextCursor = (before + spacerBefore + token + spacerAfter).length;
-          nextEl.setSelectionRange(nextCursor, nextCursor);
+          focusElementNoScroll(nextEl, nextCursor, nextCursor);
           autoGrowTextarea(nextEl);
         }
       }, 20);
@@ -24138,7 +24357,7 @@ function bindAppEvents() {
     state.discussion.error = '';
     state.discussion.contextMenu = null;
     renderApp();
-    setTimeout(() => document.getElementById('inp-discussion-comment')?.focus(), 40);
+    setTimeout(() => focusElementNoScroll(document.getElementById('inp-discussion-comment')), 40);
   };
 
   // Clickable quoted preview inside flat messages -> jump to referenced message and pulse
@@ -24187,7 +24406,7 @@ function bindAppEvents() {
           const addition = current && !/\s$/.test(current) ? ` @${uname} ` : `@${uname} `;
           state.discussion.draft = current + addition;
           renderApp();
-          setTimeout(() => document.getElementById('inp-discussion-comment')?.focus(), 40);
+          setTimeout(() => focusElementNoScroll(document.getElementById('inp-discussion-comment')), 40);
         }
       };
       addMentionToComposer();

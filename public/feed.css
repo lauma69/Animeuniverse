@@ -993,7 +993,7 @@
   min-height: 0;
   background: var(--bg-main);
   position: relative;
-  padding-bottom: var(--au-keyboard-offset, 0px);
+  overflow: hidden;
 }
 
 .au-chat-header {
@@ -1004,6 +1004,7 @@
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-main);
   flex-shrink: 0;
+  z-index: 6;
 }
 
 .au-chat-header-left {
@@ -1081,10 +1082,13 @@
 }
 
 .au-chat-messages {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overflow-anchor: auto;
   padding: 14px 16px 18px;
   display: flex;
   flex-direction: column;
@@ -2497,4 +2501,30 @@
     border-bottom-right-radius: 0;
     padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px));
   }
+}
+
+/* Rigid Feed Chat Mobile Viewport & Keyboard Lock */
+html.au-feed-chat-open,
+body.au-feed-chat-open {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+}
+
+html.au-chat-keyboard-open .midnight-bottom-dock-wrap,
+body.au-chat-keyboard-open .midnight-bottom-dock-wrap {
+  display: none !important;
+}
+
+.au-feed-root.is-chat-keyboard-open .au-feed-topbar {
+  padding-top: 8px;
+  padding-bottom: 6px;
+}
+
+.au-feed-root.is-chat-keyboard-open .au-chat-header {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+.au-feed-root.is-chat-keyboard-open .au-chat-composer-wrap {
+  padding-bottom: 8px;
 }

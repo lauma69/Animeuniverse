@@ -4,8 +4,8 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.98.1';
-import { createFeedChatController } from './feed-chat.js?v=2.73.0';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.98.2';
+import { createFeedChatController } from './feed-chat.js?v=2.98.2';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -123,7 +123,12 @@ export function createUnifiedFeed(bridge) {
       }
     }
     if (opts.focusComposer && activeSubTab === 'chat') {
-      setTimeout(() => mountedRoot?.querySelector('#au-feed-chat-input')?.focus(), 60);
+      setTimeout(() => {
+        const inp = mountedRoot?.querySelector('#au-feed-chat-input');
+        if (inp) {
+          try { inp.focus({ preventScroll: true }); } catch (_) { inp.focus(); }
+        }
+      }, 60);
     }
   }
 
