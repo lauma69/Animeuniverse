@@ -116,7 +116,10 @@ fun MyListScreen(
     val profile by viewModel.userProfile.collectAsState()
 
     val statusTabs = remember { listOf<WatchStatus?>(null) + WatchStatus.entries }
-    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
+    val defaultWatchingIndex = remember(statusTabs) {
+        statusTabs.indexOf(WatchStatus.WATCHING).coerceAtLeast(0)
+    }
+    var selectedTabIndex by rememberSaveable { mutableIntStateOf(defaultWatchingIndex) }
     var selectedSentimentKey by rememberSaveable { mutableStateOf<String?>(null) }
     var filterText by rememberSaveable { mutableStateOf("") }
     var sortMode by rememberSaveable { mutableStateOf(MyListSort.RECENT) }

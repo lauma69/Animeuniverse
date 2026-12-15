@@ -585,17 +585,157 @@ function toPoster4x3Url(rawUrl: string): string {
     if (host === "wsrv.nl" || host.endsWith(".wsrv.nl") || host === "weserv.nl" || host.endsWith(".weserv.nl")) {
       return clean;
     }
-    return `https://wsrv.nl/?url=${encodeURIComponent(clean)}&w=800&h=600&fit=cover&a=attention&output=jpg&q=88`;
+    return `https://wsrv.nl/?url=${encodeURIComponent(clean)}&w=800&h=600&fit=cover&a=top&output=jpg&q=88`;
   } catch {
     return clean;
   }
+}
+
+interface VerifiedPosterAsset {
+  bytes: Uint8Array;
+  contentType: string;
+  filename: string;
+}
+
+function detectImageFormatFromBytes(bytes: Uint8Array): { ext: string; mime: string } | null {
+  if (!bytes || bytes.byteLength < 12) return null;
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: "jpg", mime: "image/jpeg" };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return { ext: "png", mime: "image/png" };
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return { ext: "webp", mime: "image/webp" };
+  }
+  // GIF: GIF8
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return { ext: "gif", mime: "image/gif" };
+  }
+  return null;
+}
+
+async function fetchVerifiedImageAsset(rawUrl: string, timeoutMs = 4000): Promise<VerifiedPosterAsset | null> {
+  try {
+    const clean = cleanUrl(rawUrl);
+    if (!clean || clean.length > 2048) return null;
+    const u = new URL(clean);
+    if (!isAllowedHost(u.hostname)) return null;
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), timeoutMs);
+    const r = await fetch(u.toString(), {
+      redirect: "follow",
+      headers: {
+        Accept: "image/jpeg,image/png,image/webp,image/*;q=0.8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+      },
+      signal: ac.signal,
+    });
+    clearTimeout(t);
+    if (!r.ok) return null;
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    if (bytes.byteLength < 512 || bytes.byteLength > 6 * 1024 * 1024) return null;
+    const detected = detectImageFormatFromBytes(bytes);
+    if (!detected) return null;
+    return {
+      bytes,
+      contentType: detected.mime,
+      filename: `poster.${detected.ext}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveVerifiedPosterAsset(
+  posterUrl: string,
+  bannerUrl: string,
+  animeId: number
+): Promise<{ asset: VerifiedPosterAsset | null; directFallbackUrl: string }> {
+  const candidates: Array<{ url: string; timeoutMs: number }> = [];
+  const seen = new Set<string>();
+  const addCandidate = (url: string, timeoutMs: number) => {
+    const c = cleanUrl(url);
+    if (!c || seen.has(c)) return;
+    seen.add(c);
+    candidates.push({ url: c, timeoutMs });
+  };
+
+  if (posterUrl) addCandidate(toPoster4x3Url(posterUrl), 3500);
+  if (bannerUrl) addCandidate(toPoster4x3Url(bannerUrl), 3500);
+  if (posterUrl) addCandidate(posterUrl, 4500);
+  if (bannerUrl) addCandidate(bannerUrl, 4500);
+
+  for (const cand of candidates) {
+    const asset = await fetchVerifiedImageAsset(cand.url, cand.timeoutMs);
+    if (asset) {
+      return { asset, directFallbackUrl: posterUrl || bannerUrl };
+    }
+  }
+
+  const jikanUrl = await fetchJikanPoster(animeId);
+  if (jikanUrl) {
+    const jikan4x3 = await fetchVerifiedImageAsset(toPoster4x3Url(jikanUrl), 3500);
+    if (jikan4x3) return { asset: jikan4x3, directFallbackUrl: jikanUrl };
+    const jikanDirect = await fetchVerifiedImageAsset(jikanUrl, 4500);
+    if (jikanDirect) return { asset: jikanDirect, directFallbackUrl: jikanUrl };
+    return { asset: null, directFallbackUrl: jikanUrl };
+  }
+
+  return { asset: null, directFallbackUrl: posterUrl || bannerUrl };
+}
+
+async function postDiscordMessage(
+  channelId: string,
+  botToken: string,
+  payload: Record<string, unknown>,
+  posterAsset: VerifiedPosterAsset | null
+): Promise<Response> {
+  if (posterAsset) {
+    const form = new FormData();
+    const withAttachment = {
+      ...payload,
+      attachments: [
+        {
+          id: 0,
+          filename: posterAsset.filename,
+        },
+      ],
+    };
+    form.append("payload_json", JSON.stringify(withAttachment));
+    form.append(
+      "files[0]",
+      new Blob([posterAsset.bytes], { type: posterAsset.contentType }),
+      posterAsset.filename
+    );
+    return await fetch(`${DISCORD_API}/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${botToken}` },
+      body: form,
+    });
+  }
+
+  return await fetch(`${DISCORD_API}/channels/${channelId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 interface RecommendationTemplateData {
   title: string;
   isAdult: boolean;
   posterUrl: string;
-  posterUrl4x3: string;
+  posterAsset: VerifiedPosterAsset | null;
   ratingValueText: string;
   ratingCountText: string;
   formatDisplay: string;
@@ -612,10 +752,13 @@ function buildDiscordComponentsV2Payload(
   mentionLine: string,
   allowedMentions: Record<string, unknown>,
   tpl: RecommendationTemplateData,
-  useRawPoster = false
+  useAttachment = true
 ): Record<string, unknown> {
   const titleHeading = `### **${escapeDiscordHeadingText(tpl.title).toUpperCase()}${tpl.isAdult ? " [18+]" : ""}**`;
-  const effectivePoster = useRawPoster ? tpl.posterUrl : (tpl.posterUrl4x3 || tpl.posterUrl);
+  const effectivePoster =
+    useAttachment && tpl.posterAsset
+      ? `attachment://${tpl.posterAsset.filename}`
+      : tpl.posterUrl;
 
   const containerChildren: Array<Record<string, unknown>> = [
     { type: 10, content: titleHeading },
@@ -680,27 +823,34 @@ function buildDiscordComponentsV2Payload(
     }
   );
 
+  const topComponents: Array<Record<string, unknown>> = [];
+  if (mentionLine.trim()) {
+    topComponents.push({ type: 10, content: mentionLine.trim() });
+  }
+  topComponents.push({
+    type: 17,
+    accent_color: GOLD_COLOR,
+    components: containerChildren,
+  });
+
   return {
     flags: IS_COMPONENTS_V2,
     allowed_mentions: allowedMentions,
-    components: [
-      { type: 10, content: mentionLine },
-      {
-        type: 17,
-        accent_color: GOLD_COLOR,
-        components: containerChildren,
-      },
-    ],
+    components: topComponents,
   };
 }
 
 function buildClassicFallbackPayload(
   mentionLine: string,
   allowedMentions: Record<string, unknown>,
-  tpl: RecommendationTemplateData
+  tpl: RecommendationTemplateData,
+  useAttachment = true
 ): Record<string, unknown> {
   const titleUpper = `${tpl.title.toUpperCase()}${tpl.isAdult ? " [18+]" : ""}`;
-  const effectivePoster = tpl.posterUrl4x3 || tpl.posterUrl;
+  const effectivePoster =
+    useAttachment && tpl.posterAsset
+      ? `attachment://${tpl.posterAsset.filename}`
+      : tpl.posterUrl;
 
   const embed: Record<string, unknown> = {
     color: GOLD_COLOR,
@@ -726,7 +876,7 @@ function buildClassicFallbackPayload(
   if (effectivePoster) embed.image = { url: effectivePoster };
 
   return {
-    content: mentionLine,
+    content: mentionLine.trim() || undefined,
     allowed_mentions: allowedMentions,
     embeds: [embed],
     components: [
@@ -886,19 +1036,23 @@ serve(async (req: Request) => {
   const username = String(profRes.data?.username || user.user_metadata?.username || user.email?.split("@")[0] || "Member")
     .trim().replace(/[\r\n@`]/g, "").slice(0, 48) || "Member";
 
-  let posterUrl = cleanUrl(
+  const rawCoverUrl = cleanUrl(
     ani?.coverImage?.extraLarge ||
     ani?.coverImage?.large ||
     ani?.coverImage?.medium ||
     body?.anime_cover ||
     info?.cover_image ||
-    dbAnimeRes.data?.cover_image ||
+    dbAnimeRes.data?.cover_image
+  );
+  const rawBannerUrl = cleanUrl(
     ani?.bannerImage ||
     body?.anime_banner ||
     info?.banner_image ||
     dbAnimeRes.data?.banner_image
   );
-  if (!posterUrl) posterUrl = await fetchJikanPoster(animeId);
+  const resolvedPoster = await resolveVerifiedPosterAsset(rawCoverUrl, rawBannerUrl, animeId);
+  const posterUrl = resolvedPoster.directFallbackUrl;
+  const posterAsset = resolvedPoster.asset;
 
   const title = String(ani?.title?.english || clientTitle || ani?.title?.romaji || "Anime").trim().slice(0, 180);
   const isAdult = Boolean(ani?.isAdult || info?.is_adult);
@@ -1014,7 +1168,7 @@ serve(async (req: Request) => {
     title,
     isAdult,
     posterUrl,
-    posterUrl4x3: toPoster4x3Url(posterUrl),
+    posterAsset,
     ratingValueText: ratingInfo.ratingValueText,
     ratingCountText: ratingInfo.ratingCountText,
     formatDisplay,
@@ -1035,7 +1189,7 @@ serve(async (req: Request) => {
 
   for (const cfg of configs) {
     try {
-      let messageContent = `By: ${username} <@&${cfg.role_id}>`;
+      let messageContent = `<@&${cfg.role_id}>`;
       let allowedMentions: Record<string, unknown> = { parse: [], roles: [String(cfg.role_id)] };
 
       if (isUserTagMode) {
@@ -1059,36 +1213,24 @@ serve(async (req: Request) => {
           continue;
         }
         const mentionTags = matchedMembers.map((m) => `<@${m.id}>`).join(" ");
-        messageContent = `By: ${username} ${mentionTags}`;
+        messageContent = mentionTags;
         allowedMentions = { parse: [], users: matchedMembers.map((m) => m.id) };
         matchedMembers.forEach((m) => allDeliveredLabels.add(m.display_name || m.username || m.id));
       }
 
-      const v2Payload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData, false);
-      let r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
-        method: "POST",
-        headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify(v2Payload),
-      });
+      const v2Payload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData, true);
+      let r = await postDiscordMessage(String(cfg.channel_id), botToken, v2Payload, templateData.posterAsset);
 
-      // Retry single-container Components V2 with raw poster if 4:3 proxy URL was rejected
-      if (!r.ok && r.status === 400 && templateData.posterUrl && templateData.posterUrl4x3 !== templateData.posterUrl) {
-        const v2RawPayload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData, true);
-        r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
-          method: "POST",
-          headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify(v2RawPayload),
-        });
+      // Retry single-container Components V2 with direct poster URL if multipart upload was rejected
+      if (!r.ok && r.status === 400 && templateData.posterAsset && templateData.posterUrl) {
+        const v2DirectPayload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData, false);
+        r = await postDiscordMessage(String(cfg.channel_id), botToken, v2DirectPayload, null);
       }
 
       // Final fallback to single Classic Embed if Discord rejects Components V2
       if (!r.ok && r.status === 400) {
-        const fallbackPayload = buildClassicFallbackPayload(messageContent, allowedMentions, templateData);
-        r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
-          method: "POST",
-          headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
-          body: JSON.stringify(fallbackPayload),
-        });
+        const fallbackPayload = buildClassicFallbackPayload(messageContent, allowedMentions, templateData, Boolean(templateData.posterAsset));
+        r = await postDiscordMessage(String(cfg.channel_id), botToken, fallbackPayload, templateData.posterAsset);
       }
 
       if (!r.ok) {

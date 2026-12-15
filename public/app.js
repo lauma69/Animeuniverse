@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.98.4';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.4';
+import { createUnifiedFeed } from './feed.js?v=2.98.5';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.98.4';
+} from './anime-taste.js?v=2.98.5';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.98.4';
+} from './community-bot.js?v=2.98.5';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.98.4';
+} from './yuki-assistant.js?v=2.98.5';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -1188,7 +1188,7 @@ const state = {
   // Library (MyList) State (Isolated to active user or active guest)
   vault: readScopedArray('vault', initialSession, initialGuestMode, initialGuestId),
   collections: readScopedArray('collections', initialSession, initialGuestMode, initialGuestId),
-  myListStatusFilter: 'ALL',
+  myListStatusFilter: 'watching',
   myListSentimentFilter: null,
   myListCollectionFilter: null,
   myListQuery: '',
@@ -1781,7 +1781,7 @@ function clearActiveUserMemoryState() {
   state.contextMenu = null;
   state.confirmRemoveHomeAnime = null;
   state.inlineEpEdit = null;
-  state.myListStatusFilter = 'ALL';
+  state.myListStatusFilter = 'watching';
   state.myListSentimentFilter = null;
   state.myListCollectionFilter = null;
   state.myListQuery = '';
@@ -21891,7 +21891,7 @@ function bindAppEvents() {
         openAnimeDetail(aid);
       } else if (action === 'view_library') {
         state.tab = 'mylist';
-        state.myListStatusFilter = 'ALL';
+        state.myListStatusFilter = 'watching';
         state.myListSentimentFilter = null;
         state.myListCollectionFilter = null;
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -25619,7 +25619,10 @@ async function handleYukiActionResult({ clientActions = [], executedActions = []
       } else if (dest === 'library') {
         state.tab = 'mylist';
         if (typeof p.library_filter_status === 'string' && p.library_filter_status.trim()) {
-          state.myListStatusFilter = p.library_filter_status.trim().toUpperCase();
+          const normLibStatus = p.library_filter_status.trim().toLowerCase();
+          state.myListStatusFilter = normLibStatus === 'all' ? 'ALL' : normLibStatus;
+        } else {
+          state.myListStatusFilter = 'watching';
         }
         needsRender = true;
       } else if (dest === 'community') {
