@@ -213,6 +213,7 @@ const YUKI_TOOLS = [
   { name: "update_appearance_and_settings", description: "Change theme_mode, accent_color, title_language, watchlist_layout, safe_mode, or Yuki settings.", parameters: { type: "OBJECT", properties: { theme_mode: S("DARK|LIGHT|SYSTEM"), accent_color: S("Color name or #RRGGBB"), title_language: S("ENGLISH|ROMAJI|NATIVE"), watchlist_layout: S("GRID|LIST"), safe_mode: B("Hide 18+"), yuki_language: S("en|hinglish|hi|ja|es"), yuki_animate_expressions: B("Toggle expressions"), yuki_personality_intensity: S("mild|classic|spicy") } } },
   { name: "control_reels", description: "Open or control Anime Reels playback. NEVER use for chat.", parameters: { type: "OBJECT", properties: { command: S("open|play|pause|toggle_play_pause|next|previous|mute|unmute|toggle_mute") }, required: ["command"] } },
   { name: "open_discovery_or_page", description: "Navigate to allowed app page/discovery feature. NEVER friends, chat, or notifications.", parameters: { type: "OBJECT", properties: { destination: S("home|discover|library|community|profile|settings|my_shuffle|daily_pick|top_anime|search|anime_detail"), search_query: S("Search query"), anime_title: S("Title"), anime_id: I("AniList ID"), library_filter_status: S("watching|completed|plan_to_watch|on_hold|dropped|all"), trigger_shuffle: B("Roll shuffle") }, required: ["destination"] } },
+  { name: "recommend_anime_to_discord", description: "Trigger Discord anime recommendation (or search Discord server members) using Anime Universe's /recommend command. Can tag 1-5 specific Discord user(s) by name/username/ID (e.g. Oliver) OR tag the server role if target_users is empty, and also posts /recommend in that anime's Live Chat.", parameters: { type: "OBJECT", properties: { operation: S("recommend|search_members (default recommend)"), anime_title: S("Anime title or abbreviation to recommend"), anime_id: I("AniList ID if known"), target_users: { type: "ARRAY", items: { type: "STRING" }, description: "Discord member names, usernames, display names, or user IDs to tag (e.g. ['Oliver']). Leave empty to tag default server role." }, query: S("Member name query when operation=search_members"), note: S("Optional short recommendation note"), echo_live_chat: B("Also echo /recommend command in the anime's Live Chat (default true)") } } },
 ];
 
 interface UserAnimeRow {
@@ -237,7 +238,7 @@ interface ActionResult {
   refreshScopes: string[]; clientActions: ClientAction[]; animeCards: Record<string, unknown>[]; settingsPatch?: Record<string, unknown>;
 }
 // deno-lint-ignore no-explicit-any
-interface ActionCtx { userClient: any; admin: any; userId: string; userAnimeRows: UserAnimeRow[]; reviewRows: ReviewRow[]; }
+interface ActionCtx { userClient: any; admin: any; userId: string; supabaseUrl: string; anonKey: string; authHeader: string; userAnimeRows: UserAnimeRow[]; reviewRows: ReviewRow[]; }
 
 const ABBREV: Record<string, string> = {
   aot: "Attack on Titan", snk: "Attack on Titan", jjk: "Jujutsu Kaisen", fmab: "Fullmetal Alchemist: Brotherhood",
@@ -414,6 +415,23 @@ async function removeFromHomeSafe(ctx: ActionCtx, animeId: number): Promise<stri
   if (!rpc.error) return null;
   const del = await ctx.userClient.from("home_tracking").delete().eq("user_id", ctx.userId).eq("anime_id", animeId);
   return del.error ? (del.error.message || "Remove Home failed") : null;
+}
+
+// deno-lint-ignore no-explicit-any
+async function callDiscordRecommend(ctx: ActionCtx, payload: Record<string, unknown>): Promise<{ ok: boolean; status: number; data: any }> {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), 11_000);
+  try {
+    const res = await fetch(`${ctx.supabaseUrl.replace(/\/+$/, "")}/functions/v1/discord-recommend`, {
+      method: "POST", signal: ac.signal,
+      headers: { Authorization: ctx.authHeader, apikey: ctx.anonKey, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, data };
+  } catch (err) {
+    return { ok: false, status: 504, data: { error: err instanceof Error ? err.message : "Discord request timed out." } };
+  } finally { clearTimeout(t); }
 }
 
 async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionResult> {
@@ -722,6 +740,94 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
       return ok(payload, `Opened ${dest}`, [], [{ type: "open_page", payload }], cards);
     }
 
+    case "recommend_anime_to_discord": {
+      const op = String(args.operation || "recommend").trim().toLowerCase();
+      if (op === "search_members") {
+        const q = String(args.query || (Array.isArray(args.target_users) ? args.target_users[0] : args.target_users) || "").trim().replace(/^@+/, "");
+        const sr = await callDiscordRecommend(ctx, { action: "search_members", query: q, limit: 10 });
+        if (!sr.ok && !Array.isArray(sr.data?.members)) return fail(String(sr.data?.error || "Could not search Discord members."), "Discord search failed");
+        const members = Array.isArray(sr.data?.members) ? sr.data.members.map((m: { id?: string; username?: string; display_name?: string }) => ({ id: m.id, username: m.username, display_name: m.display_name })) : [];
+        return ok({ query: q, count: members.length, members }, `Found ${members.length} Discord member(s)`);
+      }
+
+      const anime = await resolveAnime(ctx, args.anime_title, args.anime_id, true);
+      if (!anime) return fail("Could not find that anime to recommend.", "Anime not found");
+      await ensureCatalog(ctx, anime);
+
+      const rawTargets: string[] = [];
+      if (Array.isArray(args.target_users)) rawTargets.push(...args.target_users.map(String));
+      else if (typeof args.target_users === "string" && args.target_users.trim()) rawTargets.push(...args.target_users.split(/[,;&]+/));
+      else if (typeof args.query === "string" && args.query.trim()) rawTargets.push(args.query);
+      const cleanTargets = Array.from(new Set(rawTargets.map((s) => s.trim().replace(/^@+/, "")).filter(Boolean))).slice(0, 5);
+
+      const targetDiscordUsers: Array<Record<string, string>> = [];
+      for (const tName of cleanTargets) {
+        if (/^[0-9]{15,22}$/.test(tName)) {
+          targetDiscordUsers.push({ id: tName, query: tName });
+          continue;
+        }
+        const sr = await callDiscordRecommend(ctx, { action: "search_members", query: tName, limit: 8 });
+        const best = Array.isArray(sr.data?.members) && sr.data.members.length ? sr.data.members[0] : null;
+        if (best?.id) {
+          targetDiscordUsers.push({
+            id: String(best.id), guild_id: String(best.guild_id || ""),
+            username: String(best.username || tName), display_name: String(best.display_name || best.username || tName), query: tName,
+          });
+        } else {
+          targetDiscordUsers.push({ query: tName });
+        }
+      }
+
+      const existingNote = await getExistingCommunityNote(ctx, anime.animeId);
+      const personalRating = existingNote?.rating ?? anime.existingRow?.personal_rating ?? null;
+      const reviewNote = String(args.note || existingNote?.note_text || anime.existingRow?.review_notes || "").trim().slice(0, 140);
+      const recRes = await callDiscordRecommend(ctx, {
+        anime_id: anime.animeId,
+        anime_title: anime.displayTitle,
+        anime_cover: anime.coverImage || "",
+        anime_banner: anime.bannerImage || "",
+        personal_rating: personalRating,
+        has_personal_rating: personalRating !== null,
+        anilist_score: anime.averageScore,
+        user_rating10: personalRating ?? 0,
+        has_personal_note: Boolean(reviewNote),
+        user_review_note: reviewNote,
+        anime_info: {
+          format: anime.format, episodes: anime.episodes, status: anime.status,
+          seasonYear: anime.releaseYear, average_score: anime.averageScore,
+          romaji_title: anime.titleRomaji, cover_image: anime.coverImage,
+          banner_image: anime.bannerImage || "", genres: anime.genres,
+        },
+        target_discord_users: targetDiscordUsers,
+      });
+
+      if (!recRes.ok || !recRes.data?.ok) {
+        return fail(String(recRes.data?.error || `Discord recommendation failed (HTTP ${recRes.status}).`), "Discord recommend failed");
+      }
+
+      const taggedUsers: string[] = Array.isArray(recRes.data?.tagged_users) ? recRes.data.tagged_users.filter(Boolean).map(String) : [];
+      const taggedMode = String(recRes.data?.tagged_mode || (taggedUsers.length ? "users" : "role"));
+      let liveChatPosted = false;
+      if (args.echo_live_chat !== false) {
+        const mentionStr = taggedUsers.length ? ` ${taggedUsers.map((n) => `@${n}`).join(" ")}` : "";
+        const cmdText = `/recommend${mentionStr}${reviewNote ? ` ${reviewNote}` : ""}`.trim().slice(0, 400);
+        const lc = await ctx.userClient.rpc("create_anime_comment", {
+          p_anime_id: anime.animeId, p_content: cmdText,
+          p_anime_title: anime.displayTitle, p_anime_cover: anime.coverImage || "",
+          p_tagged_user_ids: [], p_reply_to: null,
+        });
+        liveChatPosted = !lc.error;
+      }
+
+      const summary = taggedMode === "users" && taggedUsers.length
+        ? `Recommended ${anime.displayTitle} on Discord tagging ${taggedUsers.map((u) => `@${u}`).join(", ")}`
+        : `Recommended ${anime.displayTitle} on Discord`;
+      return ok(
+        { anime_id: anime.animeId, title: anime.displayTitle, delivered_servers: recRes.data?.delivered_servers || 1, tagged_mode: taggedMode, tagged_users: taggedUsers, rating_display: recRes.data?.rating_display || null, live_chat_posted: liveChatPosted },
+        summary, ["discussion"], [], anime.coverImage ? [toCard(anime)] : [],
+      );
+    }
+
     default: return fail(`Unknown tool: ${tool}`, "Unknown tool");
   }
 }
@@ -907,8 +1013,8 @@ Deno.serve(async (req: Request) => {
       "NEVER mention 'Gemini', 'AI', 'chatbot', 'language model', or 'bot'. Stay naturally in character as Yuki.",
       "Drop teasing immediately if the user is sad or serious. Keep replies concise, direct, and natural.",
       langGuide(lang),
-      "UNIVERSAL ACTION ENGINE: ALWAYS call the matching tool(s) to perform actions directly on behalf of the user—NEVER tell the user to do it manually. Supports: adding/updating/removing/favoriting/listing library anime, updating watched episodes/movies/OVAs, rating ANY anime (0.1-5.0 or X/10) & posting/editing/deleting Community reviews/notes, adding/removing Home, managing custom lists, searching/opening anime, updating profile (username/bio/avatar), changing themes/accent colors/settings, controlling Reels, My Shuffle, Daily Pick, and navigation. Handle multiple actions in one turn, resolve abbreviations (GOH, AOT, JJK, OP, SG) & follow-ups from conversation history, and NEVER claim success before tool results return ok: true.",
-      "STRICTLY EXCLUDED: NEVER manage Friends, Chat/Messaging, or Notifications—refuse in character.",
+      "UNIVERSAL ACTION ENGINE: ALWAYS call the matching tool(s) to perform actions directly on behalf of the user—NEVER tell the user to do it manually. Supports: adding/updating/removing/favoriting/listing library anime, updating watched episodes/movies/OVAs, rating ANY anime (0.1-5.0 or X/10) & posting/editing/deleting Community reviews/notes, adding/removing Home, managing custom lists, searching/opening anime, triggering Discord anime recommendations & tagging particular Discord server users (e.g. 'recommend Steins;Gate to Oliver on Discord' or '/recommend in anime live chat tagging Oliver' via recommend_anime_to_discord), updating profile (username/bio/avatar), changing themes/accent colors/settings, controlling Reels, My Shuffle, Daily Pick, and navigation. Handle multiple actions in one turn, resolve abbreviations (GOH, AOT, JJK, OP, SG) & follow-ups from conversation history, and NEVER claim success before tool results return ok: true.",
+      "STRICTLY EXCLUDED: NEVER manage Friends, direct 1-on-1 DMs / Feed Chat messages, or Notifications—refuse those in character. (NOTE: Discord anime recommendations & tagging Discord server members via recommend_anime_to_discord ARE allowed and encouraged!)",
       `CUSTOM EMOJIS (use in ~80% of replies; NEVER invent IDs): ${catalogList || "none"}`,
       'Use emoji_mode "inline" (embed 1 [[emoji:<exact_id>]] inside message), "sticker" (big reactions), or "none" (~20% of turns). Avoid Unicode emojis when bucket emojis exist.',
       "When replying with text (not calling a tool), return ONLY valid JSON: { message, expression, emotion, include_emoji, emoji_mode, spoiler_warning, suggested_anime_queries, memory_updates }.",
@@ -935,7 +1041,7 @@ Deno.serve(async (req: Request) => {
 
     if (ai.kind === "function_calls") {
       const resultsForModel: Array<Record<string, unknown>> = [];
-      const ctx: ActionCtx = { userClient, admin, userId: user.id, userAnimeRows, reviewRows };
+      const ctx: ActionCtx = { userClient, admin, userId: user.id, supabaseUrl, anonKey, authHeader, userAnimeRows, reviewRows };
       for (const call of ai.calls) {
         const res = await executeAction(call, ctx);
         executedActions.push({ tool: res.tool, ok: res.ok, summary: res.summary, ...(res.error ? { error: res.error } : {}) });

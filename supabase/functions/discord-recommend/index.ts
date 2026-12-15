@@ -3,21 +3,22 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.7";
 
 const DISCORD_API = "https://discord.com/api/v10";
 const DEFAULT_SITE = "https://animeuniverse.pages.dev";
-const DEFAULT_COLOR = 0xe5c180;
+const GOLD_COLOR = 0xe5c180;
+const PURPLE_COLOR = 0x7b52ab;
+const IS_COMPONENTS_V2 = 1 << 15; // 32768
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 const recentSent = new Map<string, number>();
-const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const ALLOWED_HOSTS = [
   "anilist.co","anili.st","myanimelist.net","kitsu.io","kitsu.app","supabase.co",
   "weserv.nl","wsrv.nl","bgm.tv","tmdb.org","thetvdb.com","media-amazon.com",
   "crunchyroll.com","vrv.co","imgur.com","cloudinary.com","googleusercontent.com",
   "shikimori.one","hdslb.com","bilibili.com","qpic.cn","qq.com","doubanio.com",
 ];
-const FIELDS = `id idMal format episodes duration status seasonYear averageScore genres isAdult trailer{id site} startDate{year month} coverImage{extraLarge large medium} title{english romaji}`;
+const FIELDS = `id idMal format episodes duration status seasonYear averageScore genres isAdult description(asHtml:false) nextAiringEpisode{episode} trailer{id site} startDate{year month} bannerImage coverImage{extraLarge large medium} title{english romaji}`;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
@@ -408,8 +409,40 @@ async function fetchJikanPoster(id: number): Promise<string> {
 }
 
 function formatScore5Value(val: number): string {
-  const rounded = Math.round(val * 100) / 100;
-  return Number(rounded.toFixed(2)).toString();
+  const rounded = Math.round(val * 10) / 10;
+  return rounded.toFixed(1);
+}
+
+function escapeDiscordHeadingText(raw: string): string {
+  return String(raw || "")
+    .replace(/\\/g, "\\\\")
+    .replace(/([*_~`|])/g, "\\$1")
+    .trim();
+}
+
+function sanitizeNoteText(raw: string, maxLen = 280): string {
+  const stripped = String(raw || "")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+  if (!stripped) return "";
+  if (stripped.length <= maxLen) return stripped;
+  return `${stripped.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function extractShortSynopsis(raw: unknown, maxLen = 170): string {
+  const cleaned = sanitizeNoteText(String(raw || ""), 420)
+    .replace(/\(Source:[^)]+\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const firstSentence = cleaned.match(/^(.{25,170}?[.!?])(?:\s|$)/);
+  if (firstSentence?.[1]) return firstSentence[1].trim();
+  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
 export function normalizePersonalRating5(raw: unknown): number | null {
@@ -434,28 +467,40 @@ export function resolveInAppAnimeRatingAndNote(
   communityNoteRows: Array<{ rating?: unknown; note_text?: unknown; user_id?: unknown; updated_at?: unknown }> | null | undefined,
   userAnimeRows: Array<{ personal_rating?: unknown; review_notes?: unknown; user_id?: unknown; updated_at?: unknown }> | null | undefined,
   preferredUserId?: string
-): { rating: number | null; note: string } {
+): {
+  rating: number | null;
+  ratingCount: number;
+  note: string;
+  noteSource: "sender_community" | "community" | "sender_library" | "library" | "none";
+} {
   const cnList = Array.isArray(communityNoteRows) ? communityNoteRows : [];
   const uaList = Array.isArray(userAnimeRows) ? userAnimeRows : [];
 
-  // 1. Check in-app ratings from community_notes for this anime
-  const cnRatings = cnList
-    .map((r) => normalizePersonalRating5(r?.rating))
-    .filter((v): v is number => v !== null && v > 0);
+  // Deduplicate all submitted user ratings across community_notes and user_anime by user_id
+  // so every user who rated this anime is counted once in the community average & total count.
+  const ratingsByUser = new Map<string, number>();
+  let anonIdx = 0;
 
-  // 2. Check in-app ratings from user_anime for this anime
-  const uaRatings = uaList
-    .map((r) => normalizePersonalRating5(r?.personal_rating))
-    .filter((v): v is number => v !== null && v > 0);
-
-  let rating: number | null = null;
-  if (cnRatings.length > 0) {
-    const sum = cnRatings.reduce((acc, v) => acc + v, 0);
-    rating = Math.round((sum / cnRatings.length) * 10) / 10;
-  } else if (uaRatings.length > 0) {
-    const sum = uaRatings.reduce((acc, v) => acc + v, 0);
-    rating = Math.round((sum / uaRatings.length) * 10) / 10;
+  for (const r of cnList) {
+    const val = normalizePersonalRating5(r?.rating);
+    if (val === null || val <= 0) continue;
+    const uid = String(r?.user_id || "").trim() || `cn_${anonIdx++}`;
+    if (!ratingsByUser.has(uid)) ratingsByUser.set(uid, val);
   }
+
+  for (const r of uaList) {
+    const val = normalizePersonalRating5(r?.personal_rating);
+    if (val === null || val <= 0) continue;
+    const uid = String(r?.user_id || "").trim() || `ua_${anonIdx++}`;
+    if (!ratingsByUser.has(uid)) ratingsByUser.set(uid, val);
+  }
+
+  const allRatings = Array.from(ratingsByUser.values());
+  const ratingCount = allRatings.length;
+  const rating =
+    ratingCount > 0
+      ? Math.round((allRatings.reduce((acc, v) => acc + v, 0) / ratingCount) * 10) / 10
+      : null;
 
   // Resolve in-app review note (prefer sender's note if present, otherwise latest community/library note)
   const cleanPrefId = String(preferredUserId || "").trim();
@@ -468,49 +513,243 @@ export function resolveInAppAnimeRatingAndNote(
     : "";
   const anyUaNote = String(uaList.find((r) => String(r?.review_notes || "").trim())?.review_notes || "").trim();
 
-  const note = ownCnNote || anyCnNote || ownUaNote || anyUaNote || "";
-  return { rating, note };
+  if (ownCnNote) return { rating, ratingCount, note: ownCnNote, noteSource: "sender_community" };
+  if (anyCnNote) return { rating, ratingCount, note: anyCnNote, noteSource: "community" };
+  if (ownUaNote) return { rating, ratingCount, note: ownUaNote, noteSource: "sender_library" };
+  if (anyUaNote) return { rating, ratingCount, note: anyUaNote, noteSource: "library" };
+  return { rating, ratingCount, note: "", noteSource: "none" };
 }
 
 export function resolveDiscordRatingDisplay(
   personalRatingRaw: unknown,
-  anilistScore100Raw: unknown
+  anilistScore100Raw: unknown,
+  ratingCountRaw = 0
 ): {
-  source: "personal" | "anilist" | "none";
+  source: "community" | "anilist" | "none";
   rating5: number | null;
-  fieldName: string;
+  ratingCount: number;
+  ratingValueText: string;
+  ratingCountText: string;
   displayText: string;
 } {
-  // 1. Anime Universe In-App Rating (Highest Priority)
+  const cleanCount = Number.isFinite(Number(ratingCountRaw)) && Number(ratingCountRaw) > 0
+    ? Math.floor(Number(ratingCountRaw))
+    : 0;
+
+  // 1. Anime Universe Community Rating (Highest Priority)
   const personal5 = normalizePersonalRating5(personalRatingRaw);
   if (personal5 !== null) {
+    const count = Math.max(1, cleanCount);
     const formatted = formatScore5Value(personal5);
+    const countLabel = `${count} ${count === 1 ? "user rating" : "user ratings"}`;
     return {
-      source: "personal",
+      source: "community",
       rating5: personal5,
-      fieldName: "Your Rating",
-      displayText: `Your Rating: ${formatted}/5`,
+      ratingCount: count,
+      ratingValueText: `${formatted}/5`,
+      ratingCountText: countLabel,
+      displayText: `★ ${formatted}/5 · ${countLabel}`,
     };
   }
 
-  // 2. AniList Rating (Fallback: 0–100 score converted to 0–5 by dividing by 20)
+  // 2. AniList Rating Fallback (0–100 score converted to 0–5 by dividing by 20)
   const anilist5 = normalizeAniListScoreTo5(anilistScore100Raw);
   if (anilist5 !== null) {
     const formatted = formatScore5Value(anilist5);
     return {
       source: "anilist",
       rating5: anilist5,
-      fieldName: "AniList Rating",
-      displayText: `AniList: ${formatted}/5`,
+      ratingCount: 0,
+      ratingValueText: `${formatted}/5`,
+      ratingCountText: "0 user ratings · AniList",
+      displayText: `★ ${formatted}/5 · 0 user ratings`,
     };
   }
 
-  // 3. Missing Rating
+  // 3. No Rating Available
   return {
     source: "none",
     rating5: null,
-    fieldName: "Rating",
-    displayText: "Not Rated",
+    ratingCount: 0,
+    ratingValueText: "—/5",
+    ratingCountText: "0 user ratings",
+    displayText: "Not Rated · 0 user ratings",
+  };
+}
+
+interface RecommendationTemplateData {
+  title: string;
+  isAdult: boolean;
+  posterUrl: string;
+  ratingValueText: string;
+  ratingCountText: string;
+  formatDisplay: string;
+  statusDisplay: string;
+  episodesDisplay: string;
+  genresDisplay: string;
+  noteDisplay: string;
+  recommendedByDisplay: string;
+  trailerUrl: string;
+  siteUrl: string;
+}
+
+function buildDiscordComponentsV2Payload(
+  mentionLine: string,
+  allowedMentions: Record<string, unknown>,
+  tpl: RecommendationTemplateData
+): Record<string, unknown> {
+  const titleHeading = `## **${escapeDiscordHeadingText(tpl.title).toUpperCase()}${tpl.isAdult ? " [18+]" : ""}**`;
+
+  const mainContainerChildren: Array<Record<string, unknown>> = [
+    { type: 10, content: titleHeading },
+  ];
+
+  if (tpl.posterUrl) {
+    mainContainerChildren.push({
+      type: 12,
+      items: [
+        {
+          media: { url: tpl.posterUrl },
+          description: tpl.title.slice(0, 200),
+          spoiler: tpl.isAdult,
+        },
+      ],
+    });
+  }
+
+  mainContainerChildren.push(
+    {
+      type: 10,
+      content: `### ★ ${tpl.ratingValueText}\n-# ${tpl.ratingCountText}`,
+    },
+    {
+      type: 10,
+      content: [
+        "-# FORMAT   |   STATUS",
+        `**${tpl.formatDisplay}**   |   **${tpl.statusDisplay}**`,
+        "",
+        "-# EPISODES   |   GENRES",
+        `**${tpl.episodesDisplay}**   |   **${tpl.genresDisplay}**`,
+      ].join("\n"),
+    },
+    {
+      type: 14,
+      divider: true,
+      spacing: 1,
+    },
+    {
+      type: 10,
+      content: `### **NOTE**\n${tpl.noteDisplay}`,
+    }
+  );
+
+  const recommendedByContainer: Record<string, unknown> = {
+    type: 17,
+    accent_color: PURPLE_COLOR,
+    components: [
+      {
+        type: 10,
+        content: `-# **✦ RECOMMENDED BY**\n### **${tpl.recommendedByDisplay}**`,
+      },
+    ],
+  };
+
+  const footerContainer: Record<string, unknown> = {
+    type: 17,
+    accent_color: GOLD_COLOR,
+    components: [
+      {
+        type: 10,
+        content: `[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
+      },
+      {
+        type: 14,
+        divider: true,
+        spacing: 1,
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 5,
+            label: "Anime Universe",
+            url: tpl.siteUrl,
+          },
+        ],
+      },
+    ],
+  };
+
+  return {
+    flags: IS_COMPONENTS_V2,
+    allowed_mentions: allowedMentions,
+    components: [
+      { type: 10, content: mentionLine },
+      {
+        type: 17,
+        accent_color: GOLD_COLOR,
+        components: mainContainerChildren,
+      },
+      recommendedByContainer,
+      footerContainer,
+    ],
+  };
+}
+
+function buildClassicFallbackPayload(
+  mentionLine: string,
+  allowedMentions: Record<string, unknown>,
+  tpl: RecommendationTemplateData
+): Record<string, unknown> {
+  const titleUpper = `${tpl.title.toUpperCase()}${tpl.isAdult ? " [18+]" : ""}`;
+
+  const embeds: Array<Record<string, unknown>> = [];
+
+  if (tpl.posterUrl) {
+    embeds.push({
+      color: GOLD_COLOR,
+      title: titleUpper,
+      image: { url: tpl.posterUrl },
+    });
+  }
+
+  const bodyEmbed: Record<string, unknown> = {
+    color: GOLD_COLOR,
+    description: `### ★ ${tpl.ratingValueText}\n-# ${tpl.ratingCountText}`,
+    fields: [
+      { name: "FORMAT", value: `**${tpl.formatDisplay}**`, inline: true },
+      { name: "STATUS", value: `**${tpl.statusDisplay}**`, inline: true },
+      { name: "EPISODES", value: `**${tpl.episodesDisplay}**`, inline: true },
+      { name: "GENRES", value: `**${tpl.genresDisplay}**`, inline: true },
+      { name: "NOTE", value: tpl.noteDisplay, inline: false },
+    ],
+  };
+  if (!tpl.posterUrl) bodyEmbed.title = titleUpper;
+  embeds.push(bodyEmbed);
+
+  embeds.push({
+    color: PURPLE_COLOR,
+    description: `-# **✦ RECOMMENDED BY**\n### **${tpl.recommendedByDisplay}**\n\n[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
+  });
+
+  return {
+    content: mentionLine,
+    allowed_mentions: allowedMentions,
+    embeds,
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 5,
+            label: "Anime Universe",
+            url: tpl.siteUrl,
+          },
+        ],
+      },
+    ],
   };
 }
 
@@ -605,8 +844,6 @@ serve(async (req: Request) => {
 
   const animeId = Number(body?.anime_id || body?.animeId || 0);
   const clientTitle = String(body?.anime_title || body?.animeTitle || "").trim();
-  const hex = String(body?.accent_color || body?.accentColor || "").trim().replace(/^#/, "");
-  const embedColor = /^[0-9a-fA-F]{6}$/.test(hex) ? parseInt(hex, 16) : DEFAULT_COLOR;
   const info = body?.anime_info && typeof body.anime_info === "object" ? body.anime_info : {};
   const requestedTargets = normalizeRequestedTargets(body);
   const isUserTagMode = requestedTargets.length > 0;
@@ -635,12 +872,12 @@ serve(async (req: Request) => {
       .order("updated_at", { ascending: false }),
     admin
       .from("user_anime")
-      .select("personal_rating, review_notes, user_id, updated_at")
+      .select("personal_rating, review_notes, episode_progress, total_episodes, status, user_id, updated_at")
       .eq("anime_id", animeId)
       .order("updated_at", { ascending: false }),
     admin
       .from("anime")
-      .select("average_score")
+      .select("average_score, episodes, format, status, genres, cover_image, banner_image")
       .eq("anilist_id", animeId)
       .maybeSingle(),
     fetchAniList(animeId, clientTitle),
@@ -657,44 +894,84 @@ serve(async (req: Request) => {
   const username = String(profRes.data?.username || user.user_metadata?.username || user.email?.split("@")[0] || "Member")
     .trim().replace(/[\r\n@`]/g, "").slice(0, 48) || "Member";
 
-  let posterUrl = cleanUrl(ani?.coverImage?.extraLarge || ani?.coverImage?.large || ani?.coverImage?.medium || body?.anime_cover || info?.cover_image);
+  let posterUrl = cleanUrl(
+    ani?.coverImage?.extraLarge ||
+    ani?.coverImage?.large ||
+    ani?.coverImage?.medium ||
+    body?.anime_cover ||
+    info?.cover_image ||
+    dbAnimeRes.data?.cover_image ||
+    ani?.bannerImage ||
+    body?.anime_banner ||
+    info?.banner_image ||
+    dbAnimeRes.data?.banner_image
+  );
   if (!posterUrl) posterUrl = await fetchJikanPoster(animeId);
 
   const title = String(ani?.title?.english || clientTitle || ani?.title?.romaji || "Anime").trim().slice(0, 180);
   const isAdult = Boolean(ani?.isAdult || info?.is_adult);
 
-  const fmtMap: Record<string, string> = { TV: "TV", TV_SHORT: "TV Short", MOVIE: "Movie", SPECIAL: "Special", OVA: "OVA", ONA: "ONA", MUSIC: "Music" };
-  const stMap: Record<string, string> = { FINISHED: "Finished", RELEASING: "Airing", NOT_YET_RELEASED: "Upcoming", CANCELLED: "Cancelled", HIATUS: "Hiatus" };
-  const rawFmt = String(ani?.format || info?.format || "").trim().toUpperCase();
+  const fmtMap: Record<string, string> = {
+    TV: "TV",
+    TV_SHORT: "TV Short",
+    MOVIE: "Movie",
+    SPECIAL: "Special",
+    OVA: "OVA",
+    ONA: "ONA",
+    MUSIC: "Music",
+  };
+  const stMap: Record<string, string> = {
+    FINISHED: "Completed",
+    COMPLETED: "Completed",
+    RELEASING: "Airing",
+    AIRING: "Airing",
+    NOT_YET_RELEASED: "Upcoming",
+    UPCOMING: "Upcoming",
+    CANCELLED: "Cancelled",
+    HIATUS: "Hiatus",
+  };
+
+  const rawFmt = String(ani?.format || info?.format || dbAnimeRes.data?.format || "").trim().toUpperCase();
   const isMovie = rawFmt === "MOVIE";
-  const fmt = fmtMap[rawFmt] || (rawFmt ? rawFmt.replace(/_/g, " ") : "");
-  const eps = Number(ani?.episodes ?? info?.episodes ?? 0);
+  const formatDisplay = fmtMap[rawFmt] || (rawFmt ? rawFmt.replace(/_/g, " ") : "—");
+
+  const rawStatus = String(ani?.status || info?.status || dbAnimeRes.data?.status || "").trim().toUpperCase();
+  const statusDisplay = stMap[rawStatus] || (rawStatus ? rawStatus.replace(/_/g, " ") : "—");
+
+  const uaRows = Array.isArray(userAnimeRes.data) ? userAnimeRes.data : [];
+  const ownUaRow = uaRows.find((r: any) => String(r?.user_id || "").trim() === user.id) || null;
+  const totalEps = Number(ani?.episodes ?? info?.episodes ?? dbAnimeRes.data?.episodes ?? ownUaRow?.total_episodes ?? 0);
   const mins = Number(ani?.duration ?? info?.duration ?? 0);
-  const st = stMap[String(ani?.status || info?.status || "").trim().toUpperCase()] || "";
-  const sd = ani?.startDate || info?.startDate;
-  const yr = Number(sd?.year || ani?.seasonYear || info?.seasonYear || 0);
-  const mo = Number(sd?.month || 0);
-  const rel = yr > 0 ? (mo >= 1 && mo <= 12 ? `${MONTHS[mo - 1]} ${yr}` : `${yr}`) : "";
+  const watchedEpsRaw = ownUaRow?.episode_progress !== null && ownUaRow?.episode_progress !== undefined
+    ? Number(ownUaRow.episode_progress)
+    : NaN;
+  const watchedEps = Number.isFinite(watchedEpsRaw) && watchedEpsRaw > 0 ? Math.floor(watchedEpsRaw) : 0;
+  const airedEps = Number(ani?.nextAiringEpisode?.episode || 0) > 1
+    ? Math.floor(Number(ani.nextAiringEpisode.episode)) - 1
+    : 0;
 
-  const detailParts: string[] = [];
-  if (isMovie && mins > 0) detailParts.push(mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60 ? ` ${mins % 60}m` : ""}` : `${mins}m`);
-  else if (!isMovie && eps > 0) detailParts.push(`${eps} Eps`);
-  if (fmt) detailParts.push(fmt);
-  if (st) detailParts.push(rel ? `${st} (${rel})` : st);
-  else if (rel) detailParts.push(rel);
+  let episodesDisplay = "TBA";
+  if (watchedEps > 0 && totalEps > 0) {
+    episodesDisplay = `${Math.min(watchedEps, totalEps)}/${totalEps}`;
+  } else if (airedEps > 0 && totalEps > 0) {
+    episodesDisplay = `${Math.min(airedEps, totalEps)}/${totalEps}`;
+  } else if (isMovie && mins > 0) {
+    episodesDisplay = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60 ? ` ${mins % 60}m` : ""}` : `${mins}m`;
+  } else if (totalEps > 0) {
+    episodesDisplay = `${totalEps}`;
+  } else if (watchedEps > 0) {
+    episodesDisplay = `${watchedEps}/?`;
+  }
 
-  // Resolve the anime's rating in Anime Universe (from DB community_notes / user_anime, or client payload)
-  const dbInApp = resolveInAppAnimeRatingAndNote(commNotesRes.data, userAnimeRes.data, user.id);
+  // Resolve community rating (average across all submitted user ratings + total count) and actual note
+  const dbInApp = resolveInAppAnimeRatingAndNote(commNotesRes.data, uaRows, user.id);
   const clientInAppRating = normalizePersonalRating5(
     body?.personal_rating ?? body?.user_rating ?? body?.user_rating10 ?? info?.personal_rating ?? info?.user_rating10
   );
-  const inAppRating5 = dbInApp.rating ?? clientInAppRating;
+  const inAppRating5 = dbInApp.ratingCount > 0 ? dbInApp.rating : clientInAppRating;
+  const inAppRatingCount = dbInApp.ratingCount > 0 ? dbInApp.ratingCount : (clientInAppRating !== null ? 1 : 0);
 
-  const userNote = String(
-    dbInApp.note || body?.user_review_note || info?.user_review_note || ""
-  ).trim().slice(0, 140);
-
-  // AniList 0–100 score (live AniList GraphQL -> cached public.anime.average_score -> payload fallback)
+  // AniList 0–100 score fallback when 0 community user ratings exist
   const rawAniListScore100 =
     ani?.averageScore ??
     dbAnimeRes.data?.average_score ??
@@ -703,34 +980,59 @@ serve(async (req: Request) => {
     info?.averageScore ??
     null;
 
-  const ratingInfo = resolveDiscordRatingDisplay(inAppRating5, rawAniListScore100);
+  const ratingInfo = resolveDiscordRatingDisplay(inAppRating5, rawAniListScore100, inAppRatingCount);
 
-  const genres: string[] = ((Array.isArray(ani?.genres) && ani.genres.length ? ani.genres : null) || (Array.isArray(info?.genres) ? info.genres : []))
-    .map((g: unknown) => String(g || "").trim()).filter(Boolean).slice(0, 5);
+  const rawGenres =
+    (Array.isArray(ani?.genres) && ani.genres.length ? ani.genres : null) ||
+    (Array.isArray(info?.genres) && info.genres.length ? info.genres : null) ||
+    (Array.isArray(dbAnimeRes.data?.genres) && dbAnimeRes.data.genres.length ? dbAnimeRes.data.genres : []);
+  const genres: string[] = rawGenres
+    .map((g: unknown) => String(g || "").trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  const genresDisplay = genres.length ? genres.join(" · ") : "—";
 
-  const fields: Array<{ name: string; value: string; inline?: boolean }> = [
-    { name: ratingInfo.fieldName, value: ratingInfo.displayText, inline: false },
-  ];
-  if (detailParts.length) fields.push({ name: isMovie ? "Runtime" : "Episodes", value: detailParts.join(" · "), inline: false });
-  if (genres.length) fields.push({ name: "Genres", value: genres.join(" · "), inline: false });
-  if (userNote) fields.push({ name: "Note", value: userNote, inline: false });
+  const explicitRequestNote = sanitizeNoteText(String(body?.note || body?.recommendation_note || ""), 280);
+  const resolvedNote =
+    explicitRequestNote ||
+    sanitizeNoteText(dbInApp.note, 280) ||
+    sanitizeNoteText(String(body?.user_review_note || info?.user_review_note || ""), 280) ||
+    extractShortSynopsis(ani?.description || info?.description, 170) ||
+    "Recommended via Anime Universe.";
+
+  const explicitSource = String(body?.recommended_by || body?.recommendation_source || "")
+    .trim()
+    .replace(/[\r\n@`*_~|]/g, "")
+    .slice(0, 48);
+  const cleanUserUpper = username
+    .replace(/[\r\n@`*_~|]/g, "")
+    .trim()
+    .toUpperCase();
+  const recommendedByDisplay = explicitSource
+    ? explicitSource.toUpperCase()
+    : (cleanUserUpper && cleanUserUpper !== "MEMBER" ? `COMMUNITY · ${cleanUserUpper}` : "COMMUNITY");
 
   const ytId = ani?.trailer?.site === "youtube" && ani?.trailer?.id ? String(ani.trailer.id).trim() : "";
-  const trailerUrl = cleanUrl(ytId ? `https://www.youtube.com/watch?v=${ytId}` : info?.trailer_url);
+  const directTrailerUrl = cleanUrl(ytId ? `https://www.youtube.com/watch?v=${ytId}` : info?.trailer_url);
+  const effectiveTrailerUrl =
+    directTrailerUrl ||
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} official anime trailer`)}`;
 
-  const embed: Record<string, unknown> = {
-    color: embedColor,
-    author: { name: "Anime Universe" },
-    title: `${title}${isAdult ? " [18+]" : ""}`,
-    fields,
-    footer: { text: `Anime Universe · By ${username}` },
-    timestamp: new Date().toISOString(),
+  const templateData: RecommendationTemplateData = {
+    title,
+    isAdult,
+    posterUrl,
+    ratingValueText: ratingInfo.ratingValueText,
+    ratingCountText: ratingInfo.ratingCountText,
+    formatDisplay,
+    statusDisplay,
+    episodesDisplay,
+    genresDisplay,
+    noteDisplay: resolvedNote,
+    recommendedByDisplay,
+    trailerUrl: effectiveTrailerUrl,
+    siteUrl: cleanUrl(siteUrl) || DEFAULT_SITE,
   };
-  if (posterUrl) embed.image = { url: posterUrl };
-
-  const buttons: Array<Record<string, unknown>> = [];
-  if (trailerUrl) buttons.push({ type: 2, style: 5, label: "Watch Trailer", url: trailerUrl });
-  buttons.push({ type: 2, style: 5, label: "Anime Universe", url: siteUrl });
 
   recentSent.set(dedupeKey, now);
   let delivered = 0;
@@ -769,16 +1071,23 @@ serve(async (req: Request) => {
         matchedMembers.forEach((m) => allDeliveredLabels.add(m.display_name || m.username || m.id));
       }
 
-      const r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
+      const v2Payload = buildDiscordComponentsV2Payload(messageContent, allowedMentions, templateData);
+      let r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
         method: "POST",
         headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          content: messageContent,
-          allowed_mentions: allowedMentions,
-          embeds: [embed],
-          components: [{ type: 1, components: buttons }],
-        }),
+        body: JSON.stringify(v2Payload),
       });
+
+      // Fallback cleanly to Classic Multi-Embed if Discord rejects Components V2 (e.g. HTTP 400)
+      if (!r.ok && r.status === 400) {
+        const fallbackPayload = buildClassicFallbackPayload(messageContent, allowedMentions, templateData);
+        r = await fetch(`${DISCORD_API}/channels/${cfg.channel_id}/messages`, {
+          method: "POST",
+          headers: { Authorization: `Bot ${botToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify(fallbackPayload),
+        });
+      }
+
       if (!r.ok) {
         const e = await r.json().catch(() => ({}));
         errors.push(`Guild ${cfg.guild_id}: ${e?.message || `HTTP ${r.status}`}`);
@@ -815,5 +1124,7 @@ serve(async (req: Request) => {
     rating_source: ratingInfo.source,
     rating_display: ratingInfo.displayText,
     rating_value: ratingInfo.rating5,
+    rating_count: ratingInfo.ratingCount,
+    recommended_by: recommendedByDisplay,
   });
 });

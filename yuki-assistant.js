@@ -4398,11 +4398,106 @@ export function isYukiModalOpen() {
   return yukiStore.isOpen;
 }
 
+let yukiViewportCleanup = null;
+
+function detachYukiViewportLock() {
+  if (typeof yukiViewportCleanup === 'function') {
+    try { yukiViewportCleanup(); } catch (_) {}
+    yukiViewportCleanup = null;
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.remove('yuki-modal-open');
+    document.body.classList.remove('yuki-modal-open');
+  }
+}
+
+function attachYukiViewportLock(root, input) {
+  detachYukiViewportLock();
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !root) return;
+
+  document.documentElement.classList.add('yuki-modal-open');
+  document.body.classList.add('yuki-modal-open');
+
+  const timers = [];
+  const syncViewport = () => {
+    if (!root.isConnected) return;
+    const vv = window.visualViewport;
+    const isMobile = window.innerWidth <= 640;
+    if (!vv) {
+      root.classList.remove('is-keyboard-open');
+      return;
+    }
+    const kbOpen = window.innerHeight - vv.height > 80;
+    root.classList.toggle('is-keyboard-open', kbOpen);
+    if (isMobile || kbOpen) {
+      root.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
+      root.style.left = `${Math.max(0, Math.round(vv.offsetLeft))}px`;
+      root.style.width = `${Math.round(vv.width)}px`;
+      root.style.height = `${Math.round(vv.height)}px`;
+      root.style.right = 'auto';
+      root.style.bottom = 'auto';
+    } else {
+      root.style.top = '';
+      root.style.left = '';
+      root.style.width = '';
+      root.style.height = '';
+      root.style.right = '';
+      root.style.bottom = '';
+    }
+    if (kbOpen) {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        try { window.scrollTo(0, 0); } catch (_) {}
+      }
+      const listEl = document.getElementById('yuki-messages-list');
+      if (listEl) {
+        requestAnimationFrame(() => {
+          listEl.scrollTop = listEl.scrollHeight;
+        });
+      }
+    }
+  };
+
+  const onFocus = () => {
+    syncViewport();
+    timers.push(setTimeout(syncViewport, 120));
+    timers.push(setTimeout(syncViewport, 320));
+  };
+  const onBlur = () => {
+    timers.push(setTimeout(syncViewport, 120));
+  };
+
+  const vv = window.visualViewport;
+  if (vv) {
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+  }
+  window.addEventListener('resize', syncViewport);
+  if (input) {
+    input.addEventListener('focus', onFocus);
+    input.addEventListener('blur', onBlur);
+  }
+  syncViewport();
+
+  yukiViewportCleanup = () => {
+    timers.forEach((id) => clearTimeout(id));
+    if (vv) {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    }
+    window.removeEventListener('resize', syncViewport);
+    if (input) {
+      input.removeEventListener('focus', onFocus);
+      input.removeEventListener('blur', onBlur);
+    }
+  };
+}
+
 export function closeYukiModal({ skipHistoryBack = false } = {}) {
   const wasPushed = yukiStore.pushedHistory;
   yukiStore.pushedHistory = false;
   yukiStore.isOpen = false;
   yukiStore.langMenuOpen = false;
+  detachYukiViewportLock();
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', handleYukiEscape);
     const root = document.getElementById('yuki-assistant-root');
@@ -4526,6 +4621,7 @@ export function openYukiModal() {
   const input = document.getElementById('yuki-input');
   const sendBtn = document.getElementById('yuki-send-btn');
   const form = document.getElementById('yuki-form');
+  attachYukiViewportLock(root, input);
   if (input && sendBtn) {
     input.addEventListener('input', () => {
       sendBtn.disabled = !input.value.trim() || yukiStore.isSending || !yukiStore.settings.enabled;

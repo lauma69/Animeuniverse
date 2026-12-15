@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.97.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.97.0';
+import { createUnifiedFeed } from './feed.js?v=2.98.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.97.0';
+} from './anime-taste.js?v=2.98.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.97.0';
+} from './community-bot.js?v=2.98.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.97.0';
+} from './yuki-assistant.js?v=2.98.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -25177,6 +25177,15 @@ async function handleYukiActionResult({ clientActions = [], executedActions = []
     try {
       await loadCommunityReviews();
     } catch (_) {}
+  }
+
+  if (scopes.has('discussion')) {
+    const activeDiscId = Number(state.discussion?.animeId || state.detailAnime?.animeId || 0);
+    if (activeDiscId > 0 && typeof loadAnimeDiscussion === 'function') {
+      try {
+        await loadAnimeDiscussion(activeDiscId, true);
+      } catch (_) {}
+    }
   }
 
   if (state.detailAnime && Number(state.detailAnime.animeId) > 0) {
