@@ -14,7 +14,7 @@
 //      unregisters via `PluginListener.unregister()` on cleanup.
 // ============================================================================
 
-import { onBackButtonPress, exit } from './tauri-api-app.js?v=2.94.0';
+import { onBackButtonPress, exit } from './tauri-api-app.js?v=2.97.0';
 
 const HOME_HASHES = new Set(['', '#', '#/', '#/home']);
 const EXIT_CONFIRM_WINDOW_MS = 2000;

@@ -15,18 +15,17 @@ export async function onRequestOptions() {
 
 const FREE_GEMINI_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
+  'gemini-3-flash-preview',
   'gemini-3.1-flash-lite',
-  'gemini-3-flash-preview'
+  'gemini-flash-lite-latest',
+  'gemini-flash-latest',
+  'gemini-2.5-flash-lite'
 ];
 
 const ALLOWED_GEMINI_MODELS = new Set(FREE_GEMINI_MODELS);
 
 const DEPRECATED_REMAP_MODELS = new Set([
   'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
   'gemini-2.5-pro',
   'gemini-2.0-flash',
   'gemini-2.0-flash-lite',
@@ -36,8 +35,9 @@ const DEPRECATED_REMAP_MODELS = new Set([
 ]);
 
 function shouldFallbackGeminiError(status, errMsg) {
-  if (status === 401 || /api key not valid|api_key_invalid/i.test(errMsg)) return false;
+  if (status === 401 || /api key not valid|api_key_invalid|api key expired/i.test(errMsg)) return false;
   return (
+    status === 400 ||
     status === 404 ||
     status === 403 ||
     status === 429 ||
@@ -108,9 +108,6 @@ export async function onRequestPost(context) {
     } else {
       payload.generationConfig = {};
     }
-    if (payload.generationConfig.thinkingConfig === undefined) {
-      payload.generationConfig.thinkingConfig = { thinkingBudget: 0 };
-    }
 
     const candidates = Array.from(new Set([primaryModel, ...FREE_GEMINI_MODELS]));
     let lastStatus = 502;
@@ -144,22 +141,12 @@ export async function onRequestPost(context) {
         }
       };
 
-      let attempt = await sendOnce(payload);
-      if (
-        !attempt.ok &&
-        attempt.status === 400 &&
-        payload.generationConfig?.thinkingConfig &&
-        /thinking|thinkingConfig|thinking_config|thinkingBudget/i.test(String(attempt.data?.error?.message || ''))
-      ) {
-        const { thinkingConfig: _removed, ...restGenCfg } = payload.generationConfig;
-        attempt = await sendOnce({ ...payload, generationConfig: restGenCfg });
-      }
+      const attempt = await sendOnce(payload);
 
       if (attempt.ok) {
-        const text =
-          attempt.data?.candidates?.[0]?.content?.parts
-            ?.map((p) => p.text || '')
-            .join('') || '';
+        const parts = attempt.data?.candidates?.[0]?.content?.parts || [];
+        const visibleText = parts.filter((p) => !p?.thought && typeof p?.text === 'string').map((p) => p.text).join('');
+        const text = visibleText || parts.map((p) => p.text || '').join('') || '';
 
         return new Response(
           JSON.stringify({

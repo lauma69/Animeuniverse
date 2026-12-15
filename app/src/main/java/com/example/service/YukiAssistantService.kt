@@ -726,45 +726,37 @@ class YukiAssistantService(private val context: Context) {
             delay(RETRY_BACKOFF_MS * (attempt + 1))
         }
 
-        // Seamless in-character fallback if all live attempts still hiccuped (no error card, no Retry prompt)
-        val localGen = YukiConversationEngine.generateContextualLocalReply(
-            userMessage = message,
-            history = conversationHistory,
-            intensity = intensity,
-            preferredLanguage = activeLang,
-            connectionIssue = YukiConnectionIssue.NONE
+        // Do NOT fake responses with the offline script when online — report the hiccup honestly in character
+        val fallbackRaw = buildHonestErrorDetail(
+            edgeOutcome.errorCode ?: "UPSTREAM_ERROR",
+            "",
+            activeLang
         )
-        val fallbackRaw = localGen.text.ifBlank {
-            buildHonestErrorDetail(
-                edgeOutcome.errorCode ?: "UPSTREAM_ERROR",
-                "",
-                activeLang
-            )
-        }
         val resolvedFallback = YukiConversationEngine.resolveMessageWithBucketEmojis(
             rawText = fallbackRaw,
-            emotion = localGen.emotion,
+            emotion = YukiEmotionCategory.TSUNDERE,
             userMessage = message,
             history = conversationHistory,
             catalog = cachedExpressions,
             recentExpressionIds = snapshotRecentExpressions(),
             preferredExpressionId = null,
             brokenUrls = brokenUrls,
-            modelSuggestedInclude = null,
+            modelSuggestedInclude = true,
             modelSuggestedMode = null,
             serverResolvedUrl = null
         )
         recordExpressionUse(resolvedFallback.expressionId)
         resolvedFallback.inlineEmojis.keys.forEach { recordExpressionUse(it) }
         YukiReplyResult(
-            ok = true,
+            ok = false,
             message = resolvedFallback.text,
             expressionId = resolvedFallback.expressionId,
             expressionUrl = resolvedFallback.expressionUrl,
             showExpression = resolvedFallback.showExpression,
             inlineEmojis = resolvedFallback.inlineEmojis,
-            emotion = localGen.emotion,
-            connectionIssue = YukiConnectionIssue.NONE,
+            emotion = YukiEmotionCategory.TSUNDERE,
+            errorCode = edgeOutcome.errorCode ?: "UPSTREAM_ERROR",
+            connectionIssue = edgeOutcome.issue,
             isLiveResponse = false
         )
     }
@@ -1071,9 +1063,9 @@ class YukiAssistantService(private val context: Context) {
                 "Whoa, slow down a second—give me a breath before firing the next one."
             }
             "TIMEOUT" -> if (isHinglish) {
-                "Hmm, ek second ke liye dhyan bhatak gaya—phir se bolna?"
+                "Signal thoda weak lag raha hai abhi—ek second ruko, main yahin hoon."
             } else {
-                "Wait, I zoned out for a second—mind saying that again?"
+                "Signal flickered for a moment—give me a second, I'm right here."
             }
             "UNAUTHORIZED" -> if (isHinglish) {
                 "Mujhse baat karne ke liye pehle Anime Universe mein sign in karo."
@@ -1086,9 +1078,9 @@ class YukiAssistantService(private val context: Context) {
                 "Looks like you're offline right now — I'll be right here once you're back online."
             }
             else -> if (isHinglish) {
-                "Hmph, ek chhota sa glitch aa gaya. Ek baar phir bolo kya keh rahe the?"
+                "Signal thoda weak lag raha hai abhi—ek second ruko, main yahin hoon."
             } else {
-                "Hmph, hit a tiny hiccup there. What were you saying?"
+                "Signal flickered for a moment—give me a second, I'm right here."
             }
         }
     }

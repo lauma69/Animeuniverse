@@ -3304,7 +3304,7 @@ function buildHonestErrorDetail(errorCode, rawServerError, lang) {
   }
   return norm === 'hinglish'
     ? 'Signal thoda weak lag raha hai abhi—ek second ruko, main yahin hoon.'
-    : 'Looks like the connection blipped for a second—send that again whenever you are ready.';
+    : 'Signal flickered for a moment—give me a second, I am right here.';
 }
 
 async function refreshYukiMemoryFromServer() {
@@ -3344,7 +3344,7 @@ async function sendYukiChatMessage(rawText) {
   yukiStore.lastSentAt = nowMs;
 
   const bridge = yukiStore.bridge;
-  const session = bridge?.getSession?.();
+  let session = bridge?.getSession?.();
   syncYukiUserIsolation();
 
   if (!yukiStore.expressions.length) {
@@ -3574,7 +3574,8 @@ async function sendYukiChatMessage(rawText) {
       return null;
     };
 
-    // Automatic silent retry (up to 3 attempts) — never ask the user to manually retry
+    // Automatic silent retry (up to 3 attempts, plus silent 401 token refresh) — never ask the user to manually retry
+    let refreshedAuthOnce = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetchWithTimeout(
@@ -3635,6 +3636,20 @@ async function sendYukiChatMessage(rawText) {
         }
 
         const code = String(data?.code || (res.status === 429 ? 'RATE_LIMITED' : res.status === 401 ? 'UNAUTHORIZED' : res.status === 504 ? 'TIMEOUT' : 'UPSTREAM_ERROR'));
+        console.warn('[Yuki] yuki-chat failed:', res.status, code, data?.error || '');
+
+        if (res.status === 401 && !refreshedAuthOnce && typeof bridge?.refreshSession === 'function') {
+          refreshedAuthOnce = true;
+          try {
+            await bridge.refreshSession();
+          } catch (_) {}
+          const refreshed = bridge?.getSession?.();
+          if (refreshed?.accessToken) {
+            session = refreshed;
+            continue;
+          }
+        }
+
         const issue = classifyConnectionFailure(null, res);
         errorInfo = {
           code,
@@ -3654,6 +3669,7 @@ async function sendYukiChatMessage(rawText) {
         break;
       } catch (err) {
         const issue = classifyConnectionFailure(err, null);
+        console.warn('[Yuki] yuki-chat network/timeout:', issue, err?.message || err);
         const code = issue === 'offline' ? 'OFFLINE' : issue === 'timeout' ? 'TIMEOUT' : 'NETWORK_ERROR';
         errorInfo = {
           code,
@@ -3675,19 +3691,6 @@ async function sendYukiChatMessage(rawText) {
     // If Supabase Edge Function still couldn't reply, automatically fetch from /api/gemini silently!
     if (!replyObj && errorInfo?.code !== 'UNAUTHORIZED' && errorInfo?.code !== 'YUKI_DISABLED' && isBrowserOnline()) {
       replyObj = await tryDirectProxyFallback();
-    }
-
-    // Seamless in-character fallback if both remote routes momentarily hiccupped (never show Retry / AI error boxes)
-    if (!replyObj && errorInfo?.code !== 'UNAUTHORIZED' && errorInfo?.code !== 'YUKI_DISABLED' && errorInfo?.code !== 'OFFLINE') {
-      try {
-        const localFallback = await buildSmartLocalYukiReply(clean, effectiveLang, 'none');
-        if (localFallback?.text) {
-          replyObj = {
-            ...localFallback,
-            isLiveResponse: false
-          };
-        }
-      } catch (_) {}
     }
 
     if (mySeq !== yukiStore.requestSeq) return;

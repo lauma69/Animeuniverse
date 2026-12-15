@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.95.0';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.95.0';
+import { createUnifiedFeed } from './feed.js?v=2.97.0';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.97.0';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.95.0';
+} from './anime-taste.js?v=2.97.0';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.95.0';
+} from './community-bot.js?v=2.97.0';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.95.0';
+} from './yuki-assistant.js?v=2.97.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -25173,6 +25173,28 @@ async function handleYukiActionResult({ clientActions = [], executedActions = []
     } catch (_) {}
   }
 
+  if (scopes.has('reviews')) {
+    try {
+      await loadCommunityReviews();
+    } catch (_) {}
+  }
+
+  if (state.detailAnime && Number(state.detailAnime.animeId) > 0) {
+    const aid = Number(state.detailAnime.animeId);
+    const v = state.vault.find((x) => Number(x.animeId) === aid);
+    const cr = state.session
+      ? state.communityReviews.find((r) => r.user_id === state.session.userId && Number(r.anime_id) === aid)
+      : null;
+    if (v || cr) {
+      state.detailAnime = {
+        ...state.detailAnime,
+        ...(v ? { status: v.status, watchedEpisodes: v.watchedEpisodes, totalEpisodes: v.totalEpisodes ?? state.detailAnime.totalEpisodes, inHome: state.homeTrackingIds.has(aid), isFavorite: v.isFavorite } : {}),
+        rating10: cr?.rating ?? v?.rating10 ?? state.detailAnime.rating10,
+        reviewNotes: cr?.review_notes ?? v?.reviewNotes ?? state.detailAnime.reviewNotes
+      };
+    }
+  }
+
   if (Array.isArray(executedActions) && executedActions.some((a) => a?.ok) && scopes.size > 0) {
     renderApp();
   }
@@ -25182,6 +25204,7 @@ registerYukiBridge({
   getBaseUrl: getVaultBaseUrl,
   getAnonKey: getVaultPublicKey,
   getSession: () => state.session,
+  refreshSession: () => refreshSessionTokenIfNeeded(true),
   getVault: () => state.vault,
   getCommunityReviews: () => state.communityReviews,
   openAnimeDetail: (id) => openAnimeDetail(id),
