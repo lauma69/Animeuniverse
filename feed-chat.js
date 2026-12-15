@@ -1616,7 +1616,7 @@ export function createFeedChatController(bridge) {
     }
     return `
       <button type="button" class="au-chat-reply-quote" data-jump-msg="${esc(normalizedReply.messageId)}">
-        <span class="au-chat-reply-author">@${esc(normalizedReply.senderName)}</span>
+        <span class="au-chat-reply-author">${esc(normalizedReply.senderName)}</span>
         <span class="au-chat-reply-text">${esc(normalizedReply.previewText)}</span>
       </button>
     `;
@@ -1973,14 +1973,6 @@ export function createFeedChatController(bridge) {
 
   function renderReplyBannerHtml() {
     if (!state.replyTo) return '';
-    const displayMode = typeof bridge.getCommentDecorationDisplayMode === 'function'
-      ? bridge.getCommentDecorationDisplayMode()
-      : 'FULL';
-    const replyDecId = resolveEffectiveDecorationId(state.replyTo.authorUserId, state.replyTo.decorationId);
-    const palette =
-      displayMode !== 'CLASSIC' && replyDecId && typeof bridge.deriveCommentDecorationCloudPalette === 'function'
-        ? bridge.deriveCommentDecorationCloudPalette(replyDecId)
-        : null;
     const previewHtml =
       typeof bridge.renderQuotedPreviewContentHtml === 'function'
         ? bridge.renderQuotedPreviewContentHtml(
@@ -1990,9 +1982,9 @@ export function createFeedChatController(bridge) {
         : esc(state.replyTo.previewText || 'Message');
 
     return `
-      <div class="au-chat-reply-banner ${palette ? 'has-reply-dec' : ''}" ${palette ? `style="${palette.cssVars}"` : ''}>
+      <div class="au-chat-reply-banner">
         <div class="au-chat-reply-banner-body">
-          <span class="au-chat-reply-banner-label">Replying to @${esc(state.replyTo.senderName)}</span>
+          <span class="au-chat-reply-banner-label">Replying to ${esc(state.replyTo.senderName)}</span>
           <span class="au-chat-reply-banner-text">${previewHtml}</span>
         </div>
         <button type="button" class="au-chat-reply-cancel" data-chat-action="cancel-reply" aria-label="Cancel reply">✕</button>
@@ -2071,7 +2063,7 @@ export function createFeedChatController(bridge) {
                 </div>
                 <div class="au-chat-composer-row">
                   <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Custom & standard emojis">☺</button>
-                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to @${esc(state.replyTo.senderName)}...` : 'Message Feed Chat... (use @ to tag)'}">${esc(state.draft)}</textarea>
+                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to ${esc(state.replyTo.senderName)}...` : 'Message Feed Chat... (use @ to tag)'}">${esc(state.draft)}</textarea>
                   <button type="button" class="au-chat-send-btn" id="au-feed-chat-send" aria-label="Send message" title="Send (Enter)">
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                   </button>
@@ -2716,8 +2708,29 @@ export function createFeedChatController(bridge) {
           renderMentionDropdownInPlace();
         }
       };
+      const onDocKeydown = (e) => {
+        if (!state.active || !currentUserId()) return;
+        if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.key.length !== 1) return;
+        if (state.editingMessageId || state.reportTargetId || state.blockedPanelOpen) return;
+        if (
+          document.body.classList.contains('yuki-modal-open') ||
+          document.body.classList.contains('livtrak-modal-open')
+        ) {
+          return;
+        }
+        const active = document.activeElement;
+        if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) return;
+        const inp = containerEl?.querySelector('#au-feed-chat-input');
+        if (inp && !inp.disabled) {
+          focusInputNoScroll(inp);
+        }
+      };
       document.addEventListener('click', onDocClick);
-      globalClickCleanup = () => document.removeEventListener('click', onDocClick);
+      document.addEventListener('keydown', onDocKeydown);
+      globalClickCleanup = () => {
+        document.removeEventListener('click', onDocClick);
+        document.removeEventListener('keydown', onDocKeydown);
+      };
     }
     if (!onlineBound) {
       onlineBound = () => {
@@ -2782,6 +2795,18 @@ export function createFeedChatController(bridge) {
       } else {
         scrollToBottom(false);
         scheduleMarkRead();
+      }
+      if (currentUserId() && !state.editingMessageId && !state.reportTargetId && !state.blockedPanelOpen) {
+        const inp = containerEl?.querySelector('#au-feed-chat-input');
+        if (inp && !inp.disabled) {
+          focusInputNoScroll(inp);
+          requestAnimationFrame(() => {
+            if (state.active) {
+              const curInp = containerEl?.querySelector('#au-feed-chat-input');
+              if (curInp && !curInp.disabled) focusInputNoScroll(curInp);
+            }
+          });
+        }
       }
     },
     unmount() {

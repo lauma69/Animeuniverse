@@ -4401,9 +4401,35 @@ function syncYukiModalDom() {
   }
 }
 
-function handleYukiEscape(e) {
-  if (e.key === 'Escape' && yukiStore.isOpen) {
+function focusYukiInputNoScroll(inputEl) {
+  const target = inputEl || (typeof document !== 'undefined' ? document.getElementById('yuki-input') : null);
+  if (!target || target.disabled || !target.isConnected) return;
+  try {
+    target.focus({ preventScroll: true });
+  } catch (_) {
+    try { target.focus(); } catch (__) {}
+  }
+  try {
+    const len = target.value.length;
+    target.setSelectionRange(len, len);
+  } catch (_) {}
+}
+
+function handleYukiKeydown(e) {
+  if (!yukiStore.isOpen) return;
+  if (e.key === 'Escape') {
     closeYukiModal();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (e.key.length !== 1) return;
+  const active = document.activeElement;
+  if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) {
+    return;
+  }
+  const input = document.getElementById('yuki-input');
+  if (input && !input.disabled) {
+    focusYukiInputNoScroll(input);
   }
 }
 
@@ -4530,7 +4556,7 @@ export function closeYukiModal({ skipHistoryBack = false } = {}) {
   yukiStore.langMenuOpen = false;
   detachYukiViewportLock();
   if (typeof document !== 'undefined') {
-    document.removeEventListener('keydown', handleYukiEscape);
+    document.removeEventListener('keydown', handleYukiKeydown);
     const root = document.getElementById('yuki-assistant-root');
     if (root) root.remove();
   }
@@ -4621,7 +4647,7 @@ export function openYukiModal() {
 
   document.body.appendChild(root);
   attachExpressionErrorGuards(root);
-  document.addEventListener('keydown', handleYukiEscape);
+  document.addEventListener('keydown', handleYukiKeydown);
   syncYukiModalDom();
 
   root.addEventListener('click', (e) => {
@@ -4645,7 +4671,10 @@ export function openYukiModal() {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const code = btn.getAttribute('data-yuki-menu-lang');
-      if (code) selectYukiLanguage(code, { fromChat: true, echoUserPill: true });
+      if (code) {
+        selectYukiLanguage(code, { fromChat: true, echoUserPill: true });
+        focusYukiInputNoScroll();
+      }
     });
   });
 
@@ -4663,9 +4692,15 @@ export function openYukiModal() {
       e.preventDefault();
       const val = input.value;
       input.value = '';
-      input.blur();
       if (sendBtn) sendBtn.disabled = true;
+      focusYukiInputNoScroll(input);
       sendYukiChatMessage(val);
+    });
+  }
+  if (input && !input.disabled) {
+    focusYukiInputNoScroll(input);
+    requestAnimationFrame(() => {
+      if (yukiStore.isOpen) focusYukiInputNoScroll(input);
     });
   }
 }

@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.98.2';
-import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.2';
+import { createUnifiedFeed } from './feed.js?v=2.98.4';
+import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.4';
 import {
   computeAnimeTasteProfile,
   fetchAnimeTasteRecommendationsPage,
@@ -15,11 +15,11 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.98.2';
+} from './anime-taste.js?v=2.98.4';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
-} from './community-bot.js?v=2.98.2';
+} from './community-bot.js?v=2.98.4';
 import {
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.98.2';
+} from './yuki-assistant.js?v=2.98.4';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -1676,6 +1676,44 @@ function shouldRemoveFromHome(userStatus, mediaStatus, totalEpisodes, watchedEpi
   return shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes);
 }
 
+function resolveAutoCompletedVaultStatus(userStatus, mediaStatus, totalEpisodes, watchedEpisodes) {
+  const normalized = String(userStatus || 'watching').trim().toLowerCase() || 'watching';
+  if (normalized === 'dropped') return 'dropped';
+  if (shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes)) return 'completed';
+  return normalized;
+}
+
+function normalizeVaultAutoCompletionsLocal(vaultList) {
+  if (!Array.isArray(vaultList)) return [];
+  let homeChanged = false;
+  const normalized = vaultList.map((item) => {
+    if (!item || !item.animeId) return item;
+    const aid = Number(item.animeId);
+    const nextStatus = resolveAutoCompletedVaultStatus(
+      item.status,
+      item.mediaStatus,
+      item.totalEpisodes,
+      item.watchedEpisodes
+    );
+    const removeFromHome = shouldRemoveFromHome(nextStatus, item.mediaStatus, item.totalEpisodes, item.watchedEpisodes);
+    if (removeFromHome && state.homeTrackingIds.has(aid)) {
+      state.homeTrackingIds.delete(aid);
+      homeChanged = true;
+    }
+    const nextInHome = removeFromHome ? false : Boolean(item.inHome);
+    if (nextStatus === item.status && nextInHome === Boolean(item.inHome)) return item;
+    return {
+      ...item,
+      status: nextStatus,
+      inHome: nextInHome
+    };
+  });
+  if (homeChanged) {
+    saveHomeTrackingIds();
+  }
+  return normalized;
+}
+
 function isAnimeOnHome(item) {
   if (!item || !item.animeId) return false;
   if (!state.homeTrackingIds.has(Number(item.animeId))) return false;
@@ -1751,14 +1789,16 @@ function clearActiveUserMemoryState() {
 
 function hydrateActiveIdentityState() {
   if (state.session && state.session.userId) {
-    state.vault = readScopedArray('vault', state.session, false, null).filter(
-      (v) => !v.ownerId || v.ownerId === state.session.userId
+    state.homeTrackingIds = new Set(readScopedArray('home_ids', state.session, false, null).map(Number));
+    state.homeTrackingHydrated = false;
+    state.vault = normalizeVaultAutoCompletionsLocal(
+      readScopedArray('vault', state.session, false, null).filter(
+        (v) => !v.ownerId || v.ownerId === state.session.userId
+      )
     );
     state.collections = readScopedArray('collections', state.session, false, null).filter(
       (c) => !c.ownerId || c.ownerId === state.session.userId
     );
-    state.homeTrackingIds = new Set(readScopedArray('home_ids', state.session, false, null).map(Number));
-    state.homeTrackingHydrated = false;
     state.profile = readScopedProfile(state.session, false, null);
     state.detailAnime = null;
     state.quickEditAnime = null;
@@ -1767,7 +1807,7 @@ function hydrateActiveIdentityState() {
     state.inlineEpEdit = null;
   } else if (state.isGuestMode) {
     state.guestId = getOrCreateGuestId();
-    state.vault = readScopedArray('vault', null, true, state.guestId).filter(
+    const rawGuestVault = readScopedArray('vault', null, true, state.guestId).filter(
       (v) => !v.ownerId || v.ownerId === state.guestId
     );
     state.collections = readScopedArray('collections', null, true, state.guestId).filter(
@@ -1778,11 +1818,12 @@ function hydrateActiveIdentityState() {
       state.homeTrackingIds = new Set(savedHomeIds);
     } else {
       state.homeTrackingIds = new Set(
-        state.vault
+        rawGuestVault
           .filter((v) => v.inHome !== false && !shouldRemoveFromHome(v.status, v.mediaStatus, v.totalEpisodes, v.watchedEpisodes))
           .map((v) => Number(v.animeId))
       );
     }
+    state.vault = normalizeVaultAutoCompletionsLocal(rawGuestVault);
     state.homeTrackingHydrated = true;
     state.profile = readScopedProfile(null, true, state.guestId);
     state.detailAnime = null;
@@ -2601,27 +2642,14 @@ function resolveAuthorEffectiveDecorationId(authorUserId, fallbackDecorationId =
 
 function renderCompactReplyQuoteHtml(replyTo, viewerUserId, standalone = false) {
   if (!replyTo || (!replyTo.previewText && !replyTo.stickerCode)) return '';
-  const displayMode = getCommentDecorationDisplayMode();
-  const resolvedDecId = resolveAuthorEffectiveDecorationId(replyTo.authorUserId, replyTo.decorationId);
-  const dec = displayMode === 'CLASSIC' ? null : getCommentDecorationPreset(resolvedDecId);
-  const palette = dec ? deriveCommentDecorationCloudPalette(dec.id) : null;
-  const orient = dec ? resolveCommentDecorationOrientation(replyTo.authorUserId, viewerUserId) : null;
-  const decBadgeHtml =
-    dec && displayMode === 'FULL'
-      ? `<span class="c-quote-dec-strip ${orient.isAuthorViewing ? 'dec-side-right' : 'dec-side-left'}" aria-hidden="true" data-reply-dec-mirrored="${orient.mirrored ? '1' : '0'}">
-           <img class="c-quote-dec-img ${orient.mirrored ? 'is-mirrored' : ''}" src="${dec.img}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none'" />
-         </span>`
-      : '';
   return `<button
        type="button"
-       class="c-quote-preview ${standalone ? 'standalone-quote' : ''} ${dec ? 'has-quote-dec' : ''}"
-       ${palette ? `style="${palette.cssVars}"` : ''}
+       class="c-quote-preview ${standalone ? 'standalone-quote' : ''}"
        data-jump-comment="${escapeHtml(replyTo.messageId || '')}"
        title="Jump to quoted message"
      >
-       ${decBadgeHtml}
        <span class="c-quote-content-col">
-         <span class="c-quote-author">@${escapeHtml(replyTo.senderName || 'Member')}</span>
+         <span class="c-quote-author">${escapeHtml(replyTo.senderName || 'Member')}</span>
          <span class="c-quote-text">${renderQuotedPreviewContentHtml(replyTo.previewText, replyTo.stickerCode)}</span>
        </span>
      </button>`;
@@ -4424,6 +4452,8 @@ async function loadCloudData(silent = false) {
         (v) => !v.ownerId || v.ownerId === activeUserId
       );
       const localHomeWasEmpty = !state.homeTrackingHydrated && state.homeTrackingIds.size === 0;
+      const autoCompletedItems = [];
+      let homeIdsUpdatedForAutoComplete = false;
       state.vault = normRows
         .filter((r) => !r.user_id || r.user_id === activeUserId)
         .map((r) => {
@@ -4438,7 +4468,14 @@ async function loadCloudData(silent = false) {
           const mediaStatus = anime.status || existingLocal.mediaStatus || 'RELEASING';
           const totalEp = r.total_episodes || anime.episodes || existingLocal.totalEpisodes || null;
           const watchedEp = r.episode_progress || 0;
-          const userStatus = r.status || 'watching';
+          const rawUserStatus = r.status || 'watching';
+          const userStatus = resolveAutoCompletedVaultStatus(rawUserStatus, mediaStatus, totalEp, watchedEp);
+
+          if (userStatus !== rawUserStatus) {
+            if (state.homeTrackingIds.delete(Number(r.anime_id))) {
+              homeIdsUpdatedForAutoComplete = true;
+            }
+          }
 
           if (!hasServerHomeTable && localHomeWasEmpty) {
             const eligiblePreMigration =
@@ -4454,7 +4491,7 @@ async function loadCloudData(silent = false) {
             state.homeTrackingIds.has(Number(r.anime_id)) &&
             !shouldRemoveFromHome(userStatus, mediaStatus, totalEp, watchedEp);
 
-          return {
+          const vaultItem = {
             ownerId: activeUserId,
             animeId: r.anime_id,
             title: eng || rom || existingLocal.title || `Anime #${r.anime_id}`,
@@ -4484,12 +4521,21 @@ async function loadCloudData(silent = false) {
             inWatchlist: true,
             inHome: onHome
           };
+          if (userStatus !== rawUserStatus) {
+            autoCompletedItems.push(vaultItem);
+          }
+          return vaultItem;
         });
-      if (!hasServerHomeTable && localHomeWasEmpty) {
-        state.homeTrackingHydrated = true;
+      if ((!hasServerHomeTable && localHomeWasEmpty) || homeIdsUpdatedForAutoComplete) {
+        if (!hasServerHomeTable && localHomeWasEmpty) {
+          state.homeTrackingHydrated = true;
+        }
         saveHomeTrackingIds();
       }
       saveLocalVault();
+      if (autoCompletedItems.length > 0) {
+        persistAutoCompletedVaultItems(autoCompletedItems, activeUserId).catch(() => {});
+      }
     }
 
     // Never automatically migrate guest session items into an authenticated user's account
@@ -4595,7 +4641,200 @@ async function loadCloudData(silent = false) {
         }
       })
       .catch(() => {});
+
+    // Refresh stale airing/episode metadata from AniList so finished anime auto-complete reliably
+    syncVaultMetadataAndAutoComplete().catch(() => {});
   } catch (_) {}
+}
+
+let vaultMetadataSyncInFlight = false;
+let lastVaultMetadataSyncAt = 0;
+let lastVaultMetadataSyncUserKey = '';
+
+async function persistAutoCompletedVaultItems(items, activeUserId) {
+  if (!state.session || !state.session.userId || state.session.userId !== activeUserId) return;
+  if (!Array.isArray(items) || items.length === 0) return;
+  for (const item of items) {
+    if (!state.session || state.session.userId !== activeUserId) return;
+    const aid = Number(item.animeId);
+    if (!aid) continue;
+    try {
+      await ensureCatalogAnimeSynced(item);
+      await supabaseRequest(
+        '/rest/v1/user_anime?on_conflict=user_id,anime_id',
+        'POST',
+        {
+          user_id: activeUserId,
+          anime_id: aid,
+          status: item.status,
+          episode_progress: Math.max(0, Number(item.watchedEpisodes || 0)),
+          total_episodes: item.totalEpisodes || null,
+          personal_rating: clampRating10(item.rating10),
+          review_notes: String(item.reviewNotes || '').trim().slice(0, 320),
+          is_favorite: Boolean(item.isFavorite)
+        },
+        'resolution=merge-duplicates,return=minimal'
+      );
+      if (shouldRemoveFromHome(item.status, item.mediaStatus, item.totalEpisodes, item.watchedEpisodes)) {
+        await syncRemoveFromHomeCloud(aid);
+      }
+    } catch (_) {}
+  }
+}
+
+async function syncVaultMetadataAndAutoComplete({ force = false } = {}) {
+  const userKey = state.session?.userId || (state.isGuestMode ? `guest:${state.guestId}` : '');
+  if (!userKey || !Array.isArray(state.vault) || state.vault.length === 0) return;
+  if (vaultMetadataSyncInFlight) return;
+  const now = Date.now();
+  if (!force && lastVaultMetadataSyncUserKey === userKey && now - lastVaultMetadataSyncAt < 10 * 60 * 1000) {
+    return;
+  }
+
+  const candidateIds = Array.from(
+    new Set(
+      state.vault
+        .filter((v) => {
+          if (!v || !v.animeId) return false;
+          const st = String(v.status || 'watching').trim().toLowerCase();
+          if (st === 'dropped') return false;
+          const totalEp = Number(v.totalEpisodes || 0);
+          const watchedEp = Number(v.watchedEpisodes || 0);
+          return (
+            !isOfficiallyFinished(v.mediaStatus) ||
+            totalEp <= 0 ||
+            (st !== 'completed' && totalEp > 0 && watchedEp >= totalEp)
+          );
+        })
+        .map((v) => Number(v.animeId))
+        .filter((id) => Number.isFinite(id) && id > 0)
+    )
+  );
+  if (candidateIds.length === 0) {
+    lastVaultMetadataSyncAt = now;
+    lastVaultMetadataSyncUserKey = userKey;
+    return;
+  }
+
+  vaultMetadataSyncInFlight = true;
+  try {
+    const gql = `query ($ids: [Int]) {
+      Page(page: 1, perPage: 50) {
+        media(id_in: $ids, type: ANIME) {
+          id
+          status
+          episodes
+          format
+          countryOfOrigin
+          nextAiringEpisode { airingAt episode }
+        }
+      }
+    }`;
+
+    const freshMap = new Map();
+    for (let i = 0; i < candidateIds.length; i += 50) {
+      const chunk = candidateIds.slice(i, i + 50);
+      const resp = await fetch('https://graphql.anilist.co', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: gql, variables: { ids: chunk } })
+      });
+      if (!resp.ok) continue;
+      const json = await resp.json().catch(() => null);
+      const list = json?.data?.Page?.media;
+      if (Array.isArray(list)) {
+        for (const m of list) {
+          if (m && m.id) freshMap.set(Number(m.id), m);
+        }
+      }
+    }
+
+    const currentUserKey = state.session?.userId || (state.isGuestMode ? `guest:${state.guestId}` : '');
+    if (currentUserKey !== userKey) return;
+
+    let anyVaultChanged = false;
+    let homeChanged = false;
+    const cloudSyncItems = [];
+
+    state.vault = state.vault.map((v) => {
+      if (!v || !v.animeId) return v;
+      const aid = Number(v.animeId);
+      const m = freshMap.get(aid);
+      const nextMediaStatus = m?.status ? String(m.status).toUpperCase() : v.mediaStatus || 'RELEASING';
+      const nextFmt = m?.format ? String(m.format).toUpperCase() : String(v.format || 'TV').toUpperCase();
+      const nextCountry = m?.countryOfOrigin || v.countryOfOrigin || 'JP';
+      const isDonghua = String(nextCountry).toUpperCase() === 'CN';
+      const rawEps = m?.episodes && Number(m.episodes) > 0 ? Number(m.episodes) : null;
+      const nextEpNum = m?.nextAiringEpisode?.episode || null;
+      const nextAir = m?.nextAiringEpisode?.airingAt || null;
+      const nextTotalEps =
+        nextFmt === 'MOVIE'
+          ? (rawEps || v.totalEpisodes || 1)
+          : nextMediaStatus === 'RELEASING' && isDonghua && rawEps && nextEpNum && nextEpNum > rawEps
+          ? null
+          : (rawEps || v.totalEpisodes || null);
+
+      const nextStatus = resolveAutoCompletedVaultStatus(v.status, nextMediaStatus, nextTotalEps, v.watchedEpisodes);
+      const removeFromHome = shouldRemoveFromHome(nextStatus, nextMediaStatus, nextTotalEps, v.watchedEpisodes);
+      if (removeFromHome && state.homeTrackingIds.delete(aid)) {
+        homeChanged = true;
+      }
+      const nextInHome = state.homeTrackingIds.has(aid) && !removeFromHome;
+
+      const metadataChanged =
+        nextMediaStatus !== v.mediaStatus ||
+        (nextTotalEps || null) !== (v.totalEpisodes || null) ||
+        nextStatus !== v.status ||
+        nextInHome !== Boolean(v.inHome) ||
+        (m ? (nextAir || null) !== (v.airingTimeUnix || null) || (nextEpNum || null) !== (v.nextEpisodeNumber || null) : false);
+
+      if (!metadataChanged) return v;
+      anyVaultChanged = true;
+      const updated = {
+        ...v,
+        format: nextFmt,
+        countryOfOrigin: nextCountry,
+        mediaStatus: nextMediaStatus,
+        totalEpisodes: nextTotalEps,
+        airingTimeUnix: m ? nextAir : v.airingTimeUnix,
+        nextEpisodeNumber: m ? nextEpNum : v.nextEpisodeNumber,
+        status: nextStatus,
+        inHome: nextInHome
+      };
+      if (nextStatus !== v.status || nextMediaStatus !== v.mediaStatus || (nextTotalEps || null) !== (v.totalEpisodes || null)) {
+        cloudSyncItems.push(updated);
+      }
+      if (state.detailAnime && Number(state.detailAnime.animeId) === aid) {
+        state.detailAnime = {
+          ...state.detailAnime,
+          mediaStatus: nextMediaStatus,
+          totalEpisodes: nextTotalEps,
+          status: nextStatus,
+          inHome: nextInHome
+        };
+      }
+      return updated;
+    });
+
+    lastVaultMetadataSyncAt = Date.now();
+    lastVaultMetadataSyncUserKey = userKey;
+
+    if (homeChanged) saveHomeTrackingIds();
+    if (anyVaultChanged) {
+      saveLocalVault();
+      if (state.session?.userId && cloudSyncItems.length > 0) {
+        persistAutoCompletedVaultItems(cloudSyncItems, state.session.userId).catch(() => {});
+      }
+      const typingInInput =
+        document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
+      if (!typingInInput && !state.inlineEpEdit && !state.quickEditAnime && state.communityCommentsAnimeId === null) {
+        renderApp();
+      }
+    }
+  } catch (_) {
+  } finally {
+    vaultMetadataSyncInFlight = false;
+  }
 }
 
 function isHentaiOrAdultAnime(genres, isAdult = false) {
@@ -11774,6 +12013,17 @@ async function openAnimeDetail(animeId) {
           : detailMedStatus === 'RELEASING' && detailIsDonghua && detailRawEps && detailNextEp && detailNextEp > detailRawEps
           ? null
           : (detailRawEps || existing?.totalEpisodes || null);
+      const resolvedDetailStatus = existing
+        ? resolveAutoCompletedVaultStatus(existing.status, detailMedStatus, detailTotalEps, existing.watchedEpisodes)
+        : 'watching';
+      const detailMetadataOrStatusChanged = Boolean(
+        existing &&
+          (existing.mediaStatus !== detailMedStatus ||
+            (existing.totalEpisodes || null) !== (detailTotalEps || null) ||
+            existing.status !== resolvedDetailStatus ||
+            (existing.airingTimeUnix || null) !== (m.nextAiringEpisode?.airingAt || null) ||
+            (existing.nextEpisodeNumber || null) !== (detailNextEp || null))
+      );
       state.detailAnime = {
         ...(existing || {}),
         animeId: m.id,
@@ -11796,7 +12046,7 @@ async function openAnimeDetail(animeId) {
         synopsis: (m.description || '').replace(/<[^>]+>/g, ''),
         airingTimeUnix: m.nextAiringEpisode?.airingAt || null,
         nextEpisodeNumber: detailNextEp,
-        status: existing?.status || 'watching',
+        status: resolvedDetailStatus,
         season: existing?.season || 1,
         watchedEpisodes: existing?.watchedEpisodes || 0,
         rating10: detailUserTouchedRating
@@ -11811,6 +12061,17 @@ async function openAnimeDetail(animeId) {
       };
       if (!detailUserTouchedNote && !state.detailNoteDraft && state.detailAnime.reviewNotes) {
         state.detailNoteDraft = state.detailAnime.reviewNotes;
+      }
+
+      if (detailMetadataOrStatusChanged) {
+        saveVaultEntry(state.detailAnime, {
+          removeFromHome: shouldRemoveFromHome(
+            resolvedDetailStatus,
+            detailMedStatus,
+            detailTotalEps,
+            existing?.watchedEpisodes || 0
+          )
+        }).catch(() => {});
       }
 
       // Render detail page immediately, then resolve the complete multi-season franchise chain via batched BFS
@@ -11876,10 +12137,8 @@ async function saveVaultEntry(item, opts = {}) {
   const watchedEp = Math.max(0, Number(item.watchedEpisodes ?? existing?.watchedEpisodes ?? 0));
   const mediaStatus = item.mediaStatus || existing?.mediaStatus || 'RELEASING';
 
-  // Part 2: Strict automatic completion ONLY when officially FINISHED + known total + watched >= total
-  if (shouldAutoComplete(mediaStatus, totalEp, watchedEp)) {
-    nextStatus = 'completed';
-  }
+  // Part 2: Strict automatic completion ONLY when officially FINISHED + known total + watched >= total (never override dropped)
+  nextStatus = resolveAutoCompletedVaultStatus(nextStatus, mediaStatus, totalEp, watchedEp);
 
   // Part 1, 2, 3: Determine Home membership independently
   let nextInHome = opts.addToHome === true
@@ -13906,6 +14165,18 @@ function openCommunityHubForAnime(animeId, options = {}) {
   }
 
   renderApp();
+  if (state.communityCommentsTab === 'discussion' && state.session) {
+    const discInp = document.getElementById('inp-discussion-comment');
+    if (discInp && !discInp.disabled) {
+      focusElementNoScroll(discInp);
+      requestAnimationFrame(() => {
+        if (state.communityCommentsAnimeId === aid && state.communityCommentsTab === 'discussion') {
+          const curInp = document.getElementById('inp-discussion-comment');
+          if (curInp && !curInp.disabled) focusElementNoScroll(curInp);
+        }
+      });
+    }
+  }
   EmojiCacheManager.ensureMetadata(false);
 
   if (notificationId && state.session) {
@@ -14005,6 +14276,9 @@ async function postAnimeComment() {
     state.discussion.activeReplyTarget = null;
     updateMentionDropdownDom('comment', []);
     await executeDiscordRecommendationSlashCommand(activeAnime, body, discordCmd, pickedDiscordTargets);
+    if (state.communityCommentsAnimeId !== null && state.communityCommentsTab === 'discussion') {
+      focusElementNoScroll(document.getElementById('inp-discussion-comment'));
+    }
     return;
   }
   const check = validateContentMentions(body, taggedIds.length);
@@ -14104,6 +14378,9 @@ async function postAnimeComment() {
     state.discussion.submitting = false;
     renderApp();
     scrollChatFeedSmoothly(true);
+    if (state.communityCommentsAnimeId !== null && state.communityCommentsTab === 'discussion' && state.session) {
+      focusElementNoScroll(document.getElementById('inp-discussion-comment'));
+    }
   }
 }
 
@@ -15002,7 +15279,9 @@ async function commitEpisodeProgress(animeId, targetEpisode) {
   const prevHomeHad = state.homeTrackingIds.has(aid);
   const totalEp = existing.totalEpisodes ? Number(existing.totalEpisodes) : null;
   const clamped = totalEp && totalEp > 0 ? Math.min(totalEp, Math.max(0, Number(targetEpisode))) : Math.max(0, Number(targetEpisode));
-  const autoCompleted = shouldAutoComplete(existing.mediaStatus, totalEp, clamped);
+  const autoCompleted =
+    String(existing.status || '').trim().toLowerCase() !== 'dropped' &&
+    shouldAutoComplete(existing.mediaStatus, totalEp, clamped);
   const nextStatus = autoCompleted ? 'completed' : existing.status;
   const nextInHome = autoCompleted ? false : prevHomeHad && !shouldRemoveFromHome(nextStatus, existing.mediaStatus, totalEp, clamped);
 
@@ -15028,12 +15307,33 @@ async function commitEpisodeProgress(animeId, targetEpisode) {
   }
 
   try {
+    if (autoCompleted || isOfficiallyFinished(updated.mediaStatus)) {
+      await ensureCatalogAnimeSynced(updated);
+    }
     let rpcSucceeded = false;
     try {
-      await supabaseRequest('/rest/v1/rpc/update_episode_progress', 'POST', {
+      const rpcRes = await supabaseRequest('/rest/v1/rpc/update_episode_progress', 'POST', {
         p_anime_id: aid,
         p_watched_episodes: clamped
       });
+      if (autoCompleted && rpcRes && rpcRes.status && rpcRes.status !== 'completed') {
+        await supabaseRequest(
+          '/rest/v1/user_anime?on_conflict=user_id,anime_id',
+          'POST',
+          {
+            user_id: state.session.userId,
+            anime_id: aid,
+            status: 'completed',
+            episode_progress: clamped,
+            total_episodes: totalEp || null,
+            personal_rating: clampRating10(updated.rating10),
+            review_notes: String(updated.reviewNotes || '').trim().slice(0, 320),
+            is_favorite: Boolean(updated.isFavorite)
+          },
+          'resolution=merge-duplicates,return=minimal'
+        );
+        await syncRemoveFromHomeCloud(aid);
+      }
       rpcSucceeded = true;
     } catch (rpcErr) {
       const msg = String(rpcErr?.message || '');
@@ -18072,30 +18372,19 @@ function renderAnimeDiscussionSection(anime, options = {}) {
 
               ${
                 d.activeReplyTarget
-                  ? (() => {
-                      const replyDecId = resolveAuthorEffectiveDecorationId(
-                        d.activeReplyTarget.authorUserId,
-                        d.activeReplyTarget.decorationId
-                      );
-                      const replyMode = getCommentDecorationDisplayMode();
-                      const replyPalette =
-                        replyMode !== 'CLASSIC' && replyDecId
-                          ? deriveCommentDecorationCloudPalette(replyDecId)
-                          : null;
-                      return `
-                        <div class="chat-reply-banner ${replyPalette ? 'has-reply-dec' : ''}" ${replyPalette ? `style="${replyPalette.cssVars}"` : ''}>
-                          <div class="chat-reply-banner-quote">
-                            <span>Replying to <strong>@${escapeHtml(d.activeReplyTarget.senderName)}</strong></span>
-                            ${
-                              d.activeReplyTarget.previewText || d.activeReplyTarget.stickerCode
-                                ? `<span class="chat-reply-banner-snippet">${renderQuotedPreviewContentHtml(d.activeReplyTarget.previewText, d.activeReplyTarget.stickerCode)}</span>`
-                                : ''
-                            }
-                          </div>
-                          <button type="button" class="c-micro-action" id="btn-cancel-reply-composer" style="color:var(--accent-primary);flex-shrink:0;">✕ Cancel</button>
-                        </div>
-                      `;
-                    })()
+                  ? `
+                    <div class="chat-reply-banner">
+                      <div class="chat-reply-banner-quote">
+                        <span>Replying to <strong>${escapeHtml(d.activeReplyTarget.senderName)}</strong></span>
+                        ${
+                          d.activeReplyTarget.previewText || d.activeReplyTarget.stickerCode
+                            ? `<span class="chat-reply-banner-snippet">${renderQuotedPreviewContentHtml(d.activeReplyTarget.previewText, d.activeReplyTarget.stickerCode)}</span>`
+                            : ''
+                        }
+                      </div>
+                      <button type="button" class="c-micro-action" id="btn-cancel-reply-composer" style="color:var(--accent-primary);flex-shrink:0;">✕ Cancel</button>
+                    </div>
+                  `
                   : ''
               }
 
@@ -18123,7 +18412,7 @@ function renderAnimeDiscussionSection(anime, options = {}) {
                     id="inp-discussion-comment"
                     class="chat-input"
                     rows="1"
-                    placeholder="${d.activeReplyTarget ? `Reply to @${escapeHtml(d.activeReplyTarget.senderName)}...` : 'Message...'}"
+                    placeholder="${d.activeReplyTarget ? `Reply to ${escapeHtml(d.activeReplyTarget.senderName)}...` : 'Message...'}"
                     ${d.submitting ? 'disabled' : ''}
                   >${escapeHtml(activeDraft)}</textarea>
                 </div>
@@ -20192,7 +20481,7 @@ function renderModals() {
           !isTemplateOnly && state.session
             ? `
               <button type="button" class="discussion-ctx-item" id="ctx-btn-reply">
-                <span>↩ Reply to @${escapeHtml(cm.username)}</span>
+                <span>↩ Reply to ${escapeHtml(cm.username)}</span>
               </button>
             `
             : ''
@@ -22690,6 +22979,9 @@ function bindAppEvents() {
       }
       renderApp();
       if (tab === 'discussion' && aid) {
+        if (state.session) {
+          focusElementNoScroll(document.getElementById('inp-discussion-comment'));
+        }
         if (Number(state.discussion.animeId) !== aid) {
           loadAnimeDiscussion(aid, true).then(() => applyPendingCommunityReplyTarget());
         } else {
@@ -25476,8 +25768,24 @@ appRouterBridge = {
     }
   }
 };
+state.vault = normalizeVaultAutoCompletionsLocal(state.vault);
 const pendingWebOAuthCallback = extractPendingWebOAuthCallback();
 useAndroidBack(appRouterBridge);
+if (typeof document !== 'undefined' && !window.__auLiveChatTypeToFocusBound) {
+  window.__auLiveChatTypeToFocusBound = true;
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.key.length !== 1) return;
+    if (!state.session || state.communityCommentsAnimeId === null || state.communityCommentsTab !== 'discussion') return;
+    if (isYukiModalOpen() || isCommunityBotModalOpen()) return;
+    if (state.discussion.editingCommentId || state.discussion.editingReplyId) return;
+    const active = document.activeElement;
+    if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) return;
+    const inp = document.getElementById('inp-discussion-comment');
+    if (inp && !inp.disabled) {
+      focusElementNoScroll(inp);
+    }
+  });
+}
 renderApp();
 const runPostPaintStartupFetches = async () => {
   fetchDiscoverCatalog();
@@ -25510,6 +25818,9 @@ const runPostPaintStartupFetches = async () => {
   } else {
     NativeNotificationBridge.detectActualOsPermission();
     ensureYukiInitialized(false);
+    if (state.isGuestMode && Array.isArray(state.vault) && state.vault.length > 0) {
+      syncVaultMetadataAndAutoComplete().catch(() => {});
+    }
   }
 };
 if (typeof window.requestAnimationFrame === 'function') {

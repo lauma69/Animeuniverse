@@ -1595,10 +1595,26 @@ class SupabaseDatabaseService {
                         val a = row.optJSONObject("anime") ?: continue
                         val animeId = a.getInt("anilist_id")
                         val statusStr = row.optString("status", "plan_to_watch")
-                        val watchStatus = WatchStatus.fromDbValue(statusStr)
+                        val rawWatchStatus = WatchStatus.fromDbValue(statusStr)
                         val officialStatus = a.optString("status", "RELEASING")
-                        val totalEps = if (a.isNull("episodes")) null else a.optInt("episodes")
+                        val totalEps = when {
+                            !a.isNull("episodes") && a.optInt("episodes", 0) > 0 -> a.optInt("episodes")
+                            !row.isNull("total_episodes") && row.optInt("total_episodes", 0) > 0 -> row.optInt("total_episodes")
+                            else -> null
+                        }
                         val progress = row.optInt("episode_progress", 0)
+                        val watchStatus = if (
+                            rawWatchStatus != WatchStatus.DROPPED &&
+                            com.example.model.ProgressRules.shouldAutoComplete(
+                                officialStatus = officialStatus,
+                                totalEpisodes = totalEps,
+                                watchedEpisodes = progress
+                            )
+                        ) {
+                            WatchStatus.COMPLETED
+                        } else {
+                            rawWatchStatus
+                        }
                         val personalRating = if (row.isNull("personal_rating")) null else kotlin.math.round(row.optDouble("personal_rating") * 10.0).toInt()
                         val genresArr = a.optJSONArray("genres")
                         val genres = buildList {
