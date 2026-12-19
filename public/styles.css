@@ -12513,231 +12513,173 @@ body.livtrak-modal-open {
   }
 }
 
-/* ── Yuki Discord Integration Card (Account Settings) ─────────────────────── */
-.yuki-discord-card {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-top: 14px;
+/* ── Special Discord Invitation & Linking Flow Inside Yuki Chat ───────────── */
+.yuki-bubble-bot.is-discord-invite {
+  border: 1px solid rgba(88, 101, 242, 0.45);
+  background: linear-gradient(135deg, rgba(88, 101, 242, 0.16), rgba(20, 22, 34, 0.92));
+  box-shadow: 0 8px 26px rgba(88, 101, 242, 0.14);
 }
-.yuki-discord-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.yuki-discord-title-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-.yuki-discord-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+.yuki-discord-invite-tag {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  background: rgba(88, 101, 242, 0.16);
-  color: #8b96ff;
-  flex-shrink: 0;
-}
-.yuki-discord-badge {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  padding: 5px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
-  color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.04);
-}
-.yuki-discord-badge.is-connected {
-  color: #4ade80;
-  border-color: rgba(74, 222, 128, 0.35);
-  background: rgba(74, 222, 128, 0.12);
-}
-.yuki-discord-badge.is-pending {
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.35);
-  background: rgba(251, 191, 36, 0.12);
-}
-.yuki-discord-desc,
-.yuki-discord-muted {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.45;
-  margin: 0;
-}
-.yuki-discord-banner {
-  font-size: 12.5px;
-  line-height: 1.4;
-  padding: 9px 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-}
-.yuki-discord-banner.is-ok {
-  color: #4ade80;
-  background: rgba(74, 222, 128, 0.1);
-  border-color: rgba(74, 222, 128, 0.28);
-}
-.yuki-discord-banner.is-err {
-  color: #f87171;
-  background: rgba(248, 113, 113, 0.1);
-  border-color: rgba(248, 113, 113, 0.28);
-}
-.yuki-discord-banner.is-warn {
-  color: #fbbf24;
-  background: rgba(251, 191, 36, 0.1);
-  border-color: rgba(251, 191, 36, 0.28);
-}
-.yuki-discord-field {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
-}
-.yuki-discord-label {
-  font-size: 11.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
-}
-.yuki-discord-row {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
-  flex-wrap: wrap;
-}
-.yuki-discord-input {
-  flex: 1 1 180px;
-  min-width: 0;
-  height: 42px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-primary);
-  font-size: 13.5px;
-  outline: none;
-}
-.yuki-discord-input:focus {
-  border-color: var(--accent-primary, #f4c95d);
-}
-.yuki-discord-code-input {
-  letter-spacing: 0.22em;
-  font-weight: 700;
-  font-size: 16px;
-  text-align: center;
-  max-width: 180px;
-}
-.yuki-discord-divider {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #a5b4fc;
+  margin-bottom: 6px;
+}
+.yuki-discord-invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.yuki-discord-btn-connect {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 15px;
+  border-radius: 999px;
+  border: 1px solid rgba(129, 140, 248, 0.55);
+  background: linear-gradient(135deg, #5865f2, #4752c4);
+  color: #ffffff;
+  font-size: 13px;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+.yuki-discord-btn-connect:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+.yuki-discord-btn-connect:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.yuki-discord-btn-decline {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 15px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.yuki-discord-btn-decline:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+}
+.yuki-discord-status-note {
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #a5b4fc;
+}
+.yuki-discord-status-note.is-done {
+  color: #4ade80;
+}
+.yuki-discord-status-note.is-muted {
   color: var(--text-muted, var(--text-secondary));
 }
-.yuki-discord-divider::before,
-.yuki-discord-divider::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: var(--border-subtle, rgba(255, 255, 255, 0.1));
-}
-.yuki-discord-results {
+.yuki-discord-account-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
+  margin-top: 8px;
+  max-width: 340px;
 }
-.yuki-discord-member-row {
+.yuki-discord-account-btn {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-  background: rgba(255, 255, 255, 0.03);
+  min-height: 48px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(88, 101, 242, 0.34);
+  background: rgba(88, 101, 242, 0.09);
   color: var(--text-primary);
   cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
-.yuki-discord-member-row:hover {
-  border-color: var(--accent-primary, #f4c95d);
-  background: rgba(255, 255, 255, 0.06);
+.yuki-discord-account-btn:hover:not(:disabled) {
+  border-color: rgba(129, 140, 248, 0.72);
+  background: rgba(88, 101, 242, 0.18);
 }
-.yuki-discord-pick-tag {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--accent-primary, #f4c95d);
-  flex-shrink: 0;
+.yuki-discord-account-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
-.yuki-discord-profile-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-  background: rgba(255, 255, 255, 0.03);
-}
-.yuki-discord-avatar {
-  width: 42px;
-  height: 42px;
-  border-radius: 50%;
-  object-fit: cover;
-  flex-shrink: 0;
-}
-.yuki-discord-avatar-sm {
+.yuki-discord-account-avatar {
   width: 32px;
   height: 32px;
   border-radius: 50%;
   object-fit: cover;
   flex-shrink: 0;
 }
-.yuki-discord-avatar-fallback {
+.yuki-discord-account-avatar-fb {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(88, 101, 242, 0.2);
-  color: #8b96ff;
+  background: rgba(88, 101, 242, 0.28);
+  color: #c7d2fe;
+  flex-shrink: 0;
 }
-.yuki-discord-name {
-  font-weight: 600;
-  font-size: 14.5px;
+.yuki-discord-account-name {
+  font-size: 13.5px;
+  font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.yuki-discord-toggle-row {
+.yuki-discord-account-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.yuki-discord-select-pill {
+  font-size: 11px;
+  font-weight: 700;
+  color: #a5b4fc;
+  flex-shrink: 0;
+}
+.yuki-discord-flow-chips {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
-  background: rgba(255, 255, 255, 0.02);
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 8px;
+}
+.yuki-discord-flow-chip {
+  min-height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
 }
-.yuki-discord-toggle-title {
-  font-weight: 600;
-  font-size: 13.5px;
-  color: var(--text-primary);
+.yuki-discord-flow-chip:hover:not(:disabled) {
+  border-color: var(--accent-primary, #f4c95d);
 }
-.yuki-discord-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+.yuki-discord-flow-chip.is-danger {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.08);
 }
-.yuki-discord-btn-danger {
-  color: #f87171 !important;
-  border-color: rgba(248, 113, 113, 0.35) !important;
-}
+

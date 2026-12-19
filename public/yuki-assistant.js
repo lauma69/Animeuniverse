@@ -23,6 +23,12 @@ const YUKI_PROXY_TIMEOUT_MS = 28000;
 const YUKI_MAX_PERSISTED_MESSAGES = 40;
 const YUKI_BUCKETS = ['yuki_bot_emojis', 'yuki-bot-emojis'];
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
+const YUKI_DISCORD_INVITE_KEY = 'au_yuki_discord_invite_v1';
+const YUKI_DISCORD_INVITE_MESSAGE = "H-Hey! Do you have Discord? I can send your anime episode reminders there. It's not like I'm worried you'll miss your favourite anime or anything! 💢";
+const YUKI_DISCORD_INVITE_DELAY_MS = 1800;
+const YUKI_DISCORD_IDLE_AFTER_SEND_MS = 15000;
+const YUKI_DISCORD_INVITE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+const YUKI_DISCORD_AVATAR_RE = /^https:\/\/cdn\.discordapp\.com\/avatars\/[0-9]{15,22}\/[a-zA-Z0-9_-]+\.(?:png|webp|jpg|jpeg)(?:\?size=\d+)?$/;
 
 const FALLBACK_ASSETS = {
   neutral: '/assets/aistudio/what_d40199d3.png',
@@ -128,7 +134,9 @@ const DEFAULT_SETTINGS = {
   quiet_hours_end: 8,
   animate_expressions: true,
   personality_intensity: 'classic',
-  preferred_language: ''
+  preferred_language: '',
+  discord_invites_enabled: true,
+  discord_invite_dismissed: false
 };
 
 const YUKI_LANGUAGE_PRESETS = [
@@ -525,13 +533,51 @@ function getScopedStorageKey(baseKey, userId = getActiveYukiUserId()) {
   return cleanId ? `${baseKey}:${cleanId}` : `${baseKey}:guest`;
 }
 
+function readDiscordInviteFlags(userId = getActiveYukiUserId()) {
+  try {
+    const raw = safeStorageGet(getScopedStorageKey(YUKI_DISCORD_INVITE_KEY, userId));
+    const parsed = raw ? JSON.parse(raw) : null;
+    return {
+      dismissed: Boolean(parsed?.dismissed),
+      disabled: Boolean(parsed?.disabled),
+      lastShownAt: Number(parsed?.lastShownAt || 0) || 0,
+      linkedKnown: Boolean(parsed?.linkedKnown)
+    };
+  } catch {
+    return { dismissed: false, disabled: false, lastShownAt: 0, linkedKnown: false };
+  }
+}
+
+function writeDiscordInviteFlags(patch = {}, userId = getActiveYukiUserId()) {
+  const next = { ...readDiscordInviteFlags(userId), ...patch };
+  try {
+    safeStorageSet(getScopedStorageKey(YUKI_DISCORD_INVITE_KEY, userId), JSON.stringify(next));
+  } catch (_) {}
+  return next;
+}
+
+function safeDiscordAvatarUrl(url) {
+  const clean = String(url || '').trim();
+  return YUKI_DISCORD_AVATAR_RE.test(clean) ? clean : '';
+}
+
 function readLocalSettings(userId = getActiveYukiUserId()) {
+  const flags = readDiscordInviteFlags(userId);
   try {
     const raw = safeStorageGet(getScopedStorageKey(YUKI_SETTINGS_LOCAL_KEY, userId));
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) || {}) };
+    const parsed = raw ? JSON.parse(raw) || {} : {};
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      discord_invites_enabled: flags.disabled ? false : (parsed.discord_invites_enabled !== false),
+      discord_invite_dismissed: flags.dismissed || Boolean(parsed.discord_invite_dismissed)
+    };
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return {
+      ...DEFAULT_SETTINGS,
+      discord_invites_enabled: !flags.disabled,
+      discord_invite_dismissed: flags.dismissed
+    };
   }
 }
 
@@ -539,6 +585,32 @@ function writeLocalSettings(settings, userId = getActiveYukiUserId()) {
   try {
     safeStorageSet(getScopedStorageKey(YUKI_SETTINGS_LOCAL_KEY, userId), JSON.stringify(settings));
   } catch (_) {}
+}
+
+function sanitizeDiscordCandidates(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((c) => c && /^\d{15,22}$/.test(String(c.id || '').trim()))
+    .slice(0, 8)
+    .map((c) => ({
+      id: String(c.id).trim(),
+      username: String(c.username || '').slice(0, 64),
+      display_name: String(c.display_name || c.username || 'Discord User').slice(0, 64),
+      avatar_url: safeDiscordAvatarUrl(c.avatar_url) || null,
+      guild_name: String(c.guild_name || '').slice(0, 80)
+    }));
+}
+
+function sanitizeDiscordFlowChips(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((c) => c && typeof c.action === 'string' && typeof c.label === 'string')
+    .slice(0, 4)
+    .map((c) => ({
+      action: String(c.action).slice(0, 32),
+      label: String(c.label).slice(0, 40),
+      danger: Boolean(c.danger)
+    }));
 }
 
 function readPersistedChatMessages(userId = getActiveYukiUserId()) {
@@ -564,7 +636,14 @@ function readPersistedChatMessages(userId = getActiveYukiUserId()) {
         animeCards: Array.isArray(m.animeCards) ? m.animeCards : [],
         proposedAction: m.proposedAction || null,
         isProactive: Boolean(m.isProactive),
-        showLanguagePicker: Boolean(m.showLanguagePicker)
+        showLanguagePicker: Boolean(m.showLanguagePicker),
+        discordInvite:
+          m.discordInvite && typeof m.discordInvite === 'object'
+            ? { state: ['pending', 'accepted', 'declined', 'linked'].includes(m.discordInvite.state) ? m.discordInvite.state : 'pending' }
+            : null,
+        discordCandidates: sanitizeDiscordCandidates(m.discordCandidates),
+        discordCandidatesResolved: Boolean(m.discordCandidatesResolved),
+        discordFlowChips: sanitizeDiscordFlowChips(m.discordFlowChips)
       }));
   } catch {
     return [];
@@ -587,7 +666,11 @@ function persistChatMessages(messages, userId = getActiveYukiUserId()) {
       animeCards: Array.isArray(m.animeCards) ? m.animeCards : [],
       proposedAction: m.proposedAction || null,
       isProactive: Boolean(m.isProactive),
-      showLanguagePicker: Boolean(m.showLanguagePicker)
+      showLanguagePicker: Boolean(m.showLanguagePicker),
+      discordInvite: m.discordInvite ? { state: m.discordInvite.state } : null,
+      discordCandidates: sanitizeDiscordCandidates(m.discordCandidates),
+      discordCandidatesResolved: Boolean(m.discordCandidatesResolved),
+      discordFlowChips: sanitizeDiscordFlowChips(m.discordFlowChips)
     }));
     safeStorageSet(getScopedStorageKey(YUKI_CHAT_HISTORY_KEY, userId), JSON.stringify(compact));
   } catch (_) {}
@@ -1228,7 +1311,21 @@ export const yukiStore = {
   initializedForUserId: null,
   checkedProactiveThisSession: false,
   bridge: null,
-  messages: initialMessages
+  messages: initialMessages,
+  discordFlow: {
+    step: 'idle',
+    busy: false,
+    linked: null,
+    link: null,
+    botConfigured: null,
+    candidates: [],
+    selected: null,
+    expiresAt: null,
+    statusCheckedForUserId: '',
+    inviteShownThisSession: false,
+    checkInFlight: false,
+    timerId: null
+  }
 };
 
 function recordPickedExpression(id) {
@@ -1367,6 +1464,21 @@ export function resetYukiUserSessionState(nextUserId = null) {
   yukiStore.isSending = false;
   yukiStore.lastSentText = '';
   yukiStore.lastSentAt = 0;
+  clearYukiDiscordInviteTimer();
+  yukiStore.discordFlow = {
+    step: 'idle',
+    busy: false,
+    linked: null,
+    link: null,
+    botConfigured: null,
+    candidates: [],
+    selected: null,
+    expiresAt: null,
+    statusCheckedForUserId: '',
+    inviteShownThisSession: false,
+    checkInFlight: false,
+    timerId: null
+  };
   yukiStore.memory = normalizeStructuredMemory(DEFAULT_MEMORY);
   const nextSettings = readLocalSettings(cleanId || '');
   yukiStore.settings = nextSettings;
@@ -1635,10 +1747,13 @@ export function ensureYukiInitialized(force = false) {
           if (data?.user_settings) {
             const prevLang = normalizeYukiLanguage(yukiStore.settings.preferred_language);
             const remoteLang = normalizeYukiLanguage(data.user_settings.preferred_language);
+            const discordFlags = readDiscordInviteFlags();
             yukiStore.settings = {
               ...DEFAULT_SETTINGS,
               ...data.user_settings,
-              preferred_language: remoteLang || prevLang
+              preferred_language: remoteLang || prevLang,
+              discord_invites_enabled: discordFlags.disabled ? false : (data.user_settings.discord_invites_enabled !== false && yukiStore.settings.discord_invites_enabled !== false),
+              discord_invite_dismissed: discordFlags.dismissed || Boolean(data.user_settings.discord_invite_dismissed) || Boolean(yukiStore.settings.discord_invite_dismissed)
             };
             writeLocalSettings(yukiStore.settings);
           }
@@ -3331,6 +3446,754 @@ async function refreshYukiMemoryFromServer() {
   } catch (_) {}
 }
 
+// ============================================================================
+// YUKI IN-CHAT DISCORD INVITATION & VERIFICATION FLOW
+// Reuses existing `yuki-discord-link` Edge Function, Yuki chat UI & memory.
+// ============================================================================
+
+function clearYukiDiscordInviteTimer() {
+  const tid = yukiStore?.discordFlow?.timerId;
+  if (tid) {
+    try { clearTimeout(tid); } catch (_) {}
+    yukiStore.discordFlow.timerId = null;
+  }
+}
+
+function getBrowserTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+function isYukiDiscordConnectIntent(text) {
+  const s = String(text || '').trim().toLowerCase();
+  if (!s) return false;
+  return /\b(link|connect|setup|set up|pair|bind|enable|add)\s+(my\s+|a\s+)?discord\b/.test(s) ||
+    /\bdiscord\s+(link|connect|connection|reminders|setup|verify|verification)\b/.test(s) ||
+    /^(discord\s+link|link\s+discord|connect\s+discord)$/.test(s);
+}
+
+function isYukiDiscordUnlinkIntent(text) {
+  const s = String(text || '').trim().toLowerCase();
+  return /\b(unlink|disconnect|remove)\s+(my\s+)?discord\b/.test(s);
+}
+
+function isYukiDiscordDisableInvitesIntent(text) {
+  const s = String(text || '').trim().toLowerCase();
+  return /\b(disable|stop|turn off|mute|hide)\s+(discord\s+)?(invites?|invitations?|asking about discord)\b/.test(s) ||
+    /\bno\s+more\s+discord\s+(invites?|invitations?)\b/.test(s);
+}
+
+function isYukiDiscordCancelIntent(text) {
+  const s = String(text || '').trim().toLowerCase().replace(/[.!?]+$/g, '');
+  return /^(cancel|never\s?mind|nevermind|stop|nah|exit|quit|skip|abort|forget it|not now)$/.test(s);
+}
+
+function shouldSuppressDiscordInviteForFlags(flags, settings, linked) {
+  if (linked === true || flags?.linkedKnown) return true;
+  if (settings?.discord_invites_enabled === false || flags?.disabled) return true;
+  if (settings?.discord_invite_dismissed === true || flags?.dismissed) return true;
+  if (flags?.lastShownAt && Date.now() - Number(flags.lastShownAt) < YUKI_DISCORD_INVITE_COOLDOWN_MS) return true;
+  return false;
+}
+
+function pushYukiDiscordBotMessage({
+  idPrefix = 'yuki_disc',
+  text,
+  emotion = 'curious',
+  discordInvite = null,
+  discordCandidates = [],
+  discordFlowChips = []
+} = {}) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return null;
+  const em = normalizeEmotion(emotion);
+  const picked = pickExpressionForConversation('discord', cleanText, em);
+  yukiStore.emotion = em;
+  yukiStore.expressionId = picked.id;
+  yukiStore.expressionUrl = picked.url;
+  const msg = {
+    id: `${idPrefix}_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    isUser: false,
+    text: cleanText,
+    emotion: em,
+    expressionId: picked.id,
+    expressionUrl: picked.url,
+    showExpression: false,
+    inlineEmojis: {},
+    spoilerWarning: false,
+    spoilerRevealed: true,
+    animeCards: [],
+    proposedAction: null,
+    isProactive: false,
+    showLanguagePicker: false,
+    discordInvite: discordInvite ? { state: discordInvite.state || 'pending' } : null,
+    discordCandidates: sanitizeDiscordCandidates(discordCandidates),
+    discordCandidatesResolved: false,
+    discordFlowChips: sanitizeDiscordFlowChips(discordFlowChips)
+  };
+  yukiStore.messages.push(msg);
+  persistChatMessages(yukiStore.messages);
+  syncYukiModalDom();
+  return msg;
+}
+
+function resolveOpenDiscordInviteMessages(nextState) {
+  let changed = false;
+  yukiStore.messages = yukiStore.messages.map((m) => {
+    if (m.discordInvite && m.discordInvite.state === 'pending') {
+      changed = true;
+      return { ...m, discordInvite: { state: nextState } };
+    }
+    return m;
+  });
+  if (changed) persistChatMessages(yukiStore.messages);
+}
+
+function resolveOpenDiscordCandidateLists() {
+  let changed = false;
+  yukiStore.messages = yukiStore.messages.map((m) => {
+    if (Array.isArray(m.discordCandidates) && m.discordCandidates.length && !m.discordCandidatesResolved) {
+      changed = true;
+      return { ...m, discordCandidatesResolved: true };
+    }
+    if (Array.isArray(m.discordFlowChips) && m.discordFlowChips.length) {
+      changed = true;
+      return { ...m, discordFlowChips: [] };
+    }
+    return m;
+  });
+  if (changed) persistChatMessages(yukiStore.messages);
+}
+
+async function callYukiDiscordLink(payload) {
+  const bridge = yukiStore.bridge;
+  let session = bridge?.getSession?.();
+  if (!session?.accessToken) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', error: 'Sign in first so I can link Discord to your Anime Universe account.' };
+  }
+  const baseUrl = String(bridge.getBaseUrl?.() || '').replace(/\/+$/, '');
+  const anonKey = bridge.getAnonKey?.() || '';
+  if (!baseUrl) {
+    return { ok: false, status: 500, error: 'Connection URL is unavailable right now.' };
+  }
+  if (!isBrowserOnline()) {
+    return { ok: false, status: 0, code: 'OFFLINE', error: "You're offline right now—try again once you're back online." };
+  }
+
+  let refreshedOnce = false;
+  while (true) {
+    try {
+      const res = await fetchWithTimeout(
+        `${baseUrl}/functions/v1/yuki-discord-link`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: anonKey,
+            Authorization: `Bearer ${session.accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(payload || { action: 'status' })
+        },
+        YUKI_EDGE_TIMEOUT_MS
+      );
+      if (res.status === 401 && !refreshedOnce && typeof bridge?.refreshSession === 'function') {
+        refreshedOnce = true;
+        try {
+          await bridge.refreshSession();
+          session = bridge.getSession?.();
+          if (session?.accessToken) continue;
+        } catch (_) {}
+      }
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || 'REQUEST_FAILED',
+          error: data?.error || 'Could not reach Discord verification right now.',
+          data
+        };
+      }
+      return data;
+    } catch (_) {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: 'Network timed out while talking to Discord. Try again in a moment!' };
+    }
+  }
+}
+
+function scheduleYukiDiscordInvitationCheck() {
+  clearYukiDiscordInviteTimer();
+  const df = yukiStore.discordFlow;
+  if (!yukiStore.isOpen || df.inviteShownThisSession || df.checkInFlight || df.step !== 'idle') return;
+  const session = yukiStore.bridge?.getSession?.();
+  if (!session?.accessToken || !yukiStore.settings.enabled || !isBrowserOnline()) return;
+
+  const flags = readDiscordInviteFlags(session.userId);
+  if (shouldSuppressDiscordInviteForFlags(flags, yukiStore.settings, df.linked)) return;
+  if (yukiStore.messages.some((m) => m.discordInvite)) return;
+
+  df.timerId = setTimeout(() => {
+    df.timerId = null;
+    maybeShowYukiDiscordInvitation();
+  }, YUKI_DISCORD_INVITE_DELAY_MS);
+}
+
+async function maybeShowYukiDiscordInvitation() {
+  const df = yukiStore.discordFlow;
+  if (!yukiStore.isOpen || yukiStore.isSending || df.inviteShownThisSession || df.checkInFlight || df.step !== 'idle') return;
+  const session = yukiStore.bridge?.getSession?.();
+  if (!session?.accessToken || !yukiStore.settings.enabled || !isBrowserOnline()) return;
+
+  // Do not interrupt active conversations or typing
+  if (yukiStore.lastSentAt && Date.now() - yukiStore.lastSentAt < YUKI_DISCORD_IDLE_AFTER_SEND_MS) return;
+  if (typeof document !== 'undefined') {
+    const input = document.getElementById('yuki-input');
+    if (input && input.value && input.value.trim().length > 0) return;
+  }
+
+  const flags = readDiscordInviteFlags(session.userId);
+  if (shouldSuppressDiscordInviteForFlags(flags, yukiStore.settings, df.linked)) return;
+  if (yukiStore.messages.some((m) => m.discordInvite)) return;
+
+  df.checkInFlight = true;
+  try {
+    const statusRes = await callYukiDiscordLink({ action: 'status' });
+    if (!statusRes.ok) return;
+    df.statusCheckedForUserId = session.userId;
+    df.botConfigured = statusRes.bot_configured !== false;
+    df.linked = Boolean(statusRes.linked);
+    df.link = statusRes.link || null;
+    if (statusRes.linked) {
+      writeDiscordInviteFlags({ linkedKnown: true }, session.userId);
+      return;
+    }
+    if (!df.botConfigured) return;
+
+    // Re-check calm conditions after network call
+    if (!yukiStore.isOpen || yukiStore.isSending || df.step !== 'idle') return;
+    if (yukiStore.lastSentAt && Date.now() - yukiStore.lastSentAt < YUKI_DISCORD_IDLE_AFTER_SEND_MS) return;
+    if (typeof document !== 'undefined') {
+      const input = document.getElementById('yuki-input');
+      if (input && input.value && input.value.trim().length > 0) return;
+    }
+    const latestFlags = readDiscordInviteFlags(session.userId);
+    if (shouldSuppressDiscordInviteForFlags(latestFlags, yukiStore.settings, df.linked)) return;
+    if (yukiStore.messages.some((m) => m.discordInvite)) return;
+
+    df.inviteShownThisSession = true;
+    writeDiscordInviteFlags({ lastShownAt: Date.now() }, session.userId);
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_invite',
+      text: YUKI_DISCORD_INVITE_MESSAGE,
+      emotion: 'tsundere',
+      discordInvite: { state: 'pending' }
+    });
+  } finally {
+    df.checkInFlight = false;
+  }
+}
+
+async function handleYukiDiscordConnectClick(msgId) {
+  clearYukiDiscordInviteTimer();
+  yukiStore.messages = yukiStore.messages.map((m) =>
+    m.id === msgId && m.discordInvite ? { ...m, discordInvite: { state: 'accepted' } } : m
+  );
+  persistChatMessages(yukiStore.messages);
+  yukiStore.messages.push({
+    id: `u_disc_yes_${Date.now()}`,
+    isUser: true,
+    text: 'Connect Discord'
+  });
+  persistChatMessages(yukiStore.messages);
+  syncYukiModalDom();
+  await startYukiDiscordLinkFlow();
+}
+
+function handleYukiDiscordDeclineClick(msgId) {
+  clearYukiDiscordInviteTimer();
+  const userId = getActiveYukiUserId();
+  yukiStore.messages = yukiStore.messages.map((m) =>
+    m.id === msgId && m.discordInvite ? { ...m, discordInvite: { state: 'declined' } } : m
+  );
+  writeDiscordInviteFlags({ dismissed: true }, userId);
+  yukiStore.settings = { ...yukiStore.settings, discord_invite_dismissed: true };
+  writeLocalSettings(yukiStore.settings, userId);
+  yukiStore.discordFlow.step = 'idle';
+  yukiStore.messages.push({
+    id: `u_disc_no_${Date.now()}`,
+    isUser: true,
+    text: 'No thanks'
+  });
+  persistChatMessages(yukiStore.messages);
+  pushYukiDiscordBotMessage({
+    idPrefix: 'yuki_disc_declined',
+    text: `F-Fine, whatever! I won't bug you about it again. If you ever change your mind, just tell me "Link my Discord", okay?`,
+    emotion: 'tsundere'
+  });
+  // Persist preference silently to server settings too (best effort)
+  updateYukiSettings({ discord_invite_dismissed: true }).catch(() => {});
+}
+
+async function startYukiDiscordLinkFlow() {
+  clearYukiDiscordInviteTimer();
+  resolveOpenDiscordCandidateLists();
+  const df = yukiStore.discordFlow;
+  const session = yukiStore.bridge?.getSession?.();
+  if (!session?.accessToken) {
+    df.step = 'idle';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_auth',
+      text: 'Sign in to your Anime Universe account first, then tell me "Link my Discord" and I will connect it for you!',
+      emotion: 'curious'
+    });
+    return;
+  }
+
+  yukiStore.isSending = true;
+  syncYukiModalDom();
+  let statusRes;
+  try {
+    statusRes = await callYukiDiscordLink({ action: 'status' });
+  } finally {
+    yukiStore.isSending = false;
+  }
+
+  if (!statusRes.ok) {
+    df.step = 'idle';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_err',
+      text: statusRes.error || 'Could not check your Discord link status right now. Try again in a bit!',
+      emotion: 'worried'
+    });
+    return;
+  }
+
+  df.statusCheckedForUserId = session.userId;
+  df.botConfigured = statusRes.bot_configured !== false;
+  df.linked = Boolean(statusRes.linked);
+  df.link = statusRes.link || null;
+
+  if (statusRes.linked && statusRes.link) {
+    writeDiscordInviteFlags({ linkedKnown: true }, session.userId);
+    resolveOpenDiscordInviteMessages('linked');
+    const handle = statusRes.link.discord_display_name || statusRes.link.discord_username || 'your Discord';
+    const remOn = statusRes.link.reminders_enabled !== false;
+    df.step = 'idle';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_already',
+      text: `You're already linked to ${handle} (@${statusRes.link.discord_username || 'discord'})! Episode reminders are currently ${remOn ? 'ON' : 'OFF'}.`,
+      emotion: 'smug',
+      discordFlowChips: [
+        { action: 'toggle_reminders', label: remOn ? 'Pause Reminders' : 'Resume Reminders' },
+        { action: 'unlink', label: 'Unlink Discord', danger: true }
+      ]
+    });
+    return;
+  }
+
+  if (!df.botConfigured) {
+    df.step = 'idle';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_unconf',
+      text: "My Discord bot isn't configured on the server yet—once it's ready, say \"Link my Discord\" and we'll finish setting it up!",
+      emotion: 'thinking'
+    });
+    return;
+  }
+
+  df.step = 'awaiting_username';
+  df.candidates = [];
+  df.selected = null;
+  pushYukiDiscordBotMessage({
+    idPrefix: 'yuki_disc_ask_user',
+    text: "Alright! What's your Discord username? (Make sure we share a Discord server so I can find you—or paste your numeric Discord User ID.)",
+    emotion: 'happy',
+    discordFlowChips: [{ action: 'cancel', label: 'Cancel' }]
+  });
+}
+
+async function sendYukiDiscordOtp(discordUserId, displayMeta = null) {
+  const df = yukiStore.discordFlow;
+  resolveOpenDiscordCandidateLists();
+  yukiStore.isSending = true;
+  df.busy = true;
+  syncYukiModalDom();
+  let res;
+  try {
+    res = await callYukiDiscordLink({ action: 'request_code', discord_user_id: discordUserId });
+  } finally {
+    yukiStore.isSending = false;
+    df.busy = false;
+  }
+
+  if (!res.ok) {
+    df.step = 'awaiting_username';
+    const hint =
+      res.code === 'DMS_CLOSED'
+        ? 'Looks like your DMs are closed! Open "Allow direct messages from server members" in Discord Privacy settings, then try again.'
+        : res.error || "Couldn't send the verification DM. Double-check the account and try again.";
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_dm_fail',
+      text: hint,
+      emotion: 'worried',
+      discordFlowChips: [
+        { action: 'retry_search', label: 'Try Another Username' },
+        { action: 'cancel', label: 'Cancel' }
+      ]
+    });
+    return;
+  }
+
+  const pv = res.pending_verification || {};
+  const label = pv.discord_display_name || displayMeta?.display_name || pv.discord_username || displayMeta?.username || 'your Discord';
+  const username = pv.discord_username || displayMeta?.username || '';
+  df.selected = { id: discordUserId, display_name: label, username };
+  df.expiresAt = pv.expires_at || null;
+  df.step = 'awaiting_otp';
+
+  pushYukiDiscordBotMessage({
+    idPrefix: 'yuki_disc_otp_sent',
+    text: `I just DMed a 6-digit verification code to ${label}${username ? ` (@${username})` : ''}! Type the code right here in chat—it expires in 5 minutes.`,
+    emotion: 'excited',
+    discordFlowChips: [
+      { action: 'resend_otp', label: 'Resend Code' },
+      { action: 'cancel', label: 'Cancel' }
+    ]
+  });
+}
+
+async function handleYukiDiscordCandidateSelect(msgId, idx) {
+  const df = yukiStore.discordFlow;
+  if (df.busy) return;
+  const msg = yukiStore.messages.find((m) => m.id === msgId);
+  const candidate = msg?.discordCandidates?.[idx];
+  if (!candidate?.id) return;
+
+  yukiStore.messages.push({
+    id: `u_disc_pick_${Date.now()}`,
+    isUser: true,
+    text: `${candidate.display_name || candidate.username}${candidate.username ? ` (@${candidate.username})` : ''}`
+  });
+  persistChatMessages(yukiStore.messages);
+  syncYukiModalDom();
+  await sendYukiDiscordOtp(candidate.id, candidate);
+}
+
+async function handleYukiDiscordChipClick(action) {
+  const df = yukiStore.discordFlow;
+  if (df.busy) return;
+  resolveOpenDiscordCandidateLists();
+
+  if (action === 'cancel') {
+    df.step = 'idle';
+    df.candidates = [];
+    df.selected = null;
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_cancelled',
+      text: 'Okay, cancelled! Just say "Link my Discord" whenever you feel like finishing it.',
+      emotion: 'neutral'
+    });
+    return;
+  }
+
+  if (action === 'retry_search') {
+    df.step = 'awaiting_username';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_retry',
+      text: 'Drop your Discord username (or numeric User ID) and I will search again!',
+      emotion: 'curious',
+      discordFlowChips: [{ action: 'cancel', label: 'Cancel' }]
+    });
+    return;
+  }
+
+  if (action === 'resend_otp' && df.selected?.id) {
+    await sendYukiDiscordOtp(df.selected.id, df.selected);
+    return;
+  }
+
+  if (action === 'toggle_reminders') {
+    const nextEnabled = df.link ? df.link.reminders_enabled === false : true;
+    yukiStore.isSending = true;
+    syncYukiModalDom();
+    let res;
+    try {
+      res = await callYukiDiscordLink({ action: 'update_prefs', reminders_enabled: nextEnabled });
+    } finally {
+      yukiStore.isSending = false;
+    }
+    if (res.ok && res.link) {
+      df.link = res.link;
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_pref',
+        text: nextEnabled
+          ? "Got it! I'll keep DMing your episode reminders on Discord. Don't fall behind!"
+          : 'Okay, paused your Discord episode reminders for now.',
+        emotion: nextEnabled ? 'happy' : 'neutral',
+        discordFlowChips: [
+          { action: 'toggle_reminders', label: nextEnabled ? 'Pause Reminders' : 'Resume Reminders' },
+          { action: 'unlink', label: 'Unlink Discord', danger: true }
+        ]
+      });
+    } else {
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_pref_err',
+        text: res.error || "Couldn't update your Discord reminder setting right now.",
+        emotion: 'worried'
+      });
+    }
+    return;
+  }
+
+  if (action === 'unlink') {
+    df.step = 'confirm_unlink';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_unlink_ask',
+      text: 'Are you sure you want to unlink Discord from your Anime Universe account? I will stop sending episode reminders there.',
+      emotion: 'sad',
+      discordFlowChips: [
+        { action: 'confirm_unlink', label: 'Confirm Unlink', danger: true },
+        { action: 'cancel', label: 'Keep Linked' }
+      ]
+    });
+    return;
+  }
+
+  if (action === 'confirm_unlink') {
+    yukiStore.isSending = true;
+    syncYukiModalDom();
+    let res;
+    try {
+      res = await callYukiDiscordLink({ action: 'unlink' });
+    } finally {
+      yukiStore.isSending = false;
+    }
+    if (res.ok) {
+      const userId = getActiveYukiUserId();
+      df.step = 'idle';
+      df.linked = false;
+      df.link = null;
+      writeDiscordInviteFlags({ linkedKnown: false }, userId);
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_unlinked',
+        text: "Done—I've unlinked your Discord account. If you ever want reminders again, just say \"Link my Discord\"!",
+        emotion: 'neutral'
+      });
+    } else {
+      df.step = 'idle';
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_unlink_err',
+        text: res.error || "Couldn't unlink Discord right now. Try again in a second.",
+        emotion: 'worried'
+      });
+    }
+  }
+}
+
+async function handleYukiDiscordChatInput(clean) {
+  const df = yukiStore.discordFlow;
+
+  // Explicit command to stop future Discord invitations
+  if (isYukiDiscordDisableInvitesIntent(clean)) {
+    const userId = getActiveYukiUserId();
+    df.step = 'idle';
+    writeDiscordInviteFlags({ disabled: true, dismissed: true }, userId);
+    yukiStore.settings = { ...yukiStore.settings, discord_invites_enabled: false, discord_invite_dismissed: true };
+    writeLocalSettings(yukiStore.settings, userId);
+    resolveOpenDiscordInviteMessages('declined');
+    resolveOpenDiscordCandidateLists();
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_muted',
+      text: "Understood—I turned off Discord invitations so I won't ask again. You can still say \"Link my Discord\" anytime if you change your mind.",
+      emotion: 'neutral'
+    });
+    updateYukiSettings({ discord_invites_enabled: false, discord_invite_dismissed: true }).catch(() => {});
+    return true;
+  }
+
+  // Handle active multi-step Discord linking conversation first
+  if (df.step !== 'idle') {
+    if (isYukiDiscordCancelIntent(clean)) {
+      resolveOpenDiscordCandidateLists();
+      df.step = 'idle';
+      df.candidates = [];
+      df.selected = null;
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_cancel',
+        text: 'No problem, stopped the Discord linking flow. Just tell me "Link my Discord" whenever you want to try again!',
+        emotion: 'neutral'
+      });
+      return true;
+    }
+
+    if (df.step === 'confirm_unlink') {
+      if (/^(yes|confirm|unlink|sure|yep|yeah)\b/i.test(clean)) {
+        await handleYukiDiscordChipClick('confirm_unlink');
+        return true;
+      }
+      await handleYukiDiscordChipClick('cancel');
+      return true;
+    }
+
+    if (df.step === 'awaiting_username' || df.step === 'picking_account') {
+      const cleanedId = clean.replace(/[<@!>\s]/g, '');
+      if (/^\d{15,22}$/.test(cleanedId)) {
+        await sendYukiDiscordOtp(cleanedId, null);
+        return true;
+      }
+      const query = clean.replace(/^@+/, '').trim();
+      if (query.length < 2) {
+        pushYukiDiscordBotMessage({
+          idPrefix: 'yuki_disc_short',
+          text: 'Give me at least 2 characters of your Discord username (or your numeric Discord User ID) so I can search properly!',
+          emotion: 'confused',
+          discordFlowChips: [{ action: 'cancel', label: 'Cancel' }]
+        });
+        return true;
+      }
+
+      resolveOpenDiscordCandidateLists();
+      yukiStore.isSending = true;
+      df.busy = true;
+      syncYukiModalDom();
+      let res;
+      try {
+        res = await callYukiDiscordLink({ action: 'search_member', query });
+      } finally {
+        yukiStore.isSending = false;
+        df.busy = false;
+      }
+
+      if (!res.ok) {
+        df.step = 'awaiting_username';
+        pushYukiDiscordBotMessage({
+          idPrefix: 'yuki_disc_search_err',
+          text: res.error || "Couldn't search Discord right now. Try again in a moment!",
+          emotion: 'worried',
+          discordFlowChips: [{ action: 'cancel', label: 'Cancel' }]
+        });
+        return true;
+      }
+
+      const members = sanitizeDiscordCandidates(res.members);
+      if (!members.length) {
+        df.step = 'awaiting_username';
+        const note = res.note ? ` (${res.note})` : '';
+        pushYukiDiscordBotMessage({
+          idPrefix: 'yuki_disc_none',
+          text: `I couldn't find "${query}" in any server I share with you${note}. Try your exact Discord username, or paste your numeric Discord User ID!`,
+          emotion: 'thinking',
+          discordFlowChips: [{ action: 'cancel', label: 'Cancel' }]
+        });
+        return true;
+      }
+
+      df.candidates = members;
+      df.step = 'picking_account';
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_matches',
+        text: `Found ${members.length} matching account${members.length === 1 ? '' : 's'}! Tap yours below so I can DM your verification code (or type a different username to search again).`,
+        emotion: 'happy',
+        discordCandidates: members,
+        discordFlowChips: [{ action: 'cancel', label: 'Cancel' }]
+      });
+      return true;
+    }
+
+    if (df.step === 'awaiting_otp') {
+      const code = clean.replace(/\D+/g, '').trim();
+      if (/^(resend|send again|new code)/i.test(clean) && df.selected?.id) {
+        await sendYukiDiscordOtp(df.selected.id, df.selected);
+        return true;
+      }
+      if (!/^\d{6}$/.test(code)) {
+        pushYukiDiscordBotMessage({
+          idPrefix: 'yuki_disc_bad_fmt',
+          text: 'Enter the 6-digit verification code from your Discord DM (digits only), or tap Cancel if you want to stop.',
+          emotion: 'confused',
+          discordFlowChips: [
+            { action: 'resend_otp', label: 'Resend Code' },
+            { action: 'cancel', label: 'Cancel' }
+          ]
+        });
+        return true;
+      }
+
+      resolveOpenDiscordCandidateLists();
+      yukiStore.isSending = true;
+      df.busy = true;
+      syncYukiModalDom();
+      let res;
+      try {
+        res = await callYukiDiscordLink({ action: 'verify_code', code, timezone: getBrowserTimezone() });
+      } finally {
+        yukiStore.isSending = false;
+        df.busy = false;
+      }
+
+      if (!res.ok) {
+        const retryNew = ['CODE_EXPIRED', 'MAX_ATTEMPTS', 'NO_ACTIVE_CODE', 'CODE_ALREADY_USED'].includes(res.code);
+        if (retryNew) df.step = 'awaiting_username';
+        pushYukiDiscordBotMessage({
+          idPrefix: 'yuki_disc_verify_err',
+          text: res.error || "That verification code didn't match. Check your DM and try again!",
+          emotion: 'worried',
+          discordFlowChips: retryNew
+            ? [
+                ...(df.selected?.id ? [{ action: 'resend_otp', label: 'Send New Code' }] : []),
+                { action: 'retry_search', label: 'Pick Account Again' },
+                { action: 'cancel', label: 'Cancel' }
+              ]
+            : [
+                { action: 'resend_otp', label: 'Resend Code' },
+                { action: 'cancel', label: 'Cancel' }
+              ]
+        });
+        return true;
+      }
+
+      const userId = getActiveYukiUserId();
+      df.step = 'idle';
+      df.linked = true;
+      df.link = res.link || null;
+      df.selected = null;
+      df.candidates = [];
+      writeDiscordInviteFlags({ linkedKnown: true }, userId);
+      resolveOpenDiscordInviteMessages('linked');
+
+      const handle = res.link?.discord_display_name || res.link?.discord_username || 'your Discord';
+      const userTag = res.link?.discord_username ? ` (@${res.link.discord_username})` : '';
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_done',
+        text: `Hmph—all done! Your Anime Universe account is now linked to ${handle}${userTag}! I'll DM you when new episodes drop… n-not that I'm keeping track for you or anything!`,
+        emotion: 'celebrating',
+        discordFlowChips: [
+          { action: 'toggle_reminders', label: 'Pause Reminders' },
+          { action: 'unlink', label: 'Unlink Discord', danger: true }
+        ]
+      });
+      return true;
+    }
+  }
+
+  // Manual trigger to unlink Discord
+  if (isYukiDiscordUnlinkIntent(clean)) {
+    await handleYukiDiscordChipClick('unlink');
+    return true;
+  }
+
+  // Manual trigger to start Discord linking anytime (even if invitation was declined/disabled)
+  if (isYukiDiscordConnectIntent(clean)) {
+    await startYukiDiscordLinkFlow();
+    return true;
+  }
+
+  return false;
+}
+
 async function sendYukiChatMessage(rawText) {
   registerNetworkListeners();
   const clean = String(rawText || '').trim();
@@ -3342,6 +4205,7 @@ async function sendYukiChatMessage(rawText) {
   }
   yukiStore.lastSentText = clean;
   yukiStore.lastSentAt = nowMs;
+  clearYukiDiscordInviteTimer();
 
   const bridge = yukiStore.bridge;
   let session = bridge?.getSession?.();
@@ -3388,6 +4252,10 @@ async function sendYukiChatMessage(rawText) {
     });
     persistChatMessages(yukiStore.messages);
     syncYukiModalDom();
+    return;
+  }
+
+  if (await handleYukiDiscordChatInput(clean)) {
     return;
   }
 
@@ -4217,23 +5085,81 @@ function renderYukiMessagesHtml() {
           ? `<div class="yuki-mode-badge is-offline">Offline</div>`
           : '';
 
+        const isDiscordInvite = Boolean(msg.discordInvite);
+        const discordInviteTagHtml = isDiscordInvite
+          ? `<div class="yuki-discord-invite-tag">DISCORD REMINDERS</div>`
+          : '';
+        let discordInviteFooterHtml = '';
+        if (isDiscordInvite) {
+          const st = msg.discordInvite.state || 'pending';
+          if (st === 'pending') {
+            discordInviteFooterHtml = `
+              <div class="yuki-discord-invite-actions">
+                <button type="button" class="yuki-discord-btn-connect" data-yuki-discord-connect="${escapeHtml(msg.id)}">Connect Discord</button>
+                <button type="button" class="yuki-discord-btn-decline" data-yuki-discord-decline="${escapeHtml(msg.id)}">No thanks</button>
+              </div>`;
+          } else if (st === 'linked') {
+            discordInviteFooterHtml = `<div class="yuki-discord-status-note is-done">✓ Discord connected!</div>`;
+          } else if (st === 'accepted') {
+            discordInviteFooterHtml = `<div class="yuki-discord-status-note is-done">✓ Started linking Discord in chat</div>`;
+          } else if (st === 'declined') {
+            discordInviteFooterHtml = `<div class="yuki-discord-status-note is-muted">Dismissed — say "Link my Discord" anytime.</div>`;
+          }
+        }
+
+        const discordCandidatesHtml =
+          Array.isArray(msg.discordCandidates) && msg.discordCandidates.length && !msg.discordCandidatesResolved
+            ? `<div class="yuki-discord-account-list">${msg.discordCandidates
+                .map((c, idx) => {
+                  const safeAv = safeDiscordAvatarUrl(c.avatar_url);
+                  const display = c.display_name || c.username || 'Discord User';
+                  const initial = escapeHtml(display.charAt(0).toUpperCase() || 'D');
+                  const avatarHtml = safeAv
+                    ? `<img class="yuki-discord-account-avatar" src="${escapeHtml(safeAv)}" alt="${escapeHtml(display)}" loading="lazy" />`
+                    : `<div class="yuki-discord-account-avatar-fb" aria-hidden="true">${initial}</div>`;
+                  const metaParts = [c.username ? `@${c.username}` : '', c.guild_name || ''].filter(Boolean).join(' • ');
+                  return `<button type="button" class="yuki-discord-account-btn" data-yuki-discord-select="${escapeHtml(msg.id)}:${idx}">
+                    ${avatarHtml}
+                    <span style="min-width:0;flex:1;display:flex;flex-direction:column;gap:2px;text-align:left;">
+                      <span class="yuki-discord-account-name">${escapeHtml(display)}</span>
+                      ${metaParts ? `<span class="yuki-discord-account-meta">${escapeHtml(metaParts)}</span>` : ''}
+                    </span>
+                    <span class="yuki-discord-select-pill">Select</span>
+                  </button>`;
+                })
+                .join('')}</div>`
+            : '';
+
+        const discordFlowChipsHtml =
+          Array.isArray(msg.discordFlowChips) && msg.discordFlowChips.length
+            ? `<div class="yuki-discord-flow-chips">${msg.discordFlowChips
+                .map(
+                  (chip) => `<button type="button" class="yuki-discord-flow-chip${chip.danger ? ' is-danger' : ''}" data-yuki-discord-chip="${escapeHtml(chip.action)}">${escapeHtml(chip.label)}</button>`
+                )
+                .join('')}</div>`
+            : '';
+
         const retryHtml = '';
 
         return `
           <div class="comm-bot-msg comm-bot-msg-bot yuki-msg-row">
             <div class="comm-bot-msg-col yuki-msg-col-wide">
-              <div class="yuki-bubble-bot${msg.isError ? ' is-error-state' : msg.isLimitedOffline ? ' is-offline-state' : ''}">
+              <div class="yuki-bubble-bot${isDiscordInvite ? ' is-discord-invite' : msg.isError ? ' is-error-state' : msg.isLimitedOffline ? ' is-offline-state' : ''}">
                 <div class="yuki-bubble-bot-inner">
                   ${inlineStickerHtml}
                   <div class="yuki-bubble-content">
                     ${statusBadgeHtml}
+                    ${discordInviteTagHtml}
                     ${msg.isProactive ? `<div class="micro-label" style="color:var(--accent-primary);margin-bottom:4px;">YUKI</div>` : ''}
                     ${bodyHtml}
+                    ${discordInviteFooterHtml}
                     ${retryHtml}
                   </div>
                 </div>
               </div>
               ${langPickerHtml}
+              ${discordCandidatesHtml}
+              ${discordFlowChipsHtml}
               ${cardsHtml ? `<div class="comm-bot-results-list">${cardsHtml}</div>` : ''}
               ${actionHtml}
             </div>
@@ -4388,6 +5314,35 @@ function syncYukiModalDom() {
           persistChatMessages(yukiStore.messages);
           syncYukiModalDom();
         }
+      };
+    });
+    listEl.querySelectorAll('[data-yuki-discord-connect]').forEach((btn) => {
+      btn.onclick = () => {
+        const mid = btn.getAttribute('data-yuki-discord-connect');
+        if (mid) handleYukiDiscordConnectClick(mid);
+      };
+    });
+    listEl.querySelectorAll('[data-yuki-discord-decline]').forEach((btn) => {
+      btn.onclick = () => {
+        const mid = btn.getAttribute('data-yuki-discord-decline');
+        if (mid) handleYukiDiscordDeclineClick(mid);
+      };
+    });
+    listEl.querySelectorAll('[data-yuki-discord-select]').forEach((btn) => {
+      btn.onclick = () => {
+        const raw = btn.getAttribute('data-yuki-discord-select') || '';
+        const sep = raw.lastIndexOf(':');
+        if (sep > 0) {
+          const mid = raw.slice(0, sep);
+          const idx = Number(raw.slice(sep + 1));
+          if (Number.isFinite(idx) && idx >= 0) handleYukiDiscordCandidateSelect(mid, idx);
+        }
+      };
+    });
+    listEl.querySelectorAll('[data-yuki-discord-chip]').forEach((btn) => {
+      btn.onclick = () => {
+        const action = btn.getAttribute('data-yuki-discord-chip');
+        if (action) handleYukiDiscordChipClick(action);
       };
     });
     if (shouldPinBottom) {
@@ -4554,6 +5509,7 @@ export function closeYukiModal({ skipHistoryBack = false } = {}) {
   yukiStore.pushedHistory = false;
   yukiStore.isOpen = false;
   yukiStore.langMenuOpen = false;
+  clearYukiDiscordInviteTimer();
   detachYukiViewportLock();
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', handleYukiKeydown);
@@ -4703,6 +5659,7 @@ export function openYukiModal() {
       if (yukiStore.isOpen) focusYukiInputNoScroll(input);
     });
   }
+  scheduleYukiDiscordInvitationCheck();
 }
 
 // Pure helpers exported for automated scenario verification
@@ -4744,5 +5701,14 @@ export const __yukiTestExports = {
   renderYukiMessagesHtml,
   renderYukiSettingsPanelHtml,
   renderYukiInlineTriggerHtml,
-  renderYukiCommunityFabHtml
+  renderYukiCommunityFabHtml,
+  YUKI_DISCORD_INVITE_MESSAGE,
+  safeDiscordAvatarUrl,
+  readDiscordInviteFlags,
+  writeDiscordInviteFlags,
+  handleYukiDiscordConnectClick,
+  handleYukiDiscordDeclineClick,
+  isYukiDiscordConnectIntent,
+  isYukiDiscordDisableInvitesIntent,
+  shouldSuppressDiscordInviteForFlags
 };
