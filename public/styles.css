@@ -12327,18 +12327,39 @@ html[data-theme="light"] .yuki-lang-chip {
 }
 
 /* Rigid Yuki Chat Header & Keyboard-Safe Mobile Viewport Lock */
-html.yuki-modal-open,
+html.yuki-modal-open {
+  overflow: hidden !important;
+  overscroll-behavior: none !important;
+  height: 100% !important;
+}
+
 body.yuki-modal-open {
   overflow: hidden !important;
   overscroll-behavior: none !important;
+  position: fixed !important;
+  left: 0 !important;
+  right: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  margin: 0 !important;
 }
 
 .yuki-backdrop {
+  position: fixed !important;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: 100%;
   padding: 0;
   align-items: stretch;
   justify-content: stretch;
   overflow: hidden;
   overscroll-behavior: none;
+  animation: none !important;
+  contain: layout size style;
+  touch-action: none;
 }
 
 .yuki-sheet {
@@ -12346,33 +12367,53 @@ body.yuki-modal-open {
   max-width: 100%;
   height: 100%;
   max-height: 100%;
+  min-height: 0;
   border-radius: 0;
   border: none;
   box-shadow: none;
+  animation: none !important;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .yuki-premium-header {
   flex-shrink: 0;
   z-index: 8;
+  padding-top: max(12px, env(safe-area-inset-top, 0px));
+  padding-bottom: 12px;
 }
 
 .yuki-stage-wrap {
   flex: 1 1 0%;
   min-height: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .yuki-messages-stream {
   flex: 1 1 0%;
   min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none !important;
+  scroll-behavior: auto !important;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
 }
 
+.yuki-messages-stream .comm-bot-msg,
+.yuki-messages-stream .yuki-msg-row {
+  animation: none !important;
+}
+
 .yuki-premium-composer {
   flex-shrink: 0;
   z-index: 8;
+  box-sizing: border-box;
+  padding: 10px 14px calc(10px + var(--yuki-safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 
 @media (min-width: 769px) {
@@ -12439,16 +12480,11 @@ body.yuki-modal-open {
 @media (max-width: 640px) {
   .yuki-premium-header {
     padding-top: max(12px, env(safe-area-inset-top, 0px));
+    padding-bottom: 12px;
   }
 
-  .yuki-backdrop.is-keyboard-open .yuki-premium-header {
-    padding-top: 10px;
-    padding-bottom: 10px;
-  }
-
-  .yuki-backdrop.is-keyboard-open .yuki-premium-composer {
-    padding-top: 8px;
-    padding-bottom: 10px;
+  .yuki-premium-composer {
+    padding: 8px 12px calc(10px + var(--yuki-safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
 }
 

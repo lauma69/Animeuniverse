@@ -1310,6 +1310,7 @@ export const yukiStore = {
   proactiveBanner: null,
   initializedForUserId: null,
   checkedProactiveThisSession: false,
+  userPinnedBottom: true,
   bridge: null,
   messages: initialMessages,
   discordFlow: {
@@ -5255,9 +5256,12 @@ function syncYukiModalDom() {
     const nextCount = (yukiStore.messages || []).length + (yukiStore.isSending ? 1 : 0);
     const hadContent = listEl.childElementCount > 0;
     const prevScrollTop = listEl.scrollTop;
-    const wasNearBottom = !hadContent || (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 100);
-    const shouldPinBottom = !hadContent || wasNearBottom || nextCount > prevCount;
+    const forcePin = listEl.dataset.yukiForcePin === '1';
+    if (forcePin) delete listEl.dataset.yukiForcePin;
+    const nearBottomNow = !hadContent || (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 96);
+    const shouldPinBottom = forcePin || !hadContent || yukiStore.userPinnedBottom !== false || nearBottomNow || nextCount > prevCount;
 
+    listEl.style.scrollBehavior = 'auto';
     listEl.innerHTML = renderYukiMessagesHtml();
     listEl.dataset.yukiMsgCount = String(nextCount);
     attachExpressionErrorGuards(listEl);
@@ -5346,13 +5350,47 @@ function syncYukiModalDom() {
       };
     });
     if (shouldPinBottom) {
-      listEl.scrollTop = listEl.scrollHeight;
-      requestAnimationFrame(() => {
-        listEl.scrollTop = listEl.scrollHeight;
-      });
+      yukiStore.userPinnedBottom = true;
+      pinYukiMessagesToBottom(listEl);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (yukiStore.isOpen && yukiStore.userPinnedBottom) pinYukiMessagesToBottom(listEl);
+        });
+      }
+      if (typeof setTimeout === 'function') {
+        setTimeout(() => {
+          if (yukiStore.isOpen && yukiStore.userPinnedBottom && listEl.isConnected) pinYukiMessagesToBottom(listEl);
+        }, 80);
+      }
     } else {
       listEl.scrollTop = Math.max(0, Math.min(prevScrollTop, Math.max(0, listEl.scrollHeight - listEl.clientHeight)));
     }
+    listEl.querySelectorAll?.('img').forEach((img) => {
+      if (img.complete) return;
+      img.addEventListener(
+        'load',
+        () => {
+          if (yukiStore.isOpen && yukiStore.userPinnedBottom && listEl.isConnected) {
+            pinYukiMessagesToBottom(listEl);
+          }
+        },
+        { once: true }
+      );
+    });
+  }
+}
+
+let yukiProgrammaticScroll = false;
+
+function pinYukiMessagesToBottom(listEl) {
+  if (!listEl) return;
+  yukiProgrammaticScroll = true;
+  try {
+    if (listEl.style) listEl.style.scrollBehavior = 'auto';
+    const maxTop = Math.max(0, (listEl.scrollHeight || 0) - (listEl.clientHeight || 0));
+    listEl.scrollTop = maxTop > 0 ? listEl.scrollHeight : 0;
+  } finally {
+    yukiProgrammaticScroll = false;
   }
 }
 
@@ -5405,102 +5443,149 @@ function detachYukiViewportLock() {
   }
 }
 
-function attachYukiViewportLock(root, input) {
+function attachYukiViewportLock(root, input, listEl = null) {
   detachYukiViewportLock();
   if (typeof window === 'undefined' || typeof document === 'undefined' || !root) return;
 
+  const savedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+  const savedBodyStyles = {
+    position: document.body.style.position,
+    top: document.body.style.top,
+    left: document.body.style.left,
+    right: document.body.style.right,
+    width: document.body.style.width,
+    height: document.body.style.height
+  };
+
   document.documentElement.classList.add('yuki-modal-open');
   document.body.classList.add('yuki-modal-open');
+  document.body.style.position = 'fixed';
+  document.body.style.top = `-${savedScrollY}px`;
+  document.body.style.left = '0';
+  document.body.style.right = '0';
+  document.body.style.width = '100%';
+  document.body.style.height = '100%';
 
-  const timers = [];
+  let rafId = 0;
+  let lastAppliedTop = -1;
+  let lastAppliedHeight = -1;
+  let lastKbOpen = null;
   const initVv = window.visualViewport;
   let baselineHeight = Math.max(window.innerHeight || 0, initVv ? initVv.height : 0);
   let lastWidth = window.innerWidth || 0;
 
-  const syncViewport = () => {
+  const applyViewport = () => {
+    rafId = 0;
     if (!root.isConnected) return;
     const vv = window.visualViewport;
     const curW = window.innerWidth || 0;
-    const curH = vv ? vv.height : (window.innerHeight || 0);
+    const targetH = Math.max(200, Math.round(vv ? vv.height : (window.innerHeight || 0)));
+    const targetTop = Math.max(0, Math.round(vv ? vv.offsetTop : 0));
+
     if (Math.abs(curW - lastWidth) > 40) {
       lastWidth = curW;
-      baselineHeight = Math.max(window.innerHeight || 0, curH);
-    } else if (curH > baselineHeight) {
-      baselineHeight = curH;
+      baselineHeight = Math.max(window.innerHeight || 0, targetH);
+    } else if (targetH > baselineHeight) {
+      baselineHeight = targetH;
     }
 
-    const isMobile = curW <= 640;
-    if (!vv) {
-      root.classList.remove('is-keyboard-open');
-      return;
+    const kbOpen = baselineHeight - targetH > 110;
+    if (kbOpen !== lastKbOpen) {
+      lastKbOpen = kbOpen;
+      root.classList.toggle('is-keyboard-open', kbOpen);
+      root.style.setProperty('--yuki-safe-bottom', kbOpen ? '0px' : 'env(safe-area-inset-bottom, 0px)');
     }
-    const visualDelta = window.innerHeight - vv.height;
-    const layoutDelta = baselineHeight - curH;
-    const kbOpen = visualDelta > 80 || layoutDelta > 110;
-    root.classList.toggle('is-keyboard-open', kbOpen);
-    if (isMobile || kbOpen) {
-      root.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
-      root.style.left = `${Math.max(0, Math.round(vv.offsetLeft))}px`;
-      root.style.width = `${Math.round(vv.width)}px`;
-      root.style.height = `${Math.round(vv.height)}px`;
-      root.style.right = 'auto';
+
+    // Apply only meaningful pixel deltas to keep the container completely rigid (no subpixel bounce)
+    if (Math.abs(targetTop - lastAppliedTop) >= 1) {
+      lastAppliedTop = targetTop;
+      root.style.top = `${targetTop}px`;
       root.style.bottom = 'auto';
-    } else {
-      root.style.top = '';
-      root.style.left = '';
-      root.style.width = '';
-      root.style.height = '';
-      root.style.right = '';
-      root.style.bottom = '';
     }
-    if (kbOpen) {
-      if (window.scrollY !== 0 || window.scrollX !== 0) {
-        try { window.scrollTo(0, 0); } catch (_) {}
-      }
-      const listEl = document.getElementById('yuki-messages-list');
-      if (listEl) {
-        const dist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
-        if (dist < 140) {
-          requestAnimationFrame(() => {
-            listEl.scrollTop = listEl.scrollHeight;
-          });
-        }
+    if (Math.abs(targetH - lastAppliedHeight) >= 1) {
+      lastAppliedHeight = targetH;
+      root.style.height = `${targetH}px`;
+      const activeList = listEl || document.getElementById('yuki-messages-list');
+      if (activeList && yukiStore.userPinnedBottom) {
+        pinYukiMessagesToBottom(activeList);
       }
     }
   };
 
-  const onFocus = () => {
-    syncViewport();
-    timers.push(setTimeout(syncViewport, 120));
-    timers.push(setTimeout(syncViewport, 320));
+  const scheduleApply = () => {
+    if (rafId) return;
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(applyViewport);
+    } else {
+      applyViewport();
+    }
   };
-  const onBlur = () => {
-    timers.push(setTimeout(syncViewport, 120));
+
+  const activeList = listEl || document.getElementById('yuki-messages-list');
+  const onListScroll = () => {
+    if (yukiProgrammaticScroll || !activeList) return;
+    const dist = activeList.scrollHeight - activeList.scrollTop - activeList.clientHeight;
+    yukiStore.userPinnedBottom = dist <= 72;
   };
+  if (activeList) {
+    activeList.addEventListener('scroll', onListScroll, { passive: true });
+  }
+
+  let resizeObserver = null;
+  if (activeList && typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(() => {
+      if (yukiStore.isOpen && yukiStore.userPinnedBottom) {
+        pinYukiMessagesToBottom(activeList);
+      }
+    });
+    resizeObserver.observe(activeList);
+  }
+
+  const onFocus = () => scheduleApply();
+  const onBlur = () => scheduleApply();
 
   const vv = window.visualViewport;
   if (vv) {
-    vv.addEventListener('resize', syncViewport);
-    vv.addEventListener('scroll', syncViewport);
+    vv.addEventListener('resize', scheduleApply);
+    vv.addEventListener('scroll', scheduleApply);
   }
-  window.addEventListener('resize', syncViewport);
+  window.addEventListener('resize', scheduleApply);
   if (input) {
     input.addEventListener('focus', onFocus);
     input.addEventListener('blur', onBlur);
   }
-  syncViewport();
+  applyViewport();
 
   yukiViewportCleanup = () => {
-    timers.forEach((id) => clearTimeout(id));
-    if (vv) {
-      vv.removeEventListener('resize', syncViewport);
-      vv.removeEventListener('scroll', syncViewport);
+    if (rafId && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
     }
-    window.removeEventListener('resize', syncViewport);
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch (_) {}
+      resizeObserver = null;
+    }
+    if (activeList) {
+      activeList.removeEventListener('scroll', onListScroll);
+    }
+    if (vv) {
+      vv.removeEventListener('resize', scheduleApply);
+      vv.removeEventListener('scroll', scheduleApply);
+    }
+    window.removeEventListener('resize', scheduleApply);
     if (input) {
       input.removeEventListener('focus', onFocus);
       input.removeEventListener('blur', onBlur);
     }
+    document.body.style.position = savedBodyStyles.position;
+    document.body.style.top = savedBodyStyles.top;
+    document.body.style.left = savedBodyStyles.left;
+    document.body.style.right = savedBodyStyles.right;
+    document.body.style.width = savedBodyStyles.width;
+    document.body.style.height = savedBodyStyles.height;
+    try {
+      if (savedScrollY > 0) window.scrollTo(0, savedScrollY);
+    } catch (_) {}
   };
 }
 
@@ -5604,6 +5689,16 @@ export function openYukiModal() {
   document.body.appendChild(root);
   attachExpressionErrorGuards(root);
   document.addEventListener('keydown', handleYukiKeydown);
+
+  const input = document.getElementById('yuki-input');
+  const sendBtn = document.getElementById('yuki-send-btn');
+  const form = document.getElementById('yuki-form');
+  const listEl = document.getElementById('yuki-messages-list');
+
+  // Lock viewport FIRST so initial message render measures exact final height
+  yukiStore.userPinnedBottom = true;
+  if (listEl) listEl.dataset.yukiForcePin = '1';
+  attachYukiViewportLock(root, input, listEl);
   syncYukiModalDom();
 
   root.addEventListener('click', (e) => {
@@ -5634,10 +5729,6 @@ export function openYukiModal() {
     });
   });
 
-  const input = document.getElementById('yuki-input');
-  const sendBtn = document.getElementById('yuki-send-btn');
-  const form = document.getElementById('yuki-form');
-  attachYukiViewportLock(root, input);
   if (input && sendBtn) {
     input.addEventListener('input', () => {
       sendBtn.disabled = !input.value.trim() || yukiStore.isSending || !yukiStore.settings.enabled;
@@ -5649,15 +5740,18 @@ export function openYukiModal() {
       const val = input.value;
       input.value = '';
       if (sendBtn) sendBtn.disabled = true;
+      yukiStore.userPinnedBottom = true;
       focusYukiInputNoScroll(input);
       sendYukiChatMessage(val);
     });
   }
-  if (input && !input.disabled) {
+  // Auto-focus only on desktop fine-pointer devices so mobile doesn't jump keyboard open on entry
+  const isFinePointerDesktop =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+  if (isFinePointerDesktop && input && !input.disabled) {
     focusYukiInputNoScroll(input);
-    requestAnimationFrame(() => {
-      if (yukiStore.isOpen) focusYukiInputNoScroll(input);
-    });
   }
   scheduleYukiDiscordInvitationCheck();
 }
@@ -5710,5 +5804,6 @@ export const __yukiTestExports = {
   handleYukiDiscordDeclineClick,
   isYukiDiscordConnectIntent,
   isYukiDiscordDisableInvitesIntent,
-  shouldSuppressDiscordInviteForFlags
+  shouldSuppressDiscordInviteForFlags,
+  pinYukiMessagesToBottom
 };
