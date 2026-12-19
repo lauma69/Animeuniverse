@@ -1170,6 +1170,27 @@ const state = {
   changePasswordError: '',
   changePasswordSuccess: '',
 
+  // Settings -> Account: Yuki Discord Integration State (no separate dashboard/admin panel)
+  yukiDiscord: {
+    loaded: false,
+    loading: false,
+    busy: false,
+    botConfigured: true,
+    linked: false,
+    link: null,
+    pending: null,
+    yukiRemindersEnabled: true,
+    searchQuery: '',
+    searchResults: [],
+    searchNote: '',
+    searching: false,
+    manualUserId: '',
+    codeInput: '',
+    confirmUnlink: false,
+    error: '',
+    info: ''
+  },
+
   // Profile State (Isolated to active user or active guest)
   profile: readScopedProfile(initialSession, initialGuestMode, initialGuestId),
   showAvatarModal: false,
@@ -1785,6 +1806,25 @@ function clearActiveUserMemoryState() {
   state.myListSentimentFilter = null;
   state.myListCollectionFilter = null;
   state.myListQuery = '';
+  state.yukiDiscord = {
+    loaded: false,
+    loading: false,
+    busy: false,
+    botConfigured: true,
+    linked: false,
+    link: null,
+    pending: null,
+    yukiRemindersEnabled: true,
+    searchQuery: '',
+    searchResults: [],
+    searchNote: '',
+    searching: false,
+    manualUserId: '',
+    codeInput: '',
+    confirmUnlink: false,
+    error: '',
+    info: ''
+  };
 }
 
 function hydrateActiveIdentityState() {
@@ -17815,11 +17855,515 @@ function renderSettingsScreen() {
                   `
               }
             </div>
+            ${state.session ? renderYukiDiscordAccountCardHtml() : ''}
           `
           : ''
       }
     </div>
   `;
+}
+
+function getYukiDiscordTimezoneOptions() {
+  const detected = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch (_) {
+      return 'UTC';
+    }
+  })();
+  const common = [
+    detected,
+    'UTC',
+    'Asia/Kolkata',
+    'Asia/Tokyo',
+    'Asia/Seoul',
+    'Asia/Singapore',
+    'Asia/Manila',
+    'Europe/London',
+    'Europe/Paris',
+    'Europe/Berlin',
+    'America/New_York',
+    'America/Chicago',
+    'America/Denver',
+    'America/Los_Angeles',
+    'America/Sao_Paulo',
+    'Australia/Sydney'
+  ];
+  return Array.from(new Set(common.filter(Boolean)));
+}
+
+function safeDiscordAvatarUrl(raw) {
+  const s = String(raw || '').trim();
+  return /^https:\/\/cdn\.discordapp\.com\/avatars\/[0-9]{15,22}\/[a-zA-Z0-9_-]+\.(?:png|webp|jpg|jpeg)(?:\?size=\d+)?$/.test(s)
+    ? s
+    : '';
+}
+
+function renderYukiDiscordAccountCardHtml() {
+  const d = state.yukiDiscord || {};
+  const statusLabel = d.linked ? 'Connected' : d.pending ? 'Verification Pending' : 'Not Connected';
+  const statusCls = d.linked ? 'is-connected' : d.pending ? 'is-pending' : '';
+  const detectedTz = (() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch (_) {
+      return 'UTC';
+    }
+  })();
+  const currentTz = d.link?.timezone || detectedTz;
+  const tzOptions = getYukiDiscordTimezoneOptions();
+  if (currentTz && !tzOptions.includes(currentTz)) tzOptions.unshift(currentTz);
+
+  const discordSvg = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M20.317 4.37a19.79 19.79 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg>`;
+
+  const bannerHtml = [
+    d.info ? `<div class="yuki-discord-banner is-ok">${escapeHtml(d.info)}</div>` : '',
+    d.error ? `<div class="yuki-discord-banner is-err">${escapeHtml(d.error)}</div>` : '',
+    !d.botConfigured && d.loaded
+      ? `<div class="yuki-discord-banner is-warn">Yuki's Discord bot is not configured on the server yet. Linking will activate once the bot secret is added.</div>`
+      : ''
+  ].join('');
+
+  let bodyHtml = '';
+  if (d.loading && !d.loaded) {
+    bodyHtml = `<div class="yuki-discord-muted">Checking Discord connection status…</div>`;
+  } else if (d.linked && d.link) {
+    const avatarUrl = safeDiscordAvatarUrl(d.link.discord_avatar_url);
+    const displayName = d.link.discord_display_name || d.link.discord_username || 'Discord User';
+    bodyHtml = `
+      <div class="yuki-discord-profile-row">
+        ${
+          avatarUrl
+            ? `<img src="${escapeHtml(avatarUrl)}" alt="${escapeHtml(displayName)}" class="yuki-discord-avatar" />`
+            : `<div class="yuki-discord-avatar yuki-discord-avatar-fallback">${discordSvg}</div>`
+        }
+        <div style="min-width:0;flex:1;">
+          <div class="yuki-discord-name">${escapeHtml(displayName)}</div>
+          <div class="yuki-discord-muted">@${escapeHtml(d.link.discord_username || 'user')} • ID ${escapeHtml(d.link.discord_id_masked || '')}</div>
+        </div>
+      </div>
+
+      ${
+        d.link.dm_available === false
+          ? `<div class="yuki-discord-banner is-warn">Discord DMs appear closed. Enable DMs from shared servers so Yuki can reach you—until then, reminders fall back to in-app notifications.</div>`
+          : ''
+      }
+      ${
+        d.yukiRemindersEnabled === false
+          ? `<div class="yuki-discord-banner is-warn">Yuki reminders are currently paused in Settings → Yuki. Re-enable them there to receive Discord episode reminders.</div>`
+          : ''
+      }
+
+      <label class="yuki-discord-toggle-row">
+        <div>
+          <div class="yuki-discord-toggle-title">Discord Episode Reminders</div>
+          <div class="yuki-discord-muted">One combined DM after confirmed releases wait 24+ hours (Watching &amp; Rewatching only).</div>
+        </div>
+        <input type="checkbox" id="chk-yuki-discord-reminders" ${d.link.reminders_enabled ? 'checked' : ''} ${d.busy ? 'disabled' : ''} />
+      </label>
+
+      <div class="yuki-discord-field">
+        <label for="sel-yuki-discord-tz" class="yuki-discord-label">Timezone (for quiet hours)</label>
+        <select id="sel-yuki-discord-tz" class="yuki-discord-input" ${d.busy ? 'disabled' : ''}>
+          ${tzOptions.map((tz) => `<option value="${escapeHtml(tz)}" ${tz === currentTz ? 'selected' : ''}>${escapeHtml(tz)}</option>`).join('')}
+        </select>
+      </div>
+
+      <div class="yuki-discord-actions">
+        ${
+          d.confirmUnlink
+            ? `
+              <span class="yuki-discord-muted" style="flex:1;">Unlink this Discord account?</span>
+              <button type="button" class="btn-secondary yuki-discord-btn-danger" id="btn-yuki-discord-unlink-confirm" ${d.busy ? 'disabled' : ''}>${d.busy ? 'Unlinking…' : 'Confirm Unlink'}</button>
+              <button type="button" class="btn-secondary" id="btn-yuki-discord-unlink-cancel" ${d.busy ? 'disabled' : ''}>Cancel</button>
+            `
+            : `<button type="button" class="btn-secondary yuki-discord-btn-danger" id="btn-yuki-discord-unlink" ${d.busy ? 'disabled' : ''}>Unlink Discord</button>`
+        }
+      </div>
+    `;
+  } else if (d.pending) {
+    const expLabel = (() => {
+      const ms = Date.parse(d.pending.expires_at || '') - Date.now();
+      if (!Number.isFinite(ms) || ms <= 0) return 'expired';
+      const mins = Math.ceil(ms / 60000);
+      return `expires in ~${mins} min`;
+    })();
+    bodyHtml = `
+      <div class="yuki-discord-muted">
+        Enter the 6-digit one-time code Yuki DM'd to <strong>${escapeHtml(d.pending.discord_display_name || d.pending.discord_username || d.pending.discord_id_masked || 'your Discord')}</strong> (${escapeHtml(expLabel)}).
+      </div>
+      <div class="yuki-discord-row">
+        <input
+          type="text"
+          id="inp-yuki-discord-code"
+          class="yuki-discord-input yuki-discord-code-input"
+          inputmode="numeric"
+          maxlength="6"
+          autocomplete="one-time-code"
+          placeholder="123456"
+          value="${escapeHtml(d.codeInput || '')}"
+          ${d.busy ? 'disabled' : ''}
+        />
+        <button type="button" class="btn-primary" id="btn-yuki-discord-verify" ${d.busy ? 'disabled' : ''}>
+          ${d.busy ? 'Verifying…' : 'Verify & Link'}
+        </button>
+      </div>
+      <div class="yuki-discord-actions">
+        <button type="button" class="btn-secondary" id="btn-yuki-discord-cancel-pending" ${d.busy ? 'disabled' : ''}>Use a Different Account</button>
+      </div>
+    `;
+  } else {
+    const resultsHtml = Array.isArray(d.searchResults) && d.searchResults.length
+      ? `<div class="yuki-discord-results">
+          ${d.searchResults
+            .map((m) => {
+              const av = safeDiscordAvatarUrl(m.avatar_url);
+              const name = m.display_name || m.username || m.id;
+              return `
+                <button type="button" class="yuki-discord-member-row" data-yuki-discord-pick-id="${escapeHtml(m.id)}" ${d.busy ? 'disabled' : ''}>
+                  ${
+                    av
+                      ? `<img src="${escapeHtml(av)}" alt="" class="yuki-discord-avatar-sm" />`
+                      : `<div class="yuki-discord-avatar-sm yuki-discord-avatar-fallback">${discordSvg}</div>`
+                  }
+                  <div style="min-width:0;flex:1;text-align:left;">
+                    <div class="yuki-discord-name" style="font-size:13.5px;">${escapeHtml(name)}</div>
+                    <div class="yuki-discord-muted">@${escapeHtml(m.username || '')} • ${escapeHtml(m.guild_name || 'Shared Server')}</div>
+                  </div>
+                  <span class="yuki-discord-pick-tag">Send Code</span>
+                </button>
+              `;
+            })
+            .join('')}
+        </div>`
+      : d.searchNote
+      ? `<div class="yuki-discord-muted">${escapeHtml(d.searchNote)}</div>`
+      : '';
+
+    bodyHtml = `
+      <p class="yuki-discord-desc">
+        Connect your Discord account so the same Yuki can send you episode release reminders via DM. Your Discord ID is verified with a 5-minute single-use code—never by username alone.
+      </p>
+
+      <div class="yuki-discord-field">
+        <label for="inp-yuki-discord-id" class="yuki-discord-label">Discord User ID</label>
+        <div class="yuki-discord-row">
+          <input
+            type="text"
+            id="inp-yuki-discord-id"
+            class="yuki-discord-input"
+            inputmode="numeric"
+            maxlength="22"
+            placeholder="e.g. 123456789012345678"
+            value="${escapeHtml(d.manualUserId || '')}"
+            ${d.busy ? 'disabled' : ''}
+          />
+          <button type="button" class="btn-primary" id="btn-yuki-discord-send-code" ${d.busy ? 'disabled' : ''}>
+            ${d.busy ? 'Sending…' : 'Send Code'}
+          </button>
+        </div>
+        <div class="yuki-discord-muted">Tip: In Discord → Settings → Advanced → Developer Mode, right-click your profile → Copy User ID. Make sure you share a server with Yuki and allow DMs.</div>
+      </div>
+
+      <div class="yuki-discord-divider"><span>OR SEARCH SHARED SERVERS</span></div>
+
+      <div class="yuki-discord-row">
+        <input
+          type="text"
+          id="inp-yuki-discord-search"
+          class="yuki-discord-input"
+          maxlength="64"
+          placeholder="Search username in Yuki's servers…"
+          value="${escapeHtml(d.searchQuery || '')}"
+          ${d.searching || d.busy ? 'disabled' : ''}
+        />
+        <button type="button" class="btn-secondary" id="btn-yuki-discord-search" ${d.searching || d.busy ? 'disabled' : ''}>
+          ${d.searching ? 'Searching…' : 'Search'}
+        </button>
+      </div>
+      ${resultsHtml}
+    `;
+  }
+
+  return `
+    <div class="app-card yuki-discord-card" id="yuki-discord-settings-card">
+      <div class="yuki-discord-head">
+        <div class="yuki-discord-title-wrap">
+          <span class="yuki-discord-icon">${discordSvg}</span>
+          <div>
+            <div class="serif-heading" style="font-size:19px;line-height:1.15;">Discord &amp; Yuki Reminders</div>
+            <div class="yuki-discord-muted">One shared Yuki across Anime Universe &amp; Discord</div>
+          </div>
+        </div>
+        <span class="yuki-discord-badge ${statusCls}">${escapeHtml(statusLabel)}</span>
+      </div>
+      ${bannerHtml}
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+async function yukiDiscordApi(payload) {
+  return supabaseRequest('/functions/v1/yuki-discord-link', 'POST', payload);
+}
+
+async function loadYukiDiscordStatus(force = false) {
+  if (!state.session) return;
+  const d = state.yukiDiscord;
+  if (d.loading || (d.loaded && !force)) return;
+  d.loading = true;
+  d.error = '';
+  try {
+    const res = await yukiDiscordApi({ action: 'status' });
+    d.loaded = true;
+    d.botConfigured = res?.bot_configured !== false;
+    d.linked = Boolean(res?.linked);
+    d.link = res?.link || null;
+    d.pending = res?.pending_verification || null;
+    d.yukiRemindersEnabled = res?.yuki_reminders_enabled !== false;
+  } catch (err) {
+    d.loaded = true;
+    d.error = err?.message || 'Could not load Discord status right now.';
+  } finally {
+    d.loading = false;
+    if (state.tab === 'settings' && state.settingsCategory === 'ACCOUNT') {
+      renderApp();
+    }
+  }
+}
+
+function bindYukiDiscordAccountEvents() {
+  if (!state.session) return;
+  const d = state.yukiDiscord;
+  if (!d.loaded && !d.loading) {
+    loadYukiDiscordStatus(false);
+  }
+
+  const getTz = () => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    } catch (_) {
+      return 'UTC';
+    }
+  };
+
+  const requestCodeForId = async (discordUserId) => {
+    const cleanId = String(discordUserId || '').trim();
+    if (!/^[0-9]{15,22}$/.test(cleanId)) {
+      d.error = 'Enter a valid numeric Discord User ID (15–22 digits).';
+      d.info = '';
+      renderApp();
+      return;
+    }
+    d.busy = true;
+    d.error = '';
+    d.info = '';
+    renderApp();
+    try {
+      const res = await yukiDiscordApi({ action: 'request_code', discord_user_id: cleanId });
+      d.pending = res?.pending_verification || null;
+      d.codeInput = '';
+      d.manualUserId = cleanId;
+      d.searchResults = [];
+      d.info = res?.message || 'Verification code sent via Discord DM.';
+    } catch (err) {
+      d.error = err?.message || 'Could not send verification code.';
+    } finally {
+      d.busy = false;
+      renderApp();
+    }
+  };
+
+  const inpId = document.getElementById('inp-yuki-discord-id');
+  if (inpId) {
+    inpId.oninput = (e) => {
+      d.manualUserId = e.target.value.replace(/\D+/g, '').slice(0, 22);
+      if (e.target.value !== d.manualUserId) e.target.value = d.manualUserId;
+      d.error = '';
+    };
+  }
+  const btnSendCode = document.getElementById('btn-yuki-discord-send-code');
+  if (btnSendCode) {
+    btnSendCode.onclick = () => requestCodeForId(d.manualUserId);
+  }
+
+  const inpSearch = document.getElementById('inp-yuki-discord-search');
+  if (inpSearch) {
+    inpSearch.oninput = (e) => {
+      d.searchQuery = e.target.value.slice(0, 64);
+      d.error = '';
+    };
+    inpSearch.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('btn-yuki-discord-search')?.click();
+      }
+    };
+  }
+  const btnSearch = document.getElementById('btn-yuki-discord-search');
+  if (btnSearch) {
+    btnSearch.onclick = async () => {
+      const q = String(d.searchQuery || '').trim();
+      if (q.length < 2) {
+        d.error = 'Type at least 2 characters to search shared servers.';
+        renderApp();
+        return;
+      }
+      d.searching = true;
+      d.error = '';
+      d.searchNote = '';
+      renderApp();
+      try {
+        const res = await yukiDiscordApi({ action: 'search_member', query: q });
+        d.searchResults = Array.isArray(res?.members) ? res.members : [];
+        d.searchNote = res?.note || '';
+      } catch (err) {
+        d.searchResults = [];
+        d.error = err?.message || 'Member search failed.';
+      } finally {
+        d.searching = false;
+        renderApp();
+      }
+    };
+  }
+  document.querySelectorAll('[data-yuki-discord-pick-id]').forEach((btn) => {
+    btn.onclick = () => requestCodeForId(btn.getAttribute('data-yuki-discord-pick-id'));
+  });
+
+  const inpCode = document.getElementById('inp-yuki-discord-code');
+  if (inpCode) {
+    inpCode.oninput = (e) => {
+      d.codeInput = e.target.value.replace(/\D+/g, '').slice(0, 6);
+      if (e.target.value !== d.codeInput) e.target.value = d.codeInput;
+      d.error = '';
+    };
+    inpCode.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('btn-yuki-discord-verify')?.click();
+      }
+    };
+  }
+  const btnVerify = document.getElementById('btn-yuki-discord-verify');
+  if (btnVerify) {
+    btnVerify.onclick = async () => {
+      const code = String(d.codeInput || '').replace(/\D+/g, '');
+      if (!/^[0-9]{6}$/.test(code)) {
+        d.error = 'Enter the 6-digit code from your Discord DM.';
+        renderApp();
+        return;
+      }
+      d.busy = true;
+      d.error = '';
+      d.info = '';
+      renderApp();
+      try {
+        const res = await yukiDiscordApi({ action: 'verify_code', code, timezone: getTz() });
+        d.linked = true;
+        d.link = res?.link || null;
+        d.pending = null;
+        d.codeInput = '';
+        d.manualUserId = '';
+        d.info = res?.message || 'Discord account connected to Yuki!';
+        showToast('Discord connected to Yuki.');
+      } catch (err) {
+        d.error = err?.message || 'Verification failed.';
+      } finally {
+        d.busy = false;
+        renderApp();
+      }
+    };
+  }
+  const btnCancelPending = document.getElementById('btn-yuki-discord-cancel-pending');
+  if (btnCancelPending) {
+    btnCancelPending.onclick = () => {
+      d.pending = null;
+      d.codeInput = '';
+      d.error = '';
+      d.info = '';
+      renderApp();
+    };
+  }
+
+  const chkReminders = document.getElementById('chk-yuki-discord-reminders');
+  if (chkReminders) {
+    chkReminders.onchange = async () => {
+      const nextVal = Boolean(chkReminders.checked);
+      d.busy = true;
+      d.error = '';
+      renderApp();
+      try {
+        const res = await yukiDiscordApi({ action: 'update_prefs', reminders_enabled: nextVal });
+        d.link = res?.link || d.link;
+        d.info = nextVal ? 'Discord episode reminders enabled.' : 'Discord episode reminders paused.';
+      } catch (err) {
+        d.error = err?.message || 'Could not update reminder preference.';
+      } finally {
+        d.busy = false;
+        renderApp();
+      }
+    };
+  }
+
+  const selTz = document.getElementById('sel-yuki-discord-tz');
+  if (selTz) {
+    selTz.onchange = async () => {
+      const tz = String(selTz.value || 'UTC');
+      d.busy = true;
+      d.error = '';
+      renderApp();
+      try {
+        const res = await yukiDiscordApi({ action: 'update_prefs', timezone: tz });
+        d.link = res?.link || d.link;
+        d.info = `Timezone saved: ${tz}.`;
+      } catch (err) {
+        d.error = err?.message || 'Could not update timezone.';
+      } finally {
+        d.busy = false;
+        renderApp();
+      }
+    };
+  }
+
+  const btnUnlink = document.getElementById('btn-yuki-discord-unlink');
+  if (btnUnlink) {
+    btnUnlink.onclick = () => {
+      d.confirmUnlink = true;
+      d.error = '';
+      d.info = '';
+      renderApp();
+    };
+  }
+  const btnUnlinkCancel = document.getElementById('btn-yuki-discord-unlink-cancel');
+  if (btnUnlinkCancel) {
+    btnUnlinkCancel.onclick = () => {
+      d.confirmUnlink = false;
+      renderApp();
+    };
+  }
+  const btnUnlinkConfirm = document.getElementById('btn-yuki-discord-unlink-confirm');
+  if (btnUnlinkConfirm) {
+    btnUnlinkConfirm.onclick = async () => {
+      d.busy = true;
+      d.error = '';
+      d.info = '';
+      renderApp();
+      try {
+        await yukiDiscordApi({ action: 'unlink' });
+        d.linked = false;
+        d.link = null;
+        d.pending = null;
+        d.confirmUnlink = false;
+        d.info = 'Discord account unlinked.';
+        showToast('Discord account unlinked.');
+      } catch (err) {
+        d.error = err?.message || 'Could not unlink Discord account.';
+      } finally {
+        d.busy = false;
+        renderApp();
+      }
+    };
+  }
 }
 
 // ============================================================================
@@ -23800,6 +24344,9 @@ function bindAppEvents() {
   });
   if (state.tab === 'settings' && state.settingsCategory === 'YUKI') {
     bindYukiSettingsEvents();
+  }
+  if (state.tab === 'settings' && state.settingsCategory === 'ACCOUNT') {
+    bindYukiDiscordAccountEvents();
   }
   document.querySelectorAll('[data-set-theme]').forEach((btn) => {
     btn.onclick = () => {

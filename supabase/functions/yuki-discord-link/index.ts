@@ -1,0 +1,501 @@
+// ============================================================================
+// YUKI DISCORD LINK — Authenticated Edge Function
+// Connects/verifies/unlinks a user's Discord account from Account Settings.
+// Reuses existing: yuki_user_memory, check_yuki_rate_limit, auth.users.
+// Uses dedicated secret YUKI_DISCORD_BOT_TOKEN (never touches independent bot).
+// ============================================================================
+
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.7";
+import {
+  MAX_VERIFICATION_ATTEMPTS,
+  VERIFICATION_CODE_TTL_MS,
+  fetchDiscordUserById,
+  formatYukiVerificationDm,
+  generateSaltHex,
+  generateSixDigitCode,
+  getYukiDiscordBotToken,
+  hashVerificationCode,
+  isValidDiscordSnowflake,
+  maskDiscordId,
+  searchSharedGuildMembers,
+  sendDiscordDm,
+  timingSafeEqualStr,
+  validateIanaTimezone,
+} from "../_shared/yuki-discord-core.ts";
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const jsonRes = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...CORS, "Content-Type": "application/json", ...extra },
+  });
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method !== "POST") return jsonRes({ ok: false, error: "Method not allowed. Use POST." }, 405);
+
+  try {
+    const authHeader = req.headers.get("Authorization") || "";
+    if (!authHeader.startsWith("Bearer ")) {
+      return jsonRes({ ok: false, code: "UNAUTHORIZED", error: "Sign in required." }, 401);
+    }
+
+    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+    const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const botToken = getYukiDiscordBotToken();
+    const pepper = (Deno.env.get("YUKI_LINK_CODE_PEPPER") ?? serviceKey.slice(0, 32)).trim();
+
+    const userClient = createClient(supabaseUrl, anonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    const [{ data: authData, error: authErr }, body] = await Promise.all([
+      userClient.auth.getUser(),
+      req.json().catch(() => ({})),
+    ]);
+    const user = authData?.user;
+    if (authErr || !user) {
+      return jsonRes({ ok: false, code: "UNAUTHORIZED", error: "Invalid or expired session." }, 401);
+    }
+
+    const admin = createClient(supabaseUrl, serviceKey);
+    const action = String(body?.action || "status").trim().toLowerCase();
+
+    // ── STATUS ───────────────────────────────────────────────────────────────
+    if (action === "status") {
+      const [{ data: link }, { data: pendingCode }, { data: mem }] = await Promise.all([
+        admin
+          .from("yuki_discord_links")
+          .select("discord_user_id,discord_username,discord_display_name,discord_avatar_url,reminders_enabled,timezone,dm_available,last_dm_error,linked_at,updated_at")
+          .eq("user_id", user.id)
+          .maybeSingle(),
+        admin
+          .from("yuki_discord_verification_codes")
+          .select("discord_user_id,discord_username,discord_display_name,expires_at,attempts")
+          .eq("user_id", user.id)
+          .is("used_at", null)
+          .gt("expires_at", new Date().toISOString())
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        admin
+          .from("yuki_user_memory")
+          .select("user_settings")
+          .eq("user_id", user.id)
+          .maybeSingle(),
+      ]);
+
+      return jsonRes({
+        ok: true,
+        bot_configured: Boolean(botToken),
+        linked: Boolean(link),
+        link: link
+          ? {
+              discord_id_masked: maskDiscordId(link.discord_user_id),
+              discord_username: link.discord_username,
+              discord_display_name: link.discord_display_name,
+              discord_avatar_url: link.discord_avatar_url,
+              reminders_enabled: link.reminders_enabled,
+              timezone: link.timezone,
+              dm_available: link.dm_available,
+              last_dm_error: link.last_dm_error,
+              linked_at: link.linked_at,
+            }
+          : null,
+        pending_verification: pendingCode
+          ? {
+              discord_id_masked: maskDiscordId(pendingCode.discord_user_id),
+              discord_username: pendingCode.discord_username,
+              discord_display_name: pendingCode.discord_display_name,
+              expires_at: pendingCode.expires_at,
+              attempts_remaining: Math.max(0, MAX_VERIFICATION_ATTEMPTS - Number(pendingCode.attempts || 0)),
+            }
+          : null,
+        yuki_reminders_enabled: mem?.user_settings?.reminders_enabled !== false,
+      });
+    }
+
+    // ── SEARCH SHARED GUILD MEMBERS ──────────────────────────────────────────
+    if (action === "search_member") {
+      if (!botToken) {
+        return jsonRes(
+          { ok: false, code: "BOT_NOT_CONFIGURED", error: "Yuki's Discord bot is not configured yet." },
+          503,
+        );
+      }
+      const rl = await admin
+        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 15, p_daily_limit: 200 })
+        .then((r) => r.data, () => null);
+      if (rl && rl.allowed === false) {
+        return jsonRes(
+          { ok: false, code: "RATE_LIMITED", error: "Too many searches. Please wait a moment." },
+          429,
+          { "Retry-After": String(rl.retry_after_seconds || 30) },
+        );
+      }
+
+      const query = String(body?.query || "").trim();
+      if (query.length < 2) {
+        return jsonRes({ ok: false, error: "Type at least 2 characters to search shared servers." }, 400);
+      }
+      const result = await searchSharedGuildMembers(botToken, query, 8);
+      return jsonRes({
+        ok: true,
+        members: result.members,
+        guild_count: result.guildCount,
+        note: result.note || null,
+      });
+    }
+
+    // ── REQUEST VERIFICATION CODE (5-MIN, SINGLE-USE, HASHED, SENT VIA DM) ───
+    if (action === "request_code") {
+      if (!botToken) {
+        return jsonRes(
+          { ok: false, code: "BOT_NOT_CONFIGURED", error: "Yuki's Discord bot token is not configured on the server." },
+          503,
+        );
+      }
+      const discordUserId = String(body?.discord_user_id || "").trim();
+      if (!isValidDiscordSnowflake(discordUserId)) {
+        return jsonRes(
+          { ok: false, code: "INVALID_DISCORD_ID", error: "Enter a valid numeric Discord User ID (15–22 digits) or pick your account from search." },
+          400,
+        );
+      }
+
+      // Per-user rate limit (reuse existing Yuki rate limiter)
+      const rl = await admin
+        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 3, p_daily_limit: 12 })
+        .then((r) => r.data, () => null);
+      if (rl && rl.allowed === false) {
+        return jsonRes(
+          { ok: false, code: "RATE_LIMITED", error: "Please wait before requesting another verification code." },
+          429,
+          { "Retry-After": String(rl.retry_after_seconds || 60) },
+        );
+      }
+
+      // Ensure this Discord account isn't already linked to another Anime Universe account
+      const { data: existingLink } = await admin
+        .from("yuki_discord_links")
+        .select("user_id")
+        .eq("discord_user_id", discordUserId)
+        .maybeSingle();
+
+      if (existingLink && existingLink.user_id !== user.id) {
+        return jsonRes(
+          {
+            ok: false,
+            code: "DISCORD_ALREADY_LINKED",
+            error: "That Discord account is already linked to another Anime Universe profile.",
+          },
+          409,
+        );
+      }
+
+      // Fetch real Discord user profile (never trust client-supplied username)
+      const discordUser = await fetchDiscordUserById(botToken, discordUserId);
+      if (!discordUser) {
+        return jsonRes(
+          {
+            ok: false,
+            code: "DISCORD_USER_NOT_FOUND",
+            error: "Could not find that Discord user ID. Make sure Developer Mode User ID is copied accurately.",
+          },
+          404,
+        );
+      }
+
+      // Opportunistically clean expired codes
+      await admin.rpc("cleanup_expired_yuki_discord_codes").then(() => null, () => null);
+
+      // Invalidate any prior unused codes for this user so only the newest code is active
+      await admin
+        .from("yuki_discord_verification_codes")
+        .update({ used_at: new Date().toISOString() })
+        .eq("user_id", user.id)
+        .is("used_at", null);
+
+      const code = generateSixDigitCode();
+      const salt = generateSaltHex(16);
+      const codeHash = await hashVerificationCode(code, salt, pepper);
+      const expiresAt = new Date(Date.now() + VERIFICATION_CODE_TTL_MS).toISOString();
+
+      // Send DM first — don't leave a pending code if DMs are completely blocked
+      const dmRes = await sendDiscordDm(botToken, discordUserId, {
+        content: formatYukiVerificationDm(code, discordUser.display_name || discordUser.username),
+      });
+      if (!dmRes.ok) {
+        return jsonRes(
+          {
+            ok: false,
+            code: dmRes.dmsClosed ? "DMS_CLOSED" : "DM_FAILED",
+            error: dmRes.error || "Could not send verification DM.",
+          },
+          422,
+        );
+      }
+
+      const { error: insErr } = await admin.from("yuki_discord_verification_codes").insert({
+        user_id: user.id,
+        discord_user_id: discordUser.id,
+        discord_username: discordUser.username.slice(0, 64),
+        discord_display_name: discordUser.display_name.slice(0, 64),
+        discord_avatar_url: discordUser.avatar_url,
+        code_hash: codeHash,
+        salt,
+        attempts: 0,
+        expires_at: expiresAt,
+      });
+
+      if (insErr) {
+        return jsonRes({ ok: false, error: "Could not store verification challenge. Try again." }, 500);
+      }
+
+      return jsonRes({
+        ok: true,
+        pending_verification: {
+          discord_id_masked: maskDiscordId(discordUser.id),
+          discord_username: discordUser.username,
+          discord_display_name: discordUser.display_name,
+          expires_at: expiresAt,
+          attempts_remaining: MAX_VERIFICATION_ATTEMPTS,
+        },
+        message: `Verification code sent to ${discordUser.display_name || discordUser.username} on Discord.`,
+      });
+    }
+
+    // ── VERIFY ONE-TIME CODE & LINK ACCOUNT ──────────────────────────────────
+    if (action === "verify_code") {
+      const submittedCode = String(body?.code || "").replace(/\D+/g, "").trim();
+      if (!/^[0-9]{6}$/.test(submittedCode)) {
+        return jsonRes({ ok: false, code: "INVALID_FORMAT", error: "Enter the 6-digit code from your Discord DM." }, 400);
+      }
+
+      const rl = await admin
+        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 8, p_daily_limit: 30 })
+        .then((r) => r.data, () => null);
+      if (rl && rl.allowed === false) {
+        return jsonRes(
+          { ok: false, code: "RATE_LIMITED", error: "Too many verification attempts. Please wait a minute." },
+          429,
+          { "Retry-After": String(rl.retry_after_seconds || 60) },
+        );
+      }
+
+      const { data: challenge } = await admin
+        .from("yuki_discord_verification_codes")
+        .select("*")
+        .eq("user_id", user.id)
+        .is("used_at", null)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (!challenge) {
+        return jsonRes(
+          { ok: false, code: "NO_ACTIVE_CODE", error: "No active verification code found. Request a new one." },
+          404,
+        );
+      }
+
+      const nowMs = Date.now();
+      if (Date.parse(challenge.expires_at) <= nowMs) {
+        await admin
+          .from("yuki_discord_verification_codes")
+          .update({ used_at: new Date().toISOString() })
+          .eq("id", challenge.id)
+          .is("used_at", null);
+        return jsonRes(
+          { ok: false, code: "CODE_EXPIRED", error: "That code expired (5-minute limit). Request a fresh code." },
+          410,
+        );
+      }
+
+      const nextAttempts = Number(challenge.attempts || 0) + 1;
+      if (nextAttempts > MAX_VERIFICATION_ATTEMPTS) {
+        await admin
+          .from("yuki_discord_verification_codes")
+          .update({ used_at: new Date().toISOString() })
+          .eq("id", challenge.id);
+        return jsonRes(
+          { ok: false, code: "MAX_ATTEMPTS", error: "Too many wrong attempts. Request a new code." },
+          429,
+        );
+      }
+
+      const candidateHash = await hashVerificationCode(submittedCode, challenge.salt, pepper);
+      const matches = timingSafeEqualStr(candidateHash, String(challenge.code_hash || ""));
+
+      if (!matches) {
+        await admin
+          .from("yuki_discord_verification_codes")
+          .update({
+            attempts: nextAttempts,
+            ...(nextAttempts >= MAX_VERIFICATION_ATTEMPTS ? { used_at: new Date().toISOString() } : {}),
+          })
+          .eq("id", challenge.id);
+        const remaining = Math.max(0, MAX_VERIFICATION_ATTEMPTS - nextAttempts);
+        return jsonRes(
+          {
+            ok: false,
+            code: "CODE_MISMATCH",
+            error:
+              remaining > 0
+                ? `Incorrect code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`
+                : "Incorrect code. Maximum attempts reached—request a new code.",
+            attempts_remaining: remaining,
+          },
+          400,
+        );
+      }
+
+      // Atomic single-use consumption (prevents concurrent replay)
+      const nowIso = new Date().toISOString();
+      const { data: consumed, error: consumeErr } = await admin
+        .from("yuki_discord_verification_codes")
+        .update({ used_at: nowIso, attempts: nextAttempts })
+        .eq("id", challenge.id)
+        .is("used_at", null)
+        .gt("expires_at", nowIso)
+        .select("id")
+        .maybeSingle();
+
+      if (consumeErr || !consumed) {
+        return jsonRes(
+          { ok: false, code: "CODE_ALREADY_USED", error: "This verification code has already been used or expired." },
+          409,
+        );
+      }
+
+      // Double-check uniqueness right before linking
+      const { data: dupLink } = await admin
+        .from("yuki_discord_links")
+        .select("user_id")
+        .eq("discord_user_id", challenge.discord_user_id)
+        .maybeSingle();
+
+      if (dupLink && dupLink.user_id !== user.id) {
+        return jsonRes(
+          { ok: false, code: "DISCORD_ALREADY_LINKED", error: "That Discord account is already linked to another user." },
+          409,
+        );
+      }
+
+      const timezone = validateIanaTimezone(body?.timezone);
+      const { data: linkedRow, error: linkErr } = await admin
+        .from("yuki_discord_links")
+        .upsert(
+          {
+            user_id: user.id,
+            discord_user_id: challenge.discord_user_id,
+            discord_username: challenge.discord_username,
+            discord_display_name: challenge.discord_display_name,
+            discord_avatar_url: challenge.discord_avatar_url,
+            reminders_enabled: true,
+            timezone,
+            dm_available: true,
+            last_dm_error: null,
+            linked_at: nowIso,
+            updated_at: nowIso,
+          },
+          { onConflict: "user_id" },
+        )
+        .select("discord_user_id,discord_username,discord_display_name,discord_avatar_url,reminders_enabled,timezone,dm_available,last_dm_error,linked_at")
+        .single();
+
+      if (linkErr || !linkedRow) {
+        return jsonRes(
+          { ok: false, error: linkErr?.code === "23505" ? "Discord account already linked to another profile." : "Could not save Discord link." },
+          linkErr?.code === "23505" ? 409 : 500,
+        );
+      }
+
+      return jsonRes({
+        ok: true,
+        linked: true,
+        link: {
+          discord_id_masked: maskDiscordId(linkedRow.discord_user_id),
+          discord_username: linkedRow.discord_username,
+          discord_display_name: linkedRow.discord_display_name,
+          discord_avatar_url: linkedRow.discord_avatar_url,
+          reminders_enabled: linkedRow.reminders_enabled,
+          timezone: linkedRow.timezone,
+          dm_available: linkedRow.dm_available,
+          last_dm_error: linkedRow.last_dm_error,
+          linked_at: linkedRow.linked_at,
+        },
+        message: "Discord account connected to Yuki!",
+      });
+    }
+
+    // ── UPDATE PREFERENCES (REMINDERS TOGGLE & TIMEZONE) ─────────────────────
+    if (action === "update_prefs") {
+      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (typeof body?.reminders_enabled === "boolean") {
+        patch.reminders_enabled = body.reminders_enabled;
+      }
+      if (body?.timezone !== undefined) {
+        patch.timezone = validateIanaTimezone(body.timezone);
+      }
+
+      const { data: updated, error: updErr } = await admin
+        .from("yuki_discord_links")
+        .update(patch)
+        .eq("user_id", user.id)
+        .select("discord_user_id,discord_username,discord_display_name,discord_avatar_url,reminders_enabled,timezone,dm_available,last_dm_error,linked_at")
+        .maybeSingle();
+
+      if (updErr || !updated) {
+        return jsonRes({ ok: false, error: "Link a Discord account first before updating Discord preferences." }, 404);
+      }
+
+      return jsonRes({
+        ok: true,
+        link: {
+          discord_id_masked: maskDiscordId(updated.discord_user_id),
+          discord_username: updated.discord_username,
+          discord_display_name: updated.discord_display_name,
+          discord_avatar_url: updated.discord_avatar_url,
+          reminders_enabled: updated.reminders_enabled,
+          timezone: updated.timezone,
+          dm_available: updated.dm_available,
+          last_dm_error: updated.last_dm_error,
+          linked_at: updated.linked_at,
+        },
+      });
+    }
+
+    // ── UNLINK DISCORD ACCOUNT ───────────────────────────────────────────────
+    if (action === "unlink") {
+      const nowIso = new Date().toISOString();
+      await Promise.all([
+        admin.from("yuki_discord_links").delete().eq("user_id", user.id),
+        admin
+          .from("yuki_discord_verification_codes")
+          .update({ used_at: nowIso })
+          .eq("user_id", user.id)
+          .is("used_at", null),
+        admin
+          .from("yuki_episode_reminders")
+          .update({ status: "cancelled", updated_at: nowIso })
+          .eq("user_id", user.id)
+          .in("status", ["pending", "sent"]),
+      ]);
+
+      return jsonRes({ ok: true, linked: false, message: "Discord account unlinked." });
+    }
+
+    return jsonRes({ ok: false, error: `Unknown action: ${action}` }, 400);
+  } catch (err) {
+    return jsonRes(
+      { ok: false, error: err instanceof Error ? err.message : "Server error" },
+      500,
+    );
+  }
+});
