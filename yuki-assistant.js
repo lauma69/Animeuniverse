@@ -29,6 +29,10 @@ const YUKI_DISCORD_INVITE_DELAY_MS = 1800;
 const YUKI_DISCORD_IDLE_AFTER_SEND_MS = 15000;
 const YUKI_DISCORD_INVITE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 const YUKI_DISCORD_AVATAR_RE = /^https:\/\/cdn\.discordapp\.com\/avatars\/[0-9]{15,22}\/[a-zA-Z0-9_-]+\.(?:png|webp|jpg|jpeg)(?:\?size=\d+)?$/;
+const YUKI_MAX_INPUT_LENGTH = 24000;
+const YUKI_BULK_BATCH_SIZE = 25;
+const YUKI_BULK_BATCH_TIMEOUT_MS = 38000;
+const YUKI_BULK_VERIFY_TIMEOUT_MS = 18000;
 
 const FALLBACK_ASSETS = {
   neutral: '/assets/aistudio/what_d40199d3.png',
@@ -643,7 +647,8 @@ function readPersistedChatMessages(userId = getActiveYukiUserId()) {
             : null,
         discordCandidates: sanitizeDiscordCandidates(m.discordCandidates),
         discordCandidatesResolved: Boolean(m.discordCandidatesResolved),
-        discordFlowChips: sanitizeDiscordFlowChips(m.discordFlowChips)
+        discordFlowChips: sanitizeDiscordFlowChips(m.discordFlowChips),
+        bulkProgress: sanitizeBulkProgress(m.bulkProgress)
       }));
   } catch {
     return [];
@@ -670,7 +675,8 @@ function persistChatMessages(messages, userId = getActiveYukiUserId()) {
       discordInvite: m.discordInvite ? { state: m.discordInvite.state } : null,
       discordCandidates: sanitizeDiscordCandidates(m.discordCandidates),
       discordCandidatesResolved: Boolean(m.discordCandidatesResolved),
-      discordFlowChips: sanitizeDiscordFlowChips(m.discordFlowChips)
+      discordFlowChips: sanitizeDiscordFlowChips(m.discordFlowChips),
+      bulkProgress: sanitizeBulkProgress(m.bulkProgress)
     }));
     safeStorageSet(getScopedStorageKey(YUKI_CHAT_HISTORY_KEY, userId), JSON.stringify(compact));
   } catch (_) {}
@@ -1326,7 +1332,8 @@ export const yukiStore = {
     inviteShownThisSession: false,
     checkInFlight: false,
     timerId: null
-  }
+  },
+  bulkJob: null
 };
 
 function recordPickedExpression(id) {
@@ -1480,6 +1487,7 @@ export function resetYukiUserSessionState(nextUserId = null) {
     checkInFlight: false,
     timerId: null
   };
+  yukiStore.bulkJob = null;
   yukiStore.memory = normalizeStructuredMemory(DEFAULT_MEMORY);
   const nextSettings = readLocalSettings(cleanId || '');
   yukiStore.settings = nextSettings;
@@ -3119,12 +3127,31 @@ function buildLocalConversationalReply(
   };
 }
 
+function formatLibraryTimestamp(iso, timeZone = '') {
+  if (!iso) return '';
+  const ms = Date.parse(String(iso));
+  if (!Number.isFinite(ms)) return '';
+  try {
+    const opts = {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true
+    };
+    if (timeZone) opts.timeZone = timeZone;
+    return new Intl.DateTimeFormat('en-US', opts).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
 function lookupCachedAnimeInfo(cleanMessage, vault = [], commReviews = [], lang = 'en') {
   const lower = String(cleanMessage || '').toLowerCase().trim();
   if (lower.length < 3) return null;
 
   const asksSpecificLiveDetail = /\b(exact date|release date|air date|when does|episode count|how many episodes|total episodes|voice actor|studio|director|cast|ending|spoiler)\b/.test(lower);
-
   const matchedVault = (vault || []).find((item) => {
     const t = String(item?.title || '').trim().toLowerCase();
     return t.length >= 3 && (lower.includes(t) || t.split(/\s+/).filter((w) => w.length >= 4).every((w) => lower.includes(w)));
@@ -3134,9 +3161,11 @@ function lookupCachedAnimeInfo(cleanMessage, vault = [], commReviews = [], lang 
     const statusLabel = String(matchedVault.status || 'tracked').replace(/_/g, ' ');
     const epInfo = Number(matchedVault.watchedEpisodes) > 0 ? `, ${matchedVault.watchedEpisodes} eps watched` : '';
     const ratingInfo = Number(matchedVault.rating) > 0 ? `, rated ${matchedVault.rating}/10` : '';
-    const summaryEn = `From your saved library (cached, not live lookup): **${matchedVault.title}** is marked **${statusLabel}**${epInfo}${ratingInfo}.` +
+    const addedStr = formatLibraryTimestamp(matchedVault.dateAdded);
+    const addedInfo = addedStr ? `, added on ${addedStr}` : '';
+    const summaryEn = `From your saved library (cached, not live lookup): ${matchedVault.title} is marked ${statusLabel}${epInfo}${ratingInfo}${addedInfo}.` +
       (asksSpecificLiveDetail ? " I can't verify extra outside details right now without a live connection." : '');
-    const summaryHinglish = `Tumhari saved library (cached data, live lookup nahi) ke hisaab se **${matchedVault.title}** abhi **${statusLabel}** mein hai${epInfo}${ratingInfo}.` +
+    const summaryHinglish = `Tumhari saved library (cached data, live lookup nahi) ke hisaab se ${matchedVault.title} abhi ${statusLabel} mein hai${epInfo}${ratingInfo}${addedInfo}.` +
       (asksSpecificLiveDetail ? ' Baaki external details bina live connection ke verify nahi kar sakti.' : '');
     return {
       text: normalizeYukiLanguage(lang) === 'hinglish' ? summaryHinglish : summaryEn,
@@ -4195,6 +4224,641 @@ async function handleYukiDiscordChatInput(clean) {
   return false;
 }
 
+// ============================================================================
+// BULK ANIME ADDITION ENGINE — Parser, Batched Runner, Progress & Verification
+// ============================================================================
+
+function sanitizeBulkProgress(bp) {
+  if (!bp || typeof bp !== 'object') return null;
+  const phase = ['running', 'verifying', 'done', 'error'].includes(bp.phase) ? bp.phase : 'done';
+  const failedItems = Array.isArray(bp.failedItems)
+    ? bp.failedItems
+        .filter((it) => it && (it.title || it.input || it.anime_id))
+        .slice(0, 250)
+        .map((it) => ({
+          raw: String(it.raw || it.input || it.title || '').slice(0, 180),
+          title: String(it.title || it.input || it.raw || '').slice(0, 180),
+          anime_id: Number.isInteger(Number(it.anime_id)) && Number(it.anime_id) > 0 ? Number(it.anime_id) : null,
+          status: it.status ? String(it.status) : null,
+          reason: it.reason ? String(it.reason).slice(0, 140) : ''
+        }))
+    : [];
+  return {
+    phase,
+    processed: Math.max(0, Number(bp.processed) || 0),
+    total: Math.max(0, Number(bp.total) || 0),
+    added: Math.max(0, Number(bp.added) || 0),
+    alreadyExisted: Math.max(0, Number(bp.alreadyExisted) || 0),
+    notFound: Math.max(0, Number(bp.notFound) || 0),
+    failed: Math.max(0, Number(bp.failed) || 0),
+    pendingVerification: Math.max(0, Number(bp.pendingVerification) || 0),
+    defaultStatus: normalizeBulkStatusToken(bp.defaultStatus) || 'plan_to_watch',
+    statusNote: String(bp.statusNote || '').slice(0, 120),
+    failedItems
+  };
+}
+
+function normalizeBulkStatusToken(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (['watching', 'currently_watching', 'watching_now'].includes(s)) return 'watching';
+  if (['completed', 'complete', 'finished', 'watched', 'done'].includes(s)) return 'completed';
+  if (['plan_to_watch', 'ptw', 'plan', 'planned', 'watchlist', 'to_watch', 'want_to_watch'].includes(s)) return 'plan_to_watch';
+  if (['on_hold', 'onhold', 'hold', 'paused', 'pause'].includes(s)) return 'on_hold';
+  if (['dropped', 'drop', 'quit', 'abandoned'].includes(s)) return 'dropped';
+  return null;
+}
+
+function extractBulkStatusFromClause(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (/\b(?:completed|finished|watched)\b/.test(s)) return 'completed';
+  if (/\b(?:currently\s+watching|to\s+watching|as\s+watching|watching\s+list)\b/.test(s)) return 'watching';
+  if (/\b(?:on[\s-]*hold|paused)\b/.test(s)) return 'on_hold';
+  if (/\b(?:dropped)\b/.test(s)) return 'dropped';
+  if (/\b(?:plan[\s-]*to[\s-]*watch|ptw|watchlist|library|my\s+list)\b/.test(s)) return 'plan_to_watch';
+  return null;
+}
+
+function parseSingleBulkLine(rawLine, defaultStatus) {
+  let line = String(rawLine || '').trim();
+  if (!line) return null;
+  // Strip list numbering / bullets: "1.", "1)", "1 -", "#1 ", "-", "*", "•", "–"
+  line = line.replace(/^(?:#\s*\d+[.):\-\s]+|\d+[.)]\s+|\d+\s+[-–—]\s+|[-*•·‣◦–—]\s+)/, '').trim();
+  if (!line) return null;
+
+  // Skip obvious header/footer prose lines
+  if (/^(?:here(?:'s| is| are)|my\s+(?:anime|watch)\s*list|anime\s*list|list\s+of\s+anime|please\s+add|can\s+you\s+add|add\s+(?:all|these|this|the\s+following)|import\s+(?:all|these|this)|save\s+(?:all|these|this)|thanks|thank\s+you)\b[^a-z0-9]*$/i.test(line)) {
+    return null;
+  }
+  if (/^add\s+(?:all\s+|these\s+|the\s+following\s+)?(?:\d+\s+)?anime\s+(?:to|in|into|as)\b.*:$/i.test(line)) {
+    return null;
+  }
+
+  let animeId = null;
+  const urlMatch = line.match(/anilist\.co\/anime\/(\d+)/i);
+  if (urlMatch) {
+    animeId = Number(urlMatch[1]);
+    line = line.replace(urlMatch[0], '').replace(/https?:\/\/\S*/gi, '').trim();
+  }
+  const idMatch = line.match(/\b(?:anilist|id)\s*[:=#]\s*(\d+)\b/i);
+  if (!animeId && idMatch) {
+    animeId = Number(idMatch[1]);
+    line = line.replace(idMatch[0], '').trim();
+  }
+
+  let itemStatus = defaultStatus;
+  // Optional inline status in brackets/parens: "Naruto [completed]" or "Naruto (watching)"
+  const bracketStatus = line.match(/[\[(]\s*(watching|completed|complete|finished|plan[\s_-]*to[\s_-]*watch|ptw|on[\s_-]*hold|hold|paused|dropped)\s*[\])]\s*$/i);
+  if (bracketStatus) {
+    itemStatus = normalizeBulkStatusToken(bracketStatus[1]) || defaultStatus;
+    line = line.slice(0, bracketStatus.index).trim();
+  } else {
+    // Optional trailing separator status: "Naruto - completed", "Naruto | watching"
+    const sepStatus = line.match(/\s*(?:[-–—|:]\s*)(watching|completed|plan[\s_-]*to[\s_-]*watch|ptw|on[\s_-]*hold|dropped)\s*$/i);
+    if (sepStatus && sepStatus.index > 1) {
+      itemStatus = normalizeBulkStatusToken(sepStatus[1]) || defaultStatus;
+      line = line.slice(0, sepStatus.index).trim();
+    }
+  }
+
+  // Strip surrounding quotes and trailing punctuation noise
+  line = line.replace(/^["'`]+|["'`,;]+$/g, '').trim();
+  if (!line && !animeId) return null;
+  if (line.length > 180) return null;
+  return { raw: line || `id:${animeId}`, title: line || '', anime_id: animeId, status: itemStatus };
+}
+
+function parseBulkAddAnimeRequest(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+
+  const hasAddVerb = /\b(?:add|import|save|insert|put|track|bulk[\s-]*add|mass[\s-]*add)\b/i.test(text);
+  const hasLibKeyword = /\b(?:library|watchlist|my\s+list|watching|completed|plan\s+to\s+watch|ptw|on\s+hold|dropped|anime\s+list)\b/i.test(text);
+  const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  // Strict intent check so normal chatting about anime isn't hijacked
+  const looksLikeBulkLines = rawLines.length >= 3 && (hasAddVerb || (hasLibKeyword && rawLines.filter((l) => /^(?:\d+[.)]|[-*•])\s+/.test(l)).length >= 2));
+  const looksLikeInlineList = rawLines.length <= 2 && hasAddVerb && /[,;\n]/.test(text);
+
+  if (!looksLikeBulkLines && !looksLikeInlineList) return null;
+  if (!hasAddVerb && !hasLibKeyword) return null;
+
+  let defaultStatus = 'plan_to_watch';
+  let body = text;
+
+  // Detect leading header instruction line (e.g. "Add all these anime to my completed list:\n...")
+  if (rawLines.length >= 2) {
+    const first = rawLines[0];
+    const firstLooksLikeCommand = /\b(?:add|import|save|insert|put|track|here(?:'s| is| are)|my\s+(?:anime|watch)\s*list)\b/i.test(first) &&
+      (/:$/.test(first) || /\b(?:following|these|list|library|watchlist|completed|watching|plan\s+to\s+watch|on\s+hold|dropped)\b/i.test(first));
+    if (firstLooksLikeCommand && first.split(/[,;]/).length <= 2) {
+      defaultStatus = extractBulkStatusFromClause(first) || defaultStatus;
+      body = rawLines.slice(1).join('\n');
+    }
+    // Check trailing instruction line (e.g. "...\nadd all of these to completed")
+    const bodyLines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (bodyLines.length >= 2) {
+      const last = bodyLines[bodyLines.length - 1];
+      if (/^(?:please\s+)?(?:add|import|save|put|mark)\s+(?:all|these|them|everything)\b/i.test(last)) {
+        defaultStatus = extractBulkStatusFromClause(last) || defaultStatus;
+        body = bodyLines.slice(0, -1).join('\n');
+      }
+    }
+  } else {
+    // Single-line comma/semicolon list: "Add Naruto, Bleach, One Piece to my completed list"
+    const leadMatch = body.match(/^(?:please\s+|can\s+you\s+|yuki[,:\s]+)?(?:bulk[\s-]*add|mass[\s-]*add|add|import|save|insert|put|track)\s+(?:all\s+(?:of\s+)?|these\s+|the\s+following\s+)?(?:anime\s*[:\-]?\s*)?/i);
+    if (leadMatch) {
+      body = body.slice(leadMatch[0].length).trim();
+    }
+    const trailMatch = body.match(/\s+(?:to|into|in|as)\s+(?:my\s+)?(completed|watching|plan[\s_-]*to[\s_-]*watch|ptw|on[\s_-]*hold|dropped|watchlist|library|list)(?:\s+list)?[.!]*$/i);
+    if (trailMatch) {
+      defaultStatus = normalizeBulkStatusToken(trailMatch[1]) || defaultStatus;
+      body = body.slice(0, trailMatch.index).trim();
+    }
+    const leadStatus = body.match(/^to\s+(?:my\s+)?(completed|watching|plan[\s_-]*to[\s_-]*watch|ptw|on[\s_-]*hold|dropped|watchlist|library)\s*[:\-]\s*/i);
+    if (leadStatus) {
+      defaultStatus = normalizeBulkStatusToken(leadStatus[1]) || defaultStatus;
+      body = body.slice(leadStatus[0].length).trim();
+    }
+    // Strip trailing "and X" inside comma list
+    body = body.replace(/,\s+and\s+/gi, ', ');
+  }
+
+  let candidateLines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  // If user pasted a single/double line of comma or semicolon separated items, split cleanly
+  if (candidateLines.length <= 2 && candidateLines.some((l) => l.includes(',') || l.includes(';'))) {
+    candidateLines = candidateLines.flatMap((l) => l.split(/[;,]+/)).map((l) => l.trim()).filter(Boolean);
+  } else if (candidateLines.length > 2) {
+    // Also support semicolon-separated multi-line rows without breaking titles that contain commas (e.g. "Kaguya-sama: Love is War")
+    const expanded = [];
+    for (const l of candidateLines) {
+      if (l.includes(';')) {
+        expanded.push(...l.split(';').map((x) => x.trim()).filter(Boolean));
+      } else {
+        expanded.push(l);
+      }
+    }
+    candidateLines = expanded;
+  }
+
+  const items = [];
+  const seenKeys = new Set();
+  let inputDuplicateCount = 0;
+  for (const rawLine of candidateLines) {
+    const parsed = parseSingleBulkLine(rawLine, defaultStatus);
+    if (!parsed) continue;
+    const dedupKey = parsed.anime_id ? `id:${parsed.anime_id}` : `t:${parsed.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`;
+    if (!dedupKey || dedupKey === 't:') continue;
+    if (seenKeys.has(dedupKey)) {
+      inputDuplicateCount++;
+      continue;
+    }
+    seenKeys.add(dedupKey);
+    items.push(parsed);
+  }
+
+  // Require at least 2 items (single-item adds go through normal Yuki conversation & function calling!)
+  if (items.length < 2) return null;
+
+  return {
+    isBulk: true,
+    items,
+    defaultStatus,
+    inputDuplicateCount,
+    rawTotalLines: candidateLines.length
+  };
+}
+
+async function callYukiBulkApi(payload, timeoutMs = YUKI_BULK_BATCH_TIMEOUT_MS) {
+  const bridge = yukiStore.bridge;
+  let session = bridge?.getSession?.();
+  if (!session?.accessToken || !bridge?.getBaseUrl?.()) {
+    return { ok: false, status: 401, data: null, error: 'Please sign in first.', retryAfterMs: 0, timedOut: false };
+  }
+  const url = `${bridge.getBaseUrl()}/functions/v1/yuki-chat`;
+  const doPost = async (token) => {
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          apikey: bridge.getAnonKey(),
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs
+    );
+    const data = await res.json().catch(() => null);
+    return { res, data };
+  };
+
+  try {
+    let { res, data } = await doPost(session.accessToken);
+    if (res.status === 401 && typeof bridge?.refreshSession === 'function') {
+      try { await bridge.refreshSession(); } catch (_) {}
+      const refreshed = bridge?.getSession?.();
+      if (refreshed?.accessToken) {
+        session = refreshed;
+        ({ res, data } = await doPost(session.accessToken));
+      }
+    }
+    const retryHdr = Number(res.headers?.get?.('Retry-After') || '0');
+    const retryAfterMs = retryHdr > 0 ? retryHdr * 1000 : Number(data?.retry_after_ms || 0);
+    if (res.ok && data) {
+      return { ok: Boolean(data.ok), status: res.status, data, error: data.ok ? null : (data.error || data.db_error || 'Batch failed'), retryAfterMs, timedOut: false };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      data,
+      error: data?.error || data?.db_error || `HTTP ${res.status}`,
+      retryAfterMs,
+      timedOut: res.status === 504
+    };
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError' || /timeout|aborted/i.test(String(err?.message || ''));
+    return {
+      ok: false,
+      status: isTimeout ? 504 : 0,
+      data: null,
+      error: isTimeout ? 'Request timed out' : (err?.message || 'Network error'),
+      retryAfterMs: 0,
+      timedOut: isTimeout
+    };
+  }
+}
+
+async function verifyBulkIdsOnServer(animeIds) {
+  const cleanIds = Array.from(new Set((animeIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+  const existingIds = new Set();
+  if (!cleanIds.length) return { ok: true, existingIds, error: null };
+  for (let i = 0; i < cleanIds.length; i += 200) {
+    const chunk = cleanIds.slice(i, i + 200);
+    const res = await callYukiBulkApi({ mode: 'bulk_verify', anime_ids: chunk }, YUKI_BULK_VERIFY_TIMEOUT_MS);
+    if (!res.ok || !res.data?.verified) {
+      return { ok: false, existingIds, error: res.error || 'Verification failed' };
+    }
+    for (const id of (Array.isArray(res.data.existing_ids) ? res.data.existing_ids : [])) {
+      const n = Number(id);
+      if (Number.isInteger(n) && n > 0) existingIds.add(n);
+    }
+  }
+  return { ok: true, existingIds, error: null };
+}
+
+function buildBulkProgressMessageText(bp, lang = 'en') {
+  const isHinglish = normalizeYukiLanguage(lang) === 'hinglish';
+  if (bp.phase === 'verifying') {
+    return isHinglish
+      ? `Ruko—database se har entry verify kar rahi hoon (${bp.processed}/${bp.total})...`
+      : `Hold on—double-checking every saved entry in the database (${bp.processed}/${bp.total})...`;
+  }
+  return isHinglish
+    ? `Adding anime: ${bp.processed}/${bp.total}\nSab kuch batches mein save aur verify kar rahi hoon, band mat karna!`
+    : `Adding anime: ${bp.processed}/${bp.total}\nHmph, processing in verified batches—don't close this until I'm done!`;
+}
+
+function buildBulkFinalReportText(bp, details = {}, lang = 'en') {
+  const isHinglish = normalizeYukiLanguage(lang) === 'hinglish';
+  const total = bp.total;
+  const added = bp.added;
+  const existing = bp.alreadyExisted;
+  const notFound = bp.notFound;
+  const failed = bp.failed;
+  const pending = bp.pendingVerification;
+  const verifiedInDb = added + existing;
+  const cleanAll = notFound === 0 && failed === 0 && pending === 0;
+  const dupInput = Number(details.inputDuplicateCount || 0);
+
+  const lines = [];
+  if (cleanAll) {
+    lines.push(
+      isHinglish
+        ? `Done! Completed: ${verifiedInDb}/${total} anime database mein confirmed hain! Zyada khush mat ho, bas sab verify kiya hai!`
+        : `Done! Completed: ${verifiedInDb}/${total} anime confirmed in your library! It's not like I double-checked every single row just for you or anything!`
+    );
+  } else {
+    lines.push(
+      isHinglish
+        ? `Done! Added ${added}/${total} anime (sab add nahi hue—exact verified report ye raha):`
+        : `Done! Added ${added}/${total} anime. Some entries didn't go through, so here's the exact verified report:`
+    );
+  }
+  lines.push(`- Successfully added: ${added}`);
+  lines.push(`- Already in your library: ${existing}${dupInput > 0 ? ` (+${dupInput} duplicate line${dupInput === 1 ? '' : 's'} skipped)` : ''}`);
+  lines.push(`- Not found: ${notFound}`);
+  lines.push(`- Failed to save: ${failed}`);
+  if (pending > 0) lines.push(`- Pending verification: ${pending}`);
+
+  const notFoundList = Array.isArray(details.notFoundTitles) ? details.notFoundTitles.filter(Boolean) : [];
+  if (notFoundList.length) {
+    const shown = notFoundList.slice(0, 12).join(', ');
+    const more = notFound > 12 ? ` (+${notFound - 12} more)` : '';
+    lines.push(`\nNot found: ${shown}${more}`);
+  }
+  const failedList = Array.isArray(details.failedSummary) ? details.failedSummary.filter(Boolean) : [];
+  if (failedList.length) {
+    const shown = failedList.slice(0, 6).join('; ');
+    const more = failed > 6 ? ` (+${failed - 6} more)` : '';
+    lines.push(`\nFailed: ${shown}${more}`);
+  }
+  if (details.dbWarning) {
+    lines.push(`\nNote: ${details.dbWarning}`);
+  }
+  return lines.join('\n');
+}
+
+async function runYukiBulkAnimeImport(rawItems, opts = {}) {
+  const items = Array.isArray(rawItems) ? rawItems.filter((it) => it && (it.title || it.raw || it.anime_id)) : [];
+  if (!items.length) return null;
+  if (yukiStore.bulkJob?.running) {
+    yukiStore.messages.push({
+      id: `y_bulk_busy_${Date.now()}`,
+      isUser: false,
+      text: 'H-Hold on! I am still finishing the current bulk import—wait for it to finish before starting another one!',
+      emotion: 'annoyed',
+      expressionId: 'annoyed',
+      expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null
+    });
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+    return null;
+  }
+
+  const effectiveLang = normalizeYukiLanguage(opts.effectiveLang || yukiStore.settings.preferred_language) || 'en';
+  const defaultStatus = normalizeBulkStatusToken(opts.defaultStatus) || 'plan_to_watch';
+  const prior = opts.priorCounts || {};
+  const priorAdded = Math.max(0, Number(prior.added) || 0);
+  const priorExisting = Math.max(0, Number(prior.alreadyExisted) || 0);
+  const priorNotFound = Math.max(0, Number(prior.notFound) || 0);
+  const priorFailed = Math.max(0, Number(prior.failed) || 0);
+  const totalRequested = Math.max(items.length + priorAdded + priorExisting + priorNotFound + priorFailed, Number(opts.totalRequested) || 0);
+  const batchSize = Math.max(1, Math.min(25, Number(opts.batchSize) || YUKI_BULK_BATCH_SIZE));
+
+  // Track IDs already known in the user's library before this job starts so cross-batch duplicates are never double-counted
+  const knownExistingIds = new Set();
+  for (const v of (yukiStore.bridge?.getVault?.() || [])) {
+    const id = Number(v?.animeId);
+    if (Number.isInteger(id) && id > 0) knownExistingIds.add(id);
+  }
+  const addedMap = new Map(); // anime_id -> item
+  const existingSet = new Set();
+  const notFoundTitles = [];
+  const failedItems = [];
+  const pendingItems = [];
+  const failedReasons = [];
+
+  const msgId = opts.targetMessageId || `y_bulk_${Date.now()}`;
+  const bp = {
+    phase: 'running',
+    processed: priorAdded + priorExisting + priorNotFound + priorFailed,
+    total: totalRequested,
+    added: priorAdded,
+    alreadyExisted: priorExisting,
+    notFound: priorNotFound,
+    failed: priorFailed,
+    pendingVerification: 0,
+    defaultStatus,
+    statusNote: `Starting ${items.length} anime in batches of ${batchSize}...`,
+    failedItems: []
+  };
+
+  let msgObj = yukiStore.messages.find((m) => m.id === msgId);
+  if (!msgObj) {
+    msgObj = {
+      id: msgId,
+      isUser: false,
+      text: buildBulkProgressMessageText(bp, effectiveLang),
+      emotion: 'thinking',
+      expressionId: 'thinking',
+      expressionUrl: resolveYukiExpressionUrl('thinking', 'thinking'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null,
+      bulkProgress: sanitizeBulkProgress(bp)
+    };
+    yukiStore.messages.push(msgObj);
+  } else {
+    msgObj.text = buildBulkProgressMessageText(bp, effectiveLang);
+    msgObj.bulkProgress = sanitizeBulkProgress(bp);
+  }
+
+  yukiStore.bulkJob = { running: true, msgId, total: totalRequested };
+  yukiStore.userPinnedBottom = true;
+  syncYukiModalDom();
+
+  const updateProgressUi = (note = '') => {
+    bp.statusNote = note;
+    bp.failedItems = [...failedItems, ...pendingItems].slice(0, 250);
+    msgObj.text = buildBulkProgressMessageText(bp, effectiveLang);
+    msgObj.bulkProgress = sanitizeBulkProgress(bp);
+    syncYukiModalDom();
+  };
+
+  try {
+    let anyDbError = null;
+    for (let offset = 0; offset < items.length; offset += batchSize) {
+      const batch = items.slice(offset, offset + batchSize);
+      const batchNum = Math.floor(offset / batchSize) + 1;
+      const totalBatches = Math.ceil(items.length / batchSize);
+      const batchPayloadItems = batch.map((it) => ({
+        raw: it.raw || it.title || (it.anime_id ? `id:${it.anime_id}` : ''),
+        title: it.title || '',
+        anime_id: it.anime_id || null,
+        status: it.status || defaultStatus
+      }));
+
+      updateProgressUi(`Batch ${batchNum}/${totalBatches} (${batch.length} anime)...`);
+
+      let batchRes = null;
+      let lastErr = '';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          // If prior attempt timed out and we have explicit IDs, verify DB first
+          const explicitIds = batchPayloadItems.map((x) => Number(x.anime_id)).filter((n) => Number.isInteger(n) && n > 0);
+          if (batchRes?.timedOut && explicitIds.length) {
+            await verifyBulkIdsOnServer(explicitIds).catch(() => null);
+          }
+          const waitMs = Math.min(8000, Math.max(900 * attempt, Number(batchRes?.retryAfterMs || 0)));
+          updateProgressUi(`Retrying batch ${batchNum}/${totalBatches} (attempt ${attempt + 1}/3)...`);
+          await delayMs(waitMs);
+        }
+
+        batchRes = await callYukiBulkApi(
+          {
+            mode: 'bulk_add_batch',
+            default_status: defaultStatus,
+            items: batchPayloadItems,
+            known_existing_ids: Array.from(knownExistingIds).slice(0, 1500),
+            timezone: getBrowserTimezone()
+          },
+          YUKI_BULK_BATCH_TIMEOUT_MS
+        );
+
+        if (batchRes.ok && batchRes.data) break;
+        lastErr = batchRes.error || 'Batch failed';
+        // Stop retrying immediately on unauthorized errors
+        if (batchRes.status === 401 || batchRes.status === 403 || batchRes.status === 400) break;
+      }
+
+      if (batchRes?.ok && batchRes.data) {
+        const d = batchRes.data;
+        if (d.db_error) anyDbError = d.db_error;
+        for (const a of (Array.isArray(d.added) ? d.added : [])) {
+          const aid = Number(a?.anime_id);
+          if (aid > 0 && !addedMap.has(aid) && !existingSet.has(aid)) {
+            addedMap.set(aid, a);
+            knownExistingIds.add(aid);
+            bp.added++;
+          } else if (aid > 0) {
+            existingSet.add(aid);
+            bp.alreadyExisted++;
+          }
+        }
+        for (const e of (Array.isArray(d.already_existed) ? d.already_existed : [])) {
+          const aid = Number(e?.anime_id);
+          if (aid > 0) {
+            existingSet.add(aid);
+            knownExistingIds.add(aid);
+          }
+          bp.alreadyExisted++;
+        }
+        for (const nf of (Array.isArray(d.not_found) ? d.not_found : [])) {
+          notFoundTitles.push(String(nf?.title || nf?.input || '').trim());
+          bp.notFound++;
+        }
+        for (const fl of (Array.isArray(d.failed) ? d.failed : [])) {
+          const title = String(fl?.title || fl?.input || '').trim();
+          failedItems.push({ raw: fl?.input || title, title, anime_id: fl?.anime_id || null, status: defaultStatus, reason: fl?.reason || 'Failed to save' });
+          failedReasons.push(`${title}: ${fl?.reason || 'Failed'}`);
+          bp.failed++;
+        }
+        for (const pv of (Array.isArray(d.pending_verification) ? d.pending_verification : [])) {
+          const title = String(pv?.title || pv?.input || '').trim();
+          pendingItems.push({ raw: pv?.input || title, title, anime_id: pv?.anime_id || null, status: defaultStatus, reason: pv?.reason || 'Unverified' });
+          bp.pendingVerification++;
+        }
+        bp.processed += batch.length;
+        updateProgressUi(`Saved ${bp.added} new • ${bp.alreadyExisted} existing`);
+
+        if (offset + batchSize < items.length) {
+          const paceMs = d.rate_limited ? Math.min(4000, Number(d.retry_after_ms || 1500)) : 220;
+          await delayMs(paceMs);
+        }
+      } else {
+        // Entire batch failed — preserve all prior batches and record exact failed items for retry!
+        anyDbError = anyDbError || lastErr || 'Batch request failed';
+        for (const it of batchPayloadItems) {
+          failedItems.push({ raw: it.raw, title: it.title || it.raw, anime_id: it.anime_id, status: it.status, reason: lastErr || 'Batch failed' });
+          bp.failed++;
+        }
+        failedReasons.push(`Batch ${batchNum}: ${lastErr || 'Failed'}`);
+        bp.processed += batch.length;
+        updateProgressUi(`Batch ${batchNum} failed — continuing remaining batches...`);
+        if (batchRes?.status === 401) break;
+      }
+    }
+
+    // MANDATORY FINAL DATABASE CROSS-VERIFICATION on every newly added ID
+    const addedIds = Array.from(addedMap.keys());
+    let dbWarning = '';
+    if (addedIds.length > 0) {
+      bp.phase = 'verifying';
+      updateProgressUi(`Cross-checking ${addedIds.length} saved rows in Supabase...`);
+      const finalCheck = await verifyBulkIdsOnServer(addedIds);
+      if (!finalCheck.ok) {
+        // Cannot confirm live rows — downgrade honestly to pending verification!
+        for (const [aid, item] of addedMap.entries()) {
+          pendingItems.push({ raw: item.input || item.title, title: item.title, anime_id: aid, status: item.status || defaultStatus, reason: finalCheck.error || 'Could not confirm in database' });
+        }
+        bp.pendingVerification += addedMap.size;
+        bp.added = Math.max(0, bp.added - addedMap.size);
+        dbWarning = 'Final database verification could not complete—please tap Retry to confirm.';
+      } else {
+        let missingCount = 0;
+        for (const [aid, item] of addedMap.entries()) {
+          if (!finalCheck.existingIds.has(aid)) {
+            missingCount++;
+            pendingItems.push({ raw: item.input || item.title, title: item.title, anime_id: aid, status: item.status || defaultStatus, reason: 'Missing in final database check' });
+          }
+        }
+        if (missingCount > 0) {
+          bp.added = Math.max(0, bp.added - missingCount);
+          bp.pendingVerification += missingCount;
+          dbWarning = `${missingCount} row(s) did not appear in the final database check and were moved to Pending verification.`;
+        }
+      }
+    }
+    if (anyDbError && !dbWarning && bp.failed > 0) {
+      dbWarning = anyDbError;
+    }
+
+    bp.phase = bp.failed > 0 && bp.added === 0 && bp.alreadyExisted === 0 ? 'error' : 'done';
+    bp.failedItems = [...failedItems, ...pendingItems].slice(0, 250);
+    const finalText = buildBulkFinalReportText(bp, {
+      inputDuplicateCount: opts.inputDuplicateCount || 0,
+      notFoundTitles,
+      failedSummary: failedReasons,
+      dbWarning
+    }, effectiveLang);
+
+    const finalEmotion = bp.failed > 0 || bp.pendingVerification > 0 ? 'annoyed' : bp.notFound > 0 ? 'thinking' : 'celebrating';
+    const picked = resolveMessageWithBucketEmojis({
+      rawText: finalText,
+      emotion: finalEmotion,
+      userMessage: 'bulk add',
+      modelSuggestedInclude: true
+    });
+    yukiStore.emotion = finalEmotion;
+    yukiStore.expressionId = picked.expressionId;
+    yukiStore.expressionUrl = picked.expressionUrl;
+    msgObj.text = picked.text;
+    msgObj.emotion = finalEmotion;
+    msgObj.expressionId = picked.expressionId;
+    msgObj.expressionUrl = picked.expressionUrl;
+    msgObj.showExpression = false;
+    msgObj.inlineEmojis = picked.inlineEmojis || {};
+    msgObj.bulkProgress = sanitizeBulkProgress(bp);
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+
+    // Refresh Library UI from the exact same public.user_anime table!
+    if (bp.added > 0 || bp.alreadyExisted > 0) {
+      try {
+        await yukiStore.bridge?.handleYukiActionResult?.({
+          clientActions: [],
+          executedActions: [{ tool: 'bulk_add_anime_library', ok: true, summary: `Added ${bp.added}/${bp.total}` }],
+          refreshScopes: ['library']
+        });
+      } catch (_) {}
+    }
+
+    return bp;
+  } finally {
+    yukiStore.bulkJob = null;
+  }
+}
+
+async function handleYukiBulkRetryClick(msgId) {
+  const msg = yukiStore.messages.find((m) => m.id === msgId);
+  const retryList = msg?.bulkProgress?.failedItems || [];
+  if (!retryList.length || yukiStore.bulkJob?.running) return;
+  await runYukiBulkAnimeImport(retryList, {
+    defaultStatus: msg.bulkProgress.defaultStatus || 'plan_to_watch',
+    effectiveLang: yukiStore.settings.preferred_language
+  });
+}
+
 async function sendYukiChatMessage(rawText) {
   registerNetworkListeners();
   const clean = String(rawText || '').trim();
@@ -4264,6 +4928,58 @@ async function sendYukiChatMessage(rawText) {
   if (!effectiveLang) {
     effectiveLang = detectLanguageFromText(clean);
     updateYukiSettings({ preferred_language: effectiveLang });
+  }
+
+  // Direct deterministic bulk anime import (supports 100-500+ entries with zero Gemini truncation)
+  const bulkParsed = parseBulkAddAnimeRequest(clean);
+  if (bulkParsed?.isBulk) {
+    if (!isBrowserOnline()) {
+      yukiStore.connectionState = 'offline';
+      yukiStore.messages.push({
+        id: `y_bulk_off_${Date.now()}`,
+        isUser: false,
+        text: "Looks like you're offline—I can't verify and save a bulk list to Supabase without internet.",
+        emotion: 'annoyed',
+        expressionId: 'annoyed',
+        expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+        showExpression: false,
+        inlineEmojis: {},
+        spoilerWarning: false,
+        spoilerRevealed: true,
+        animeCards: [],
+        proposedAction: null,
+        isLimitedOffline: true
+      });
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return;
+    }
+    if (!session?.accessToken || !bridge?.getBaseUrl?.()) {
+      yukiStore.messages.push({
+        id: `y_bulk_auth_${Date.now()}`,
+        isUser: false,
+        text: buildHonestErrorDetail('UNAUTHORIZED', '', effectiveLang),
+        emotion: 'annoyed',
+        expressionId: 'annoyed',
+        expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+        showExpression: false,
+        inlineEmojis: {},
+        spoilerWarning: false,
+        spoilerRevealed: true,
+        animeCards: [],
+        proposedAction: null,
+        isError: true
+      });
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return;
+    }
+    await runYukiBulkAnimeImport(bulkParsed.items, {
+      defaultStatus: bulkParsed.defaultStatus,
+      inputDuplicateCount: bulkParsed.inputDuplicateCount,
+      effectiveLang
+    });
+    return;
   }
 
   // True Offline Mode: zero fake AI typing indicator; clearly badged Limited Offline Mode
@@ -4360,10 +5076,12 @@ async function sendYukiChatMessage(rawText) {
     let replyObj = null;
     let errorInfo = null;
 
+    const userTz = getBrowserTimezone();
     const edgePayload = JSON.stringify({
       mode: 'chat',
-      message: clean.slice(0, 1200),
+      message: clean.slice(0, YUKI_MAX_INPUT_LENGTH),
       local_hour: new Date().getHours(),
+      timezone: userTz,
       preferred_language: effectiveLang,
       conversation_history: conversationHistoryPayload,
       recent_expressions: yukiStore.recentExprIds
@@ -4377,16 +5095,28 @@ async function sendYukiChatMessage(rawText) {
         .slice(0, 24)
         .map((e) => `${e.id}(${e.category})`)
         .join(', ');
+      const fallbackVault = (bridge?.getVault?.() || [])
+        .slice()
+        .sort((a, b) => (Date.parse(b?.dateAdded || '') || 0) - (Date.parse(a?.dateAdded || '') || 0))
+        .slice(0, 40)
+        .map((v) => {
+          const addedStr = formatLibraryTimestamp(v?.dateAdded, userTz);
+          const ep = `${v?.watchedEpisodes || 0}/${v?.totalEpisodes || '?'}`;
+          return `${v?.title || `Anime #${v?.animeId}`} [${v?.status || 'saved'}, ep ${ep}${addedStr ? `, added ${addedStr}` : ''}]`;
+        })
+        .join(' | ');
       const fallbackContents = buildNormalizedGeminiContents(yukiStore.messages, clean);
       const sysPrompt = [
         'You are Yuki, the tsundere-inspired, witty, sharp, genuinely warm companion inside Anime Universe.',
         'NEVER mention "Gemini", "AI", "chatbot", "language model", or "bot". Stay naturally in character as Yuki.',
         buildYukiLanguageInstruction(effectiveLang),
+        `CURRENT_TIME: ${formatLibraryTimestamp(new Date().toISOString(), userTz)} (${userTz}).`,
+        fallbackVault ? `USER_LIBRARY (newest added first, local date/time): ${fallbackVault}` : '',
         catalogHint
           ? `Use custom emojis in ~80% of replies by placing 1 [[emoji:<exact_id>]] from: ${catalogHint}`
           : 'Use fitting expressive emojis in ~80% of replies.',
         'Keep replies concise, natural, and conversational.'
-      ].join('\n');
+      ].filter(Boolean).join('\n');
 
       for (let pAttempt = 0; pAttempt < 2; pAttempt++) {
         try {
@@ -4614,6 +5344,30 @@ async function sendYukiChatMessage(rawText) {
             executedActions: replyObj.executedActions || [],
             refreshScopes: replyObj.refreshScopes || []
           });
+        } catch (_) {}
+      }
+      // Automatically continue any server-split bulk add handoff without asking the user!
+      const contAct = Array.isArray(replyObj.clientActions)
+        ? replyObj.clientActions.find((ca) => ca?.type === 'continue_bulk_add' && ca?.payload?.pending_json)
+        : null;
+      if (contAct) {
+        try {
+          const pendingList = JSON.parse(String(contAct.payload.pending_json || '[]'));
+          if (Array.isArray(pendingList) && pendingList.length) {
+            setTimeout(() => {
+              runYukiBulkAnimeImport(pendingList, {
+                defaultStatus: contAct.payload.default_status || 'plan_to_watch',
+                totalRequested: Number(contAct.payload.total_requested) || pendingList.length,
+                priorCounts: {
+                  added: Number(contAct.payload.prior_added) || 0,
+                  alreadyExisted: Number(contAct.payload.prior_existing) || 0,
+                  notFound: Number(contAct.payload.prior_not_found) || 0,
+                  failed: Number(contAct.payload.prior_failed) || 0
+                },
+                effectiveLang
+              });
+            }, 150);
+          }
         } catch (_) {}
       }
       if (replyObj.memoryUpdated) {
@@ -5140,6 +5894,34 @@ function renderYukiMessagesHtml() {
                 .join('')}</div>`
             : '';
 
+        let bulkCardHtml = '';
+        if (msg.bulkProgress && msg.bulkProgress.total > 0) {
+          const bp = msg.bulkProgress;
+          const pct = Math.min(100, Math.round((bp.processed / Math.max(1, bp.total)) * 100));
+          const isRunning = bp.phase === 'running' || bp.phase === 'verifying';
+          const retryCount = Array.isArray(bp.failedItems) ? bp.failedItems.length : 0;
+          const label = isRunning
+            ? (bp.phase === 'verifying' ? `Verifying: ${bp.processed}/${bp.total}` : `Adding anime: ${bp.processed}/${bp.total}`)
+            : `Completed: ${bp.added + bp.alreadyExisted}/${bp.total} in library`;
+          bulkCardHtml = `
+            <div class="yuki-bulk-progress-card${isRunning ? ' is-running' : bp.failed > 0 || bp.pendingVerification > 0 ? ' is-partial' : ' is-done'}">
+              <div class="yuki-bulk-progress-head">
+                <span class="yuki-bulk-progress-title">${escapeHtml(label)}</span>
+                <span class="yuki-bulk-progress-pct">${pct}%</span>
+              </div>
+              <div class="yuki-bulk-progress-bar"><div class="yuki-bulk-progress-fill" style="width:${pct}%"></div></div>
+              <div class="yuki-bulk-stats-row">
+                <span class="yuki-bulk-stat is-added">Added: ${bp.added}</span>
+                <span class="yuki-bulk-stat is-existing">Existing: ${bp.alreadyExisted}</span>
+                ${bp.notFound > 0 ? `<span class="yuki-bulk-stat is-nf">Not found: ${bp.notFound}</span>` : ''}
+                ${bp.failed > 0 ? `<span class="yuki-bulk-stat is-fail">Failed: ${bp.failed}</span>` : ''}
+                ${bp.pendingVerification > 0 ? `<span class="yuki-bulk-stat is-pending">Pending: ${bp.pendingVerification}</span>` : ''}
+              </div>
+              ${bp.statusNote && isRunning ? `<div class="yuki-bulk-status-note">${escapeHtml(bp.statusNote)}</div>` : ''}
+              ${!isRunning && retryCount > 0 ? `<button type="button" class="yuki-bulk-retry-btn" data-yuki-bulk-retry="${escapeHtml(msg.id)}">Retry failed (${retryCount})</button>` : ''}
+            </div>`;
+        }
+
         const retryHtml = '';
 
         return `
@@ -5153,6 +5935,7 @@ function renderYukiMessagesHtml() {
                     ${discordInviteTagHtml}
                     ${msg.isProactive ? `<div class="micro-label" style="color:var(--accent-primary);margin-bottom:4px;">YUKI</div>` : ''}
                     ${bodyHtml}
+                    ${bulkCardHtml}
                     ${discordInviteFooterHtml}
                     ${retryHtml}
                   </div>
@@ -5347,6 +6130,12 @@ function syncYukiModalDom() {
       btn.onclick = () => {
         const action = btn.getAttribute('data-yuki-discord-chip');
         if (action) handleYukiDiscordChipClick(action);
+      };
+    });
+    listEl.querySelectorAll('[data-yuki-bulk-retry]').forEach((btn) => {
+      btn.onclick = () => {
+        const mid = btn.getAttribute('data-yuki-bulk-retry');
+        if (mid) handleYukiBulkRetryClick(mid);
       };
     });
     if (shouldPinBottom) {
@@ -5670,14 +6459,14 @@ export function openYukiModal() {
 
       <form class="yuki-premium-composer" id="yuki-form" autocomplete="off">
         <div class="yuki-composer-pill">
-          <input
-            type="text"
+          <textarea
+            rows="1"
             id="yuki-input"
             class="yuki-composer-input"
             placeholder="${escapeHtml(getYukiInputPlaceholder(yukiStore.settings.preferred_language, yukiStore.settings.enabled))}"
-            maxlength="1200"
+            maxlength="${YUKI_MAX_INPUT_LENGTH}"
             ${!yukiStore.settings.enabled ? 'disabled' : ''}
-          />
+          ></textarea>
           <button type="submit" class="yuki-send-orb" id="yuki-send-btn" disabled aria-label="Send">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2L15 22L11 13L2 9L22 2Z"/></svg>
           </button>
@@ -5729,9 +6518,23 @@ export function openYukiModal() {
     });
   });
 
+  const resizeYukiInput = () => {
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(108, Math.max(36, input.scrollHeight || 36))}px`;
+  };
   if (input && sendBtn) {
     input.addEventListener('input', () => {
+      resizeYukiInput();
       sendBtn.disabled = !input.value.trim() || yukiStore.isSending || !yukiStore.settings.enabled;
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        if (input.value.trim() && !sendBtn.disabled) {
+          form?.dispatchEvent(new Event('submit', { cancelable: true }));
+        }
+      }
     });
   }
   if (form && input) {
@@ -5739,6 +6542,7 @@ export function openYukiModal() {
       e.preventDefault();
       const val = input.value;
       input.value = '';
+      resizeYukiInput();
       if (sendBtn) sendBtn.disabled = true;
       yukiStore.userPinnedBottom = true;
       focusYukiInputNoScroll(input);
@@ -5805,5 +6609,11 @@ export const __yukiTestExports = {
   isYukiDiscordConnectIntent,
   isYukiDiscordDisableInvitesIntent,
   shouldSuppressDiscordInviteForFlags,
-  pinYukiMessagesToBottom
+  pinYukiMessagesToBottom,
+  formatLibraryTimestamp,
+  YUKI_BULK_BATCH_SIZE,
+  parseBulkAddAnimeRequest,
+  buildBulkProgressMessageText,
+  buildBulkFinalReportText,
+  runYukiBulkAnimeImport
 };

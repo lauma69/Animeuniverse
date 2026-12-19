@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.98.5';
+} from './yuki-assistant.js?v=2.99.0';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -4426,11 +4426,25 @@ async function loadCloudData(silent = false) {
   try {
     const uid = encodeURIComponent(activeUserId);
     const watchlistSelect =
-      'id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,updated_at,' +
+      'id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,date_added,date_completed,updated_at,' +
       'anime(anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number)';
 
+    const fetchAllUserAnimeRows = async () => {
+      const pageSize = 1000;
+      const all = [];
+      for (let offset = 0; offset < 10000; offset += pageSize) {
+        const page = await supabaseRequest(
+          `/rest/v1/user_anime?user_id=eq.${uid}&select=${watchlistSelect}&order=updated_at.desc&limit=${pageSize}&offset=${offset}`
+        );
+        if (!Array.isArray(page)) return offset === 0 ? null : all;
+        all.push(...page);
+        if (page.length < pageSize) break;
+      }
+      return all;
+    };
+
     const [normRows, homeRows, colRows, prof, cmRows] = await Promise.all([
-      supabaseRequest(`/rest/v1/user_anime?user_id=eq.${uid}&select=${watchlistSelect}&order=updated_at.desc`).catch(() => null),
+      fetchAllUserAnimeRows().catch(() => null),
       supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id,airing_day_of_week`).catch(() => null),
       supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=*,collection_anime(anime_id)&order=updated_at.desc`).catch(() => null),
       supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=*`).catch(() => null),
@@ -4518,6 +4532,9 @@ async function loadCloudData(silent = false) {
             isFavorite: Boolean(r.is_favorite ?? existingLocal.isFavorite),
             genres: Array.isArray(anime.genres) ? anime.genres : existingLocal.genres || [],
             synopsis: existingLocal.synopsis || '',
+            dateAdded: r.date_added || existingLocal.dateAdded || null,
+            dateCompleted: r.date_completed || existingLocal.dateCompleted || null,
+            updatedAt: r.updated_at || existingLocal.updatedAt || null,
             inWatchlist: true,
             inHome: onHome
           };
@@ -12158,6 +12175,7 @@ async function saveVaultEntry(item, opts = {}) {
   }
   saveHomeTrackingIds();
 
+  const nowIso = new Date().toISOString();
   const resolvedOwnerId = state.session?.userId || (state.isGuestMode ? state.guestId : null);
   const cleanItem = {
     ...(existing || {}),
@@ -12168,6 +12186,9 @@ async function saveVaultEntry(item, opts = {}) {
     watchedEpisodes: watchedEp,
     totalEpisodes: totalEp,
     mediaStatus,
+    dateAdded: existing?.dateAdded || item?.dateAdded || nowIso,
+    dateCompleted: nextStatus === 'completed' ? (existing?.dateCompleted || item?.dateCompleted || nowIso) : (existing?.dateCompleted || null),
+    updatedAt: nowIso,
     inWatchlist: true,
     inHome: nextInHome
   };

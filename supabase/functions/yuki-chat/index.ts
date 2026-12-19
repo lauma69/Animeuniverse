@@ -100,7 +100,11 @@ async function callGemini(
   const isGemma = cleanModel.toLowerCase().startsWith("gemma-");
   const attachTools = enableTools && !isGemma;
   const attachSchema = useSchema && !isGemma && !attachTools;
-  const generationConfig: Record<string, unknown> = { temperature: temp, topP: 0.92, maxOutputTokens: 768 };
+  const generationConfig: Record<string, unknown> = {
+    temperature: temp,
+    topP: 0.92,
+    maxOutputTokens: attachTools ? 4096 : 1024,
+  };
   if (attachSchema) { generationConfig.responseMimeType = "application/json"; generationConfig.responseSchema = RESPONSE_SCHEMA; }
 
   const body: Record<string, unknown> = isGemma
@@ -136,7 +140,7 @@ async function callGemini(
       name: String(p.functionCall!.name),
       args: p.functionCall!.args && typeof p.functionCall!.args === "object" ? p.functionCall!.args : {},
     }));
-    if (fnCalls.length) { lastWorkingModel = cleanModel; return { ok: true, kind: "function_calls", calls: fnCalls.slice(0, 5), model: cleanModel }; }
+    if (fnCalls.length) { lastWorkingModel = cleanModel; return { ok: true, kind: "function_calls", calls: fnCalls.slice(0, 25), model: cleanModel }; }
 
     const visible = parts.filter((p) => !p?.thought && typeof p?.text === "string").map((p) => p.text || "").join("").trim();
     const txt = visible || parts.map((p) => p?.text || "").join("").trim();
@@ -203,7 +207,8 @@ const N = (description: string) => ({ type: "NUMBER", description });
 const B = (description: string) => ({ type: "BOOLEAN", description });
 
 const YUKI_TOOLS = [
-  { name: "manage_anime_library", description: "Add, remove, update_status, set_favorite, or list anime in the user's library (can also set rating or pin to Home).", parameters: { type: "OBJECT", properties: { operation: S("add|remove|update_status|set_favorite|list"), anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), status: S("watching|completed|plan_to_watch|on_hold|dropped"), rating: N("Optional 0.1..5.0 rating"), is_favorite: B("Favorite flag"), add_to_home: B("Also pin to Home") }, required: ["operation"] } },
+  { name: "manage_anime_library", description: "Add, remove, update_status, set_favorite, or list anime in the user's library (can also set rating or pin to Home). For adding 2 or more anime at once, ALWAYS use bulk_add_anime_library instead.", parameters: { type: "OBJECT", properties: { operation: S("add|remove|update_status|set_favorite|list"), anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), status: S("watching|completed|plan_to_watch|on_hold|dropped"), rating: N("Optional 0.1..5.0 rating"), is_favorite: B("Favorite flag"), add_to_home: B("Also pin to Home") }, required: ["operation"] } },
+  { name: "bulk_add_anime_library", description: "Add multiple anime (2 to 500+) to the user's library reliably in verified Supabase batches without duplicates or overwriting existing progress. ALWAYS use this whenever the user asks to add a list of anime.", parameters: { type: "OBJECT", properties: { titles: { type: "ARRAY", items: { type: "STRING" }, description: "Array of anime titles (preserve every requested title, do not drop any)" }, anime_ids: { type: "ARRAY", items: { type: "INTEGER" }, description: "Optional AniList IDs when known" }, status: S("Default status for all items: plan_to_watch|watching|completed|on_hold|dropped (default plan_to_watch)") } } },
   { name: "update_episode_progress", description: "Update watched episodes or mark series/movie/OVA/ONA/special completed.", parameters: { type: "OBJECT", properties: { anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), episodes_watched: I("Exact episode count >=0"), episode_delta: I("Delta e.g. +1/-1"), mark_completed: B("Mark completed") } } },
   { name: "manage_rating_and_review", description: "Rate any anime (0.1..5.0 stars; X/10 auto-scaled), post/write/edit a Community review or note on behalf of the user, or remove rating / delete review.", parameters: { type: "OBJECT", properties: { operation: S("set_rating|remove_rating|write_review|edit_review|delete_review"), anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), rating: N("0.1..5.0 stars or 1..10"), review_text: S("Review/post text max 500 chars"), status: S("Optional library status if also adding/updating library") }, required: ["operation"] } },
   { name: "manage_home_tracking", description: "Add anime to Home or remove from Home ONLY (keeps Library & Community content intact).", parameters: { type: "OBJECT", properties: { operation: S("add_to_home|remove_from_home"), anime_title: S("Title"), anime_id: I("AniList ID"), airing_day: I("1..7") }, required: ["operation"] } },
@@ -219,7 +224,7 @@ const YUKI_TOOLS = [
 interface UserAnimeRow {
   anime_id?: number; status?: string | null; episode_progress?: number | null;
   total_episodes?: number | null; personal_rating?: number | null; is_favorite?: boolean | null;
-  review_notes?: string | null; updated_at?: string | null;
+  review_notes?: string | null; date_added?: string | null; date_completed?: string | null; updated_at?: string | null;
   anime?: { anilist_id?: number; title_english?: string | null; title_romaji?: string | null; genres?: string[] | null; episodes?: number | null; format?: string | null } | null;
 }
 interface ReviewRow {
@@ -237,8 +242,11 @@ interface ActionResult {
   tool: string; ok: boolean; data?: Record<string, unknown>; error?: string; summary: string;
   refreshScopes: string[]; clientActions: ClientAction[]; animeCards: Record<string, unknown>[]; settingsPatch?: Record<string, unknown>;
 }
-// deno-lint-ignore no-explicit-any
-interface ActionCtx { userClient: any; admin: any; userId: string; supabaseUrl: string; anonKey: string; authHeader: string; userAnimeRows: UserAnimeRow[]; reviewRows: ReviewRow[]; }
+interface ActionCtx {
+  // deno-lint-ignore no-explicit-any
+  userClient: any; admin: any; userId: string; supabaseUrl: string; anonKey: string; authHeader: string;
+  userAnimeRows: UserAnimeRow[]; reviewRows: ReviewRow[]; userTimezone?: string;
+}
 
 const ABBREV: Record<string, string> = {
   aot: "Attack on Titan", snk: "Attack on Titan", jjk: "Jujutsu Kaisen", fmab: "Fullmetal Alchemist: Brotherhood",
@@ -348,20 +356,51 @@ const toCard = (a: ResolvedAnime) => ({
   episodes: a.episodes, year: a.releaseYear, format: a.format,
 });
 
+function sanitizeTz(raw: unknown): string {
+  const candidate = String(raw || "").trim();
+  if (!candidate) return "UTC";
+  try {
+    Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    return candidate;
+  } catch {
+    return "UTC";
+  }
+}
+
+function fmtLocalTs(iso: string | null | undefined, tz = "UTC"): string {
+  if (!iso) return "";
+  const ms = Date.parse(String(iso));
+  if (!Number.isFinite(ms)) return "";
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
 function syncLocalLibCache(ctx: ActionCtx, a: ResolvedAnime, patch: Partial<UserAnimeRow>) {
+  const nowIso = new Date().toISOString();
   const idx = ctx.userAnimeRows.findIndex((r) => Number(r.anime_id) === a.animeId);
   const base: UserAnimeRow = idx >= 0 ? ctx.userAnimeRows[idx] : {
     anime_id: a.animeId,
+    date_added: nowIso,
     anime: { anilist_id: a.animeId, title_english: a.titleEnglish, title_romaji: a.titleRomaji, genres: a.genres, episodes: a.episodes, format: a.format },
   };
-  const updated = { ...base, ...patch, updated_at: new Date().toISOString() };
+  const updated = { ...base, ...patch, date_added: base.date_added || patch.date_added || nowIso, updated_at: nowIso };
   if (idx >= 0) ctx.userAnimeRows[idx] = updated; else ctx.userAnimeRows.unshift(updated);
 }
 
 // Ensures shared public.anime catalog row exists using exact live columns from app.js
-async function ensureCatalog(ctx: ActionCtx, a: ResolvedAnime): Promise<string | null> {
-  if (a.inUserLibrary && !a.coverImage) return null;
-  const row = {
+function toCatalogRow(a: ResolvedAnime) {
+  return {
     anilist_id: a.animeId,
     title_english: (a.titleEnglish || a.displayTitle || "Anime").slice(0, 140),
     title_romaji: (a.titleRomaji || a.displayTitle || `Anime #${a.animeId}`).slice(0, 140),
@@ -375,11 +414,645 @@ async function ensureCatalog(ctx: ActionCtx, a: ResolvedAnime): Promise<string |
     genres: a.genres.slice(0, 6),
     release_year: a.releaseYear,
   };
+}
+
+async function ensureCatalog(ctx: ActionCtx, a: ResolvedAnime): Promise<string | null> {
+  if (a.inUserLibrary && !a.coverImage) return null;
+  const row = toCatalogRow(a);
   const r1 = await ctx.userClient.from("anime").upsert(row, { onConflict: "anilist_id" });
   if (!r1.error) return null;
   const r2 = await ctx.admin.from("anime").upsert(row, { onConflict: "anilist_id" });
   if (r2.error) { console.error("[yuki-chat] ensureCatalog error:", r2.error.message); return r2.error.message || "Catalog sync failed"; }
   return null;
+}
+
+// ── 2B. BULK ANIME ADDITION, BATCH ANILIST & MANDATORY DB VERIFICATION ──────
+
+const BULK_MAX_BATCH_SIZE = 50;
+const BULK_ANILIST_CHUNK_SIZE = 8;
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface BulkItemInput {
+  raw?: string;
+  title?: string;
+  anime_id?: number | null;
+  status?: string | null;
+  rating?: number | null;
+}
+interface BulkItemOutcome {
+  input: string;
+  title: string;
+  anime_id?: number;
+  status?: string;
+  reason?: string;
+}
+interface BulkBatchResult {
+  ok: boolean;
+  verified: boolean;
+  user_id: string;
+  batch_total: number;
+  added: BulkItemOutcome[];
+  already_existed: BulkItemOutcome[];
+  not_found: BulkItemOutcome[];
+  failed: BulkItemOutcome[];
+  pending_verification: BulkItemOutcome[];
+  counts: {
+    added: number;
+    already_existed: number;
+    not_found: number;
+    failed: number;
+    pending_verification: number;
+  };
+  rate_limited?: boolean;
+  retry_after_ms?: number;
+  db_error?: string | null;
+}
+
+interface CatalogMediaRow {
+  anilist_id: number;
+  title_english?: string | null;
+  title_romaji?: string | null;
+  title_native?: string | null;
+  cover_image?: string | null;
+  banner_image?: string | null;
+  format?: string | null;
+  status?: string | null;
+  episodes?: number | null;
+  average_score?: number | null;
+  genres?: string[] | null;
+  release_year?: number | null;
+}
+
+function catalogRowToResolved(r: CatalogMediaRow): ResolvedAnime {
+  const en = r.title_english ? String(r.title_english).trim() : null;
+  const ro = String(r.title_romaji || en || `Anime #${r.anilist_id}`).trim();
+  return {
+    animeId: Number(r.anilist_id),
+    titleEnglish: en,
+    titleRomaji: ro,
+    titleNative: r.title_native ? String(r.title_native).trim() : null,
+    displayTitle: en || ro,
+    coverImage: String(r.cover_image || ""),
+    bannerImage: r.banner_image ? String(r.banner_image) : null,
+    format: r.format ? String(r.format) : null,
+    status: r.status ? String(r.status) : null,
+    episodes: typeof r.episodes === "number" ? r.episodes : null,
+    averageScore: typeof r.average_score === "number" ? r.average_score : null,
+    genres: Array.isArray(r.genres) ? r.genres.map(String) : [],
+    description: "",
+    releaseYear: typeof r.release_year === "number" ? r.release_year : null,
+    inUserLibrary: false,
+    existingRow: null,
+  };
+}
+
+function expandAnimeQuery(rawTitle: string): string {
+  const raw = String(rawTitle || "").trim();
+  if (!raw) return "";
+  return ABBREV[raw.toLowerCase().replace(/[^a-z0-9:]+/g, "")] || ABBREV[raw.toLowerCase()] || raw;
+}
+
+// Fast batched lookup in shared public.anime catalog cache before hitting AniList
+async function lookupCatalogCacheBatch(
+  ctx: ActionCtx,
+  normalized: Array<{ idx: number; expanded: string; animeId: number | null }>,
+): Promise<Map<number, ResolvedAnime>> {
+  const found = new Map<number, ResolvedAnime>();
+  const ids = Array.from(new Set(normalized.map((x) => x.animeId).filter((id): id is number => Boolean(id && id > 0))));
+  const selectCols = "anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,format,status,episodes,average_score,genres,release_year";
+  const byId = new Map<number, ResolvedAnime>();
+  const byTitle = new Map<string, ResolvedAnime>();
+
+  if (ids.length) {
+    try {
+      const { data } = await ctx.userClient.from("anime").select(selectCols).in("anilist_id", ids);
+      if (Array.isArray(data)) {
+        for (const r of data as CatalogMediaRow[]) {
+          const res = catalogRowToResolved(r);
+          byId.set(res.animeId, res);
+          if (res.titleEnglish) byTitle.set(normMatch(res.titleEnglish), res);
+          if (res.titleRomaji) byTitle.set(normMatch(res.titleRomaji), res);
+        }
+      }
+    } catch { /* fallback to AniList */ }
+  }
+
+  // Exact case-insensitive match via .or() in small chunks to avoid URL limits
+  const titleTerms = Array.from(new Set(
+    normalized
+      .filter((x) => !x.animeId && x.expanded.length >= 2 && x.expanded.length <= 100 && !/[(),%*_\\"]/.test(x.expanded))
+      .map((x) => x.expanded.trim()),
+  ));
+  for (let i = 0; i < titleTerms.length; i += 12) {
+    const chunk = titleTerms.slice(i, i + 12);
+    const orParts = chunk.flatMap((t) => [`title_english.ilike.${t}`, `title_romaji.ilike.${t}`]);
+    try {
+      const { data } = await ctx.userClient.from("anime").select(selectCols).or(orParts.join(",")).limit(chunk.length * 3);
+      if (Array.isArray(data)) {
+        for (const r of data as CatalogMediaRow[]) {
+          const res = catalogRowToResolved(r);
+          byId.set(res.animeId, res);
+          if (res.titleEnglish) byTitle.set(normMatch(res.titleEnglish), res);
+          if (res.titleRomaji) byTitle.set(normMatch(res.titleRomaji), res);
+        }
+      }
+    } catch { /* fallback to AniList */ }
+  }
+
+  for (const item of normalized) {
+    if (item.animeId && byId.has(item.animeId)) {
+      found.set(item.idx, byId.get(item.animeId)!);
+    } else if (item.expanded) {
+      const key = normMatch(item.expanded);
+      if (key && byTitle.has(key)) found.set(item.idx, byTitle.get(key)!);
+    }
+  }
+  return found;
+}
+
+type AniListLookupOutcome =
+  | { status: "found"; anime: ResolvedAnime }
+  | { status: "not_found" }
+  | { status: "error"; reason: string; rateLimited?: boolean; retryAfterMs?: number };
+
+// Parameterized GraphQL multi-alias query (8 items per request, safe against quotes/special chars)
+async function fetchAniListChunk(
+  chunk: Array<{ idx: number; expanded: string; animeId: number | null }>,
+  attempt = 0,
+): Promise<Map<number, AniListLookupOutcome>> {
+  const out = new Map<number, AniListLookupOutcome>();
+  if (!chunk.length) return out;
+
+  const varDefs: string[] = [];
+  const fields: string[] = [];
+  const variables: Record<string, string | number> = {};
+  chunk.forEach((item, i) => {
+    const alias = `a${i}`;
+    if (item.animeId && item.animeId > 0) {
+      varDefs.push(`$id${i}: Int`);
+      variables[`id${i}`] = item.animeId;
+      fields.push(`${alias}: Media(id: $id${i}, type: ANIME){id format status episodes averageScore seasonYear startDate{year} genres title{english romaji native} coverImage{large} bannerImage}`);
+    } else {
+      varDefs.push(`$s${i}: String`);
+      variables[`s${i}`] = item.expanded;
+      fields.push(`${alias}: Media(search: $s${i}, type: ANIME){id format status episodes averageScore seasonYear startDate{year} genres title{english romaji native} coverImage{large} bannerImage}`);
+    }
+  });
+
+  const query = `query(${varDefs.join(",")}){${fields.join(" ")}}`;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 7500);
+  try {
+    const res = await fetch("https://graphql.anilist.co", {
+      method: "POST",
+      signal: ac.signal,
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+
+    if (res.status === 429) {
+      const retryHdr = Number(res.headers.get("Retry-After") || "0");
+      const waitMs = Math.min(8000, Math.max(1200, retryHdr > 0 ? retryHdr * 1000 : 1500 * Math.pow(2, attempt)));
+      if (attempt < 2) {
+        await sleepMs(waitMs);
+        return await fetchAniListChunk(chunk, attempt + 1);
+      }
+      for (const item of chunk) {
+        out.set(item.idx, { status: "error", reason: "AniList rate limited (HTTP 429)", rateLimited: true, retryAfterMs: waitMs });
+      }
+      return out;
+    }
+
+    if (res.status >= 500) {
+      if (attempt < 2) {
+        await sleepMs(700 * Math.pow(2, attempt));
+        return await fetchAniListChunk(chunk, attempt + 1);
+      }
+      if (chunk.length > 1) {
+        const mid = Math.ceil(chunk.length / 2);
+        const [left, right] = await Promise.all([
+          fetchAniListChunk(chunk.slice(0, mid), 0),
+          fetchAniListChunk(chunk.slice(mid), 0),
+        ]);
+        left.forEach((v, k) => out.set(k, v));
+        right.forEach((v, k) => out.set(k, v));
+        return out;
+      }
+      for (const item of chunk) {
+        out.set(item.idx, { status: "error", reason: `AniList server error (HTTP ${res.status})` });
+      }
+      return out;
+    }
+
+    const payload = await res.json().catch(() => null);
+    if (!payload || typeof payload !== "object") {
+      if (chunk.length > 1) {
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await fetchAniListChunk(chunk.slice(0, mid), 0);
+        const right = await fetchAniListChunk(chunk.slice(mid), 0);
+        left.forEach((v, k) => out.set(k, v));
+        right.forEach((v, k) => out.set(k, v));
+        return out;
+      }
+      for (const item of chunk) out.set(item.idx, { status: "error", reason: "Invalid AniList response" });
+      return out;
+    }
+
+    const dataObj = (payload.data && typeof payload.data === "object" ? payload.data : {}) as Record<string, unknown>;
+    const errorsArr = Array.isArray(payload.errors) ? payload.errors as Array<{ message?: string; status?: number; locations?: unknown[] }> : [];
+    const hasNon404GlobalError = !res.ok && errorsArr.some((e) => Number(e?.status) !== 404 && !/not found/i.test(String(e?.message || "")));
+
+    if (hasNon404GlobalError && Object.keys(dataObj).length === 0) {
+      if (chunk.length > 1) {
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await fetchAniListChunk(chunk.slice(0, mid), 0);
+        const right = await fetchAniListChunk(chunk.slice(mid), 0);
+        left.forEach((v, k) => out.set(k, v));
+        right.forEach((v, k) => out.set(k, v));
+        return out;
+      }
+      const errMsg = String(errorsArr[0]?.message || `AniList HTTP ${res.status}`);
+      for (const item of chunk) out.set(item.idx, { status: "error", reason: errMsg });
+      return out;
+    }
+
+    chunk.forEach((item, i) => {
+      // deno-lint-ignore no-explicit-any
+      const m = dataObj[`a${i}`] as any;
+      if (m && m.id) {
+        const romaji = String(m.title?.romaji || m.title?.english || item.expanded || `Anime #${m.id}`).trim();
+        const english = m.title?.english ? String(m.title.english).trim() : null;
+        const year = typeof m.seasonYear === "number" ? m.seasonYear : (typeof m.startDate?.year === "number" ? m.startDate.year : null);
+        out.set(item.idx, {
+          status: "found",
+          anime: {
+            animeId: Number(m.id),
+            titleEnglish: english,
+            titleRomaji: romaji,
+            titleNative: m.title?.native ? String(m.title.native).trim() : null,
+            displayTitle: english || romaji,
+            coverImage: String(m.coverImage?.large || ""),
+            bannerImage: m.bannerImage ? String(m.bannerImage) : null,
+            format: m.format ? String(m.format) : null,
+            status: m.status ? String(m.status) : null,
+            episodes: typeof m.episodes === "number" ? m.episodes : null,
+            averageScore: typeof m.averageScore === "number" ? m.averageScore : null,
+            genres: Array.isArray(m.genres) ? m.genres.map(String) : [],
+            description: "",
+            releaseYear: year,
+            inUserLibrary: false,
+            existingRow: null,
+          },
+        });
+      } else if (hasNon404GlobalError) {
+        out.set(item.idx, { status: "error", reason: String(errorsArr[0]?.message || "AniList lookup error") });
+      } else {
+        out.set(item.idx, { status: "not_found" });
+      }
+    });
+    return out;
+  } catch (err) {
+    if (attempt < 2) {
+      await sleepMs(600 * Math.pow(2, attempt));
+      return await fetchAniListChunk(chunk, attempt + 1);
+    }
+    const msg = err instanceof DOMException && err.name === "AbortError" ? "AniList request timed out" : (err instanceof Error ? err.message : "AniList network error");
+    for (const item of chunk) out.set(item.idx, { status: "error", reason: msg });
+    return out;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function ensureCatalogBatch(ctx: ActionCtx, animes: ResolvedAnime[]): Promise<{ failedIds: Set<number>; errorMsg: string | null }> {
+  const uniqueMap = new Map<number, ReturnType<typeof toCatalogRow>>();
+  for (const a of animes) {
+    if (a.animeId > 0 && !uniqueMap.has(a.animeId)) uniqueMap.set(a.animeId, toCatalogRow(a));
+  }
+  const rows = Array.from(uniqueMap.values());
+  const failedIds = new Set<number>();
+  if (!rows.length) return { failedIds, errorMsg: null };
+
+  const r1 = await ctx.userClient.from("anime").upsert(rows, { onConflict: "anilist_id" });
+  if (!r1.error) return { failedIds, errorMsg: null };
+  // Shared public catalog fallback for authenticated users without an active community_members row
+  const r2 = await ctx.admin.from("anime").upsert(rows, { onConflict: "anilist_id" });
+  if (!r2.error) return { failedIds, errorMsg: null };
+
+  // Isolate any single malformed row so all other valid anime still succeed
+  let lastErr = r2.error.message || "Catalog batch upsert failed";
+  for (const row of rows) {
+    const sr = await ctx.admin.from("anime").upsert(row, { onConflict: "anilist_id" });
+    if (sr.error) {
+      failedIds.add(row.anilist_id);
+      lastErr = sr.error.message || lastErr;
+    }
+  }
+  return { failedIds, errorMsg: failedIds.size ? lastErr : null };
+}
+
+function isTransientDbError(err: { message?: string; code?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || "");
+  const msg = String(err.message || "").toLowerCase();
+  return code === "40001" || code === "40P01" || code === "57014" || code.startsWith("08") || /timeout|deadlock|connection|fetch failed|network|502|503|504/.test(msg);
+}
+
+async function verifyUserAnimeIds(
+  ctx: ActionCtx,
+  animeIds: number[],
+): Promise<{ ok: boolean; existingIds: Set<number>; error: string | null }> {
+  const cleanIds = Array.from(new Set(animeIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+  const existingIds = new Set<number>();
+  if (!cleanIds.length) return { ok: true, existingIds, error: null };
+  try {
+    for (let i = 0; i < cleanIds.length; i += 200) {
+      const chunk = cleanIds.slice(i, i + 200);
+      const { data, error } = await ctx.userClient
+        .from("user_anime")
+        .select("anime_id,user_id")
+        .eq("user_id", ctx.userId)
+        .in("anime_id", chunk);
+      if (error) return { ok: false, existingIds, error: error.message || "Verification query failed" };
+      for (const row of (data || []) as Array<{ anime_id?: number; user_id?: string }>) {
+        if (row && String(row.user_id) === ctx.userId && Number(row.anime_id) > 0) {
+          existingIds.add(Number(row.anime_id));
+        }
+      }
+    }
+    return { ok: true, existingIds, error: null };
+  } catch (err) {
+    return { ok: false, existingIds, error: err instanceof Error ? err.message : "Verification error" };
+  }
+}
+
+async function processBulkAddBatch(
+  ctx: ActionCtx,
+  rawItems: BulkItemInput[],
+  defaultStatusRaw: unknown = "plan_to_watch",
+  preKnownExistingIds: number[] = [],
+): Promise<BulkBatchResult> {
+  const defaultStatus = normStatus(defaultStatusRaw) || "plan_to_watch";
+  const items = rawItems.slice(0, BULK_MAX_BATCH_SIZE);
+  const result: BulkBatchResult = {
+    ok: true,
+    verified: false,
+    user_id: ctx.userId,
+    batch_total: items.length,
+    added: [],
+    already_existed: [],
+    not_found: [],
+    failed: [],
+    pending_verification: [],
+    counts: { added: 0, already_existed: 0, not_found: 0, failed: 0, pending_verification: 0 },
+    db_error: null,
+  };
+  const finalizeCounts = () => {
+    result.counts = {
+      added: result.added.length,
+      already_existed: result.already_existed.length,
+      not_found: result.not_found.length,
+      failed: result.failed.length,
+      pending_verification: result.pending_verification.length,
+    };
+    return result;
+  };
+  if (!items.length) {
+    result.verified = true;
+    return finalizeCounts();
+  }
+
+  const preKnownSet = new Set(preKnownExistingIds.map(Number).filter((n) => Number.isInteger(n) && n > 0));
+  const normalized = items.map((it, idx) => {
+    const raw = String(it?.raw ?? it?.title ?? (it?.anime_id ? `id:${it.anime_id}` : "")).trim();
+    const title = String(it?.title ?? it?.raw ?? "").trim().slice(0, 180);
+    const numId = Number(it?.anime_id);
+    const animeId = Number.isInteger(numId) && numId > 0 ? numId : null;
+    const status = normStatus(it?.status) || defaultStatus;
+    const rating = it?.rating !== undefined && it?.rating !== null ? normRating(it.rating) : null;
+    return { idx, raw: raw || title, title, expanded: expandAnimeQuery(title), animeId, status, rating };
+  });
+
+  // 1. Check shared public.anime catalog cache first (zero AniList calls for cache hits)
+  const resolvedByIdx = await lookupCatalogCacheBatch(ctx, normalized);
+  const misses = normalized.filter((x) => !resolvedByIdx.has(x.idx) && (x.animeId || x.expanded));
+
+  // Deduplicate misses by query string so identical titles only query AniList once
+  const uniqueMissGroups = new Map<string, Array<typeof misses[number]>>();
+  for (const m of misses) {
+    const key = m.animeId ? `id:${m.animeId}` : `q:${normMatch(m.expanded) || m.expanded.toLowerCase()}`;
+    const arr = uniqueMissGroups.get(key) || [];
+    arr.push(m);
+    uniqueMissGroups.set(key, arr);
+  }
+  const uniqueMissList = Array.from(uniqueMissGroups.values()).map((g) => g[0]);
+  const aniResults = new Map<number, AniListLookupOutcome>();
+  let anyRateLimited = false;
+  let maxRetryAfterMs = 0;
+
+  for (let i = 0; i < uniqueMissList.length; i += BULK_ANILIST_CHUNK_SIZE) {
+    const chunk = uniqueMissList.slice(i, i + BULK_ANILIST_CHUNK_SIZE);
+    const chunkMap = await fetchAniListChunk(chunk, 0);
+    chunkMap.forEach((outcome, leadIdx) => {
+      if (outcome.status === "error" && outcome.rateLimited) {
+        anyRateLimited = true;
+        maxRetryAfterMs = Math.max(maxRetryAfterMs, outcome.retryAfterMs || 2000);
+      }
+      const lead = uniqueMissList.find((u) => u.idx === leadIdx);
+      if (!lead) return;
+      const key = lead.animeId ? `id:${lead.animeId}` : `q:${normMatch(lead.expanded) || lead.expanded.toLowerCase()}`;
+      for (const peer of (uniqueMissGroups.get(key) || [])) {
+        aniResults.set(peer.idx, outcome);
+        if (outcome.status === "found") resolvedByIdx.set(peer.idx, outcome.anime);
+      }
+    });
+    if (i + BULK_ANILIST_CHUNK_SIZE < uniqueMissList.length) {
+      await sleepMs(180); // Respect AniList rate limit gently
+    }
+  }
+  if (anyRateLimited) {
+    result.rate_limited = true;
+    result.retry_after_ms = maxRetryAfterMs || 2000;
+  }
+
+  // Classify unresolved items accurately (not_found vs transient error)
+  const resolvedItems: Array<{ meta: typeof normalized[number]; anime: ResolvedAnime }> = [];
+  for (const meta of normalized) {
+    const anime = resolvedByIdx.get(meta.idx);
+    if (anime) {
+      resolvedItems.push({ meta, anime });
+      continue;
+    }
+    if (!meta.animeId && !meta.expanded) {
+      result.not_found.push({ input: meta.raw, title: meta.title || meta.raw, reason: "Empty title" });
+      continue;
+    }
+    const aniOut = aniResults.get(meta.idx);
+    if (aniOut && aniOut.status === "error") {
+      result.failed.push({ input: meta.raw, title: meta.title || meta.raw, reason: aniOut.reason });
+    } else {
+      result.not_found.push({ input: meta.raw, title: meta.title || meta.raw, reason: "Not found on AniList" });
+    }
+  }
+
+  if (!resolvedItems.length) {
+    result.verified = true;
+    return finalizeCounts();
+  }
+
+  // 2. Batch-upsert newly fetched metadata into shared public.anime catalog
+  const toCatalog = resolvedItems.filter((x) => Boolean(x.anime.coverImage)).map((x) => x.anime);
+  const { failedIds: catalogFailedIds, errorMsg: catalogErr } = await ensureCatalogBatch(ctx, toCatalog);
+  const catalogReady = resolvedItems.filter((x) => {
+    if (catalogFailedIds.has(x.anime.animeId)) {
+      result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: x.anime.animeId, reason: catalogErr || "Catalog sync failed" });
+      return false;
+    }
+    return true;
+  });
+
+  if (!catalogReady.length) {
+    result.verified = true;
+    result.db_error = catalogErr;
+    return finalizeCounts();
+  }
+
+  // 3. Query public.user_anime BEFORE inserting so we accurately distinguish already_existed vs newly added
+  const uniqueAnimeIds = Array.from(new Set(catalogReady.map((x) => x.anime.animeId)));
+  const preCheck = await verifyUserAnimeIds(ctx, uniqueAnimeIds);
+  if (!preCheck.ok) {
+    // Still attempt safe ignoreDuplicates upsert? No—never claim success blindly if DB is unreachable.
+    result.db_error = preCheck.error;
+    for (const x of catalogReady) {
+      result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: x.anime.animeId, reason: preCheck.error || "Database read failed" });
+    }
+    result.ok = false;
+    return finalizeCounts();
+  }
+  const existingBeforeIds = new Set<number>([...preCheck.existingIds, ...preKnownSet]);
+
+  // Deduplicate rows to insert by animeId (prevent Postgres duplicate key in single VALUES batch)
+  const seenInBatch = new Set<number>();
+  const nowIso = new Date().toISOString();
+  const rowsToInsert: Array<Record<string, unknown>> = [];
+  const itemBatchRole = new Map<number, "new" | "existing">();
+
+  for (const x of catalogReady) {
+    const aid = x.anime.animeId;
+    if (seenInBatch.has(aid)) continue;
+    seenInBatch.add(aid);
+    if (existingBeforeIds.has(aid)) {
+      itemBatchRole.set(aid, "existing");
+      continue;
+    }
+    itemBatchRole.set(aid, "new");
+    const isDone = x.meta.status === "completed";
+    const tot = typeof x.anime.episodes === "number" && x.anime.episodes >= 0
+      ? x.anime.episodes
+      : (["MOVIE", "SPECIAL"].includes(String(x.anime.format || "").toUpperCase()) ? 1 : null);
+    const ep = isDone && tot && tot > 0 ? tot : 0;
+    rowsToInsert.push({
+      user_id: ctx.userId,
+      anime_id: aid,
+      status: x.meta.status,
+      episode_progress: tot !== null && tot > 0 ? Math.min(ep, tot) : ep,
+      total_episodes: tot,
+      personal_rating: x.meta.rating,
+      review_notes: "",
+      is_favorite: false,
+      updated_at: nowIso,
+    });
+  }
+
+  // 4. Single batch INSERT with ON CONFLICT (user_id, anime_id) DO NOTHING (never overwrites user progress!)
+  let insertError: { message?: string; code?: string } | null = null;
+  if (rowsToInsert.length) {
+    let up = await ctx.userClient
+      .from("user_anime")
+      .upsert(rowsToInsert, { onConflict: "user_id,anime_id", ignoreDuplicates: true })
+      .select("anime_id,user_id,status,date_added");
+    if (up.error && isTransientDbError(up.error)) {
+      // Check DB before retrying so we never duplicate or double-count
+      const midCheck = await verifyUserAnimeIds(ctx, rowsToInsert.map((r) => Number(r.anime_id)));
+      const remaining = midCheck.ok
+        ? rowsToInsert.filter((r) => !midCheck.existingIds.has(Number(r.anime_id)))
+        : rowsToInsert;
+      if (remaining.length) {
+        await sleepMs(450);
+        up = await ctx.userClient
+          .from("user_anime")
+          .upsert(remaining, { onConflict: "user_id,anime_id", ignoreDuplicates: true })
+          .select("anime_id,user_id,status,date_added");
+      } else {
+        up = { data: [], error: null };
+      }
+    }
+    if (up.error) {
+      insertError = up.error;
+      result.db_error = up.error.message || "Library batch insert failed";
+      // Isolate per-row ONLY if the batch failed due to a data/constraint error (not auth/RLS)
+      const isAuthOrRls = up.error.code === "42501" || /permission|row-level security|jwt|unauthorized/i.test(String(up.error.message || ""));
+      if (!isAuthOrRls && rowsToInsert.length > 1) {
+        let isolatedAnySuccess = false;
+        for (const r of rowsToInsert) {
+          const single = await ctx.userClient
+            .from("user_anime")
+            .upsert(r, { onConflict: "user_id,anime_id", ignoreDuplicates: true })
+            .select("anime_id,user_id");
+          if (!single.error) isolatedAnySuccess = true;
+        }
+        if (isolatedAnySuccess) insertError = null;
+      }
+    }
+  }
+
+  // 5. MANDATORY READ-BACK VERIFICATION against public.user_anime for ctx.userId
+  const postCheck = await verifyUserAnimeIds(ctx, uniqueAnimeIds);
+  if (!postCheck.ok) {
+    result.verified = false;
+    result.db_error = result.db_error || postCheck.error;
+    const assigned = new Set<number>();
+    for (const x of catalogReady) {
+      const aid = x.anime.animeId;
+      if (itemBatchRole.get(aid) === "existing" || assigned.has(aid)) {
+        result.already_existed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status });
+      } else if (insertError) {
+        result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, reason: insertError.message || "Insert failed" });
+      } else {
+        result.pending_verification.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status, reason: postCheck.error || "Read-back verification failed" });
+      }
+      assigned.add(aid);
+    }
+    result.ok = !insertError;
+    return finalizeCounts();
+  }
+
+  result.verified = true;
+  const confirmedAddedInBatch = new Set<number>();
+  for (const x of catalogReady) {
+    const aid = x.anime.animeId;
+    const existsNow = postCheck.existingIds.has(aid);
+    const wasAlreadyThere = existingBeforeIds.has(aid) || confirmedAddedInBatch.has(aid);
+
+    if (existsNow && wasAlreadyThere) {
+      result.already_existed.push({
+        input: x.meta.raw,
+        title: x.anime.displayTitle,
+        anime_id: aid,
+        status: x.meta.status,
+        ...(confirmedAddedInBatch.has(aid) ? { reason: "Duplicate in request" } : {}),
+      });
+    } else if (existsNow && !wasAlreadyThere) {
+      confirmedAddedInBatch.add(aid);
+      result.added.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status });
+      syncLocalLibCache(ctx, x.anime, { status: x.meta.status, episode_progress: x.meta.status === "completed" ? (x.anime.episodes ?? 1) : 0, total_episodes: x.anime.episodes, personal_rating: x.meta.rating });
+    } else if (insertError) {
+      result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, reason: insertError.message || "Database insert failed" });
+    } else {
+      result.pending_verification.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status, reason: "Row not found in database after insert" });
+    }
+  }
+  return finalizeCounts();
 }
 
 // Posts or updates a rating/review in Community (community_notes), mirroring app.js syncCommunityNoteCloud
@@ -448,26 +1121,47 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
       const op = String(args.operation || "").trim().toLowerCase();
       if (op === "list") {
         const st = normStatus(args.status);
+        const tz = sanitizeTz(ctx.userTimezone);
         const rows = st ? ctx.userAnimeRows.filter((r) => r.status === st) : ctx.userAnimeRows;
-        return ok({ filter: st || "all", count: rows.length, items: rows.slice(0, 25).map((r) => ({ title: r.anime?.title_english || r.anime?.title_romaji || `Anime #${r.anime_id}`, status: r.status, ep: `${r.episode_progress || 0}/${r.total_episodes || r.anime?.episodes || "?"}`, rating: r.personal_rating })) }, `Listed ${rows.length} anime`);
+        return ok({
+          filter: st || "all",
+          count: rows.length,
+          timezone: tz,
+          items: rows.slice(0, 50).map((r) => ({
+            title: r.anime?.title_english || r.anime?.title_romaji || `Anime #${r.anime_id}`,
+            status: r.status,
+            ep: `${r.episode_progress || 0}/${r.total_episodes || r.anime?.episodes || "?"}`,
+            rating: r.personal_rating,
+            date_added: r.date_added || null,
+            date_added_local: fmtLocalTs(r.date_added, tz) || null,
+            date_completed_local: fmtLocalTs(r.date_completed, tz) || null,
+            updated_at_local: fmtLocalTs(r.updated_at, tz) || null,
+          })),
+        }, `Listed ${rows.length} anime`);
       }
       const anime = await resolveAnime(ctx, args.anime_title, args.anime_id, op === "add");
       if (!anime) return fail("Could not find that anime title.", "Anime not found");
       if (op === "add" || op === "update_status") {
         const catErr = await ensureCatalog(ctx, anime);
         if (catErr) return fail(catErr, `Catalog sync failed for ${anime.displayTitle}`);
+        const preCheck = await verifyUserAnimeIds(ctx, [anime.animeId]);
+        const existedBefore = preCheck.ok ? preCheck.existingIds.has(anime.animeId) : Boolean(anime.existingRow);
         const nextStatus = normStatus(args.status) || anime.existingRow?.status || "plan_to_watch";
         const isDone = nextStatus === "completed";
         const tot = anime.episodes ?? anime.existingRow?.total_episodes ?? (["MOVIE", "SPECIAL"].includes(String(anime.format || "").toUpperCase()) ? 1 : null);
         const nextEp = isDone && tot && tot > 0 ? tot : (anime.existingRow?.episode_progress ?? 0);
         const parsedRating = args.rating !== undefined ? normRating(args.rating) : (anime.existingRow?.personal_rating ?? null);
-        const { error } = await ctx.userClient.from("user_anime").upsert({
-          user_id: ctx.userId, anime_id: anime.animeId, status: nextStatus, episode_progress: nextEp,
+        const { data: savedRow, error } = await ctx.userClient.from("user_anime").upsert({
+          user_id: ctx.userId, anime_id: anime.animeId, status: nextStatus, episode_progress: tot !== null && tot > 0 ? Math.min(nextEp, tot) : nextEp,
           total_episodes: tot, personal_rating: parsedRating, review_notes: anime.existingRow?.review_notes ?? "",
           is_favorite: anime.existingRow?.is_favorite ?? false, updated_at: new Date().toISOString(),
-        }, { onConflict: "user_id,anime_id" });
+        }, { onConflict: "user_id,anime_id" }).select("user_id,anime_id,status,date_added").maybeSingle();
         if (error) return fail(error.message || "Library update failed.", `Failed updating ${anime.displayTitle}`);
-        syncLocalLibCache(ctx, anime, { status: nextStatus, episode_progress: nextEp, total_episodes: tot, personal_rating: parsedRating });
+        // Mandatory DB verification: only count success if confirmed row belongs to authenticated user
+        if (!savedRow || String(savedRow.user_id) !== ctx.userId || Number(savedRow.anime_id) !== anime.animeId) {
+          return fail("Database did not confirm the saved entry.", `Unverified save for ${anime.displayTitle}`);
+        }
+        syncLocalLibCache(ctx, anime, { status: nextStatus, episode_progress: nextEp, total_episodes: tot, personal_rating: parsedRating, date_added: savedRow.date_added || undefined });
         const scopes = ["library"];
         if (parsedRating !== null && args.rating !== undefined) {
           const existingNote = await getExistingCommunityNote(ctx, anime.animeId);
@@ -478,7 +1172,12 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
           const hErr = await addToHomeSafe(ctx, anime.animeId, null);
           if (!hErr) scopes.push("home");
         } else if (nextStatus === "completed" || nextStatus === "dropped") scopes.push("home");
-        return ok({ anime_id: anime.animeId, title: anime.displayTitle, status: nextStatus, episode_progress: nextEp, rating: parsedRating }, `${op === "add" ? "Added" : "Updated"} ${anime.displayTitle} (${nextStatus})`, scopes, [], op === "add" && anime.coverImage ? [toCard(anime)] : []);
+        const verb = op === "add" ? (existedBefore ? "Already in library (updated)" : "Added") : "Updated";
+        return ok(
+          { anime_id: anime.animeId, title: anime.displayTitle, status: nextStatus, episode_progress: nextEp, rating: parsedRating, verified: true, already_existed: existedBefore, saved_user_id: savedRow.user_id, date_added: savedRow.date_added || null },
+          `${verb} ${anime.displayTitle} (${nextStatus})`,
+          scopes, [], op === "add" && anime.coverImage ? [toCard(anime)] : [],
+        );
       }
       if (op === "remove") {
         if (!anime.inUserLibrary) return fail(`${anime.displayTitle} is not in your library.`, "Not in library");
@@ -501,6 +1200,91 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
         return error ? fail(error.message, "Favorite failed") : ok({ title: anime.displayTitle, is_favorite: fav }, `${fav ? "Favorited" : "Unfavorited"} ${anime.displayTitle}`, ["library"]);
       }
       return fail(`Unsupported op: ${op}`, "Invalid op");
+    }
+
+    case "bulk_add_anime_library": {
+      const defaultStatus = normStatus(args.status) || "plan_to_watch";
+      const rawTitles = Array.isArray(args.titles) ? args.titles.map((t) => String(t || "").trim()).filter(Boolean) : [];
+      const rawIds = Array.isArray(args.anime_ids) ? args.anime_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+      const allInputs: BulkItemInput[] = [
+        ...rawTitles.map((t) => ({ raw: t, title: t, status: defaultStatus })),
+        ...rawIds.map((id) => ({ raw: `id:${id}`, anime_id: id, status: defaultStatus })),
+      ];
+      if (!allInputs.length) return fail("Provide at least one anime title or ID.", "Empty bulk list");
+
+      const agg = {
+        added: [] as BulkItemOutcome[],
+        already_existed: [] as BulkItemOutcome[],
+        not_found: [] as BulkItemOutcome[],
+        failed: [] as BulkItemOutcome[],
+        pending_verification: [] as BulkItemOutcome[],
+      };
+      const seenExistingIds = new Set<number>();
+      const startTs = Date.now();
+      const maxServerMs = 19_000;
+      const chunkSize = 25;
+      let cursor = 0;
+      let verifiedAll = true;
+
+      while (cursor < allInputs.length) {
+        if (cursor > 0 && Date.now() - startTs >= maxServerMs) break;
+        const slice = allInputs.slice(cursor, cursor + chunkSize);
+        const batchRes = await processBulkAddBatch(ctx, slice, defaultStatus, Array.from(seenExistingIds));
+        if (!batchRes.verified) verifiedAll = false;
+        batchRes.added.forEach((x) => { if (x.anime_id) seenExistingIds.add(x.anime_id); agg.added.push(x); });
+        batchRes.already_existed.forEach((x) => { if (x.anime_id) seenExistingIds.add(x.anime_id); agg.already_existed.push(x); });
+        agg.not_found.push(...batchRes.not_found);
+        agg.failed.push(...batchRes.failed);
+        agg.pending_verification.push(...batchRes.pending_verification);
+        cursor += slice.length;
+      }
+
+      const remaining = allInputs.slice(cursor);
+      const clientActions: ClientAction[] = [];
+      if (remaining.length > 0) {
+        // Hand remaining items cleanly to the client batch orchestrator so nothing is silently dropped
+        clientActions.push({
+          type: "continue_bulk_add",
+          payload: {
+            default_status: defaultStatus,
+            pending_json: JSON.stringify(remaining),
+            prior_added: agg.added.length,
+            prior_existing: agg.already_existed.length,
+            prior_not_found: agg.not_found.length,
+            prior_failed: agg.failed.length,
+            total_requested: allInputs.length,
+          },
+        });
+      }
+
+      const summary = remaining.length > 0
+        ? `Processed ${cursor}/${allInputs.length} (added ${agg.added.length}, already in library ${agg.already_existed.length}, not found ${agg.not_found.length}, failed ${agg.failed.length}); continuing remaining ${remaining.length}`
+        : `Verified bulk add ${agg.added.length}/${allInputs.length} (already existed: ${agg.already_existed.length}, not found: ${agg.not_found.length}, failed: ${agg.failed.length}, pending: ${agg.pending_verification.length})`;
+
+      return ok(
+        {
+          verified: verifiedAll && remaining.length === 0,
+          total_requested: allInputs.length,
+          processed: cursor,
+          remaining_count: remaining.length,
+          default_status: defaultStatus,
+          counts: {
+            added: agg.added.length,
+            already_existed: agg.already_existed.length,
+            not_found: agg.not_found.length,
+            failed: agg.failed.length,
+            pending_verification: agg.pending_verification.length,
+          },
+          not_found_titles: agg.not_found.slice(0, 20).map((x) => x.title),
+          failed_items: agg.failed.slice(0, 20),
+          pending_items: agg.pending_verification.slice(0, 20),
+          added_ids: agg.added.map((x) => x.anime_id).filter(Boolean),
+          already_existed_ids: agg.already_existed.map((x) => x.anime_id).filter(Boolean),
+        },
+        summary,
+        ["library"],
+        clientActions,
+      );
     }
 
     case "update_episode_progress": {
@@ -671,8 +1455,17 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
     case "search_and_inspect_anime": {
       const anime = await resolveAnime(ctx, args.query || args.anime_title, args.anime_id, true);
       if (!anime) return fail("No matching anime found.", "Not found");
+      const tz = sanitizeTz(ctx.userTimezone);
       const ca: ClientAction[] = args.open_detail === true ? [{ type: "open_page", payload: { destination: "anime_detail", anime_id: anime.animeId, anime_title: anime.displayTitle } }] : [];
-      return ok({ title: anime.displayTitle, format: anime.format, episodes: anime.episodes, year: anime.releaseYear, genres: anime.genres.slice(0, 5), summary: anime.description, in_library: anime.inUserLibrary, user_status: anime.existingRow?.status || null, user_rating: anime.existingRow?.personal_rating ?? null }, `Inspected ${anime.displayTitle}`, [], ca, anime.coverImage ? [toCard(anime)] : []);
+      return ok({
+        title: anime.displayTitle, format: anime.format, episodes: anime.episodes, year: anime.releaseYear,
+        genres: anime.genres.slice(0, 5), summary: anime.description, in_library: anime.inUserLibrary,
+        user_status: anime.existingRow?.status || null, user_rating: anime.existingRow?.personal_rating ?? null,
+        date_added: anime.existingRow?.date_added || null,
+        date_added_local: fmtLocalTs(anime.existingRow?.date_added, tz) || null,
+        date_completed_local: fmtLocalTs(anime.existingRow?.date_completed, tz) || null,
+        updated_at_local: fmtLocalTs(anime.existingRow?.updated_at, tz) || null,
+      }, `Inspected ${anime.displayTitle}`, [], ca, anime.coverImage ? [toCard(anime)] : []);
     }
 
     case "update_user_profile": {
@@ -964,19 +1757,46 @@ Deno.serve(async (req: Request) => {
     if (authErr || !user) return jsonRes({ ok: false, code: "UNAUTHORIZED", error: "Invalid session" }, 401);
 
     if (body?.mode === "proactive") return jsonRes({ ok: true, skipped: true, reason: "quiet" });
-    const userMessage = String(body?.message || "").trim().slice(0, 1200);
-    if (!userMessage) return jsonRes({ ok: false, code: "EMPTY_MESSAGE", error: "Empty message" }, 400);
 
     const admin = createClient(supabaseUrl, serviceKey);
     const safeQ = async <T>(p: PromiseLike<{ data: T[] | null; error: unknown }>): Promise<T[]> => {
       try { const r = await p; return !r.error && Array.isArray(r.data) ? r.data : []; } catch { return []; }
     };
 
+    // Fast authenticated bulk verification endpoint (checks user_anime strictly for user.id)
+    if (body?.mode === "bulk_verify") {
+      const rawIds = Array.isArray(body?.anime_ids) ? body.anime_ids.slice(0, 500) : [];
+      const ctxVerify: ActionCtx = { userClient, admin, userId: user.id, supabaseUrl, anonKey, authHeader, userAnimeRows: [], reviewRows: [] };
+      const check = await verifyUserAnimeIds(ctxVerify, rawIds);
+      if (!check.ok) return jsonRes({ ok: false, verified: false, error: check.error || "Verification query failed" }, 500);
+      const existingIds = Array.from(check.existingIds);
+      return jsonRes({ ok: true, verified: true, user_id: user.id, existing_ids: existingIds, count: existingIds.length });
+    }
+
+    // Fast authenticated bulk batch add endpoint (max 50 items per batch; caller sends 20-25)
+    if (body?.mode === "bulk_add_batch") {
+      const bulkRate = await admin.rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 120, p_daily_limit: 2000 }).then((r) => r.data, () => null);
+      if (bulkRate && bulkRate.allowed === false) {
+        return jsonRes({ ok: false, code: "RATE_LIMITED", error: "Bulk import rate limit hit. Retrying shortly." }, 429, { "Retry-After": String(bulkRate.retry_after_seconds || 10) });
+      }
+      const rawItems = Array.isArray(body?.items) ? body.items : [];
+      if (!rawItems.length) return jsonRes({ ok: false, code: "EMPTY_BATCH", error: "Batch items array is empty." }, 400);
+      if (rawItems.length > BULK_MAX_BATCH_SIZE) return jsonRes({ ok: false, code: "BATCH_TOO_LARGE", error: `Max ${BULK_MAX_BATCH_SIZE} items per batch.` }, 400);
+      const preKnown = Array.isArray(body?.known_existing_ids) ? body.known_existing_ids.slice(0, 2000) : [];
+      const ctxBulk: ActionCtx = { userClient, admin, userId: user.id, supabaseUrl, anonKey, authHeader, userAnimeRows: [], reviewRows: [], userTimezone: sanitizeTz(body?.timezone) };
+      const batchRes = await processBulkAddBatch(ctxBulk, rawItems as BulkItemInput[], body?.default_status || "plan_to_watch", preKnown);
+      return jsonRes(batchRes, batchRes.ok ? 200 : 500);
+    }
+
+    const userMessage = String(body?.message || "").trim().slice(0, 24000);
+    if (!userMessage) return jsonRes({ ok: false, code: "EMPTY_MESSAGE", error: "Empty message" }, 400);
+
+    const userTimezone = sanitizeTz(body?.timezone);
     const [memRes, rateRes, catalog, userAnimeRows, homeRows, reviewRows] = await Promise.all([
       admin.from("yuki_user_memory").select("*").eq("user_id", user.id).maybeSingle(),
       admin.rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 12, p_daily_limit: 250 }).then((r) => r.data, () => null),
       loadCatalog(admin),
-      safeQ<UserAnimeRow>(userClient.from("user_anime").select("anime_id,status,episode_progress,total_episodes,personal_rating,is_favorite,review_notes,updated_at,anime(anilist_id,title_english,title_romaji,genres,episodes,format)").eq("user_id", user.id).order("updated_at", { ascending: false }).limit(60)),
+      safeQ<UserAnimeRow>(userClient.from("user_anime").select("anime_id,status,episode_progress,total_episodes,personal_rating,is_favorite,review_notes,date_added,date_completed,updated_at,anime(anilist_id,title_english,title_romaji,genres,episodes,format)").eq("user_id", user.id).order("date_added", { ascending: false }).limit(200)),
       safeQ<{ anime?: { title_english?: string; title_romaji?: string } }>(userClient.from("home_tracking").select("anime(title_english,title_romaji)").eq("user_id", user.id).limit(15)),
       safeQ<ReviewRow>(userClient.from("community_notes").select("anime_id,rating,note_text,anime(title_english,title_romaji)").eq("user_id", user.id).limit(15)),
     ]);
@@ -1001,7 +1821,20 @@ Deno.serve(async (req: Request) => {
     while (prior.length && prior[0].role === "model") prior.shift();
     while (prior.length && prior[prior.length - 1].role === "user") prior.pop();
 
-    const libSummary = userAnimeRows.slice(0, 25).map((r) => `${r.anime?.title_english || r.anime?.title_romaji || `Anime #${r.anime_id}`} [${r.status || "saved"}, ep ${r.episode_progress || 0}/${r.total_episodes || r.anime?.episodes || "?"}${r.personal_rating ? `, ${r.personal_rating}/5` : ""}]`).join(" | ");
+    const nowLocalStr = fmtLocalTs(new Date().toISOString(), userTimezone);
+    const libSummary = userAnimeRows.slice(0, 60).map((r) => {
+      const title = r.anime?.title_english || r.anime?.title_romaji || `Anime #${r.anime_id}`;
+      const added = fmtLocalTs(r.date_added, userTimezone);
+      const completed = fmtLocalTs(r.date_completed, userTimezone);
+      const parts = [
+        r.status || "saved",
+        `ep ${r.episode_progress || 0}/${r.total_episodes || r.anime?.episodes || "?"}`,
+        ...(r.personal_rating ? [`${r.personal_rating}/5`] : []),
+        ...(added ? [`added ${added}`] : []),
+        ...(completed ? [`completed ${completed}`] : []),
+      ];
+      return `${title} [${parts.join(", ")}]`;
+    }).join(" | ");
     const homeSummary = homeRows.map((h) => h.anime?.title_english || h.anime?.title_romaji || "").filter(Boolean).join(", ");
     const reviewSummary = reviewRows.slice(0, 8).map((r) => `${r.anime?.title_english || r.anime?.title_romaji || `Anime #${r.anime_id}`}: ${r.rating ? `${r.rating}/5 ` : ""}"${String(r.note_text || "").slice(0, 60)}"`).join(" | ");
     const memSummary = memRow?.profile_json ? JSON.stringify(memRow.profile_json).slice(0, 900) : "";
@@ -1013,7 +1846,9 @@ Deno.serve(async (req: Request) => {
       "NEVER mention 'Gemini', 'AI', 'chatbot', 'language model', or 'bot'. Stay naturally in character as Yuki.",
       "Drop teasing immediately if the user is sad or serious. Keep replies concise, direct, and natural.",
       langGuide(lang),
-      "UNIVERSAL ACTION ENGINE: ALWAYS call the matching tool(s) to perform actions directly on behalf of the user—NEVER tell the user to do it manually. Supports: adding/updating/removing/favoriting/listing library anime, updating watched episodes/movies/OVAs, rating ANY anime (0.1-5.0 or X/10) & posting/editing/deleting Community reviews/notes, adding/removing Home, managing custom lists, searching/opening anime, triggering Discord anime recommendations & tagging particular Discord server users (e.g. 'recommend Steins;Gate to Oliver on Discord' or '/recommend in anime live chat tagging Oliver' via recommend_anime_to_discord), updating profile (username/bio/avatar), changing themes/accent colors/settings, controlling Reels, My Shuffle, Daily Pick, and navigation. Handle multiple actions in one turn, resolve abbreviations (GOH, AOT, JJK, OP, SG) & follow-ups from conversation history, and NEVER claim success before tool results return ok: true.",
+      "LIBRARY TIMESTAMPS: [USER_LIBRARY] is ordered newest-added first and includes exact local date and time each anime was added (plus completion date if finished) in the user's timezone. Compare against [CURRENT_TIME] to accurately answer questions about which anime was added at what date/time, today, yesterday, recently, or first/last. For anime not in the top 60, call manage_anime_library(operation='list') or search_and_inspect_anime.",
+      "UNIVERSAL ACTION ENGINE: ALWAYS call the matching tool(s) to perform actions directly on behalf of the user—NEVER tell the user to do it manually. Supports: adding/updating/removing/favoriting/listing library anime, BULK adding large lists of anime (use bulk_add_anime_library for 2+ anime!), updating watched episodes/movies/OVAs, rating ANY anime (0.1-5.0 or X/10) & posting/editing/deleting Community reviews/notes, adding/removing Home, managing custom lists, searching/opening anime, triggering Discord anime recommendations & tagging particular Discord server users (e.g. 'recommend Steins;Gate to Oliver on Discord' or '/recommend in anime live chat tagging Oliver' via recommend_anime_to_discord), updating profile (username/bio/avatar), changing themes/accent colors/settings, controlling Reels, My Shuffle, Daily Pick, and navigation. Handle multiple actions in one turn, resolve abbreviations (GOH, AOT, JJK, OP, SG) & follow-ups from conversation history.",
+      "MANDATORY VERIFICATION RULE: NEVER claim an anime was added unless the tool result explicitly returns ok:true AND verified:true. Distinguish truthfully between added, already_existed, not_found, failed, and pending_verification. NEVER say 'all anime were added' if any entry was not_found, failed, pending_verification, or still remaining.",
       "STRICTLY EXCLUDED: NEVER manage Friends, direct 1-on-1 DMs / Feed Chat messages, or Notifications—refuse those in character. (NOTE: Discord anime recommendations & tagging Discord server members via recommend_anime_to_discord ARE allowed and encouraged!)",
       `CUSTOM EMOJIS (use in ~80% of replies; NEVER invent IDs): ${catalogList || "none"}`,
       'Use emoji_mode "inline" (embed 1 [[emoji:<exact_id>]] inside message), "sticker" (big reactions), or "none" (~20% of turns). Avoid Unicode emojis when bucket emojis exist.',
@@ -1021,6 +1856,7 @@ Deno.serve(async (req: Request) => {
     ].join("\n");
 
     const userContext = [
+      `[CURRENT_TIME]\n${nowLocalStr} (${userTimezone})\n[/CURRENT_TIME]`,
       memSummary ? `[USER_MEMORY]\n${memSummary}\n[/USER_MEMORY]` : "",
       libSummary ? `[USER_LIBRARY]\n${libSummary}\n[/USER_LIBRARY]` : "",
       homeSummary ? `[USER_HOME]\n${homeSummary}\n[/USER_HOME]` : "",
@@ -1041,26 +1877,86 @@ Deno.serve(async (req: Request) => {
 
     if (ai.kind === "function_calls") {
       const resultsForModel: Array<Record<string, unknown>> = [];
-      const ctx: ActionCtx = { userClient, admin, userId: user.id, supabaseUrl, anonKey, authHeader, userAnimeRows, reviewRows };
-      for (const call of ai.calls) {
+      const ctx: ActionCtx = { userClient, admin, userId: user.id, supabaseUrl, anonKey, authHeader, userAnimeRows, reviewRows, userTimezone };
+
+      // Coalesce 2+ single manage_anime_library(op='add') calls into one verified bulk_add_anime_library batch
+      const addCalls = ai.calls.filter((c) => c.name === "manage_anime_library" && String(c.args?.operation || "").toLowerCase() === "add");
+      const effectiveCalls: ActionCall[] = [];
+      if (addCalls.length >= 2) {
+        const defaultSt = normStatus(addCalls[0].args?.status) || "plan_to_watch";
+        const mergedTitles = addCalls.map((c) => String(c.args?.anime_title || "").trim()).filter(Boolean);
+        const mergedIds = addCalls.map((c) => Number(c.args?.anime_id)).filter((n) => Number.isInteger(n) && n > 0);
+        effectiveCalls.push({ name: "bulk_add_anime_library", args: { titles: mergedTitles, anime_ids: mergedIds, status: defaultSt } });
+        for (const c of ai.calls) {
+          if (!(c.name === "manage_anime_library" && String(c.args?.operation || "").toLowerCase() === "add")) {
+            effectiveCalls.push(c);
+          }
+        }
+      } else {
+        effectiveCalls.push(...ai.calls);
+      }
+
+      let verifiedBulkData: Record<string, unknown> | null = null;
+      for (const call of effectiveCalls) {
         const res = await executeAction(call, ctx);
         executedActions.push({ tool: res.tool, ok: res.ok, summary: res.summary, ...(res.error ? { error: res.error } : {}) });
+        if (res.tool === "bulk_add_anime_library" && res.data) verifiedBulkData = res.data;
         res.refreshScopes.forEach((s) => refreshScopes.add(s));
         clientActions.push(...res.clientActions);
         actionCards.push(...res.animeCards);
         if (res.settingsPatch) Object.assign(settings, res.settingsPatch);
         resultsForModel.push({ tool: call.name, ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}), ...(res.error ? { error: res.error } : {}) });
       }
-      const synthContents: Turn[] = [
-        ...prior.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
-        { role: "user", parts: [{ text: `${userContext}\n\n[EXECUTED_ACTION_RESULTS]\n${JSON.stringify(resultsForModel)}\n[/EXECUTED_ACTION_RESULTS]\nReply naturally as Yuki in ${lang}. Confirm ONLY ok:true actions and honestly report any ok:false errors.` }] },
-      ];
-      const synth = await callGeminiWithFallback(geminiKey, systemInstruction, synthContents, 0.78, Math.max(deadlineMs, Date.now() + 9_500), false);
-      if (synth.ok && synth.kind === "reply") ai = synth;
-      else {
-        const okL = executedActions.filter((a) => a.ok).map((a) => a.summary), failL = executedActions.filter((a) => !a.ok).map((a) => a.error || a.summary);
-        const msg = okL.length && !failL.length ? `Done—${okL.join("; ")}.` : okL.length ? `Done: ${okL.join("; ")}. Snag: ${failL.join("; ")}.` : `Couldn't do that: ${failL.join("; ")}.`;
-        ai = { ok: true, kind: "reply", model: ai.model, data: { message: msg, emotion: failL.length ? "annoyed" : "smug", expression: failL.length ? "annoyed" : "smug", include_emoji: true, emoji_mode: "inline" } };
+
+      // Deterministic truth-first reply for bulk operations so Gemini can NEVER hallucinate "all added!"
+      if (verifiedBulkData) {
+        const c = (verifiedBulkData.counts || {}) as Record<string, number>;
+        const total = Number(verifiedBulkData.total_requested || 0);
+        const added = Number(c.added || 0);
+        const existing = Number(c.already_existed || 0);
+        const notFound = Number(c.not_found || 0);
+        const failed = Number(c.failed || 0);
+        const pending = Number(c.pending_verification || 0);
+        const remaining = Number(verifiedBulkData.remaining_count || 0);
+        const nfList = Array.isArray(verifiedBulkData.not_found_titles) ? verifiedBulkData.not_found_titles.map(String) : [];
+        const lines: string[] = [];
+        if (remaining > 0) {
+          lines.push(`H-Hold on! I finished ${Number(verifiedBulkData.processed || 0)}/${total} anime in the database so far—keep this open while I process the remaining ${remaining}!`);
+        } else if (notFound === 0 && failed === 0 && pending === 0) {
+          lines.push(`Done! Checked the database and confirmed ${added + existing}/${total} anime are in your library. It's not like I double-checked every row for you or anything!`);
+        } else {
+          lines.push(`Done! Verified ${added}/${total} newly added in the database—not all of them went through, so here's the exact breakdown:`);
+        }
+        lines.push(`- Successfully added: ${added}`);
+        lines.push(`- Already in your library: ${existing}`);
+        lines.push(`- Not found: ${notFound}`);
+        lines.push(`- Failed to save: ${failed}`);
+        if (pending > 0) lines.push(`- Pending verification: ${pending}`);
+        if (nfList.length) lines.push(`Not found: ${nfList.slice(0, 10).join(", ")}${notFound > 10 ? ` (+${notFound - 10} more)` : ""}`);
+        ai = {
+          ok: true,
+          kind: "reply",
+          model: ai.model,
+          data: {
+            message: lines.join("\n"),
+            emotion: failed > 0 || pending > 0 ? "annoyed" : notFound > 0 ? "thinking" : "smug",
+            expression: failed > 0 || pending > 0 ? "annoyed" : notFound > 0 ? "thinking" : "smug",
+            include_emoji: true,
+            emoji_mode: "inline",
+          },
+        };
+      } else {
+        const synthContents: Turn[] = [
+          ...prior.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
+          { role: "user", parts: [{ text: `${userContext}\n\n[EXECUTED_ACTION_RESULTS]\n${JSON.stringify(resultsForModel)}\n[/EXECUTED_ACTION_RESULTS]\nReply naturally as Yuki in ${lang}. MANDATORY: Confirm ONLY actions with ok:true (and verified:true when present). Explicitly report already_existed, not_found, or ok:false errors truthfully—NEVER claim success if something failed.` }] },
+        ];
+        const synth = await callGeminiWithFallback(geminiKey, systemInstruction, synthContents, 0.78, Math.max(deadlineMs, Date.now() + 9_500), false);
+        if (synth.ok && synth.kind === "reply") ai = synth;
+        else {
+          const okL = executedActions.filter((a) => a.ok).map((a) => a.summary), failL = executedActions.filter((a) => !a.ok).map((a) => a.error || a.summary);
+          const msg = okL.length && !failL.length ? `Done—${okL.join("; ")}.` : okL.length ? `Done: ${okL.join("; ")}. Snag: ${failL.join("; ")}.` : `Couldn't do that: ${failL.join("; ")}.`;
+          ai = { ok: true, kind: "reply", model: ai.model, data: { message: msg, emotion: failL.length ? "annoyed" : "smug", expression: failL.length ? "annoyed" : "smug", include_emoji: true, emoji_mode: "inline" } };
+        }
       }
     }
 
