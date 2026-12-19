@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.0';
+} from './yuki-assistant.js?v=2.99.2';
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;

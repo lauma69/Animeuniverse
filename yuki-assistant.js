@@ -4352,7 +4352,9 @@ function parseBulkAddAnimeRequest(rawText) {
       (/:$/.test(first) || /\b(?:following|these|list|library|watchlist|completed|watching|plan\s+to\s+watch|on\s+hold|dropped)\b/i.test(first));
     if (firstLooksLikeCommand && first.split(/[,;]/).length <= 2) {
       defaultStatus = extractBulkStatusFromClause(first) || defaultStatus;
-      body = rawLines.slice(1).join('\n');
+      const colonIdx = first.indexOf(':');
+      const afterColon = colonIdx >= 0 ? first.slice(colonIdx + 1).trim() : '';
+      body = (afterColon ? [afterColon, ...rawLines.slice(1)] : rawLines.slice(1)).join('\n');
     }
     // Check trailing instruction line (e.g. "...\nadd all of these to completed")
     const bodyLines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -4388,11 +4390,11 @@ function parseBulkAddAnimeRequest(rawText) {
   if (candidateLines.length <= 2 && candidateLines.some((l) => l.includes(',') || l.includes(';'))) {
     candidateLines = candidateLines.flatMap((l) => l.split(/[;,]+/)).map((l) => l.trim()).filter(Boolean);
   } else if (candidateLines.length > 2) {
-    // Also support semicolon-separated multi-line rows without breaking titles that contain commas (e.g. "Kaguya-sama: Love is War")
+    // Split on spaced/multiple semicolons without breaking unspaced titles like "Steins;Gate"
     const expanded = [];
     for (const l of candidateLines) {
-      if (l.includes(';')) {
-        expanded.push(...l.split(';').map((x) => x.trim()).filter(Boolean));
+      if (/;\s+/.test(l) || (l.match(/;/g) || []).length >= 2) {
+        expanded.push(...l.split(/;\s*/).map((x) => x.trim()).filter(Boolean));
       } else {
         expanded.push(l);
       }
@@ -4426,6 +4428,582 @@ function parseBulkAddAnimeRequest(rawText) {
     inputDuplicateCount,
     rawTotalLines: candidateLines.length
   };
+}
+
+const YUKI_BULK_DISCOVER_MAX = 500;
+const YUKI_ANILIST_GENRES = [
+  ['mahou shoujo', 'Mahou Shoujo'],
+  ['slice of life', 'Slice of Life'],
+  ['psychological', 'Psychological'],
+  ['supernatural', 'Supernatural'],
+  ['adventure', 'Adventure'],
+  ['thriller', 'Thriller'],
+  ['mystery', 'Mystery'],
+  ['romance', 'Romance'],
+  ['fantasy', 'Fantasy'],
+  ['sci-fi', 'Sci-Fi'],
+  ['scifi', 'Sci-Fi'],
+  ['sci fi', 'Sci-Fi'],
+  ['comedy', 'Comedy'],
+  ['horror', 'Horror'],
+  ['sports', 'Sports'],
+  ['action', 'Action'],
+  ['drama', 'Drama'],
+  ['ecchi', 'Ecchi'],
+  ['mecha', 'Mecha'],
+  ['music', 'Music']
+];
+
+function parseBulkDiscoverAnimeRequest(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || text.length > 220) return null;
+  // Never hijack questions about bugs/features, negations, or deletions
+  if (/\b(?:how\s+do\s+i|how\s+to|why\s+can'?t|why\s+cannot|cannot\s+add|can'?t\s+add|don'?t\s+add|do\s+not\s+add|unable\s+to|not\s+working|fix\s+it|remove|delete|drop\s+all|clear\s+my)\b/i.test(text)) {
+    return null;
+  }
+  // Never hijack explicit multi-line / comma lists of titles
+  if (text.includes('\n') || (text.match(/,/g) || []).length >= 2) return null;
+
+  const hasAddVerb = /\b(?:bulk[\s-]*add|mass[\s-]*add|add|import|save|insert|put|fill(?:\s+my)?)\b/i.test(text);
+  if (!hasAddVerb) return null;
+
+  const mediaNoun = '(?:anime|animes|shows?|series|movies?|films?|ovas?)';
+  const countMatch = text.match(new RegExp(`\\b(\\d{1,4})\\s+(?:[a-z0-9\\s-]{0,36}\\s+)?${mediaNoun}\\b`, 'i'));
+  const bulkPhraseMatch = text.match(new RegExp(`\\b(?:bulk(?:\\s+(?:amount|number|batch|load|list))?(?:\\s+of)?|a\\s+lot\\s+of|lots\\s+of|a\\s+bunch\\s+of|tons?\\s+of|many|huge\\s+(?:amount|number|list)\\s+of|large\\s+(?:amount|number|list)\\s+of)\\s+(?:[a-z0-9\\s-]{0,32}\\s+)?${mediaNoun}\\b`, 'i'));
+
+  let count = 0;
+  let inferredCount = false;
+  let cappedFrom = 0;
+  if (countMatch) {
+    const n = parseInt(countMatch[1], 10);
+    if (!Number.isFinite(n) || n < 2) return null;
+    if (n > YUKI_BULK_DISCOVER_MAX) {
+      cappedFrom = n;
+      count = YUKI_BULK_DISCOVER_MAX;
+    } else {
+      count = n;
+    }
+  } else if (bulkPhraseMatch || /\b(?:bulk[\s-]*add|mass[\s-]*add)\b/i.test(text)) {
+    count = 100;
+    inferredCount = true;
+  } else {
+    return null;
+  }
+
+  const lower = text.toLowerCase();
+  const defaultStatus = extractBulkStatusFromClause(text) || 'plan_to_watch';
+
+  let sort = 'POPULARITY_DESC';
+  let sortLabel = 'popular';
+  if (/\b(?:top|best|highest[\s-]*rated|top[\s-]*rated|highest[\s-]*scored)\b/.test(lower)) {
+    sort = 'SCORE_DESC';
+    sortLabel = 'top-rated';
+  } else if (/\b(?:trending|airing|current|latest|newest|recent)\b/.test(lower)) {
+    sort = 'TRENDING_DESC';
+    sortLabel = 'trending';
+  } else if (/\b(?:random|shuffle|surprise)\b/.test(lower)) {
+    sort = 'POPULARITY_DESC';
+    sortLabel = 'random';
+  }
+
+  let format = null;
+  if (/\b(?:movies?|films?)\b/.test(lower)) format = 'MOVIE';
+  else if (/\bovas?\b/.test(lower)) format = 'OVA';
+  else if (/\b(?:tv|shows?|series)\b/.test(lower)) format = 'TV';
+
+  let genre = null;
+  for (const [token, canonical] of YUKI_ANILIST_GENRES) {
+    if (new RegExp(`\\b${token.replace(/[-]/g, '[-\\s]?')}\\b`, 'i').test(lower)) {
+      genre = canonical;
+      break;
+    }
+  }
+
+  const yearMatch = lower.match(/\b(19[7-9]\d|20[0-2]\d|2030)\b/);
+  const seasonYear = yearMatch ? Number(yearMatch[1]) : null;
+
+  const descParts = [
+    sortLabel,
+    seasonYear ? String(seasonYear) : '',
+    genre || '',
+    format === 'MOVIE' ? 'anime movies' : format === 'OVA' ? 'anime OVAs' : 'anime'
+  ].filter(Boolean);
+
+  return {
+    isDiscoverBulk: true,
+    count,
+    inferredCount,
+    cappedFrom,
+    defaultStatus,
+    sort,
+    randomStart: sortLabel === 'random',
+    genre,
+    format,
+    seasonYear,
+    label: descParts.join(' ')
+  };
+}
+
+function normalizeAniListBulkMedia(m, fallbackTitle = '') {
+  if (!m || !m.id) return null;
+  const animeId = Number(m.id);
+  const english = m.title?.english ? String(m.title.english).trim() : null;
+  const romaji = String(m.title?.romaji || english || fallbackTitle || `Anime #${animeId}`).trim();
+  const year = typeof m.seasonYear === 'number'
+    ? m.seasonYear
+    : (typeof m.startDate?.year === 'number' ? m.startDate.year : null);
+  return {
+    animeId,
+    titleEnglish: english,
+    titleRomaji: romaji,
+    titleNative: m.title?.native ? String(m.title.native).trim() : null,
+    displayTitle: english || romaji,
+    coverImage: String(m.coverImage?.large || ''),
+    bannerImage: m.bannerImage ? String(m.bannerImage) : null,
+    format: m.format ? String(m.format) : 'TV',
+    status: m.status ? String(m.status) : 'FINISHED',
+    episodes: typeof m.episodes === 'number' ? m.episodes : null,
+    averageScore: typeof m.averageScore === 'number' ? m.averageScore : null,
+    genres: Array.isArray(m.genres) ? m.genres.map(String).slice(0, 6) : [],
+    releaseYear: year
+  };
+}
+
+async function fetchBulkAnimeFromAniList(spec, knownExistingIds, onProgress) {
+  const target = Math.max(1, Math.min(YUKI_BULK_DISCOVER_MAX, Number(spec?.count) || 100));
+  const startPage = spec?.randomStart ? (1 + Math.floor(Math.random() * 10)) : 1;
+  const maxPages = Math.ceil(target / 50) + 6;
+  const collected = [];
+  const mediaCache = new Map();
+  const seen = new Set(knownExistingIds || []);
+
+  const varDefs = ['$page: Int', '$perPage: Int', '$sort: [MediaSort]'];
+  const mediaArgs = ['type: ANIME', 'isAdult: false', 'sort: $sort'];
+  if (spec?.genre) {
+    varDefs.push('$genre: String');
+    mediaArgs.push('genre: $genre');
+  }
+  if (spec?.format) {
+    varDefs.push('$format: MediaFormat');
+    mediaArgs.push('format: $format');
+  }
+  if (spec?.seasonYear) {
+    varDefs.push('$year: Int');
+    mediaArgs.push('seasonYear: $year');
+  }
+  const gql = `query(${varDefs.join(', ')}){Page(page: $page, perPage: $perPage){pageInfo{hasNextPage} media(${mediaArgs.join(', ')}){id format status episodes averageScore seasonYear startDate{year} genres title{english romaji native} coverImage{large} bannerImage}}}`;
+
+  let page = startPage;
+  let lastError = '';
+  for (let step = 0; step < maxPages && collected.length < target; step++, page++) {
+    onProgress?.(collected.length, target, `Fetching ${spec?.label || 'anime'} from AniList (page ${page})...`);
+    const variables = { page, perPage: 50, sort: [spec?.sort || 'POPULARITY_DESC'] };
+    if (spec?.genre) variables.genre = spec.genre;
+    if (spec?.format) variables.format = spec.format;
+    if (spec?.seasonYear) variables.year = spec.seasonYear;
+
+    let res = null;
+    let payload = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        res = await fetchWithTimeout(
+          'https://graphql.anilist.co',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ query: gql, variables })
+          },
+          10000
+        );
+        if (res.status === 429) {
+          const retrySec = Number(res.headers?.get?.('Retry-After') || '0');
+          await delayMs(Math.min(8000, Math.max(1500, retrySec > 0 ? retrySec * 1000 : 1800 * (attempt + 1))));
+          continue;
+        }
+        payload = await res.json().catch(() => null);
+        if (res.ok && payload?.data?.Page) break;
+        lastError = payload?.errors?.[0]?.message || `AniList HTTP ${res.status}`;
+        await delayMs(600 * (attempt + 1));
+      } catch (err) {
+        lastError = err?.message || 'AniList network error';
+        await delayMs(600 * (attempt + 1));
+      }
+    }
+
+    const pageData = payload?.data?.Page;
+    const list = Array.isArray(pageData?.media) ? pageData.media : [];
+    if (!pageData || !list.length) {
+      if (collected.length === 0) return { ok: false, items: [], mediaCache, error: lastError || 'No anime returned from AniList.' };
+      break;
+    }
+
+    for (const rawMedia of list) {
+      const norm = normalizeAniListBulkMedia(rawMedia);
+      if (!norm || seen.has(norm.animeId)) continue;
+      seen.add(norm.animeId);
+      mediaCache.set(norm.animeId, norm);
+      collected.push({
+        raw: norm.displayTitle,
+        title: norm.displayTitle,
+        anime_id: norm.animeId,
+        status: spec?.defaultStatus || 'plan_to_watch'
+      });
+      if (collected.length >= target) break;
+    }
+
+    if (!pageData.pageInfo?.hasNextPage) break;
+    if (collected.length < target) await delayMs(200);
+  }
+
+  return { ok: collected.length > 0, items: collected, mediaCache, error: collected.length > 0 ? null : (lastError || 'No matching new anime found.') };
+}
+
+async function yukiPostgrestFetch(path, { method = 'GET', body = null, prefer = '' } = {}) {
+  const bridge = yukiStore.bridge;
+  let session = bridge?.getSession?.();
+  if (!session?.accessToken || !session?.userId || !bridge?.getBaseUrl?.()) {
+    return { ok: false, status: 401, data: null, error: 'Please sign in first.' };
+  }
+  const doReq = async (token) => {
+    const headers = {
+      apikey: bridge.getAnonKey(),
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    };
+    if (prefer) headers.Prefer = prefer;
+    const res = await fetchWithTimeout(
+      `${bridge.getBaseUrl()}${path}`,
+      { method, headers, ...(body !== null ? { body: JSON.stringify(body) } : {}) },
+      18000
+    );
+    const text = await res.text().catch(() => '');
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = null; }
+    }
+    return { res, data, text };
+  };
+  try {
+    let { res, data, text } = await doReq(session.accessToken);
+    if (res.status === 401 && typeof bridge?.refreshSession === 'function') {
+      try { await bridge.refreshSession(); } catch (_) {}
+      const refreshed = bridge?.getSession?.();
+      if (refreshed?.accessToken) {
+        session = refreshed;
+        ({ res, data, text } = await doReq(session.accessToken));
+      }
+    }
+    if (res.ok) return { ok: true, status: res.status, data, error: null, userId: session.userId };
+    const errMsg = data?.message || data?.error || data?.hint || text?.slice(0, 160) || `HTTP ${res.status}`;
+    return { ok: false, status: res.status, data, error: errMsg, userId: session.userId };
+  } catch (err) {
+    return { ok: false, status: 0, data: null, error: err?.message || 'Network error', userId: session.userId };
+  }
+}
+
+async function verifyBulkIdsDirectPostgrest(animeIds) {
+  const cleanIds = Array.from(new Set((animeIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+  const existingIds = new Set();
+  const uid = yukiStore.bridge?.getSession?.()?.userId;
+  if (!cleanIds.length) return { ok: true, existingIds, error: null };
+  if (!uid) return { ok: false, existingIds, error: 'Please sign in first.' };
+  for (let i = 0; i < cleanIds.length; i += 150) {
+    const chunk = cleanIds.slice(i, i + 150);
+    const res = await yukiPostgrestFetch(
+      `/rest/v1/user_anime?user_id=eq.${encodeURIComponent(uid)}&anime_id=in.(${chunk.join(',')})&select=anime_id,user_id`
+    );
+    if (!res.ok) return { ok: false, existingIds, error: res.error || 'Verification query failed' };
+    for (const row of (Array.isArray(res.data) ? res.data : [])) {
+      if (row && String(row.user_id) === String(uid) && Number(row.anime_id) > 0) {
+        existingIds.add(Number(row.anime_id));
+      }
+    }
+  }
+  return { ok: true, existingIds, error: null };
+}
+
+async function fetchAniListChunkDirectClient(chunk, attempt = 0) {
+  const out = new Map();
+  if (!chunk.length) return out;
+  const varDefs = [];
+  const fields = [];
+  const variables = {};
+  chunk.forEach((item, i) => {
+    const alias = `a${i}`;
+    if (item.anime_id && item.anime_id > 0) {
+      varDefs.push(`$id${i}: Int`);
+      variables[`id${i}`] = item.anime_id;
+      fields.push(`${alias}: Media(id: $id${i}, type: ANIME){id format status episodes averageScore seasonYear startDate{year} genres title{english romaji native} coverImage{large} bannerImage}`);
+    } else {
+      varDefs.push(`$s${i}: String`);
+      variables[`s${i}`] = item.title;
+      fields.push(`${alias}: Media(search: $s${i}, type: ANIME){id format status episodes averageScore seasonYear startDate{year} genres title{english romaji native} coverImage{large} bannerImage}`);
+    }
+  });
+  const query = `query(${varDefs.join(',')}){${fields.join(' ')}}`;
+  try {
+    const res = await fetchWithTimeout(
+      'https://graphql.anilist.co',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ query, variables })
+      },
+      9000
+    );
+    if (res.status === 429) {
+      const retrySec = Number(res.headers?.get?.('Retry-After') || '0');
+      const waitMs = Math.min(8000, Math.max(1200, retrySec > 0 ? retrySec * 1000 : 1500 * Math.pow(2, attempt)));
+      if (attempt < 2) {
+        await delayMs(waitMs);
+        return await fetchAniListChunkDirectClient(chunk, attempt + 1);
+      }
+      for (const item of chunk) out.set(item._idx, { status: 'error', reason: 'AniList rate limited (HTTP 429)', rateLimited: true, retryAfterMs: waitMs });
+      return out;
+    }
+    const payload = await res.json().catch(() => null);
+    if (!payload || typeof payload !== 'object' || (res.status >= 500 && attempt < 2)) {
+      if (attempt < 2) {
+        await delayMs(700 * Math.pow(2, attempt));
+        return await fetchAniListChunkDirectClient(chunk, attempt + 1);
+      }
+      if (chunk.length > 1) {
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await fetchAniListChunkDirectClient(chunk.slice(0, mid), 0);
+        const right = await fetchAniListChunkDirectClient(chunk.slice(mid), 0);
+        left.forEach((v, k) => out.set(k, v));
+        right.forEach((v, k) => out.set(k, v));
+        return out;
+      }
+      for (const item of chunk) out.set(item._idx, { status: 'error', reason: `AniList HTTP ${res.status}` });
+      return out;
+    }
+    const dataObj = payload.data && typeof payload.data === 'object' ? payload.data : {};
+    chunk.forEach((item, i) => {
+      const norm = normalizeAniListBulkMedia(dataObj[`a${i}`], item.title);
+      if (norm) out.set(item._idx, { status: 'found', anime: norm });
+      else out.set(item._idx, { status: 'not_found' });
+    });
+    return out;
+  } catch (err) {
+    if (attempt < 2) {
+      await delayMs(600 * Math.pow(2, attempt));
+      return await fetchAniListChunkDirectClient(chunk, attempt + 1);
+    }
+    for (const item of chunk) out.set(item._idx, { status: 'error', reason: err?.message || 'AniList request failed' });
+    return out;
+  }
+}
+
+function mediaToCatalogPayload(a) {
+  return {
+    anilist_id: a.animeId,
+    title_english: (a.titleEnglish || a.displayTitle || 'Anime').slice(0, 140),
+    title_romaji: (a.titleRomaji || a.displayTitle || `Anime #${a.animeId}`).slice(0, 140),
+    title_native: a.titleNative ? a.titleNative.slice(0, 100) : null,
+    cover_image: a.coverImage || '',
+    banner_image: a.bannerImage || null,
+    format: a.format || 'TV',
+    status: a.status || 'FINISHED',
+    episodes: a.episodes,
+    average_score: a.averageScore,
+    genres: Array.isArray(a.genres) ? a.genres.slice(0, 6) : [],
+    release_year: a.releaseYear
+  };
+}
+
+async function processBulkBatchDirectPostgrest(batchItems, defaultStatus, preKnownIds, mediaCache) {
+  const uid = yukiStore.bridge?.getSession?.()?.userId;
+  const result = {
+    ok: true,
+    verified: false,
+    user_id: uid || '',
+    batch_total: batchItems.length,
+    added: [],
+    already_existed: [],
+    not_found: [],
+    failed: [],
+    pending_verification: [],
+    rate_limited: false,
+    retry_after_ms: 0,
+    db_error: null
+  };
+  if (!uid) {
+    result.ok = false;
+    result.db_error = 'Please sign in first.';
+    batchItems.forEach((it) => result.failed.push({ input: it.raw || it.title, title: it.title || it.raw, anime_id: it.anime_id, reason: result.db_error }));
+    return result;
+  }
+
+  const normalized = batchItems.map((it, idx) => ({
+    _idx: idx,
+    raw: String(it.raw || it.title || (it.anime_id ? `id:${it.anime_id}` : '')).trim(),
+    title: String(it.title || it.raw || '').trim(),
+    anime_id: Number.isInteger(Number(it.anime_id)) && Number(it.anime_id) > 0 ? Number(it.anime_id) : null,
+    status: normalizeBulkStatusToken(it.status) || defaultStatus || 'plan_to_watch'
+  }));
+
+  const resolvedByIdx = new Map();
+  const misses = [];
+  for (const item of normalized) {
+    if (item.anime_id && mediaCache?.has(item.anime_id)) {
+      resolvedByIdx.set(item._idx, mediaCache.get(item.anime_id));
+    } else if (item.anime_id || item.title) {
+      misses.push(item);
+    } else {
+      result.not_found.push({ input: item.raw, title: item.title, reason: 'Empty title' });
+    }
+  }
+
+  for (let i = 0; i < misses.length; i += 8) {
+    const chunk = misses.slice(i, i + 8);
+    const chunkOut = await fetchAniListChunkDirectClient(chunk, 0);
+    for (const item of chunk) {
+      const o = chunkOut.get(item._idx);
+      if (o?.status === 'found' && o.anime) {
+        resolvedByIdx.set(item._idx, o.anime);
+        mediaCache?.set(o.anime.animeId, o.anime);
+      } else if (o?.status === 'error') {
+        if (o.rateLimited) {
+          result.rate_limited = true;
+          result.retry_after_ms = Math.max(result.retry_after_ms, o.retryAfterMs || 2000);
+        }
+        result.failed.push({ input: item.raw, title: item.title || item.raw, anime_id: item.anime_id, reason: o.reason });
+      } else {
+        result.not_found.push({ input: item.raw, title: item.title || item.raw, reason: 'Not found on AniList' });
+      }
+    }
+    if (i + 8 < misses.length) await delayMs(180);
+  }
+
+  const resolved = normalized.filter((it) => resolvedByIdx.has(it._idx)).map((meta) => ({ meta, anime: resolvedByIdx.get(meta._idx) }));
+  if (!resolved.length) {
+    result.verified = true;
+    return result;
+  }
+
+  // Upsert shared catalog rows in one batch under authenticated RLS
+  const catMap = new Map();
+  for (const x of resolved) {
+    if (x.anime.animeId > 0 && !catMap.has(x.anime.animeId)) catMap.set(x.anime.animeId, mediaToCatalogPayload(x.anime));
+  }
+  const catRows = Array.from(catMap.values());
+  const catErrIds = new Set();
+  let catErr = null;
+  if (catRows.length) {
+    const catRes = await yukiPostgrestFetch('/rest/v1/anime?on_conflict=anilist_id', {
+      method: 'POST',
+      body: catRows,
+      prefer: 'resolution=merge-duplicates,return=minimal'
+    });
+    if (!catRes.ok) {
+      // Check which IDs already exist in public.anime so valid rows still succeed
+      const existCat = await yukiPostgrestFetch(`/rest/v1/anime?anilist_id=in.(${catRows.map((r) => r.anilist_id).join(',')})&select=anilist_id`);
+      const existingCatIds = new Set((Array.isArray(existCat.data) ? existCat.data : []).map((r) => Number(r.anilist_id)));
+      catErr = catRes.error;
+      for (const r of catRows) {
+        if (!existingCatIds.has(r.anilist_id)) catErrIds.add(r.anilist_id);
+      }
+    }
+  }
+
+  const ready = resolved.filter((x) => {
+    if (catErrIds.has(x.anime.animeId)) {
+      result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: x.anime.animeId, reason: catErr || 'Catalog sync blocked' });
+      return false;
+    }
+    return true;
+  });
+  if (!ready.length) {
+    result.db_error = catErr;
+    result.verified = true;
+    return result;
+  }
+
+  const uniqueIds = Array.from(new Set(ready.map((x) => x.anime.animeId)));
+  const preCheck = await verifyBulkIdsDirectPostgrest(uniqueIds);
+  if (!preCheck.ok) {
+    result.ok = false;
+    result.db_error = preCheck.error;
+    ready.forEach((x) => result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: x.anime.animeId, reason: preCheck.error }));
+    return result;
+  }
+  const existingBefore = new Set([...preCheck.existingIds, ...(preKnownIds || [])]);
+  const seenInBatch = new Set();
+  const nowIso = new Date().toISOString();
+  const rowsToInsert = [];
+
+  for (const x of ready) {
+    const aid = x.anime.animeId;
+    if (seenInBatch.has(aid) || existingBefore.has(aid)) continue;
+    seenInBatch.add(aid);
+    const isDone = x.meta.status === 'completed';
+    const tot = typeof x.anime.episodes === 'number' && x.anime.episodes >= 0
+      ? x.anime.episodes
+      : (['MOVIE', 'SPECIAL'].includes(String(x.anime.format || '').toUpperCase()) ? 1 : null);
+    const ep = isDone && tot && tot > 0 ? tot : 0;
+    rowsToInsert.push({
+      user_id: uid,
+      anime_id: aid,
+      status: x.meta.status,
+      episode_progress: tot !== null && tot > 0 ? Math.min(ep, tot) : ep,
+      total_episodes: tot,
+      personal_rating: null,
+      review_notes: '',
+      is_favorite: false,
+      updated_at: nowIso
+    });
+  }
+
+  let insertErr = null;
+  if (rowsToInsert.length) {
+    const ins = await yukiPostgrestFetch('/rest/v1/user_anime?on_conflict=user_id,anime_id', {
+      method: 'POST',
+      body: rowsToInsert,
+      prefer: 'resolution=ignore-duplicates,return=representation'
+    });
+    if (!ins.ok) {
+      insertErr = ins.error;
+      result.db_error = ins.error;
+    }
+  }
+
+  const postCheck = await verifyBulkIdsDirectPostgrest(uniqueIds);
+  if (!postCheck.ok) {
+    result.verified = false;
+    result.db_error = result.db_error || postCheck.error;
+    const assigned = new Set();
+    for (const x of ready) {
+      const aid = x.anime.animeId;
+      if (existingBefore.has(aid) || assigned.has(aid)) {
+        result.already_existed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status });
+      } else if (insertErr) {
+        result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, reason: insertErr });
+      } else {
+        result.pending_verification.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status, reason: postCheck.error });
+      }
+      assigned.add(aid);
+    }
+    return result;
+  }
+
+  result.verified = true;
+  const confirmedAdded = new Set();
+  for (const x of ready) {
+    const aid = x.anime.animeId;
+    const existsNow = postCheck.existingIds.has(aid);
+    if (existsNow && (existingBefore.has(aid) || confirmedAdded.has(aid))) {
+      result.already_existed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status });
+    } else if (existsNow) {
+      confirmedAdded.add(aid);
+      result.added.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status });
+    } else if (insertErr) {
+      result.failed.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, reason: insertErr });
+    } else {
+      result.pending_verification.push({ input: x.meta.raw, title: x.anime.displayTitle, anime_id: aid, status: x.meta.status, reason: 'Row not found in database after insert' });
+    }
+  }
+  return result;
 }
 
 async function callYukiBulkApi(payload, timeoutMs = YUKI_BULK_BATCH_TIMEOUT_MS) {
@@ -4601,6 +5179,8 @@ async function runYukiBulkAnimeImport(rawItems, opts = {}) {
   const priorFailed = Math.max(0, Number(prior.failed) || 0);
   const totalRequested = Math.max(items.length + priorAdded + priorExisting + priorNotFound + priorFailed, Number(opts.totalRequested) || 0);
   const batchSize = Math.max(1, Math.min(25, Number(opts.batchSize) || YUKI_BULK_BATCH_SIZE));
+  const mediaCache = opts.mediaCache instanceof Map ? opts.mediaCache : new Map();
+  let useDirectFallback = Boolean(opts.forceDirectFallback);
 
   // Track IDs already known in the user's library before this job starts so cross-batch duplicates are never double-counted
   const knownExistingIds = new Set();
@@ -4683,6 +5263,22 @@ async function runYukiBulkAnimeImport(rawItems, opts = {}) {
       let batchRes = null;
       let lastErr = '';
       for (let attempt = 0; attempt < 3; attempt++) {
+        if (useDirectFallback) {
+          updateProgressUi(`Saving batch ${batchNum}/${totalBatches} via Supabase...`);
+          const directData = await processBulkBatchDirectPostgrest(batchPayloadItems, defaultStatus, knownExistingIds, mediaCache);
+          batchRes = {
+            ok: Boolean(directData.ok),
+            status: directData.ok ? 200 : 500,
+            data: directData,
+            error: directData.db_error || null,
+            retryAfterMs: directData.retry_after_ms || 0,
+            timedOut: false
+          };
+          if (batchRes.ok) break;
+          lastErr = batchRes.error || 'Batch failed';
+          break;
+        }
+
         if (attempt > 0) {
           // If prior attempt timed out and we have explicit IDs, verify DB first
           const explicitIds = batchPayloadItems.map((x) => Number(x.anime_id)).filter((n) => Number.isInteger(n) && n > 0);
@@ -4706,8 +5302,29 @@ async function runYukiBulkAnimeImport(rawItems, opts = {}) {
         );
 
         if (batchRes.ok && batchRes.data) break;
+        const needsDirectFallback =
+          batchRes.data?.code === 'EMPTY_MESSAGE' ||
+          batchRes.data?.error === 'EMPTY_MESSAGE' ||
+          /EMPTY_MESSAGE/i.test(String(batchRes.error || '')) ||
+          batchRes.status === 404 ||
+          batchRes.status === 501;
+        if (needsDirectFallback) {
+          // Live yuki-chat Edge Function hasn't been redeployed yet — switch cleanly to verified authenticated Supabase REST
+          useDirectFallback = true;
+          const directData = await processBulkBatchDirectPostgrest(batchPayloadItems, defaultStatus, knownExistingIds, mediaCache);
+          batchRes = {
+            ok: Boolean(directData.ok),
+            status: directData.ok ? 200 : 500,
+            data: directData,
+            error: directData.db_error || null,
+            retryAfterMs: directData.retry_after_ms || 0,
+            timedOut: false
+          };
+          lastErr = batchRes.error || 'Batch failed';
+          break;
+        }
         lastErr = batchRes.error || 'Batch failed';
-        // Stop retrying immediately on unauthorized errors
+        // Stop retrying immediately on unauthorized/bad-request errors
         if (batchRes.status === 401 || batchRes.status === 403 || batchRes.status === 400) break;
       }
 
@@ -4765,7 +5382,7 @@ async function runYukiBulkAnimeImport(rawItems, opts = {}) {
         failedReasons.push(`Batch ${batchNum}: ${lastErr || 'Failed'}`);
         bp.processed += batch.length;
         updateProgressUi(`Batch ${batchNum} failed — continuing remaining batches...`);
-        if (batchRes?.status === 401) break;
+        if (batchRes?.status === 401 || batchRes?.data?.code === 'EMPTY_MESSAGE') break;
       }
     }
 
@@ -4775,7 +5392,9 @@ async function runYukiBulkAnimeImport(rawItems, opts = {}) {
     if (addedIds.length > 0) {
       bp.phase = 'verifying';
       updateProgressUi(`Cross-checking ${addedIds.length} saved rows in Supabase...`);
-      const finalCheck = await verifyBulkIdsOnServer(addedIds);
+      const finalCheck = useDirectFallback
+        ? await verifyBulkIdsDirectPostgrest(addedIds)
+        : await verifyBulkIdsOnServer(addedIds);
       if (!finalCheck.ok) {
         // Cannot confirm live rows — downgrade honestly to pending verification!
         for (const [aid, item] of addedMap.entries()) {
@@ -4977,6 +5596,123 @@ async function sendYukiChatMessage(rawText) {
     await runYukiBulkAnimeImport(bulkParsed.items, {
       defaultStatus: bulkParsed.defaultStatus,
       inputDuplicateCount: bulkParsed.inputDuplicateCount,
+      effectiveLang
+    });
+    return;
+  }
+
+  // Count-based / discovery bulk add (e.g. "add 100 anime", "add bulk amount of anime", "add 50 top action anime")
+  const discoverBulk = parseBulkDiscoverAnimeRequest(clean);
+  if (discoverBulk?.isDiscoverBulk) {
+    if (!isBrowserOnline()) {
+      yukiStore.connectionState = 'offline';
+      yukiStore.messages.push({
+        id: `y_dbulk_off_${Date.now()}`,
+        isUser: false,
+        text: "Looks like you're offline—I can't fetch and save a bulk list to Supabase without internet.",
+        emotion: 'annoyed',
+        expressionId: 'annoyed',
+        expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+        showExpression: false,
+        inlineEmojis: {},
+        spoilerWarning: false,
+        spoilerRevealed: true,
+        animeCards: [],
+        proposedAction: null,
+        isLimitedOffline: true
+      });
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return;
+    }
+    if (!session?.accessToken || !bridge?.getBaseUrl?.()) {
+      yukiStore.messages.push({
+        id: `y_dbulk_auth_${Date.now()}`,
+        isUser: false,
+        text: buildHonestErrorDetail('UNAUTHORIZED', '', effectiveLang),
+        emotion: 'annoyed',
+        expressionId: 'annoyed',
+        expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+        showExpression: false,
+        inlineEmojis: {},
+        spoilerWarning: false,
+        spoilerRevealed: true,
+        animeCards: [],
+        proposedAction: null,
+        isError: true
+      });
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return;
+    }
+
+    const existingIds = new Set();
+    for (const v of (bridge?.getVault?.() || [])) {
+      const id = Number(v?.animeId);
+      if (Number.isInteger(id) && id > 0) existingIds.add(id);
+    }
+
+    const fetchMsgId = `y_bulk_${Date.now()}`;
+    const capNote = discoverBulk.cappedFrom > discoverBulk.count
+      ? ` (capped from ${discoverBulk.cappedFrom} to ${discoverBulk.count} per import)`
+      : '';
+    const fetchMsg = {
+      id: fetchMsgId,
+      isUser: false,
+      text: `H-Hold on! Fetching ${discoverBulk.count} ${discoverBulk.label}${capNote} from AniList before adding them in verified batches...`,
+      emotion: 'thinking',
+      expressionId: 'thinking',
+      expressionUrl: resolveYukiExpressionUrl('thinking', 'thinking'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null,
+      bulkProgress: sanitizeBulkProgress({
+        phase: 'running',
+        processed: 0,
+        total: discoverBulk.count,
+        added: 0,
+        alreadyExisted: 0,
+        notFound: 0,
+        failed: 0,
+        pendingVerification: 0,
+        defaultStatus: discoverBulk.defaultStatus,
+        statusNote: `Fetching ${discoverBulk.label} from AniList...`,
+        failedItems: []
+      })
+    };
+    yukiStore.messages.push(fetchMsg);
+    yukiStore.userPinnedBottom = true;
+    syncYukiModalDom();
+
+    const fetched = await fetchBulkAnimeFromAniList(discoverBulk, existingIds, (got, total, note) => {
+      fetchMsg.bulkProgress = sanitizeBulkProgress({
+        ...fetchMsg.bulkProgress,
+        total,
+        statusNote: `${note} (${got}/${total} found)`
+      });
+      syncYukiModalDom();
+    });
+
+    if (!fetched.ok || !fetched.items.length) {
+      fetchMsg.text = `Couldn't fetch anime from AniList right now: ${fetched.error || 'No new anime found.'}`;
+      fetchMsg.emotion = 'annoyed';
+      fetchMsg.expressionId = 'annoyed';
+      fetchMsg.expressionUrl = resolveYukiExpressionUrl('annoyed', 'annoyed');
+      fetchMsg.bulkProgress = null;
+      fetchMsg.isError = true;
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return;
+    }
+
+    await runYukiBulkAnimeImport(fetched.items, {
+      defaultStatus: discoverBulk.defaultStatus,
+      totalRequested: fetched.items.length,
+      targetMessageId: fetchMsgId,
+      mediaCache: fetched.mediaCache,
       effectiveLang
     });
     return;
@@ -6613,6 +7349,7 @@ export const __yukiTestExports = {
   formatLibraryTimestamp,
   YUKI_BULK_BATCH_SIZE,
   parseBulkAddAnimeRequest,
+  parseBulkDiscoverAnimeRequest,
   buildBulkProgressMessageText,
   buildBulkFinalReportText,
   runYukiBulkAnimeImport
