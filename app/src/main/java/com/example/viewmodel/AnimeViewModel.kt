@@ -5041,6 +5041,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         sendYukiMessage(clean)
     }
 
+    private var isYukiBulkRunning = false
+
     fun sendYukiMessage(rawText: String) {
         val clean = rawText.trim()
         if (clean.isEmpty() || _isYukiSending.value) return
@@ -5100,6 +5102,28 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             detected
         } else {
             currentLang
+        }
+
+        val bulkList = com.example.service.YukiBulkAnimeImporter.parseBulkListRequest(clean)
+        if (bulkList != null) {
+            runYukiBulkImportFlow(
+                explicitItems = bulkList.items,
+                discoverSpec = null,
+                defaultStatus = bulkList.defaultStatus,
+                inputDuplicateCount = bulkList.inputDuplicateCount
+            )
+            return
+        }
+
+        val bulkDiscover = com.example.service.YukiBulkAnimeImporter.parseBulkDiscoverRequest(clean)
+        if (bulkDiscover != null) {
+            runYukiBulkImportFlow(
+                explicitItems = null,
+                discoverSpec = bulkDiscover,
+                defaultStatus = bulkDiscover.defaultStatus,
+                inputDuplicateCount = 0
+            )
+            return
         }
 
         val requestToken = yukiRequestSeq.incrementAndGet()
@@ -5173,6 +5197,168 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 if (yukiRequestSeq.get() == requestToken) {
                     _isYukiSending.value = false
                 }
+            }
+        }
+    }
+
+    private fun runYukiBulkImportFlow(
+        explicitItems: List<com.example.service.YukiBulkRequestItem>?,
+        discoverSpec: com.example.service.YukiBulkDiscoverSpec?,
+        defaultStatus: String,
+        inputDuplicateCount: Int
+    ) {
+        if (isYukiBulkRunning) {
+            val busyMsg = YukiChatMessage(
+                id = "y_bulk_busy_${System.currentTimeMillis()}",
+                isUser = false,
+                text = "H-Hold on! I'm still finishing the current bulk import—wait for it to finish before starting another one!",
+                emotion = YukiEmotionCategory.ANNOYED
+            )
+            val next = (_yukiMessages.value + busyMsg).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
+            return
+        }
+
+        val session = _authSession.value
+        if (session == null || !com.example.config.AppConfig.isSupabaseConfigured) {
+            val errMsg = YukiChatMessage(
+                id = "y_bulk_auth_${System.currentTimeMillis()}",
+                isUser = false,
+                text = "H-Hey! Sign in first before asking me to bulk add anime to your cloud library!",
+                emotion = YukiEmotionCategory.ANNOYED,
+                isError = true
+            )
+            val next = (_yukiMessages.value + errMsg).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
+            return
+        }
+
+        if (!yukiService.isNetworkConnected()) {
+            val offMsg = YukiChatMessage(
+                id = "y_bulk_off_${System.currentTimeMillis()}",
+                isUser = false,
+                text = "You're offline right now! Connect to the internet so I can actually save and verify those anime in Supabase.",
+                emotion = YukiEmotionCategory.WORRIED,
+                isLimitedOffline = true
+            )
+            val next = (_yukiMessages.value + offMsg).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
+            return
+        }
+
+        val msgId = "y_bulk_${System.currentTimeMillis()}"
+        fun updateBulkBubble(text: String, emotion: YukiEmotionCategory, persist: Boolean = false) {
+            val cur = _yukiMessages.value
+            val existingIdx = cur.indexOfFirst { it.id == msgId }
+            val resolvedUrl = yukiService.resolveExpressionUrl(null, emotion, _yukiExpressions.value)
+            val msg = YukiChatMessage(
+                id = msgId,
+                isUser = false,
+                text = text,
+                expressionId = emotion.key,
+                expressionUrl = resolvedUrl,
+                showExpression = false,
+                emotion = emotion
+            )
+            val next = if (existingIdx >= 0) {
+                cur.toMutableList().apply { set(existingIdx, msg) }
+            } else {
+                (cur + msg).takeLast(40)
+            }
+            _yukiMessages.value = next
+            if (persist) yukiService.persistMessages(next)
+        }
+
+        isYukiBulkRunning = true
+        _isYukiSending.value = true
+        viewModelScope.launch {
+            try {
+                val existingIds = watchlist.value.map { it.id }.toSet()
+                val items: List<com.example.service.YukiBulkRequestItem>
+                val mediaCache: Map<Int, com.example.service.YukiBulkMedia>
+
+                if (discoverSpec != null) {
+                    val capNote = if (discoverSpec.cappedFrom > discoverSpec.count) {
+                        " (capped from ${discoverSpec.cappedFrom} to ${discoverSpec.count} per import)"
+                    } else ""
+                    updateBulkBubble(
+                        "H-Hold on! Fetching ${discoverSpec.count} ${discoverSpec.label}$capNote from AniList before adding them in verified batches...",
+                        YukiEmotionCategory.THINKING
+                    )
+                    val fetched = com.example.service.YukiBulkAnimeImporter.fetchFromAniList(
+                        spec = discoverSpec,
+                        existingIds = existingIds,
+                        onProgress = { got, target ->
+                            updateBulkBubble(
+                                "Fetching ${discoverSpec.label} from AniList: $got/$target...",
+                                YukiEmotionCategory.THINKING
+                            )
+                        }
+                    )
+                    items = fetched.first
+                    mediaCache = fetched.second
+                    if (items.isEmpty()) {
+                        updateBulkBubble(
+                            "I couldn't find any new ${discoverSpec.label} to add (they may already be in your library, or AniList didn't return results). Try another genre, year, or status!",
+                            YukiEmotionCategory.THINKING,
+                            persist = true
+                        )
+                        return@launch
+                    }
+                } else {
+                    items = explicitItems.orEmpty()
+                    mediaCache = emptyMap()
+                }
+
+                updateBulkBubble(
+                    "Adding anime: 0/${items.size} (batches of ${com.example.service.YukiBulkAnimeImporter.BATCH_SIZE})...",
+                    YukiEmotionCategory.THINKING
+                )
+
+                val result = com.example.service.YukiBulkAnimeImporter.runImport(
+                    session = session,
+                    items = items,
+                    defaultStatus = defaultStatus,
+                    mediaCache = mediaCache,
+                    knownExistingIds = existingIds,
+                    inputDuplicateCount = inputDuplicateCount,
+                    onProgress = { p ->
+                        if (p.phase == "running" || p.phase == "verifying") {
+                            updateBulkBubble(
+                                p.note.ifBlank { "Adding anime: ${p.processed}/${p.total}..." },
+                                YukiEmotionCategory.THINKING
+                            )
+                        }
+                    }
+                )
+
+                val finalEmotion = when {
+                    result.failed > 0 || result.pendingVerification > 0 -> YukiEmotionCategory.ANNOYED
+                    result.notFound > 0 -> YukiEmotionCategory.THINKING
+                    else -> YukiEmotionCategory.CELEBRATING
+                }
+                _yukiCurrentEmotion.value = finalEmotion
+                updateBulkBubble(
+                    com.example.service.YukiBulkAnimeImporter.formatFinalReport(result),
+                    finalEmotion,
+                    persist = true
+                )
+
+                if (result.added > 0 || result.alreadyExisted > 0) {
+                    triggerSilentCloudSync()
+                }
+            } catch (e: Exception) {
+                updateBulkBubble(
+                    "Bulk import hit an unexpected error: ${e.message ?: "Unknown error"}. Nothing unverified was counted as added.",
+                    YukiEmotionCategory.ANNOYED,
+                    persist = true
+                )
+            } finally {
+                isYukiBulkRunning = false
+                _isYukiSending.value = false
             }
         }
     }
