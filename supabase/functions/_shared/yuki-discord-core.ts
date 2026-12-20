@@ -749,6 +749,7 @@ export interface AniListBatchMedia {
   episodes: number | null;
   title?: { english?: string | null; romaji?: string | null };
   airingSchedule?: {
+    pageInfo?: { hasNextPage?: boolean | null };
     nodes?: Array<{ episode?: number | null; airingAt?: number | null }>;
   };
 }
@@ -769,7 +770,8 @@ export async function fetchConfirmedReleasesBatch(
           status
           episodes
           title { english romaji }
-          airingSchedule(notYetAired: false, perPage: 50) {
+          airingSchedule(notYetAired: false, page: 1, perPage: 50) {
+            pageInfo { hasNextPage }
             nodes {
               episode
               airingAt
@@ -802,5 +804,62 @@ export async function fetchConfirmedReleasesBatch(
       clearTimeout(timer);
     }
   }
+
+  // Long-running anime (>50 aired episodes) exceed page 1 of media.airingSchedule.
+  // Fetch the latest 50 confirmed aired episodes per show using TIME_DESC aliases.
+  const longRunningIds = results
+    .filter((m) => Boolean(m?.airingSchedule?.pageInfo?.hasNextPage))
+    .map((m) => m.id);
+
+  if (longRunningIds.length > 0) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const byId = new Map(results.map((m) => [m.id, m]));
+    for (let i = 0; i < longRunningIds.length; i += 10) {
+      const group = longRunningIds.slice(i, i + 10);
+      const aliasBlocks = group
+        .map(
+          (id) =>
+            `m_${id}: Page(page: 1, perPage: 50) { airingSchedules(mediaId: ${id}, notYetAired: false, airingAt_lesser: $now, sort: TIME_DESC) { episode airingAt } }`,
+        )
+        .join("\n");
+      const tailQuery = `query ($now: Int) {\n${aliasBlocks}\n}`;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 12_000);
+      try {
+        const resp = await fetch(ANILIST_API_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ query: tailQuery, variables: { now: nowSec } }),
+          signal: ac.signal,
+        });
+        if (!resp.ok) continue;
+        const json = await resp.json().catch(() => null);
+        const data = json?.data;
+        if (!data || typeof data !== "object") continue;
+        for (const id of group) {
+          const target = byId.get(id);
+          const latestNodes = data[`m_${id}`]?.airingSchedules;
+          if (!target || !Array.isArray(latestNodes) || !latestNodes.length) continue;
+          const merged = new Map<number, { episode: number; airingAt: number }>();
+          for (const n of [...(target.airingSchedule?.nodes || []), ...latestNodes]) {
+            const ep = Math.floor(Number(n?.episode || 0));
+            const at = Number(n?.airingAt || 0);
+            if (ep > 0 && Number.isFinite(at) && at > 0) {
+              merged.set(ep, { episode: ep, airingAt: at });
+            }
+          }
+          target.airingSchedule = {
+            ...target.airingSchedule,
+            nodes: Array.from(merged.values()).sort((a, b) => a.episode - b.episode),
+          };
+        }
+      } catch {
+        // Keep page 1 nodes cleanly if tail fetch fails transiently
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   return results;
 }

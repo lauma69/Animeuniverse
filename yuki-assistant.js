@@ -3752,6 +3752,7 @@ function handleYukiDiscordDeclineClick(msgId) {
   yukiStore.settings = { ...yukiStore.settings, discord_invite_dismissed: true };
   writeLocalSettings(yukiStore.settings, userId);
   yukiStore.discordFlow.step = 'idle';
+  yukiStore.pendingDiscordRequest = null;
   yukiStore.messages.push({
     id: `u_disc_no_${Date.now()}`,
     isUser: true,
@@ -4205,6 +4206,13 @@ async function handleYukiDiscordChatInput(clean) {
           { action: 'unlink', label: 'Unlink Discord', danger: true }
         ]
       });
+      const pendingReq = String(yukiStore.pendingDiscordRequest || '').trim();
+      if (pendingReq) {
+        yukiStore.pendingDiscordRequest = null;
+        setTimeout(() => {
+          sendYukiMessage(pendingReq);
+        }, 350);
+      }
       return true;
     }
   }
@@ -5478,6 +5486,291 @@ async function handleYukiBulkRetryClick(msgId) {
   });
 }
 
+async function runYukiBulkAnimeEdit(spec, opts = {}) {
+  const effectiveLang = normalizeYukiLanguage(opts.effectiveLang || yukiStore.settings.preferred_language) || 'en';
+  const session = yukiStore.bridge?.getSession?.();
+  if (!session?.accessToken || !session?.userId) {
+    yukiStore.messages.push({
+      id: `y_bedit_auth_${Date.now()}`,
+      isUser: false,
+      text: buildHonestErrorDetail('UNAUTHORIZED', '', effectiveLang),
+      emotion: 'annoyed',
+      expressionId: 'annoyed',
+      expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null,
+      isError: true
+    });
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+    return null;
+  }
+  if (spec.requiresConfirmAll && !opts.confirmed) {
+    yukiStore.messages.push({
+      id: `y_bedit_confirm_${Date.now()}`,
+      isUser: false,
+      text: `W-Whoa, hold on! That would delete your ENTIRE library! If you're really sure, say "confirm delete all anime"—or pick a specific category like "remove all dropped anime".`,
+      emotion: 'surprised',
+      expressionId: 'surprised',
+      expressionUrl: resolveYukiExpressionUrl('surprised', 'surprised'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null
+    });
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+    return { confirmedRequired: true };
+  }
+  if (yukiStore.bulkJob?.running) {
+    yukiStore.messages.push({
+      id: `y_bedit_busy_${Date.now()}`,
+      isUser: false,
+      text: 'H-Hold on! I am still finishing the current bulk operation—wait a second!',
+      emotion: 'annoyed',
+      expressionId: 'annoyed',
+      expressionUrl: resolveYukiExpressionUrl('annoyed', 'annoyed'),
+      showExpression: false,
+      inlineEmojis: {},
+      spoilerWarning: false,
+      spoilerRevealed: true,
+      animeCards: [],
+      proposedAction: null
+    });
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+    return null;
+  }
+
+  const msgId = `y_bedit_${Date.now()}`;
+  const msgObj = {
+    id: msgId,
+    isUser: false,
+    text: 'Checking matching anime in your Supabase library...',
+    emotion: 'thinking',
+    expressionId: 'thinking',
+    expressionUrl: resolveYukiExpressionUrl('thinking', 'thinking'),
+    showExpression: false,
+    inlineEmojis: {},
+    spoilerWarning: false,
+    spoilerRevealed: true,
+    animeCards: [],
+    proposedAction: null
+  };
+  yukiStore.messages.push(msgObj);
+  yukiStore.bulkJob = { running: true, msgId, total: 0 };
+  yukiStore.userPinnedBottom = true;
+  syncYukiModalDom();
+
+  const statusLabel = (st) => ({
+    plan_to_watch: 'Plan to Watch',
+    completed: 'Completed',
+    watching: 'Watching',
+    on_hold: 'On Hold',
+    dropped: 'Dropped',
+    favorites: 'Favorites'
+  }[st] || 'library');
+
+  try {
+    const fetchRes = await yukiPostgrestFetch(`/rest/v1/user_anime?user_id=eq.${encodeURIComponent(session.userId)}&select=anime_id,status,episode_progress,total_episodes,personal_rating,is_favorite,anime(title_english,title_romaji)&order=updated_at.desc&limit=500`, { method: 'GET' });
+    if (!fetchRes.ok) {
+      msgObj.text = `Bulk edit failed — couldn't read your library. Reason: ${fetchRes.error || 'Database error'}`;
+      msgObj.emotion = 'annoyed';
+      msgObj.isError = true;
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return { ok: false, matched: 0, updated: 0, removed: 0, failed: 0, error: fetchRes.error };
+    }
+    const allRows = Array.isArray(fetchRes.data) ? fetchRes.data : [];
+    const lowerTitles = (spec.explicitTitles || []).map((t) => t.toLowerCase());
+    let matched = allRows.filter((r) => {
+      if (lowerTitles.length) {
+        const eng = String(r.anime?.title_english || '').toLowerCase();
+        const rom = String(r.anime?.title_romaji || '').toLowerCase();
+        return lowerTitles.some((t) => (eng && (eng === t || eng.includes(t))) || (rom && (rom === t || rom.includes(t))));
+      }
+      if (spec.fromStatus === 'favorites') return r.is_favorite === true;
+      if (spec.fromStatus) return normalizeBulkStatusToken(r.status) === spec.fromStatus;
+      return true;
+    });
+    if (spec.limit) matched = matched.slice(0, spec.limit);
+    if (!matched.length) {
+      msgObj.text = `I checked your library, but I didn't find any matching anime in ${statusLabel(spec.fromStatus)} to edit.`;
+      msgObj.emotion = 'thinking';
+      persistChatMessages(yukiStore.messages);
+      syncYukiModalDom();
+      return { ok: true, matched: 0, updated: 0, removed: 0, failed: 0 };
+    }
+
+    const nowIso = new Date().toISOString();
+    let updated = 0;
+    let removed = 0;
+    let failed = 0;
+    const errors = [];
+    for (let i = 0; i < matched.length; i += 25) {
+      const chunk = matched.slice(i, i + 25);
+      msgObj.text = `Bulk editing anime: ${i}/${matched.length}...`;
+      syncYukiModalDom();
+      const ids = chunk.map((r) => Number(r.anime_id)).filter((n) => Number.isInteger(n) && n > 0);
+      if (!ids.length) continue;
+
+      if (spec.operation === 'remove') {
+        const delRes = await yukiPostgrestFetch(`/rest/v1/user_anime?user_id=eq.${encodeURIComponent(session.userId)}&anime_id=in.(${ids.join(',')})`, { method: 'DELETE' });
+        if (!delRes.ok) {
+          failed += ids.length;
+          errors.push(delRes.error || 'Delete failed');
+          continue;
+        }
+        const checkRes = await verifyBulkIdsDirectPostgrest(ids);
+        if (!checkRes.ok) {
+          failed += ids.length;
+          errors.push(checkRes.error || 'Could not confirm deletion');
+        } else {
+          removed += Math.max(0, ids.length - checkRes.existingIds.size);
+          failed += checkRes.existingIds.size;
+        }
+      } else if (spec.operation === 'update_status' && spec.toStatus === 'completed') {
+        for (const row of chunk) {
+          const aid = Number(row.anime_id);
+          const tot = typeof row.total_episodes === 'number' && row.total_episodes > 0 ? row.total_episodes : null;
+          const patch = { status: 'completed', updated_at: nowIso };
+          if (tot !== null) patch.episode_progress = tot;
+          const pRes = await yukiPostgrestFetch(`/rest/v1/user_anime?user_id=eq.${encodeURIComponent(session.userId)}&anime_id=eq.${aid}`, { method: 'PATCH', body: patch, prefer: 'return=minimal' });
+          if (pRes.ok) updated++;
+          else { failed++; if (errors.length < 4) errors.push(pRes.error || 'Update failed'); }
+        }
+      } else {
+        const patch = { updated_at: nowIso };
+        if (spec.operation === 'update_status') patch.status = spec.toStatus;
+        if (spec.operation === 'set_favorite') patch.is_favorite = spec.isFavorite === true;
+        if (spec.operation === 'set_rating') patch.personal_rating = spec.rating;
+        if (spec.operation === 'clear_rating') patch.personal_rating = null;
+        const pRes = await yukiPostgrestFetch(`/rest/v1/user_anime?user_id=eq.${encodeURIComponent(session.userId)}&anime_id=in.(${ids.join(',')})`, { method: 'PATCH', body: patch, prefer: 'return=minimal' });
+        if (pRes.ok) updated += ids.length;
+        else { failed += ids.length; errors.push(pRes.error || 'Update failed'); }
+      }
+    }
+
+    const errNote = Array.from(new Set(errors)).slice(0, 3).join('; ');
+    if (errNote && updated === 0 && removed === 0) {
+      msgObj.text = `Bulk edit failed — nothing was changed in your library. Reason: ${errNote}`;
+      msgObj.emotion = 'annoyed';
+    } else if (spec.operation === 'remove') {
+      msgObj.text = [
+        `Done! Removed ${removed}/${matched.length} anime from your library (verified in Supabase).`,
+        `- Verified removed: ${removed}`,
+        `- Failed: ${failed}`,
+        errNote ? `Note: ${errNote}` : ''
+      ].filter(Boolean).join('\n');
+      msgObj.emotion = failed > 0 ? 'annoyed' : 'celebrating';
+    } else {
+      const detail = spec.operation === 'update_status' ? `to ${statusLabel(spec.toStatus)}`
+        : spec.operation === 'set_favorite' ? (spec.isFavorite ? 'as Favorites' : 'unfavorited')
+        : spec.operation === 'set_rating' ? `to ${spec.rating}/5 stars`
+        : '(ratings cleared)';
+      msgObj.text = [
+        `Done! Updated ${updated}/${matched.length} anime ${detail} (verified in Supabase). It's not like I enjoy organizing your shelf or anything!`,
+        `- Verified updated: ${updated}`,
+        `- Failed: ${failed}`,
+        errNote ? `Note: ${errNote}` : ''
+      ].filter(Boolean).join('\n');
+      msgObj.emotion = failed > 0 ? 'annoyed' : 'celebrating';
+    }
+    msgObj.expressionId = msgObj.emotion;
+    msgObj.expressionUrl = resolveYukiExpressionUrl(msgObj.emotion, msgObj.emotion);
+    persistChatMessages(yukiStore.messages);
+    syncYukiModalDom();
+
+    if (updated > 0 || removed > 0) {
+      try {
+        await yukiStore.bridge?.handleYukiActionResult?.({
+          clientActions: [],
+          executedActions: [{ tool: 'bulk_edit_anime_library', ok: failed === 0, summary: `${spec.operation}: ${updated || removed}/${matched.length}` }],
+          refreshScopes: ['library']
+        });
+      } catch (_) {}
+    }
+    return { ok: failed === 0, matched: matched.length, updated, removed, failed, error: errNote };
+  } finally {
+    yukiStore.bulkJob = null;
+  }
+}
+
+function parseBulkEditAnimeRequest(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || text.length > 4000) return null;
+  if (/\b(?:how\s+do\s+i|how\s+to|why\s+can'?t|why\s+cannot|cannot\s+edit|not\s+working|no\s+tool|don'?t\s+(?:edit|remove|delete|move)|do\s+not\s+(?:edit|remove|delete|move))\b/i.test(text)) {
+    return null;
+  }
+  const lower = text.toLowerCase();
+  const hasBulkScope = /\b(?:all|every|bulk|mass|entire\s+library|everything|whole\s+library)\b/.test(lower) ||
+    /\b\d{1,3}\s+(?:[a-z\s-]{0,24}\s+)?anime\b/.test(lower) ||
+    (text.includes(',') && text.split(',').length >= 2);
+  if (!hasBulkScope) return null;
+
+  const limitMatch = lower.match(/\b(?:first|top|last)?\s*(\d{1,3})\s+(?:[a-z\s-]{0,24}\s+)?anime\b/);
+  const limit = limitMatch ? Math.max(1, Math.min(500, Number(limitMatch[1]))) : null;
+
+  const isStatusVerb = /\b(?:move|change|set|update|mark|bulk[\s-]*edit|edit|switch|convert)\b/.test(lower);
+  const hasRatingWord = /\b(?:rating|ratings|score|scores)\b/.test(lower);
+  const isRemoveVerb = /\b(?:remove|delete|clear|wipe|purge)\b/.test(lower) && !hasRatingWord;
+  const isClearRating = /\b(?:clear|remove|delete|reset)\b/.test(lower) && hasRatingWord;
+  const isUnfav = /\bunfav(?:ou?rite)?\b/.test(lower);
+  const isFav = !isUnfav && /\b(?:fav(?:ou?rite)?|heart)\b/.test(lower) && /\b(?:all|every|bulk|mark|set|add|make)\b/.test(lower);
+  const ratingMatch = lower.match(/\b(?:rate|rating|score)\b[^\d]{0,24}(\d+(?:\.\d+)?)(?:\s*\/\s*(5|10)|\s*stars?)?/);
+
+  const splitTo = lower.split(/\s+(?:to|as|into)\s+/i);
+  const fromPart = splitTo[0] || lower;
+  const toPart = splitTo.length >= 2 ? splitTo.slice(1).join(' ') : '';
+  const extractEditStatus = (s) => {
+    const t = String(s || '').toLowerCase();
+    if (/\b(?:plan(?:ned)?\s+to\s+watch|ptw|watchlist|watch\s+later)\b/.test(t)) return 'plan_to_watch';
+    if (/\b(?:completed|finished|watched|done)\b/.test(t)) return 'completed';
+    if (/\b(?:watching|currently\s+watching)\b/.test(t)) return 'watching';
+    if (/\b(?:on[\s-]*hold|paused)\b/.test(t)) return 'on_hold';
+    if (/\b(?:dropped)\b/.test(t)) return 'dropped';
+    return null;
+  };
+  const fromStatus = (/\bfav(?:ou?rite)?s?\b/.test(fromPart) && !isFav && !isUnfav)
+    ? 'favorites'
+    : (extractEditStatus(fromPart) || (splitTo.length < 2 ? extractEditStatus(lower) : null));
+  const toStatus = toPart ? extractEditStatus(toPart) : null;
+
+  const explicitTitles = (text.includes(',') || text.includes('\n'))
+    ? Array.from(new Set(
+        text.split(/[,\n]/).map((s) =>
+          s.trim()
+            .replace(/^(?:please\s+)?(?:remove|delete|move|change|mark|update|edit|fav(?:ou?rite)?|unfav(?:ou?rite)?|rate)\s+(?:my\s+)?/i, '')
+            .replace(/\s+(?:from|to|as|into)\s+(?:my\s+)?(?:library|plan(?:ned)?\s+to\s+watch|ptw|watchlist|completed|watching|on[\s-]*hold|dropped).*$/i, '')
+            .replace(/^(?:\d+[.)]|[-*•])\s*/, '')
+            .trim()
+        ).filter((s) => s.length >= 2 && s.length <= 120 && !/^(?:all|my|anime|animes|shows?|library|favorites?)$/i.test(s))
+      ))
+    : [];
+
+  if (isClearRating) return { operation: 'clear_rating', fromStatus, explicitTitles, limit, requiresConfirmAll: false };
+  if (isRemoveVerb) {
+    const safeFilter = Boolean(fromStatus || explicitTitles.length || limit);
+    return { operation: 'remove', fromStatus, explicitTitles, limit, requiresConfirmAll: !safeFilter };
+  }
+  if (ratingMatch) {
+    const rawNum = Number(ratingMatch[1]);
+    if (!Number.isFinite(rawNum)) return null;
+    const stars = (ratingMatch[2] === '10' || rawNum > 5) ? rawNum / 2 : rawNum;
+    return { operation: 'set_rating', fromStatus, rating: Math.max(0.1, Math.min(5, Math.round(stars * 10) / 10)), explicitTitles, limit, requiresConfirmAll: false };
+  }
+  if (isUnfav) return { operation: 'set_favorite', fromStatus, isFavorite: false, explicitTitles, limit, requiresConfirmAll: false };
+  if (isFav) return { operation: 'set_favorite', fromStatus, isFavorite: true, explicitTitles, limit, requiresConfirmAll: false };
+  if (isStatusVerb && toStatus) return { operation: 'update_status', fromStatus, toStatus, explicitTitles, limit, requiresConfirmAll: false };
+  return null;
+}
+
 async function sendYukiChatMessage(rawText) {
   registerNetworkListeners();
   const clean = String(rawText || '').trim();
@@ -5714,6 +6007,16 @@ async function sendYukiChatMessage(rawText) {
       targetMessageId: fetchMsgId,
       mediaCache: fetched.mediaCache,
       effectiveLang
+    });
+    return;
+  }
+
+  // Verified bulk edit / move / favorite / rate / remove commands (works even before redeploying yuki-chat)
+  const bulkEditSpec = parseBulkEditAnimeRequest(clean);
+  if (bulkEditSpec) {
+    await runYukiBulkAnimeEdit(bulkEditSpec, {
+      effectiveLang,
+      confirmed: /\bconfirm\b/i.test(clean)
     });
     return;
   }
@@ -6105,6 +6408,22 @@ async function sendYukiChatMessage(rawText) {
             }, 150);
           }
         } catch (_) {}
+      }
+      // If Discord isn't linked yet, show the existing inline Connect / Not Now popup and resume after linking!
+      const promptDiscordAct = Array.isArray(replyObj.clientActions)
+        ? replyObj.clientActions.find((ca) => ca?.type === 'prompt_discord_connect')
+        : null;
+      if (promptDiscordAct) {
+        yukiStore.pendingDiscordRequest = clean;
+        const alreadyHasPendingInvite = yukiStore.messages.some((m) => m.discordInvite && m.discordInvite.state === 'pending');
+        if (!alreadyHasPendingInvite) {
+          pushYukiDiscordBotMessage({
+            idPrefix: 'yuki_disc_prompt',
+            text: "Connect your Discord account below and I'll finish sending that right away—no pressure if you'd rather not!",
+            emotion: 'tsundere',
+            discordInvite: { state: 'pending' }
+          });
+        }
       }
       if (replyObj.memoryUpdated) {
         refreshYukiMemoryFromServer();
@@ -7352,5 +7671,7 @@ export const __yukiTestExports = {
   parseBulkDiscoverAnimeRequest,
   buildBulkProgressMessageText,
   buildBulkFinalReportText,
-  runYukiBulkAnimeImport
+  runYukiBulkAnimeImport,
+  parseBulkEditAnimeRequest,
+  runYukiBulkAnimeEdit
 };

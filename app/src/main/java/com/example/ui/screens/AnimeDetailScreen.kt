@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.model.AnimePartCategory
+import com.example.model.NotificationJumpTarget
 import com.example.model.ProgressRules
 import com.example.model.SentimentCategory
 import com.example.model.StarRatingUtils
@@ -139,6 +140,7 @@ fun AnimeDetailScreen(
     val ratingFeedback by viewModel.ratingFeedbackMessage.collectAsState()
     val pendingJump by viewModel.pendingNotificationJump.collectAsState()
     val discussionComments by viewModel.discussionComments.collectAsState()
+    val isDiscussionLoading by viewModel.isDiscussionLoading.collectAsState()
     val decorationDisplayMode by viewModel.commentDecorationDisplayMode.collectAsState()
     val listState = rememberLazyListState()
 
@@ -151,15 +153,40 @@ fun AnimeDetailScreen(
     var showCollectionPicker by remember { mutableStateOf(false) }
     var showRemoveFromHomeConfirm by remember { mutableStateOf(false) }
 
+    var localJumpHighlight by remember(animeId) { mutableStateOf<NotificationJumpTarget?>(null) }
+    var hasScrolledForJump by remember(animeId) { mutableStateOf(false) }
+    var sawDiscussionLoadForJump by remember(animeId) { mutableStateOf(false) }
+
     LaunchedEffect(animeId) {
         viewModel.selectAnimeDetail(animeId)
+        if (pendingJump?.animeId != animeId) {
+            listState.scrollToItem(0)
+        }
     }
 
-    val activeJumpForThisAnime = pendingJump?.takeIf { it.animeId == animeId }
-    LaunchedEffect(activeJumpForThisAnime, discussionComments.size) {
-        if (activeJumpForThisAnime != null && discussionComments.isNotEmpty()) {
+    LaunchedEffect(pendingJump, animeId) {
+        val jump = pendingJump?.takeIf { it.animeId == animeId } ?: return@LaunchedEffect
+        localJumpHighlight = jump
+        hasScrolledForJump = false
+        sawDiscussionLoadForJump = false
+        viewModel.consumePendingNotificationJump()
+    }
+
+    LaunchedEffect(localJumpHighlight, isDiscussionLoading) {
+        if (localJumpHighlight != null) {
+            if (isDiscussionLoading) {
+                sawDiscussionLoadForJump = true
+            } else if (sawDiscussionLoadForJump && discussionComments.isEmpty()) {
+                hasScrolledForJump = true
+            }
+        }
+    }
+
+    LaunchedEffect(localJumpHighlight, hasScrolledForJump, discussionComments.size, anime?.id) {
+        if (localJumpHighlight != null && !hasScrolledForJump && anime != null && discussionComments.isNotEmpty()) {
             val totalItems = listState.layoutInfo.totalItemsCount
             if (totalItems > 0) {
+                hasScrolledForJump = true
                 listState.animateScrollToItem(totalItems - 1)
             }
         }
@@ -1339,7 +1366,7 @@ fun AnimeDetailScreen(
                         animeTitle = resolvedTitle,
                         animeCover = current.coverImage,
                         viewModel = viewModel,
-                        highlightTarget = activeJumpForThisAnime,
+                        highlightTarget = localJumpHighlight,
                         modifier = Modifier.padding(horizontal = AppSpacing.md)
                     )
                 }

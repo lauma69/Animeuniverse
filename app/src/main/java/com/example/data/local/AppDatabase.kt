@@ -214,6 +214,17 @@ private class Migration12To13 : Migration(12, 13) {
     }
 }
 
+private class Migration13To14 : Migration(13, 14) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `anime` ADD COLUMN `previousEpisodeProgress` INTEGER")
+        db.execSQL("ALTER TABLE `anime` ADD COLUMN `franchiseId` INTEGER")
+        db.execSQL("ALTER TABLE `anime` ADD COLUMN `parentAnimeId` INTEGER")
+        db.execSQL("ALTER TABLE `saved_anime` ADD COLUMN `previousEpisodeProgress` INTEGER")
+        db.execSQL("ALTER TABLE `saved_anime` ADD COLUMN `franchiseId` INTEGER")
+        db.execSQL("ALTER TABLE `saved_anime` ADD COLUMN `parentAnimeId` INTEGER")
+    }
+}
+
 @Database(
     entities = [
         AnimeEntity::class,
@@ -222,7 +233,7 @@ private class Migration12To13 : Migration(12, 13) {
         DeletedAnimeEntity::class,
         SavedAnimeEntity::class
     ],
-    version = 13,
+    version = 14,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -239,8 +250,14 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_10_11: Migration = Migration10To11()
         val MIGRATION_11_12: Migration = Migration11To12()
         val MIGRATION_12_13: Migration = Migration12To13()
+        val MIGRATION_13_14: Migration = Migration13To14()
 
-        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13)
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_10_11,
+            MIGRATION_11_12,
+            MIGRATION_12_13,
+            MIGRATION_13_14
+        )
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {

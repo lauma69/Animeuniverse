@@ -35,6 +35,15 @@ import {
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
 } from './yuki-assistant.js?v=2.99.2';
+import {
+  bindExploreSectionEvents,
+  createInitialExploreState,
+  loadExploreHubData,
+  renderExploreHeaderHtml,
+  renderExploreSectionBodyHtml
+} from './explore-hub.js?v=2.99.7';
+
+const exploreState = createInitialExploreState();
 
 let tasteInfiniteCleanup = null;
 let tasteInfiniteSessionId = 0;
@@ -1682,6 +1691,215 @@ function resolveAutoCompletedVaultStatus(userStatus, mediaStatus, totalEpisodes,
   if (shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes)) return 'completed';
   return normalized;
 }
+
+// Centralized Completion & Episode Synchronization (Part 3)
+// - Auto-sets watchedEpisodes to known totalEpisodes when marking Completed.
+// - Never invents episode totals for ongoing or unknown-count anime.
+// - Preserves previousEpisodeProgress so undoing completion restores the prior count.
+function resolveCompletionProgress({
+  previousStatus = null,
+  previousWatched = 0,
+  storedPreviousProgress = null,
+  requestedStatus = 'watching',
+  requestedProgress = undefined,
+  mediaStatus = 'RELEASING',
+  totalEpisodes = null
+}) {
+  const normReqStatus = String(requestedStatus || 'watching').trim().toLowerCase() || 'watching';
+  const normPrevStatus = previousStatus ? String(previousStatus).trim().toLowerCase() : null;
+  const knownTotal = (totalEpisodes !== null && totalEpisodes !== undefined && Number(totalEpisodes) > 0 && Number.isFinite(Number(totalEpisodes)))
+    ? Math.floor(Number(totalEpisodes))
+    : null;
+  const prevEp = Math.max(0, Math.floor(Number(previousWatched || 0)));
+  const rawReqEp = (requestedProgress !== undefined && requestedProgress !== null && Number.isFinite(Number(requestedProgress)))
+    ? Math.max(0, Math.floor(Number(requestedProgress)))
+    : null;
+  let baseEp = rawReqEp !== null ? rawReqEp : prevEp;
+  if (knownTotal !== null && baseEp > knownTotal) baseEp = knownTotal;
+
+  const hasValidStoredPrev = storedPreviousProgress !== null && storedPreviousProgress !== undefined &&
+    Number.isFinite(Number(storedPreviousProgress)) && Number(storedPreviousProgress) >= 0;
+  const storedPrev = hasValidStoredPrev ? Math.floor(Number(storedPreviousProgress)) : null;
+
+  const undoingCompleted = normPrevStatus === 'completed' && normReqStatus !== 'completed' && normReqStatus !== 'dropped';
+  if (undoingCompleted) {
+    const explicitlyLowered = rawReqEp !== null && rawReqEp !== prevEp && (knownTotal === null || rawReqEp < knownTotal);
+    if (explicitlyLowered) {
+      return {
+        status: normReqStatus,
+        watchedEpisodes: baseEp,
+        previousEpisodeProgress: null
+      };
+    }
+    if (storedPrev !== null && (knownTotal === null || storedPrev < knownTotal)) {
+      return {
+        status: normReqStatus,
+        watchedEpisodes: knownTotal !== null ? Math.min(storedPrev, knownTotal) : storedPrev,
+        previousEpisodeProgress: null
+      };
+    }
+    return {
+      status: normReqStatus,
+      watchedEpisodes: baseEp,
+      previousEpisodeProgress: null
+    };
+  }
+
+  const autoComplete = normReqStatus !== 'dropped' && shouldAutoComplete(mediaStatus, knownTotal, baseEp);
+  const effectiveStatus = autoComplete ? 'completed' : normReqStatus;
+  const transitioningToCompleted = effectiveStatus === 'completed' && normPrevStatus !== 'completed';
+
+  if (transitioningToCompleted) {
+    if (knownTotal !== null) {
+      const savedPrev = prevEp < knownTotal ? prevEp : storedPrev;
+      return {
+        status: 'completed',
+        watchedEpisodes: knownTotal,
+        previousEpisodeProgress: savedPrev
+      };
+    }
+    return {
+      status: 'completed',
+      watchedEpisodes: baseEp,
+      previousEpisodeProgress: storedPrev
+    };
+  }
+
+  if (effectiveStatus === 'completed' && knownTotal !== null && baseEp < knownTotal && (rawReqEp === null || rawReqEp === prevEp)) {
+    const savedPrev = prevEp < knownTotal ? prevEp : storedPrev;
+    return {
+      status: 'completed',
+      watchedEpisodes: knownTotal,
+      previousEpisodeProgress: savedPrev
+    };
+  }
+
+  return {
+    status: effectiveStatus,
+    watchedEpisodes: baseEp,
+    previousEpisodeProgress: effectiveStatus === 'completed' ? storedPrev : null
+  };
+}
+
+// Centralized Franchise-Aware Statistics Calculator (Parts 4 & 5)
+// - Counts unique verified franchises (`parentAnimeId || franchiseId || animeId`).
+// - NEVER groups by title similarity alone.
+// - Never merges or deletes individual seasons/movies/OVAs.
+function getVerifiedFranchiseKey(entry) {
+  const parent = Number(entry?.parentAnimeId || entry?.parent_anime_id || 0);
+  const franchise = Number(entry?.franchiseId || entry?.franchise_id || 0);
+  const ownId = Number(entry?.animeId || entry?.anime_id || entry?.id || 0);
+  const keyId = (Number.isInteger(parent) && parent > 0)
+    ? parent
+    : (Number.isInteger(franchise) && franchise > 0)
+    ? franchise
+    : ownId;
+  return `fr:${keyId}`;
+}
+
+function computeCentralizedLibraryStats(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const groups = new Map();
+  let totalSeasons = 0;
+  let totalMovies = 0;
+  let totalOvasOnasSpecials = 0;
+  let totalEpisodesWatched = 0;
+  let completedEntries = 0;
+  let watchingEntries = 0;
+  let plannedEntries = 0;
+  let onHoldEntries = 0;
+  let droppedEntries = 0;
+  let rewatchingEntries = 0;
+  let favoriteEntries = 0;
+  let startedEntries = 0;
+  const ratings = [];
+  const genreCounts = new Map();
+
+  for (const item of list) {
+    if (!item) continue;
+    const key = getVerifiedFranchiseKey(item);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+
+    const fmt = String(item.format || item.anime?.format || 'TV').trim().toUpperCase();
+    if (fmt === 'MOVIE') totalMovies++;
+    else if (fmt === 'OVA' || fmt === 'ONA' || fmt === 'SPECIAL') totalOvasOnasSpecials++;
+    else if (fmt !== 'MUSIC') totalSeasons++;
+
+    const ep = Math.max(0, Number(item.watchedEpisodes ?? item.episode_progress ?? 0) || 0);
+    totalEpisodesWatched += ep;
+    if (ep >= 1) startedEntries++;
+
+    const st = String(item.status || 'plan_to_watch').trim().toLowerCase();
+    if (st === 'completed') completedEntries++;
+    else if (st === 'watching') watchingEntries++;
+    else if (st === 'plan_to_watch') plannedEntries++;
+    else if (st === 'on_hold') onHoldEntries++;
+    else if (st === 'dropped') droppedEntries++;
+    else if (st === 'rewatching') rewatchingEntries++;
+
+    if (item.isFavorite || item.is_favorite) favoriteEntries++;
+
+    const ratingVal = Number(item.rating10 ?? item.personal_rating ?? 0);
+    if (Number.isFinite(ratingVal) && ratingVal > 0) ratings.push(ratingVal);
+
+    const genres = Array.isArray(item.genres)
+      ? item.genres
+      : (Array.isArray(item.anime?.genres) ? item.anime.genres : []);
+    const weight = (item.isFavorite || item.is_favorite) ? 2 : 1;
+    for (const g of genres) {
+      const name = String(g || '').trim();
+      if (name) genreCounts.set(name, (genreCounts.get(name) || 0) + weight);
+    }
+  }
+
+  let completedFranchises = 0;
+  for (const group of groups.values()) {
+    const hasCompleted = group.some((x) => String(x.status || '').toLowerCase() === 'completed');
+    const hasActive = group.some((x) => {
+      const s = String(x.status || '').toLowerCase();
+      return s === 'watching' || s === 'on_hold';
+    });
+    if (hasCompleted && !hasActive) completedFranchises++;
+  }
+
+  const meanRating10 = ratings.length > 0
+    ? Number((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2))
+    : null;
+  const favoriteGenres = [...genreCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([g]) => g);
+
+  return {
+    uniqueFranchises: groups.size,
+    totalEntries: list.length,
+    totalSeasons,
+    totalMovies,
+    totalOvasOnasSpecials,
+    totalEpisodesWatched,
+    completedFranchises,
+    completedEntries,
+    watchingEntries,
+    plannedEntries,
+    onHoldEntries,
+    droppedEntries,
+    rewatchingEntries,
+    favoriteEntries,
+    startedEntries,
+    meanRating10,
+    favoriteGenres
+  };
+}
+
+if (typeof window !== 'undefined') {
+  window.resolveCompletionProgress = resolveCompletionProgress;
+  window.computeCentralizedLibraryStats = computeCentralizedLibraryStats;
+  window.getVerifiedFranchiseKey = getVerifiedFranchiseKey;
+}
+
+let supabaseSupportsPrevEpColumn = true;
+let supabaseSupportsFranchiseColumns = true;
 
 function normalizeVaultAutoCompletionsLocal(vaultList) {
   if (!Array.isArray(vaultList)) return [];
@@ -4425,17 +4643,36 @@ async function loadCloudData(silent = false) {
   if (!activeUserId) return;
   try {
     const uid = encodeURIComponent(activeUserId);
-    const watchlistSelect =
-      'id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,date_added,date_completed,updated_at,' +
-      'anime(anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number)';
+    const baseUserCols = 'id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,date_added,date_completed,updated_at';
+    const baseAnimeCols = 'anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number';
+    const buildSelect = (withPrevEp, withFranchise) =>
+      `${baseUserCols}${withPrevEp ? ',previous_episode_progress' : ''},anime(${baseAnimeCols}${withFranchise ? ',parent_anime_id,franchise_id' : ''})`;
 
     const fetchAllUserAnimeRows = async () => {
       const pageSize = 1000;
       const all = [];
       for (let offset = 0; offset < 10000; offset += pageSize) {
-        const page = await supabaseRequest(
-          `/rest/v1/user_anime?user_id=eq.${uid}&select=${watchlistSelect}&order=updated_at.desc&limit=${pageSize}&offset=${offset}`
-        );
+        let page;
+        try {
+          page = await supabaseRequest(
+            `/rest/v1/user_anime?user_id=eq.${uid}&select=${buildSelect(supabaseSupportsPrevEpColumn, supabaseSupportsFranchiseColumns)}&order=updated_at.desc&limit=${pageSize}&offset=${offset}`
+          );
+        } catch (err) {
+          const msg = String(err?.message || err || '');
+          if ((supabaseSupportsPrevEpColumn || supabaseSupportsFranchiseColumns) && /previous_episode_progress|parent_anime_id|franchise_id|42703|PGRST204/i.test(msg)) {
+            if (/previous_episode_progress/i.test(msg)) supabaseSupportsPrevEpColumn = false;
+            if (/parent_anime_id|franchise_id/i.test(msg)) supabaseSupportsFranchiseColumns = false;
+            if (/42703|PGRST204/i.test(msg)) {
+              supabaseSupportsPrevEpColumn = false;
+              supabaseSupportsFranchiseColumns = false;
+            }
+            page = await supabaseRequest(
+              `/rest/v1/user_anime?user_id=eq.${uid}&select=${buildSelect(supabaseSupportsPrevEpColumn, supabaseSupportsFranchiseColumns)}&order=updated_at.desc&limit=${pageSize}&offset=${offset}`
+            );
+          } else {
+            throw err;
+          }
+        }
         if (!Array.isArray(page)) return offset === 0 ? null : all;
         all.push(...page);
         if (page.length < pageSize) break;
@@ -4525,6 +4762,15 @@ async function loadCloudData(silent = false) {
             status: userStatus,
             season: existingLocal.season || 1,
             watchedEpisodes: watchedEp,
+            previousEpisodeProgress: (r.previous_episode_progress !== null && r.previous_episode_progress !== undefined)
+              ? Number(r.previous_episode_progress)
+              : (existingLocal.previousEpisodeProgress ?? null),
+            franchiseId: (anime.franchise_id && Number(anime.franchise_id) > 0)
+              ? Number(anime.franchise_id)
+              : (existingLocal.franchiseId || null),
+            parentAnimeId: (anime.parent_anime_id && Number(anime.parent_anime_id) > 0)
+              ? Number(anime.parent_anime_id)
+              : (existingLocal.parentAnimeId || null),
             totalEpisodes: totalEp,
             rating10: r.personal_rating !== null && r.personal_rating !== undefined ? normalizeStarRating(r.personal_rating) : null,
             reviewNotes: r.review_notes || '',
@@ -11906,6 +12152,12 @@ async function openAnimeDetail(animeId) {
   state.detailRatingFeedback = '';
   state.detailRatingError = '';
   state.detailNoteDraft = initialReviewNotes;
+  const isJumpForThisAnime =
+    state.pendingNotificationJump &&
+    Number(state.pendingNotificationJump.animeId) === Number(animeId);
+  if (!isJumpForThisAnime && state.pendingNotificationJump) {
+    state.pendingNotificationJump = null;
+  }
   state.discussion = {
     ...state.discussion,
     animeId,
@@ -11932,10 +12184,14 @@ async function openAnimeDetail(animeId) {
     mentionSuggestions: [],
     mentionMode: 'app',
     mentionActiveScope: null,
-    contextMenu: null
+    contextMenu: null,
+    highlightTarget: isJumpForThisAnime ? state.discussion.highlightTarget : null
   };
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  window.scrollTo(0, 0);
   renderApp();
+  if (!isJumpForThisAnime) {
+    window.scrollTo(0, 0);
+  }
   loadAnimeDiscussion(animeId, true);
 
   const gql = `
@@ -12097,13 +12353,34 @@ async function openAnimeDetail(animeId) {
 
       const chainResult = await resolveFullSeasonChain(m);
       if (myToken !== detailFetchToken) return;
+      const resolvedFranchiseId = Number(chainResult.franchiseId || m.id) || m.id;
       state.detailRich = {
         seasons: chainResult.seasons || [],
         moviesAndOvas: chainResult.moviesAndOvas || [],
         relatedMedia: chainResult.relatedMedia || [],
-        franchiseId: chainResult.franchiseId || m.id,
+        franchiseId: resolvedFranchiseId,
         rawMainSeasonNodeCount: chainResult.rawMainSeasonNodeCount || 0
       };
+      // Persist verified AniList franchiseId on matching vault entry (never merges/deletes entries)
+      if (resolvedFranchiseId > 0) {
+        const linkedIds = new Set([
+          Number(m.id),
+          ...(chainResult.seasons || []).map((s) => Number(s?.id)).filter((n) => n > 0),
+          ...(chainResult.moviesAndOvas || []).map((x) => Number(x?.id)).filter((n) => n > 0)
+        ]);
+        let vaultUpdated = false;
+        state.vault = state.vault.map((v) => {
+          if (linkedIds.has(Number(v.animeId)) && v.franchiseId !== resolvedFranchiseId) {
+            vaultUpdated = true;
+            return { ...v, franchiseId: resolvedFranchiseId };
+          }
+          return v;
+        });
+        if (vaultUpdated) saveLocalVault();
+        if (state.detailAnime && Number(state.detailAnime.animeId) === Number(m.id)) {
+          state.detailAnime = { ...state.detailAnime, franchiseId: resolvedFranchiseId };
+        }
+      }
       renderApp();
     }
   } catch (_) {
@@ -12117,29 +12394,40 @@ async function openAnimeDetail(animeId) {
 
 async function ensureCatalogAnimeSynced(item) {
   if (!state.session || !item || !item.animeId) return;
-  const catalogKey = `${item.titleEnglish || item.title}|${item.coverImage}|${item.totalEpisodes || 0}|${item.mediaStatus || ''}`;
+  const catalogKey = `${item.titleEnglish || item.title}|${item.coverImage}|${item.totalEpisodes || 0}|${item.mediaStatus || ''}|${item.franchiseId || 0}`;
   if (syncedCatalogHashes.get(item.animeId) === catalogKey) return;
-  await supabaseRequest(
-    '/rest/v1/anime?on_conflict=anilist_id',
-    'POST',
-    {
-      anilist_id: Number(item.animeId),
-      title_english: String(item.titleEnglish || item.title || 'Anime').slice(0, 140),
-      title_romaji: String(item.titleRomaji || item.title || 'Anime').slice(0, 140),
-      title_native: String(item.titleNative || '').slice(0, 100) || null,
-      cover_image: item.coverImage || '',
-      banner_image: item.bannerImage || null,
-      episodes: item.totalEpisodes || null,
-      release_year: item.seasonYear || null,
-      average_score: item.averageScore || null,
-      status: item.mediaStatus || 'RELEASING',
-      format: item.format || 'TV',
-      genres: normalizeAnimeGenresWithAdult(item.genres || [], Boolean(item.isAdult)).slice(0, 6),
-      next_airing_at: item.airingTimeUnix || null,
-      next_episode_number: item.nextEpisodeNumber || null
-    },
-    'resolution=merge-duplicates,return=minimal'
-  ).catch(() => {});
+  const baseBody = {
+    anilist_id: Number(item.animeId),
+    title_english: String(item.titleEnglish || item.title || 'Anime').slice(0, 140),
+    title_romaji: String(item.titleRomaji || item.title || 'Anime').slice(0, 140),
+    title_native: String(item.titleNative || '').slice(0, 100) || null,
+    cover_image: item.coverImage || '',
+    banner_image: item.bannerImage || null,
+    episodes: item.totalEpisodes || null,
+    release_year: item.seasonYear || null,
+    average_score: item.averageScore || null,
+    status: item.mediaStatus || 'RELEASING',
+    format: item.format || 'TV',
+    genres: normalizeAnimeGenresWithAdult(item.genres || [], Boolean(item.isAdult)).slice(0, 6),
+    next_airing_at: item.airingTimeUnix || null,
+    next_episode_number: item.nextEpisodeNumber || null
+  };
+  const payload = supabaseSupportsFranchiseColumns
+    ? {
+        ...baseBody,
+        ...(item.franchiseId && Number(item.franchiseId) > 0 ? { franchise_id: Number(item.franchiseId) } : {}),
+        ...(item.parentAnimeId && Number(item.parentAnimeId) > 0 ? { parent_anime_id: Number(item.parentAnimeId) } : {})
+      }
+    : baseBody;
+  try {
+    await supabaseRequest('/rest/v1/anime?on_conflict=anilist_id', 'POST', payload, 'resolution=merge-duplicates,return=minimal');
+  } catch (err) {
+    const msg = String(err?.message || err || '');
+    if (supabaseSupportsFranchiseColumns && /parent_anime_id|franchise_id|PGRST204/i.test(msg)) {
+      supabaseSupportsFranchiseColumns = false;
+      await supabaseRequest('/rest/v1/anime?on_conflict=anilist_id', 'POST', baseBody, 'resolution=merge-duplicates,return=minimal').catch(() => {});
+    }
+  }
   syncedCatalogHashes.set(item.animeId, catalogKey);
 }
 
@@ -12149,13 +12437,23 @@ async function saveVaultEntry(item, opts = {}) {
   if (state.session && item.ownerId && item.ownerId !== state.session.userId) return;
   const animeId = Number(item.animeId);
   const existing = state.vault.find((v) => Number(v.animeId) === animeId);
-  let nextStatus = item.status || existing?.status || 'watching';
+  const requestedStatus = item.status || existing?.status || 'watching';
   const totalEp = item.totalEpisodes ?? existing?.totalEpisodes ?? null;
-  const watchedEp = Math.max(0, Number(item.watchedEpisodes ?? existing?.watchedEpisodes ?? 0));
+  const requestedEp = item.watchedEpisodes !== undefined ? item.watchedEpisodes : undefined;
   const mediaStatus = item.mediaStatus || existing?.mediaStatus || 'RELEASING';
 
-  // Part 2: Strict automatic completion ONLY when officially FINISHED + known total + watched >= total (never override dropped)
-  nextStatus = resolveAutoCompletedVaultStatus(nextStatus, mediaStatus, totalEp, watchedEp);
+  // Part 3: Synchronize completion status and episode progress (auto-fill known total, preserve prior ep for undo)
+  const resolved = resolveCompletionProgress({
+    previousStatus: existing?.status || null,
+    previousWatched: existing?.watchedEpisodes ?? 0,
+    storedPreviousProgress: existing?.previousEpisodeProgress ?? null,
+    requestedStatus,
+    requestedProgress: requestedEp,
+    mediaStatus,
+    totalEpisodes: totalEp
+  });
+  const nextStatus = resolved.status;
+  const watchedEp = resolved.watchedEpisodes;
 
   // Part 1, 2, 3: Determine Home membership independently
   let nextInHome = opts.addToHome === true
@@ -12184,6 +12482,7 @@ async function saveVaultEntry(item, opts = {}) {
     animeId,
     status: nextStatus,
     watchedEpisodes: watchedEp,
+    previousEpisodeProgress: resolved.previousEpisodeProgress,
     totalEpisodes: totalEp,
     mediaStatus,
     dateAdded: existing?.dateAdded || item?.dateAdded || nowIso,
@@ -12203,27 +12502,48 @@ async function saveVaultEntry(item, opts = {}) {
   try {
     await ensureCatalogAnimeSynced(cleanItem);
 
-    await supabaseRequest(
-      '/rest/v1/user_anime?on_conflict=user_id,anime_id',
-      'POST',
-      {
-        user_id: state.session.userId,
-        anime_id: animeId,
-        status: cleanItem.status,
-        episode_progress: cleanItem.watchedEpisodes,
-        total_episodes: cleanItem.totalEpisodes || null,
-        personal_rating: clampRating10(cleanItem.rating10),
-        review_notes: String(cleanItem.reviewNotes || '').trim().slice(0, 320),
-        is_favorite: Boolean(cleanItem.isFavorite)
-      },
-      'resolution=merge-duplicates,return=minimal'
-    );
+    const basePayload = {
+      user_id: state.session.userId,
+      anime_id: animeId,
+      status: cleanItem.status,
+      episode_progress: cleanItem.watchedEpisodes,
+      total_episodes: cleanItem.totalEpisodes || null,
+      personal_rating: clampRating10(cleanItem.rating10),
+      review_notes: String(cleanItem.reviewNotes || '').trim().slice(0, 320),
+      is_favorite: Boolean(cleanItem.isFavorite)
+    };
+    const userAnimeReq = (async () => {
+      try {
+        await supabaseRequest(
+          '/rest/v1/user_anime?on_conflict=user_id,anime_id',
+          'POST',
+          supabaseSupportsPrevEpColumn
+            ? { ...basePayload, previous_episode_progress: cleanItem.previousEpisodeProgress ?? null }
+            : basePayload,
+          'resolution=merge-duplicates,return=minimal'
+        );
+      } catch (err) {
+        if (supabaseSupportsPrevEpColumn && /previous_episode_progress|PGRST204/i.test(String(err?.message || err || ''))) {
+          supabaseSupportsPrevEpColumn = false;
+          await supabaseRequest(
+            '/rest/v1/user_anime?on_conflict=user_id,anime_id',
+            'POST',
+            basePayload,
+            'resolution=merge-duplicates,return=minimal'
+          );
+        } else {
+          throw err;
+        }
+      }
+    })();
 
+    const cloudOps = [userAnimeReq];
     if (opts.addToHome === true && nextInHome) {
-      await syncAddToHomeCloud(animeId, cleanItem.airingDayOfWeek || null);
+      cloudOps.push(syncAddToHomeCloud(animeId, cleanItem.airingDayOfWeek || null));
     } else if (!nextInHome && (opts.removeFromHome === true || shouldRemoveFromHome(nextStatus, mediaStatus, totalEp, watchedEp))) {
-      await syncRemoveFromHomeCloud(animeId);
+      cloudOps.push(syncRemoveFromHomeCloud(animeId));
     }
+    await Promise.all(cloudOps);
   } catch (err) {
     if (opts.throwOnError) throw err;
   }
@@ -12307,9 +12627,10 @@ async function addToHome(item) {
   }
   state.homeTrackingIds.add(animeId);
   saveHomeTrackingIds();
-  await saveVaultEntry(base, { addToHome: true });
+  const syncPromise = saveVaultEntry(base, { addToHome: true });
   showToast('Added to Home tracking');
   renderApp();
+  await syncPromise;
 }
 
 // Part 1 & Part 4: Remove ONLY from Home; preserve Library, progress, notes, ratings & Community
@@ -16232,10 +16553,12 @@ function renderDiscoverScreen() {
   const isAdultMode = Boolean(state.prefs.showAdultContent);
   const selectedGenres = getEffectiveDiscoverGenres();
 
+  const isExploreCatalog = exploreState.activeSection === 'catalog';
   const topBar = renderObsidianTopBar({
-    title: 'Discover',
-    subtitle: 'THE GLOBAL CATALOG',
-    actionsHtml: `
+    title: isExploreCatalog ? 'Discover' : 'Explore',
+    subtitle: isExploreCatalog ? 'THE GLOBAL CATALOG' : exploreState.activeSection.replace('_', ' ').toUpperCase(),
+    actionsHtml: isExploreCatalog
+      ? `
       <button
         type="button"
         class="app-icon-btn ${state.discoverLayout === 'LIST' ? 'active' : ''}"
@@ -16255,14 +16578,27 @@ function renderDiscoverScreen() {
         ${activeFilterCount > 0 ? `<span class="discover-filter-count-badge">${activeFilterCount}</span>` : ''}
       </button>
     `
+      : ''
   });
 
   const sectionHeading = state.searchQuery.trim()
     ? `Search Results${isAdultMode ? ' (18+)' : ''}`
     : `${activeModeObj.title}${isAdultMode ? ' • 18+ Catalog' : ''}`;
 
+  const exploreHeaderHtml = renderExploreHeaderHtml(exploreState, state.discover.length);
+  if (!isExploreCatalog) {
+    return `
+      ${topBar}
+      ${exploreHeaderHtml}
+      <div id="explore-section-body">
+        ${renderExploreSectionBodyHtml(exploreState)}
+      </div>
+    `;
+  }
+
   return `
     ${topBar}
+    ${exploreHeaderHtml}
     <div class="app-search-bar">
       <span class="search-icon">${SVG_ICONS.search}</span>
       <input id="inp-discover-search" autocomplete="off" placeholder="Search anime &amp; Donghua by keywords..." value="${escapeHtml(state.searchQuery)}" />
@@ -16366,9 +16702,10 @@ function renderMyListScreen() {
       return 0;
     });
 
+  const libStats = computeCentralizedLibraryStats(state.vault);
   const topBar = renderObsidianTopBar({
     title: 'Library',
-    subtitle: `${state.vault.length} TRACKED • ${state.collections.length} COLLECTIONS`,
+    subtitle: `${libStats.uniqueFranchises} ANIME • ${libStats.totalEntries} ENTRIES • ${state.collections.length} COLLECTIONS`,
     actionsHtml: `
       <button class="app-icon-btn" id="btn-create-collection" title="Collections">${SVG_ICONS.collectionIcon}</button>
       <button class="app-icon-btn" id="btn-toggle-layout" title="Toggle Grid/List">${SVG_ICONS.list}</button>
@@ -16381,7 +16718,7 @@ function renderMyListScreen() {
     <div class="capsule-strip">
       <button class="capsule-pill ${state.myListStatusFilter === 'ALL' ? 'active' : ''}" data-mylist-status="ALL">
         <span>ALL</span>
-        <span class="pill-count-circle">${state.vault.length}</span>
+        <span class="pill-count-circle">${libStats.totalEntries}</span>
       </button>
       ${WATCH_STATUSES.map((st) => {
         const count = state.vault.filter((v) => v.status === st.dbValue).length;
@@ -17076,12 +17413,11 @@ function renderCommunityScreen() {
 // ============================================================================
 
 function renderProfileScreen() {
-  const ratedItems = state.vault.filter((v) => (v.rating10 || 0) > 0);
+  const libStats = computeCentralizedLibraryStats(state.vault);
   const userXp = getUserXp();
-  const watchedCount = state.vault.filter((v) => (v.watchedEpisodes || 0) >= 1).length;
   const meanScore =
-    ratedItems.length > 0
-      ? `★ ${(ratedItems.reduce((acc, v) => acc + (rating10ToStars(v.rating10) || 0), 0) / ratedItems.length).toFixed(1)}`
+    libStats.meanRating10 !== null
+      ? `★ ${rating10ToStars(libStats.meanRating10).toFixed(1)}`
       : '—';
   const favorites = state.vault.filter((v) => v.isFavorite);
   const avPreset = getAvatarPreset(state.profile.avatarKey);
@@ -17120,11 +17456,11 @@ function renderProfileScreen() {
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:16px;">
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:6px;">
         ${[
           { label: 'XP', val: userXp },
-          { label: 'WATCHED', val: watchedCount },
-          { label: 'SAVED', val: state.vault.length },
+          { label: 'ANIME', val: libStats.uniqueFranchises },
+          { label: 'COMPLETED', val: libStats.completedFranchises },
           { label: 'MEAN', val: meanScore }
         ]
           .map(
@@ -17135,6 +17471,9 @@ function renderProfileScreen() {
             </div>`
           )
           .join('')}
+      </div>
+      <div style="text-align:center;font-size:11px;color:var(--text-muted);margin-bottom:16px;">
+        ${libStats.totalEntries} entries • ${libStats.totalSeasons} seasons • ${libStats.totalMovies} movies • ${libStats.totalEpisodesWatched} eps
       </div>
 
       ${(() => {
@@ -22200,6 +22539,23 @@ function bindAppEvents() {
     btnEmptyReset.onclick = () => resetDiscoverFilters();
   }
 
+  if (state.tab === 'discover') {
+    bindExploreSectionEvents(exploreState, {
+      onRender: () => renderApp(),
+      onLoadData: async (force = false) => {
+        renderApp();
+        await loadExploreHubData(exploreState, {
+          baseUrl: getVaultBaseUrl(),
+          anonKey: getVaultPublicKey(),
+          includeAdult: Boolean(state.prefs.showAdultContent),
+          force
+        });
+        renderApp();
+      },
+      onOpenAnimeDetail: (animeId) => openAnimeDetail(animeId)
+    });
+  }
+
   const btnOpenFilters = document.getElementById('btn-open-filters');
   if (btnOpenFilters) {
     btnOpenFilters.onclick = () => {
@@ -24313,10 +24669,11 @@ function bindAppEvents() {
   }
   const btnDetailFav = document.getElementById('btn-detail-fav');
   if (btnDetailFav && state.detailAnime) {
-    btnDetailFav.onclick = async () => {
+    btnDetailFav.onclick = () => {
       state.detailAnime.isFavorite = !state.detailAnime.isFavorite;
-      await saveVaultEntry(state.detailAnime, { addToHome: false });
+      const syncPromise = saveVaultEntry(state.detailAnime, { addToHome: false });
       renderApp();
+      void syncPromise;
     };
   }
   const btnDetailAdd = document.getElementById('btn-detail-add');
@@ -24342,16 +24699,17 @@ function bindAppEvents() {
     };
   }
   document.querySelectorAll('[data-detail-status]').forEach((btn) => {
-    btn.onclick = async () => {
+    btn.onclick = () => {
       if (!state.detailAnime) return;
       const nextStatus = btn.getAttribute('data-detail-status');
       state.detailAnime.status = nextStatus;
       // Part 3: Setting status to Dropped removes ONLY from Home, preserving Library, progress, notes, ratings & Community
-      await saveVaultEntry(state.detailAnime, { removeFromHome: nextStatus === 'dropped' });
+      const syncPromise = saveVaultEntry(state.detailAnime, { removeFromHome: nextStatus === 'dropped' });
       if (nextStatus === 'dropped') {
         showToast('Marked Dropped — removed from Home, kept in Library');
       }
       renderApp();
+      void syncPromise;
     };
   });
   const btnDetailRemove = document.getElementById('btn-detail-remove');
@@ -25437,8 +25795,9 @@ function bindAppEvents() {
         state.quickEditAnime.reviewNotes = notes.trim();
         const toSave = { ...state.quickEditAnime };
         state.quickEditAnime = null;
-        await saveVaultEntry(toSave, { addToHome: false });
+        const syncPromise = saveVaultEntry(toSave, { addToHome: false });
         renderApp();
+        await syncPromise;
       };
     }
   }
@@ -25483,9 +25842,10 @@ async function executeYukiLibraryAction(action) {
         showToast('Could not find that anime in your library.', true);
         return;
       }
-      await removeFromVault(targetId);
+      const syncPromise = removeFromVault(targetId);
       showToast(`Removed ${target?.title || title || 'anime'} from your library.`);
       renderApp();
+      await syncPromise;
       return;
     }
     if (action.type === 'update_rating') {
@@ -25495,9 +25855,10 @@ async function executeYukiLibraryAction(action) {
         return;
       }
       const nextRating10 = Math.max(1, Math.min(10, Number(action.rating10 || 8)));
-      await saveVaultEntry({ ...target, rating10: nextRating10 }, { addToHome: false });
+      const syncPromise = saveVaultEntry({ ...target, rating10: nextRating10 }, { addToHome: false });
       showToast(`Rated ${target.title} ${(nextRating10 / 2).toFixed(1)}★.`);
       renderApp();
+      await syncPromise;
       return;
     }
     if (action.type === 'add_to_library' || action.type === 'update_status') {
@@ -25507,9 +25868,10 @@ async function executeYukiLibraryAction(action) {
         : 'plan_to_watch';
       const existing = findExisting();
       if (existing) {
-        await saveVaultEntry({ ...existing, status: normalizedStatus }, { addToHome: normalizedStatus === 'watching' });
+        const syncPromise = saveVaultEntry({ ...existing, status: normalizedStatus }, { addToHome: normalizedStatus === 'watching' });
         showToast(`Updated ${existing.title} to ${normalizedStatus.replace(/_/g, ' ')}.`);
         renderApp();
+        await syncPromise;
         return;
       }
       if (animeId <= 0) {
@@ -25552,12 +25914,13 @@ async function executeYukiLibraryAction(action) {
         showToast('Could not load verified AniList metadata.', true);
         return;
       }
-      await saveVaultEntry(
+      const syncPromise = saveVaultEntry(
         { ...entry, status: normalizedStatus },
         { addToHome: normalizedStatus === 'watching' }
       );
       showToast(`Added ${entry.title} to your library.`);
       renderApp();
+      await syncPromise;
     }
   } catch (_) {
     showToast('Could not complete that library update.', true);

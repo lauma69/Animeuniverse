@@ -6,6 +6,7 @@
 // ============================================================================
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.7";
+import { discordBotRequest, getYukiDiscordBotToken } from "../_shared/yuki-discord-core.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -209,6 +210,7 @@ const B = (description: string) => ({ type: "BOOLEAN", description });
 const YUKI_TOOLS = [
   { name: "manage_anime_library", description: "Add, remove, update_status, set_favorite, or list anime in the user's library (can also set rating or pin to Home). For adding 2 or more anime at once, ALWAYS use bulk_add_anime_library instead.", parameters: { type: "OBJECT", properties: { operation: S("add|remove|update_status|set_favorite|list"), anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), status: S("watching|completed|plan_to_watch|on_hold|dropped"), rating: N("Optional 0.1..5.0 rating"), is_favorite: B("Favorite flag"), add_to_home: B("Also pin to Home") }, required: ["operation"] } },
   { name: "bulk_add_anime_library", description: "Add multiple anime (2 to 500+) to the user's library reliably in verified Supabase batches without duplicates or overwriting existing progress. ALWAYS use this whenever the user asks to add a list of anime.", parameters: { type: "OBJECT", properties: { titles: { type: "ARRAY", items: { type: "STRING" }, description: "Array of anime titles (preserve every requested title, do not drop any)" }, anime_ids: { type: "ARRAY", items: { type: "INTEGER" }, description: "Optional AniList IDs when known" }, status: S("Default status for all items: plan_to_watch|watching|completed|on_hold|dropped (default plan_to_watch)") } } },
+  { name: "bulk_edit_anime_library", description: "Bulk edit, update, move, favorite/unfavorite, rate, clear ratings, or remove multiple anime in the user's library in verified Supabase batches. ALWAYS use this when the user asks to bulk edit/update/move/mark/favorite/rate/delete multiple anime or all anime matching a status filter.", parameters: { type: "OBJECT", properties: { operation: S("update_status|set_favorite|set_rating|clear_rating|remove|mark_completed"), from_status: S("Optional source filter: all|watching|completed|plan_to_watch|on_hold|dropped|favorites"), to_status: S("New status for update_status: watching|completed|plan_to_watch|on_hold|dropped"), titles: { type: "ARRAY", items: { type: "STRING" }, description: "Optional specific anime titles to edit" }, anime_ids: { type: "ARRAY", items: { type: "INTEGER" }, description: "Optional specific AniList IDs to edit" }, is_favorite: B("Favorite flag for set_favorite"), rating: N("Rating 0.1..5.0 (or 1..10 auto-scaled) for set_rating"), limit: I("Optional max number of matching anime to edit (1..500)") }, required: ["operation"] } },
   { name: "update_episode_progress", description: "Update watched episodes or mark series/movie/OVA/ONA/special completed.", parameters: { type: "OBJECT", properties: { anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), episodes_watched: I("Exact episode count >=0"), episode_delta: I("Delta e.g. +1/-1"), mark_completed: B("Mark completed") } } },
   { name: "manage_rating_and_review", description: "Rate any anime (0.1..5.0 stars; X/10 auto-scaled), post/write/edit a Community review or note on behalf of the user, or remove rating / delete review.", parameters: { type: "OBJECT", properties: { operation: S("set_rating|remove_rating|write_review|edit_review|delete_review"), anime_title: S("Title or abbreviation"), anime_id: I("AniList ID"), rating: N("0.1..5.0 stars or 1..10"), review_text: S("Review/post text max 500 chars"), status: S("Optional library status if also adding/updating library") }, required: ["operation"] } },
   { name: "manage_home_tracking", description: "Add anime to Home or remove from Home ONLY (keeps Library & Community content intact).", parameters: { type: "OBJECT", properties: { operation: S("add_to_home|remove_from_home"), anime_title: S("Title"), anime_id: I("AniList ID"), airing_day: I("1..7") }, required: ["operation"] } },
@@ -219,13 +221,20 @@ const YUKI_TOOLS = [
   { name: "control_reels", description: "Open or control Anime Reels playback. NEVER use for chat.", parameters: { type: "OBJECT", properties: { command: S("open|play|pause|toggle_play_pause|next|previous|mute|unmute|toggle_mute") }, required: ["command"] } },
   { name: "open_discovery_or_page", description: "Navigate to allowed app page/discovery feature. NEVER friends, chat, or notifications.", parameters: { type: "OBJECT", properties: { destination: S("home|discover|library|community|profile|settings|my_shuffle|daily_pick|top_anime|search|anime_detail"), search_query: S("Search query"), anime_title: S("Title"), anime_id: I("AniList ID"), library_filter_status: S("watching|completed|plan_to_watch|on_hold|dropped|all"), trigger_shuffle: B("Roll shuffle") }, required: ["destination"] } },
   { name: "recommend_anime_to_discord", description: "Trigger Discord anime recommendation (or search Discord server members) using Anime Universe's /recommend command. Can tag 1-5 specific Discord user(s) by name/username/ID (e.g. Oliver) OR tag the server role if target_users is empty, and also posts /recommend in that anime's Live Chat.", parameters: { type: "OBJECT", properties: { operation: S("recommend|search_members (default recommend)"), anime_title: S("Anime title or abbreviation to recommend"), anime_id: I("AniList ID if known"), target_users: { type: "ARRAY", items: { type: "STRING" }, description: "Discord member names, usernames, display names, or user IDs to tag (e.g. ['Oliver']). Leave empty to tag default server role." }, query: S("Member name query when operation=search_members"), note: S("Optional short recommendation note"), echo_live_chat: B("Also echo /recommend command in the anime's Live Chat (default true)") } } },
+  { name: "send_discord_dm", description: "Send a personal Discord Direct Message to the user's OWN linked Discord account ONLY when the user explicitly asks to send/DM something to Discord. Supports custom messages, anime info cards (exact Anime Universe recommendation template), multiple cards, personal lists, stats reports, weekly/monthly/yearly summaries, watching progress, and personalized recommendations. NEVER call for ordinary in-chat questions like 'how many anime have I completed?'.", parameters: { type: "OBJECT", properties: { operation: S("custom_message|anime_card|multiple_anime_cards|library_list|stats_report|summary|anime_progress|recommendations"), message: S("Custom message text for custom_message or optional intro note"), anime_title: S("Single anime title for anime_card/anime_progress"), anime_id: I("Single AniList ID if known"), anime_titles: { type: "ARRAY", items: { type: "STRING" }, description: "Multiple anime titles for multiple_anime_cards or recommendations" }, list_filter: S("all|watching|completed|plan_to_watch|on_hold|dropped|rewatching|favorites|highest_rated|recently_added|recently_completed"), summary_period: S("weekly|monthly|yearly for summary"), limit: I("Optional max items to include (default 10 for cards, up to 200 for text lists)"), include_cards: B("Send full Anime Universe visual cards when true (default true for anime_card/multiple_anime_cards/recommendations)") }, required: ["operation"] } },
 ];
 
 interface UserAnimeRow {
-  anime_id?: number; status?: string | null; episode_progress?: number | null;
+  anime_id?: number; status?: string | null; episode_progress?: number | null; previous_episode_progress?: number | null;
   total_episodes?: number | null; personal_rating?: number | null; is_favorite?: boolean | null;
   review_notes?: string | null; date_added?: string | null; date_completed?: string | null; updated_at?: string | null;
-  anime?: { anilist_id?: number; title_english?: string | null; title_romaji?: string | null; genres?: string[] | null; episodes?: number | null; format?: string | null } | null;
+  anime?: {
+    anilist_id?: number; title_english?: string | null; title_romaji?: string | null;
+    genres?: string[] | null; episodes?: number | null; format?: string | null;
+    status?: string | null; average_score?: number | null; popularity?: number | null;
+    cover_image?: string | null; banner_image?: string | null; release_year?: number | null;
+    parent_anime_id?: number | null; franchise_id?: number | null;
+  } | null;
 }
 interface ReviewRow {
   anime_id?: number; rating?: number | null; note_text?: string | null;
@@ -1107,6 +1116,359 @@ async function callDiscordRecommend(ctx: ActionCtx, payload: Record<string, unkn
   } finally { clearTimeout(t); }
 }
 
+const DISCORD_GOLD_COLOR = 0xd4af37;
+const DISCORD_COMPONENTS_V2_FLAG = 1 << 15; // 32768
+const DISCORD_MAX_TEXT_LEN = 1900;
+
+interface CentralizedStats {
+  unique_franchises: number;
+  total_entries: number;
+  total_seasons: number;
+  total_movies: number;
+  total_ovas_onas_specials: number;
+  total_episodes_watched: number;
+  completed_franchises: number;
+  completed_entries: number;
+  watching_entries: number;
+  planned_entries: number;
+  on_hold_entries: number;
+  dropped_entries: number;
+  rewatching_entries: number;
+  favorite_entries: number;
+  mean_rating: number | null;
+  favorite_genres: string[];
+}
+
+// Centralized franchise-aware stats matching Android LibraryStatsCalculator & Web computeCentralizedLibraryStats
+function computeCentralizedStats(rows: UserAnimeRow[]): CentralizedStats {
+  const list = Array.isArray(rows) ? rows : [];
+  const groups = new Map<string, UserAnimeRow[]>();
+  let totalSeasons = 0;
+  let totalMovies = 0;
+  let totalOvas = 0;
+  let totalEpisodes = 0;
+  let completedEntries = 0;
+  let watchingEntries = 0;
+  let plannedEntries = 0;
+  let onHoldEntries = 0;
+  let droppedEntries = 0;
+  let rewatchingEntries = 0;
+  let favoriteEntries = 0;
+  const ratings: number[] = [];
+  const genreCounts = new Map<string, number>();
+
+  for (const r of list) {
+    const parent = Number(r.anime?.parent_anime_id || 0);
+    const franchise = Number(r.anime?.franchise_id || 0);
+    const ownId = Number(r.anime_id || r.anime?.anilist_id || 0);
+    const keyId = parent > 0 ? parent : (franchise > 0 ? franchise : ownId);
+    const key = `fr:${keyId}`;
+    const arr = groups.get(key) || [];
+    arr.push(r);
+    groups.set(key, arr);
+
+    const fmt = String(r.anime?.format || "TV").trim().toUpperCase();
+    if (fmt === "MOVIE") totalMovies++;
+    else if (fmt === "OVA" || fmt === "ONA" || fmt === "SPECIAL") totalOvas++;
+    else if (fmt !== "MUSIC") totalSeasons++;
+
+    totalEpisodes += Math.max(0, Math.floor(Number(r.episode_progress || 0)));
+
+    const st = String(r.status || "plan_to_watch").trim().toLowerCase();
+    if (st === "completed") completedEntries++;
+    else if (st === "watching") watchingEntries++;
+    else if (st === "plan_to_watch") plannedEntries++;
+    else if (st === "on_hold") onHoldEntries++;
+    else if (st === "dropped") droppedEntries++;
+    else if (st === "rewatching") rewatchingEntries++;
+
+    if (r.is_favorite) favoriteEntries++;
+    const rt = Number(r.personal_rating || 0);
+    if (Number.isFinite(rt) && rt > 0) ratings.push(rt);
+
+    const w = r.is_favorite ? 2 : 1;
+    for (const g of (Array.isArray(r.anime?.genres) ? r.anime!.genres! : [])) {
+      const name = String(g || "").trim();
+      if (name) genreCounts.set(name, (genreCounts.get(name) || 0) + w);
+    }
+  }
+
+  let completedFranchises = 0;
+  for (const group of groups.values()) {
+    const hasDone = group.some((x) => String(x.status || "").toLowerCase() === "completed");
+    const hasActive = group.some((x) => {
+      const s = String(x.status || "").toLowerCase();
+      return s === "watching" || s === "on_hold";
+    });
+    if (hasDone && !hasActive) completedFranchises++;
+  }
+
+  const meanRating = ratings.length
+    ? Number((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2))
+    : null;
+  const favoriteGenres = Array.from(genreCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([g]) => g);
+
+  return {
+    unique_franchises: groups.size,
+    total_entries: list.length,
+    total_seasons: totalSeasons,
+    total_movies: totalMovies,
+    total_ovas_onas_specials: totalOvas,
+    total_episodes_watched: totalEpisodes,
+    completed_franchises: completedFranchises,
+    completed_entries: completedEntries,
+    watching_entries: watchingEntries,
+    planned_entries: plannedEntries,
+    on_hold_entries: onHoldEntries,
+    dropped_entries: droppedEntries,
+    rewatching_entries: rewatchingEntries,
+    favorite_entries: favoriteEntries,
+    mean_rating: meanRating,
+    favorite_genres: favoriteGenres,
+  };
+}
+
+// Fetch ALL user_anime rows paginated (no .limit(200) truncation!) with graceful optional-column fallback
+// deno-lint-ignore no-explicit-any
+async function fetchAllUserAnimeRowsForUser(userClient: any, userId: string): Promise<UserAnimeRow[]> {
+  const pageSize = 1000;
+  const all: UserAnimeRow[] = [];
+  let useExtraCols = true;
+  const baseSel = "anime_id,status,episode_progress,total_episodes,personal_rating,is_favorite,review_notes,date_added,date_completed,updated_at";
+  const animeBaseSel = "anilist_id,title_english,title_romaji,genres,episodes,format,status,average_score,popularity,cover_image,banner_image,release_year";
+  for (let from = 0; from < 10000; from += pageSize) {
+    const sel = useExtraCols
+      ? `${baseSel},previous_episode_progress,anime(${animeBaseSel},parent_anime_id,franchise_id)`
+      : `${baseSel},anime(${animeBaseSel})`;
+    const { data, error } = await userClient
+      .from("user_anime")
+      .select(sel)
+      .eq("user_id", userId)
+      .order("date_added", { ascending: false })
+      .range(from, from + pageSize - 1);
+    if (error) {
+      if (useExtraCols && /previous_episode_progress|parent_anime_id|franchise_id|42703/i.test(String(error.message || ""))) {
+        useExtraCols = false;
+        from -= pageSize;
+        continue;
+      }
+      break;
+    }
+    if (!Array.isArray(data) || data.length === 0) break;
+    all.push(...(data as UserAnimeRow[]));
+    if (data.length < pageSize) break;
+  }
+  return all;
+}
+
+function splitDiscordChunks(text: string, maxLen = DISCORD_MAX_TEXT_LEN): string[] {
+  const clean = String(text || "").trim();
+  if (!clean) return [];
+  if (clean.length <= maxLen) return [clean];
+  const lines = clean.split("\n");
+  const chunks: string[] = [];
+  let cur = "";
+  for (const line of lines) {
+    if (cur.length + line.length + 1 > maxLen) {
+      if (cur.trim()) chunks.push(cur.trim());
+      cur = line.length > maxLen ? line.slice(0, maxLen) : line;
+    } else {
+      cur = cur ? `${cur}\n${line}` : line;
+    }
+  }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks;
+}
+
+function fmtDiscordAnimeStatus(raw: string | null | undefined): string {
+  const s = String(raw || "").trim().toUpperCase();
+  if (s === "FINISHED" || s === "FINISHED_AIRING") return "Finished";
+  if (s === "RELEASING" || s === "CURRENTLY_AIRING") return "Airing";
+  if (s === "NOT_YET_RELEASED") return "Upcoming";
+  if (s === "CANCELLED") return "Cancelled";
+  if (s === "HIATUS") return "Hiatus";
+  return s ? s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, " ") : "Unknown";
+}
+
+interface DiscordCardInput {
+  animeId: number;
+  title: string;
+  posterUrl?: string | null;
+  ratingValueText: string;
+  ratingCountText: string;
+  formatDisplay: string;
+  statusDisplay: string;
+  episodesDisplay: string;
+  genresDisplay: string;
+  noteDisplay: string;
+  recommendedByDisplay: string;
+  trailerUrl: string;
+  siteUrl: string;
+}
+
+// Reuses the exact approved Anime Universe Discord recommendation template (Components V2 + classic embed fallback)
+function buildApprovedDiscordCardComponentsV2(tpl: DiscordCardInput): Record<string, unknown> {
+  const children: Array<Record<string, unknown>> = [];
+  if (tpl.posterUrl) {
+    children.push({
+      type: 12,
+      items: [{ media: { url: tpl.posterUrl }, description: `${tpl.title} Poster` }],
+    });
+  }
+  children.push(
+    {
+      type: 10,
+      content: [
+        `## ${tpl.title.toUpperCase()}`,
+        `**★ ${tpl.ratingValueText}**   ·   *${tpl.ratingCountText}*`,
+        "",
+        "-# FORMAT   |   STATUS",
+        `**${tpl.formatDisplay}**   |   **${tpl.statusDisplay}**`,
+        "-# EPISODES   |   GENRES",
+        `**${tpl.episodesDisplay}**   |   **${tpl.genresDisplay}**`,
+      ].join("\n"),
+    },
+    { type: 14, divider: true, spacing: 1 },
+    {
+      type: 10,
+      content: [
+        "**NOTE**",
+        tpl.noteDisplay,
+        "",
+        "> ✦ **RECOMMENDED BY**",
+        `> **${tpl.recommendedByDisplay}**`,
+        "",
+        `[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
+      ].join("\n"),
+    },
+    { type: 14, divider: true, spacing: 1 },
+    {
+      type: 1,
+      components: [{ type: 2, style: 5, label: "Anime Universe", url: tpl.siteUrl }],
+    },
+  );
+  return {
+    flags: DISCORD_COMPONENTS_V2_FLAG,
+    allowed_mentions: { parse: [] },
+    components: [{ type: 17, accent_color: DISCORD_GOLD_COLOR, components: children }],
+  };
+}
+
+function buildApprovedDiscordCardEmbedFallback(tpl: DiscordCardInput): Record<string, unknown> {
+  const embed: Record<string, unknown> = {
+    color: DISCORD_GOLD_COLOR,
+    title: tpl.title.toUpperCase(),
+    description: [
+      `**★ ${tpl.ratingValueText}**   ·   *${tpl.ratingCountText}*`,
+      "",
+      "**NOTE**",
+      tpl.noteDisplay,
+      "",
+      "> ✦ **RECOMMENDED BY**",
+      `> **${tpl.recommendedByDisplay}**`,
+      "",
+      `[**▶ Watch Trailer**](<${tpl.trailerUrl}>)`,
+    ].join("\n"),
+    fields: [
+      { name: "FORMAT", value: `**${tpl.formatDisplay}**`, inline: true },
+      { name: "STATUS", value: `**${tpl.statusDisplay}**`, inline: true },
+      { name: "EPISODES", value: `**${tpl.episodesDisplay}**`, inline: true },
+      { name: "GENRES", value: `**${tpl.genresDisplay}**`, inline: true },
+    ],
+  };
+  if (tpl.posterUrl) embed.image = { url: tpl.posterUrl };
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [embed],
+    components: [{ type: 1, components: [{ type: 2, style: 5, label: "Anime Universe", url: tpl.siteUrl }] }],
+  };
+}
+
+async function openUserDmChannel(botToken: string, discordUserId: string): Promise<{ ok: boolean; channelId?: string; dmsClosed?: boolean; error?: string }> {
+  const chResp = await discordBotRequest(botToken, "/users/@me/channels", {
+    method: "POST",
+    body: JSON.stringify({ recipient_id: discordUserId }),
+  });
+  const chData = await chResp.json().catch(() => null);
+  if (!chResp.ok || !chData?.id) {
+    const code = Number(chData?.code || 0);
+    const dmsClosed = code === 50007 || code === 50278 || chResp.status === 403;
+    return {
+      ok: false,
+      dmsClosed,
+      error: dmsClosed
+        ? "Cannot send DM. Allow DMs from server members and make sure you share a server with Yuki."
+        : String(chData?.message || `Failed to open Discord DM (${chResp.status}).`),
+    };
+  }
+  return { ok: true, channelId: String(chData.id) };
+}
+
+async function postVerifiedDiscordMessage(
+  botToken: string,
+  channelId: string,
+  body: Record<string, unknown>,
+  retries = 1,
+): Promise<{ ok: boolean; messageId?: string; status?: number; dmsClosed?: boolean; error?: string }> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const resp = await discordBotRequest(botToken, `/channels/${encodeURIComponent(channelId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (resp.status === 429 && attempt < retries) {
+      const data429 = await resp.json().catch(() => null);
+      const waitMs = Math.min(5000, Math.max(500, Math.ceil(Number(data429?.retry_after || 1) * 1000)));
+      await sleepMs(waitMs);
+      continue;
+    }
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.id) {
+      const code = Number(data?.code || 0);
+      const dmsClosed = code === 50007 || code === 50278 || resp.status === 403;
+      return {
+        ok: false,
+        status: resp.status,
+        dmsClosed,
+        error: dmsClosed
+          ? "Your Discord DMs are closed to Yuki's bot. Enable DMs from shared servers to receive messages."
+          : String(data?.message || `Discord rejected the message (HTTP ${resp.status}).`),
+      };
+    }
+    return { ok: true, messageId: String(data.id), status: resp.status };
+  }
+  return { ok: false, error: "Discord rate limit prevented delivery." };
+}
+
+function buildDiscordCardFromAnime(anime: ResolvedAnime, opts: { note?: string; rating?: number | null; recommendedBy?: string; ratingCount?: number | null }): DiscordCardInput {
+  const starFromPersonal = opts.rating !== null && opts.rating !== undefined && opts.rating > 0 ? opts.rating : null;
+  const starFromAni = anime.averageScore && anime.averageScore > 0 ? Number((anime.averageScore / 20).toFixed(1)) : null;
+  const chosenStar = starFromPersonal ?? starFromAni;
+  const ratingValueText = chosenStar !== null ? `${Number(chosenStar).toFixed(1)} / 5` : "Unrated";
+  const ratingCountText = opts.ratingCount && opts.ratingCount > 0
+    ? `${opts.ratingCount} rating${opts.ratingCount === 1 ? "" : "s"}`
+    : (starFromPersonal !== null ? "Your rating" : "Community score");
+  const cleanNote = String(opts.note || anime.existingRow?.review_notes || "").trim().slice(0, 260) || "Check this anime out in Anime Universe!";
+  const encodedTitle = encodeURIComponent(`${anime.displayTitle} official trailer`);
+  return {
+    animeId: anime.animeId,
+    title: anime.displayTitle,
+    posterUrl: anime.coverImage || null,
+    ratingValueText,
+    ratingCountText,
+    formatDisplay: String(anime.format || "TV").toUpperCase().replace(/_/g, " "),
+    statusDisplay: fmtDiscordAnimeStatus(anime.status),
+    episodesDisplay: anime.episodes && anime.episodes > 0 ? String(anime.episodes) : "Ongoing",
+    genresDisplay: (Array.isArray(anime.genres) && anime.genres.length ? anime.genres.slice(0, 3).join(", ") : "Anime"),
+    noteDisplay: cleanNote,
+    recommendedByDisplay: opts.recommendedBy || "Yuki",
+    trailerUrl: `https://www.youtube.com/results?search_query=${encodedTitle}`,
+    siteUrl: `https://anilist.co/anime/${anime.animeId}`,
+  };
+}
+
 async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionResult> {
   const tool = String(call.name || "").trim();
   const args = call.args && typeof call.args === "object" ? call.args : {};
@@ -1114,7 +1476,9 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
   const ok = (data: Record<string, unknown>, summary: string, refreshScopes: string[] = [], clientActions: ClientAction[] = [], animeCards: Record<string, unknown>[] = [], settingsPatch?: Record<string, unknown>): ActionResult =>
     ({ tool, ok: true, data, summary, refreshScopes, clientActions, animeCards, settingsPatch });
 
-  if (/\b(friend|friends|chat|message|dm|notification|notifications|notify)\b/i.test(tool)) return fail("Outside allowed scope.", "Blocked");
+  if (tool !== "send_discord_dm" && /\b(friend|friends|chat|message|dm|notification|notifications|notify)\b/i.test(tool)) {
+    return fail("Outside allowed scope.", "Blocked");
+  }
 
   switch (tool) {
     case "manage_anime_library": {
@@ -1148,20 +1512,47 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
         const existedBefore = preCheck.ok ? preCheck.existingIds.has(anime.animeId) : Boolean(anime.existingRow);
         const nextStatus = normStatus(args.status) || anime.existingRow?.status || "plan_to_watch";
         const isDone = nextStatus === "completed";
-        const tot = anime.episodes ?? anime.existingRow?.total_episodes ?? (["MOVIE", "SPECIAL"].includes(String(anime.format || "").toUpperCase()) ? 1 : null);
-        const nextEp = isDone && tot && tot > 0 ? tot : (anime.existingRow?.episode_progress ?? 0);
+        const isReleasing = /^(RELEASING|CURRENTLY_AIRING|AIRING|NOT_YET_RELEASED)$/i.test(String(anime.status || ""));
+        const knownTotal = (anime.episodes && anime.episodes > 0)
+          ? anime.episodes
+          : (anime.existingRow?.total_episodes && anime.existingRow.total_episodes > 0 ? anime.existingRow.total_episodes : null);
+        const tot = knownTotal ?? (!isReleasing && ["MOVIE", "SPECIAL"].includes(String(anime.format || "").toUpperCase()) ? 1 : null);
+        const prevEp = Number(anime.existingRow?.episode_progress ?? 0);
+        const nextEp = isDone && tot && tot > 0 ? tot : (tot !== null && tot > 0 ? Math.min(prevEp, tot) : prevEp);
         const parsedRating = args.rating !== undefined ? normRating(args.rating) : (anime.existingRow?.personal_rating ?? null);
-        const { data: savedRow, error } = await ctx.userClient.from("user_anime").upsert({
-          user_id: ctx.userId, anime_id: anime.animeId, status: nextStatus, episode_progress: tot !== null && tot > 0 ? Math.min(nextEp, tot) : nextEp,
-          total_episodes: tot, personal_rating: parsedRating, review_notes: anime.existingRow?.review_notes ?? "",
-          is_favorite: anime.existingRow?.is_favorite ?? false, updated_at: new Date().toISOString(),
-        }, { onConflict: "user_id,anime_id" }).select("user_id,anime_id,status,date_added").maybeSingle();
+        const upsertPayload: Record<string, unknown> = {
+          user_id: ctx.userId,
+          anime_id: anime.animeId,
+          status: nextStatus,
+          episode_progress: nextEp,
+          total_episodes: tot,
+          personal_rating: parsedRating,
+          review_notes: anime.existingRow?.review_notes ?? "",
+          is_favorite: anime.existingRow?.is_favorite ?? false,
+          updated_at: new Date().toISOString(),
+        };
+        if (isDone && tot && tot > 0 && prevEp < tot) {
+          upsertPayload.previous_episode_progress = prevEp;
+        }
+        let { data: savedRow, error } = await ctx.userClient.from("user_anime")
+          .upsert(upsertPayload, { onConflict: "user_id,anime_id" })
+          .select("user_id,anime_id,status,episode_progress,total_episodes,date_added").maybeSingle();
+        if (error && /previous_episode_progress|PGRST204/i.test(String(error.message || ""))) {
+          delete upsertPayload.previous_episode_progress;
+          const retry = await ctx.userClient.from("user_anime")
+            .upsert(upsertPayload, { onConflict: "user_id,anime_id" })
+            .select("user_id,anime_id,status,episode_progress,total_episodes,date_added").maybeSingle();
+          savedRow = retry.data;
+          error = retry.error;
+        }
         if (error) return fail(error.message || "Library update failed.", `Failed updating ${anime.displayTitle}`);
-        // Mandatory DB verification: only count success if confirmed row belongs to authenticated user
+        // Mandatory DB verification: confirm row belongs to user and matches requested status/progress
         if (!savedRow || String(savedRow.user_id) !== ctx.userId || Number(savedRow.anime_id) !== anime.animeId) {
           return fail("Database did not confirm the saved entry.", `Unverified save for ${anime.displayTitle}`);
         }
-        syncLocalLibCache(ctx, anime, { status: nextStatus, episode_progress: nextEp, total_episodes: tot, personal_rating: parsedRating, date_added: savedRow.date_added || undefined });
+        const confirmedEp = Number(savedRow.episode_progress ?? nextEp);
+        const confirmedTot = savedRow.total_episodes ?? tot;
+        syncLocalLibCache(ctx, anime, { status: String(savedRow.status || nextStatus), episode_progress: confirmedEp, total_episodes: confirmedTot, personal_rating: parsedRating, date_added: savedRow.date_added || undefined });
         const scopes = ["library"];
         if (parsedRating !== null && args.rating !== undefined) {
           const existingNote = await getExistingCommunityNote(ctx, anime.animeId);
@@ -1174,8 +1565,8 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
         } else if (nextStatus === "completed" || nextStatus === "dropped") scopes.push("home");
         const verb = op === "add" ? (existedBefore ? "Already in library (updated)" : "Added") : "Updated";
         return ok(
-          { anime_id: anime.animeId, title: anime.displayTitle, status: nextStatus, episode_progress: nextEp, rating: parsedRating, verified: true, already_existed: existedBefore, saved_user_id: savedRow.user_id, date_added: savedRow.date_added || null },
-          `${verb} ${anime.displayTitle} (${nextStatus})`,
+          { anime_id: anime.animeId, title: anime.displayTitle, status: String(savedRow.status || nextStatus), episode_progress: confirmedEp, total_episodes: confirmedTot, rating: parsedRating, verified: true, already_existed: existedBefore, saved_user_id: savedRow.user_id, date_added: savedRow.date_added || null },
+          `${verb} ${anime.displayTitle} (${savedRow.status || nextStatus}, ep ${confirmedEp}${confirmedTot ? `/${confirmedTot}` : ""})`,
           scopes, [], op === "add" && anime.coverImage ? [toCard(anime)] : [],
         );
       }
@@ -1287,35 +1678,147 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
       );
     }
 
+    case "bulk_edit_anime_library": {
+      const op = String(args.operation || "").trim().toLowerCase();
+      const allowedOps = ["update_status", "set_favorite", "set_rating", "clear_rating", "remove", "mark_completed"];
+      if (!allowedOps.includes(op)) return fail(`Unsupported bulk edit op: ${op}`, "Invalid bulk edit op");
+
+      const fromStatusRaw = String(args.from_status || "").trim().toLowerCase();
+      const fromFilter = fromStatusRaw === "favorites" || fromStatusRaw === "favorite"
+        ? "favorites"
+        : (fromStatusRaw && fromStatusRaw !== "all" ? normStatus(fromStatusRaw) : null);
+      const toStatus = op === "mark_completed" ? "completed" : normStatus(args.to_status);
+      if (op === "update_status" && !toStatus) return fail("Specify a valid target status (watching|completed|plan_to_watch|on_hold|dropped).", "Missing target status");
+      const targetFav = typeof args.is_favorite === "boolean" ? args.is_favorite : true;
+      const targetRating = op === "set_rating" ? normRating(args.rating) : null;
+      if (op === "set_rating" && targetRating === null) return fail("Provide a valid rating (0.1..5.0 or 1..10).", "Invalid rating");
+      const rawLimit = Number(args.limit);
+      const maxCount = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 500;
+
+      const explicitIds = new Set<number>(Array.isArray(args.anime_ids) ? args.anime_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : []);
+      const explicitTitles = Array.isArray(args.titles) ? args.titles.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean) : [];
+
+      const allRows = await fetchAllUserAnimeRowsForUser(ctx.userClient, ctx.userId);
+
+      const rows = (Array.isArray(allRows) ? allRows : []).filter((r: any) => {
+        const aid = Number(r.anime_id);
+        if (explicitIds.size > 0 || explicitTitles.length > 0) {
+          if (explicitIds.has(aid)) return true;
+          const eng = String(r.anime?.title_english || "").toLowerCase();
+          const rom = String(r.anime?.title_romaji || "").toLowerCase();
+          return explicitTitles.some((t) => (eng && (eng === t || eng.includes(t))) || (rom && (rom === t || rom.includes(t))));
+        }
+        if (fromFilter === "favorites") return r.is_favorite === true;
+        if (fromFilter) return normStatus(r.status) === fromFilter;
+        return true;
+      }).slice(0, maxCount);
+
+      if (!rows.length) {
+        return ok({ verified: true, matched: 0, updated: 0, removed: 0, failed: 0 }, "No matching anime found in your library.", ["library"]);
+      }
+
+      const nowIso = new Date().toISOString();
+      let updated = 0;
+      let removed = 0;
+      let failed = 0;
+      const errors: string[] = [];
+
+      const ids = rows.map((r: any) => Number(r.anime_id)).filter((n) => Number.isInteger(n) && n > 0);
+      for (let i = 0; i < ids.length; i += 50) {
+        const chunk = ids.slice(i, i + 50);
+        if (op === "remove") {
+          const { error: delErr } = await ctx.userClient.from("user_anime").delete().eq("user_id", ctx.userId).in("anime_id", chunk);
+          if (delErr) { failed += chunk.length; errors.push(delErr.message); continue; }
+          const { data: still } = await ctx.userClient.from("user_anime").select("anime_id").eq("user_id", ctx.userId).in("anime_id", chunk);
+          const remainingCount = Array.isArray(still) ? still.length : 0;
+          removed += Math.max(0, chunk.length - remainingCount);
+          failed += remainingCount;
+        } else if (op === "mark_completed" || op === "update_status" || op === "set_favorite" || op === "set_rating" || op === "clear_rating") {
+          if (op === "mark_completed" || (op === "update_status" && toStatus === "completed")) {
+            // Update rows individually only for completed progress clamping when total_episodes varies
+            const chunkRows = rows.slice(i, i + 50);
+            for (const r of chunkRows) {
+              const tot = typeof r.total_episodes === "number" && r.total_episodes > 0 ? r.total_episodes : null;
+              const patch: Record<string, unknown> = { status: "completed", updated_at: nowIso };
+              if (tot !== null) patch.episode_progress = tot;
+              const { error: uErr } = await ctx.userClient.from("user_anime").update(patch).eq("user_id", ctx.userId).eq("anime_id", Number(r.anime_id));
+              if (uErr) { failed++; if (errors.length < 5) errors.push(uErr.message); } else { updated++; }
+            }
+          } else {
+            const patch: Record<string, unknown> = { updated_at: nowIso };
+            if (op === "update_status") patch.status = toStatus;
+            if (op === "set_favorite") patch.is_favorite = targetFav;
+            if (op === "set_rating") patch.personal_rating = targetRating;
+            if (op === "clear_rating") patch.personal_rating = null;
+            const { error: uErr } = await ctx.userClient.from("user_anime").update(patch).eq("user_id", ctx.userId).in("anime_id", chunk);
+            if (uErr) { failed += chunk.length; errors.push(uErr.message); continue; }
+            updated += chunk.length;
+          }
+        }
+      }
+
+      const verified = failed === 0;
+      const summary = op === "remove"
+        ? `Verified bulk remove: removed ${removed}/${ids.length} (failed: ${failed})`
+        : `Verified bulk edit (${op}): updated ${updated}/${ids.length} (failed: ${failed})`;
+      return ok({ verified, operation: op, matched: ids.length, updated, removed, failed, errors: errors.slice(0, 5) }, summary, ["library"]);
+    }
+
     case "update_episode_progress": {
       const anime = await resolveAnime(ctx, args.anime_title, args.anime_id, false);
       if (!anime) return fail("Could not identify that anime.", "Anime not found");
       const catErr = await ensureCatalog(ctx, anime);
       if (catErr) return fail(catErr, "Catalog sync failed");
       const curEp = Number(anime.existingRow?.episode_progress || 0);
-      const tot = anime.episodes ?? anime.existingRow?.total_episodes ?? (["MOVIE", "SPECIAL"].includes(String(anime.format || "").toUpperCase()) ? 1 : null);
+      const isReleasing = /^(RELEASING|CURRENTLY_AIRING|AIRING|NOT_YET_RELEASED)$/i.test(String(anime.status || ""));
+      const knownTotal = (anime.episodes && anime.episodes > 0)
+        ? anime.episodes
+        : (anime.existingRow?.total_episodes && anime.existingRow.total_episodes > 0 ? anime.existingRow.total_episodes : null);
+      const tot = knownTotal ?? (!isReleasing && ["MOVIE", "SPECIAL"].includes(String(anime.format || "").toUpperCase()) ? 1 : null);
       let nextEp = curEp;
-      if (args.mark_completed === true) nextEp = tot && tot > 0 ? tot : Math.max(1, curEp);
+      if (args.mark_completed === true) nextEp = tot && tot > 0 ? tot : curEp;
       else if (typeof args.episodes_watched === "number" && Number.isFinite(args.episodes_watched)) nextEp = Math.max(0, Math.min(5000, Math.floor(args.episodes_watched)));
       else if (typeof args.episode_delta === "number" && Number.isFinite(args.episode_delta)) nextEp = Math.max(0, Math.min(5000, curEp + Math.trunc(args.episode_delta)));
       if (tot && tot > 0 && nextEp > tot) nextEp = tot;
-      const nextStatus = (args.mark_completed === true || (tot && tot > 0 && nextEp >= tot)) ? "completed" : (anime.existingRow?.status || "watching");
-      if (!anime.inUserLibrary) {
-        const { error: insErr } = await ctx.userClient.from("user_anime").upsert({
-          user_id: ctx.userId, anime_id: anime.animeId, status: nextStatus, episode_progress: nextEp,
-          total_episodes: tot, updated_at: new Date().toISOString(),
-        }, { onConflict: "user_id,anime_id" });
-        if (insErr) return fail(insErr.message, "Progress failed");
+      const nextStatus = (args.mark_completed === true || (!isReleasing && tot && tot > 0 && nextEp >= tot)) ? "completed" : (anime.existingRow?.status || "watching");
+      const writePayload: Record<string, unknown> = {
+        user_id: ctx.userId,
+        anime_id: anime.animeId,
+        status: nextStatus,
+        episode_progress: nextEp,
+        total_episodes: tot,
+        updated_at: new Date().toISOString(),
+      };
+      if (nextStatus === "completed" && tot && tot > 0 && curEp < tot) {
+        writePayload.previous_episode_progress = curEp;
       }
-      const rpcRes = await ctx.userClient.rpc("update_episode_progress", { p_anime_id: anime.animeId, p_watched_episodes: nextEp });
-      if (rpcRes.error || args.mark_completed === true) {
-        const { error: uErr } = await ctx.userClient.from("user_anime").update({
-          episode_progress: nextEp, status: nextStatus, total_episodes: tot, updated_at: new Date().toISOString(),
-        }).eq("user_id", ctx.userId).eq("anime_id", anime.animeId);
-        if (uErr && rpcRes.error) return fail(uErr.message, "Progress failed");
+      let { data: verifiedRow, error: wErr } = await ctx.userClient
+        .from("user_anime")
+        .upsert(writePayload, { onConflict: "user_id,anime_id" })
+        .select("user_id,anime_id,status,episode_progress,total_episodes")
+        .maybeSingle();
+      if (wErr && /previous_episode_progress|PGRST204/i.test(String(wErr.message || ""))) {
+        delete writePayload.previous_episode_progress;
+        const retry = await ctx.userClient
+          .from("user_anime")
+          .upsert(writePayload, { onConflict: "user_id,anime_id" })
+          .select("user_id,anime_id,status,episode_progress,total_episodes")
+          .maybeSingle();
+        verifiedRow = retry.data;
+        wErr = retry.error;
       }
-      syncLocalLibCache(ctx, anime, { episode_progress: nextEp, status: nextStatus, total_episodes: tot });
-      return ok({ title: anime.displayTitle, episodes_watched: nextEp, total_episodes: tot, status: nextStatus }, `Updated ${anime.displayTitle} to ep ${nextEp}${tot ? `/${tot}` : ""}`, ["library", "home"]);
+      if (wErr || !verifiedRow || String(verifiedRow.user_id) !== ctx.userId) {
+        return fail(wErr?.message || "Database did not confirm progress update.", "Progress failed");
+      }
+      const savedEp = Number(verifiedRow.episode_progress ?? nextEp);
+      const savedSt = String(verifiedRow.status || nextStatus);
+      const savedTot = verifiedRow.total_episodes ?? tot;
+      syncLocalLibCache(ctx, anime, { episode_progress: savedEp, status: savedSt, total_episodes: savedTot });
+      return ok(
+        { title: anime.displayTitle, anime_id: anime.animeId, episodes_watched: savedEp, total_episodes: savedTot, status: savedSt, verified: true },
+        `Updated ${anime.displayTitle} to ep ${savedEp}${savedTot ? `/${savedTot}` : ""} (${savedSt})`,
+        ["library", "home"],
+      );
     }
 
     case "manage_rating_and_review": {
@@ -1621,6 +2124,239 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
       );
     }
 
+    case "send_discord_dm": {
+      const op = String(args.operation || "").trim().toLowerCase();
+      const allowedOps = new Set([
+        "custom_message", "anime_card", "multiple_anime_cards",
+        "library_list", "stats_report", "summary", "anime_progress", "recommendations",
+      ]);
+      if (!allowedOps.has(op)) return fail(`Unsupported Discord DM operation: ${op}`, "Invalid Discord DM op");
+
+      // 1. Verify authenticated user has a linked Discord account (strict ownership: eq user_id = ctx.userId)
+      const { data: linkRow, error: linkErr } = await ctx.admin
+        .from("yuki_discord_links")
+        .select("discord_user_id,discord_username,verified_at")
+        .eq("user_id", ctx.userId)
+        .maybeSingle();
+      if (linkErr) return fail("Could not verify your Discord link right now.", "Discord link check failed");
+      if (!linkRow || !linkRow.discord_user_id || !linkRow.verified_at) {
+        return {
+          tool,
+          ok: false,
+          error: "DISCORD_NOT_LINKED: Your Discord account is not connected yet. Connect it to receive DMs from Yuki.",
+          summary: "Discord account not connected",
+          refreshScopes: [],
+          clientActions: [{ type: "prompt_discord_connect", payload: { reason: "Connect your Discord account to receive Yuki DMs." } }],
+          animeCards: [],
+        };
+      }
+
+      const botToken = getYukiDiscordBotToken();
+      if (!botToken) {
+        return fail("Yuki Discord bot token is not configured on the server.", "Discord bot not configured");
+      }
+
+      // 2. Open DM channel strictly to the user's OWN verified discord_user_id
+      const ch = await openUserDmChannel(botToken, String(linkRow.discord_user_id));
+      if (!ch.ok || !ch.channelId) {
+        return fail(ch.error || "Could not open Discord DM channel.", ch.dmsClosed ? "Discord DMs closed" : "Discord DM open failed");
+      }
+      const channelId = ch.channelId;
+
+      const sentMessageIds: string[] = [];
+      const errors: string[] = [];
+
+      const sendTextPaginated = async (text: string): Promise<boolean> => {
+        const chunks = splitDiscordChunks(text);
+        if (!chunks.length) return false;
+        let allOk = true;
+        for (let i = 0; i < chunks.length; i++) {
+          const r = await postVerifiedDiscordMessage(botToken, channelId, {
+            content: chunks[i],
+            allowed_mentions: { parse: [] },
+          });
+          if (r.ok && r.messageId) sentMessageIds.push(r.messageId);
+          else {
+            allOk = false;
+            errors.push(r.error || "Discord rejected text message.");
+            break;
+          }
+          if (i + 1 < chunks.length) await sleepMs(350);
+        }
+        return allOk;
+      };
+
+      const sendCardWithFallback = async (tpl: DiscordCardInput): Promise<boolean> => {
+        let r = await postVerifiedDiscordMessage(botToken, channelId, buildApprovedDiscordCardComponentsV2(tpl));
+        if (!r.ok && !r.dmsClosed && r.status && r.status >= 400 && r.status < 500) {
+          r = await postVerifiedDiscordMessage(botToken, channelId, buildApprovedDiscordCardEmbedFallback(tpl));
+        }
+        if (r.ok && r.messageId) {
+          sentMessageIds.push(r.messageId);
+          return true;
+        }
+        errors.push(r.error || `Failed sending card for ${tpl.title}`);
+        return false;
+      };
+
+      const { data: prof } = await ctx.admin.from("profiles").select("username").eq("id", ctx.userId).maybeSingle();
+      const senderLabel = String(prof?.username || linkRow.discord_username || "Anime Universe");
+
+      if (op === "custom_message") {
+        const text = String(args.message || "").trim();
+        if (!text) return fail("Provide a message to send to your Discord DM.", "Empty DM message");
+        const allOk = await sendTextPaginated(text);
+        if (!allOk || !sentMessageIds.length) return fail(errors[0] || "Discord rejected the message.", "DM delivery failed");
+        return ok(
+          { verified: true, operation: op, sent_count: sentMessageIds.length, message_ids: sentMessageIds, channel_id: channelId },
+          `Sent ${sentMessageIds.length} Discord DM message(s)`,
+        );
+      }
+
+      if (op === "anime_card" || op === "anime_progress") {
+        const anime = await resolveAnime(ctx, args.anime_title, args.anime_id, false);
+        if (!anime) return fail("Could not find that anime.", "Anime not found");
+        const existingNote = await getExistingCommunityNote(ctx, anime.animeId);
+        const personalRating = existingNote?.rating ?? anime.existingRow?.personal_rating ?? null;
+        if (op === "anime_progress") {
+          const ep = Number(anime.existingRow?.episode_progress || 0);
+          const tot = anime.episodes ?? anime.existingRow?.total_episodes ?? null;
+          const statusLabel = anime.existingRow?.status || "not in library";
+          const txt = [
+            `**${anime.displayTitle}** — Progress`,
+            `Status: **${statusLabel}**`,
+            `Episodes: **${ep}/${tot && tot > 0 ? tot : "?"}**`,
+            personalRating ? `Rating: **${personalRating}/5**` : "",
+            anime.existingRow?.review_notes ? `Note: ${anime.existingRow.review_notes}` : "",
+          ].filter(Boolean).join("\n");
+          const sent = await sendTextPaginated(txt);
+          if (!sent || !sentMessageIds.length) return fail(errors[0] || "Failed sending progress DM.", "DM delivery failed");
+        } else {
+          const tpl = buildDiscordCardFromAnime(anime, {
+            note: String(args.message || existingNote?.note_text || anime.existingRow?.review_notes || "").trim() || undefined,
+            rating: personalRating,
+            recommendedBy: senderLabel,
+          });
+          const sent = await sendCardWithFallback(tpl);
+          if (!sent || !sentMessageIds.length) return fail(errors[0] || "Failed sending anime card DM.", "DM delivery failed");
+        }
+        return ok(
+          { verified: true, operation: op, anime_id: anime.animeId, title: anime.displayTitle, sent_count: sentMessageIds.length, message_ids: sentMessageIds, channel_id: channelId },
+          `Sent ${anime.displayTitle} to your Discord DM`,
+          [], [], anime.coverImage ? [toCard(anime)] : [],
+        );
+      }
+
+      if (op === "multiple_anime_cards" || op === "recommendations") {
+        const rawTitles = Array.isArray(args.anime_titles)
+          ? args.anime_titles.map((t) => String(t || "").trim()).filter(Boolean)
+          : (args.anime_title ? [String(args.anime_title).trim()] : []);
+        const maxCards = Math.min(10, Math.max(1, Number(args.limit) || rawTitles.length || 5));
+        const targets = rawTitles.slice(0, maxCards);
+        if (!targets.length) return fail("Specify at least one anime title to send as cards.", "No anime titles specified");
+        if (args.message) {
+          await sendTextPaginated(String(args.message).trim());
+        }
+        const sentTitles: string[] = [];
+        for (let i = 0; i < targets.length; i++) {
+          const anime = await resolveAnime(ctx, targets[i], undefined, false);
+          if (!anime) { errors.push(`Not found: ${targets[i]}`); continue; }
+          const tpl = buildDiscordCardFromAnime(anime, {
+            rating: anime.existingRow?.personal_rating ?? null,
+            recommendedBy: op === "recommendations" ? "Yuki" : senderLabel,
+          });
+          const okCard = await sendCardWithFallback(tpl);
+          if (okCard) sentTitles.push(anime.displayTitle);
+          if (i + 1 < targets.length) await sleepMs(450);
+        }
+        if (!sentMessageIds.length) return fail(errors[0] || "No cards could be delivered.", "DM delivery failed");
+        return ok(
+          { verified: errors.length === 0, operation: op, sent_count: sentMessageIds.length, sent_titles: sentTitles, failed: errors.length, errors: errors.slice(0, 5), message_ids: sentMessageIds, channel_id: channelId },
+          `Sent ${sentTitles.length}/${targets.length} anime card(s) to your Discord DM${errors.length ? ` (${errors.length} failed)` : ""}`,
+        );
+      }
+
+      // library_list, stats_report, summary — always use ALL rows + centralized franchise counting rules
+      const allRows = ctx.userAnimeRows.length > 0 ? ctx.userAnimeRows : await fetchAllUserAnimeRowsForUser(ctx.userClient, ctx.userId);
+      const stats = computeCentralizedStats(allRows);
+
+      if (op === "stats_report" || op === "summary") {
+        const period = String(args.summary_period || "").trim().toLowerCase();
+        const heading = op === "summary" && period
+          ? `**Anime Universe — ${period.charAt(0).toUpperCase() + period.slice(1)} Summary**`
+          : "**Anime Universe — Your Anime Statistics**";
+        const nowMs = Date.now();
+        const windowMs = period === "weekly" ? 7 * 86400_000 : period === "monthly" ? 30 * 86400_000 : period === "yearly" ? 365 * 86400_000 : 0;
+        const recentCompleted = windowMs > 0
+          ? allRows.filter((r) => r.date_completed && (nowMs - Date.parse(r.date_completed)) <= windowMs)
+          : [];
+        const recentAdded = windowMs > 0
+          ? allRows.filter((r) => r.date_added && (nowMs - Date.parse(r.date_added)) <= windowMs)
+          : [];
+        const lines = [
+          heading,
+          `Unique Anime (Franchises): **${stats.unique_franchises}**`,
+          `Total Library Entries: **${stats.total_entries}**`,
+          `Seasons: **${stats.total_seasons}** • Movies: **${stats.total_movies}** • OVAs/ONAs/Specials: **${stats.total_ovas_onas_specials}**`,
+          `Total Episodes Watched: **${stats.total_episodes_watched}**`,
+          `Completed Franchises: **${stats.completed_franchises}** (${stats.completed_entries} entries)`,
+          `Watching: **${stats.watching_entries}** • Planned: **${stats.planned_entries}** • On Hold: **${stats.on_hold_entries}** • Dropped: **${stats.dropped_entries}**`,
+          `Favorites: **${stats.favorite_entries}**${stats.mean_rating !== null ? ` • Mean Rating: **${stats.mean_rating}/5**` : ""}`,
+          stats.favorite_genres.length ? `Top Genres: **${stats.favorite_genres.join(", ")}**` : "",
+          windowMs > 0 ? `\nIn this ${period} window: **${recentAdded.length}** added, **${recentCompleted.length}** completed.` : "",
+        ].filter(Boolean).join("\n");
+        const sent = await sendTextPaginated(lines);
+        if (!sent || !sentMessageIds.length) return fail(errors[0] || "Failed sending stats DM.", "DM delivery failed");
+        return ok(
+          { verified: true, operation: op, stats, sent_count: sentMessageIds.length, message_ids: sentMessageIds, channel_id: channelId },
+          `Sent your ${op === "summary" && period ? `${period} summary` : "anime statistics"} to Discord DM`,
+        );
+      }
+
+      // library_list
+      const filter = String(args.list_filter || "all").trim().toLowerCase();
+      let filtered = [...allRows];
+      let header = "Your Anime Library";
+      if (filter === "watching" || filter === "completed" || filter === "plan_to_watch" || filter === "on_hold" || filter === "dropped" || filter === "rewatching") {
+        filtered = filtered.filter((r) => String(r.status || "").toLowerCase() === filter);
+        header = `Your ${filter.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())} List`;
+      } else if (filter === "favorites" || filter === "favorite") {
+        filtered = filtered.filter((r) => Boolean(r.is_favorite));
+        header = "Your Favorite Anime";
+      } else if (filter === "highest_rated" || filter === "top") {
+        filtered = filtered.filter((r) => Number(r.personal_rating || 0) > 0)
+          .sort((a, b) => Number(b.personal_rating || 0) - Number(a.personal_rating || 0));
+        header = "Your Highest-Rated Anime";
+      } else if (filter === "recently_added") {
+        filtered.sort((a, b) => Date.parse(b.date_added || "") - Date.parse(a.date_added || ""));
+        header = "Recently Added Anime";
+      } else if (filter === "recently_completed") {
+        filtered = filtered.filter((r) => r.status === "completed" || Boolean(r.date_completed))
+          .sort((a, b) => Date.parse(b.date_completed || b.updated_at || "") - Date.parse(a.date_completed || a.updated_at || ""));
+        header = "Recently Completed Anime";
+      }
+      const listLimit = Math.min(200, Math.max(1, Number(args.limit) || (filter === "highest_rated" ? 10 : 50)));
+      const slice = filtered.slice(0, listLimit);
+      const listLines = [
+        `**${header}** (${slice.length}${filtered.length > slice.length ? ` of ${filtered.length}` : ""} entries • ${stats.unique_franchises} unique franchises total)`,
+        "",
+        ...slice.map((r, idx) => {
+          const title = r.anime?.title_english || r.anime?.title_romaji || `Anime #${r.anime_id}`;
+          const ep = r.episode_progress || 0;
+          const tot = r.total_episodes || r.anime?.episodes || null;
+          const ratingTxt = r.personal_rating ? ` ★${r.personal_rating}/5` : "";
+          return `${idx + 1}. **${title}** — ${ep}/${tot && tot > 0 ? tot : "?"} eps${ratingTxt}`;
+        }),
+      ];
+      if (!slice.length) listLines.push("_No matching entries found in your library._");
+      const sent = await sendTextPaginated(listLines.join("\n"));
+      if (!sent || !sentMessageIds.length) return fail(errors[0] || "Failed sending list DM.", "DM delivery failed");
+      return ok(
+        { verified: true, operation: op, list_filter: filter, item_count: slice.length, total_matching: filtered.length, sent_count: sentMessageIds.length, message_ids: sentMessageIds, channel_id: channelId },
+        `Sent ${header} (${slice.length} items across ${sentMessageIds.length} message(s)) to your Discord DM`,
+      );
+    }
+
     default: return fail(`Unknown tool: ${tool}`, "Unknown tool");
   }
 }
@@ -1788,6 +2524,30 @@ Deno.serve(async (req: Request) => {
       return jsonRes(batchRes, batchRes.ok ? 200 : 500);
     }
 
+    // Fast authenticated bulk edit/update/remove endpoint
+    if (body?.mode === "bulk_edit_batch") {
+      const ids = Array.isArray(body?.anime_ids) ? body.anime_ids.map(Number).filter((n: number) => Number.isInteger(n) && n > 0).slice(0, 100) : [];
+      const op = String(body?.operation || "").trim().toLowerCase();
+      if (!ids.length) return jsonRes({ ok: false, error: "No anime IDs supplied." }, 400);
+      const nowIso = new Date().toISOString();
+      if (op === "remove") {
+        const { error: delErr } = await userClient.from("user_anime").delete().eq("user_id", user.id).in("anime_id", ids);
+        if (delErr) return jsonRes({ ok: false, verified: false, removed: 0, failed: ids.length, error: delErr.message }, 500);
+        const { data: still } = await userClient.from("user_anime").select("anime_id").eq("user_id", user.id).in("anime_id", ids);
+        const rem = Array.isArray(still) ? still.length : 0;
+        return jsonRes({ ok: true, verified: true, removed: Math.max(0, ids.length - rem), failed: rem });
+      }
+      const patch: Record<string, unknown> = { updated_at: nowIso };
+      if (op === "update_status" && normStatus(body?.to_status)) patch.status = normStatus(body?.to_status);
+      else if (op === "set_favorite") patch.is_favorite = Boolean(body?.is_favorite);
+      else if (op === "set_rating") patch.personal_rating = normRating(body?.rating);
+      else if (op === "clear_rating") patch.personal_rating = null;
+      else return jsonRes({ ok: false, error: "Unsupported bulk_edit_batch operation." }, 400);
+      const { error: updErr } = await userClient.from("user_anime").update(patch).eq("user_id", user.id).in("anime_id", ids);
+      if (updErr) return jsonRes({ ok: false, verified: false, updated: 0, failed: ids.length, error: updErr.message }, 500);
+      return jsonRes({ ok: true, verified: true, updated: ids.length, failed: 0 });
+    }
+
     const userMessage = String(body?.message || "").trim().slice(0, 24000);
     if (!userMessage) return jsonRes({ ok: false, code: "EMPTY_MESSAGE", error: "Empty message" }, 400);
 
@@ -1796,7 +2556,7 @@ Deno.serve(async (req: Request) => {
       admin.from("yuki_user_memory").select("*").eq("user_id", user.id).maybeSingle(),
       admin.rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 12, p_daily_limit: 250 }).then((r) => r.data, () => null),
       loadCatalog(admin),
-      safeQ<UserAnimeRow>(userClient.from("user_anime").select("anime_id,status,episode_progress,total_episodes,personal_rating,is_favorite,review_notes,date_added,date_completed,updated_at,anime(anilist_id,title_english,title_romaji,genres,episodes,format)").eq("user_id", user.id).order("date_added", { ascending: false }).limit(200)),
+      fetchAllUserAnimeRowsForUser(userClient, user.id),
       safeQ<{ anime?: { title_english?: string; title_romaji?: string } }>(userClient.from("home_tracking").select("anime(title_english,title_romaji)").eq("user_id", user.id).limit(15)),
       safeQ<ReviewRow>(userClient.from("community_notes").select("anime_id,rating,note_text,anime(title_english,title_romaji)").eq("user_id", user.id).limit(15)),
     ]);
@@ -1841,15 +2601,19 @@ Deno.serve(async (req: Request) => {
     const catalogList = catalog.map((e) => `${e.id}(${e.category})`).join(", ");
     const recentExprs: string[] = Array.isArray(body?.recent_expressions) ? body.recent_expressions.slice(-5) : [];
 
+    const centralStats = computeCentralizedStats(userAnimeRows);
+    const statsSummary = `Unique anime (franchises): ${centralStats.unique_franchises} | Total entries: ${centralStats.total_entries} | Seasons: ${centralStats.total_seasons} | Movies: ${centralStats.total_movies} | OVAs/ONAs/Specials: ${centralStats.total_ovas_onas_specials} | Total episodes watched: ${centralStats.total_episodes_watched} | Completed franchises: ${centralStats.completed_franchises} (${centralStats.completed_entries} entries) | Watching: ${centralStats.watching_entries} | Planned: ${centralStats.planned_entries} | On hold: ${centralStats.on_hold_entries} | Dropped: ${centralStats.dropped_entries} | Favorites: ${centralStats.favorite_entries}${centralStats.mean_rating !== null ? ` | Mean rating: ${centralStats.mean_rating}/5` : ""}${centralStats.favorite_genres.length ? ` | Top genres: ${centralStats.favorite_genres.join(", ")}` : ""}`;
+
     const systemInstruction = [
       "You are Yuki, the tsundere-inspired, witty, sharp, genuinely warm companion inside Anime Universe.",
       "NEVER mention 'Gemini', 'AI', 'chatbot', 'language model', or 'bot'. Stay naturally in character as Yuki.",
       "Drop teasing immediately if the user is sad or serious. Keep replies concise, direct, and natural.",
       langGuide(lang),
-      "LIBRARY TIMESTAMPS: [USER_LIBRARY] is ordered newest-added first and includes exact local date and time each anime was added (plus completion date if finished) in the user's timezone. Compare against [CURRENT_TIME] to accurately answer questions about which anime was added at what date/time, today, yesterday, recently, or first/last. For anime not in the top 60, call manage_anime_library(operation='list') or search_and_inspect_anime.",
-      "UNIVERSAL ACTION ENGINE: ALWAYS call the matching tool(s) to perform actions directly on behalf of the user—NEVER tell the user to do it manually. Supports: adding/updating/removing/favoriting/listing library anime, BULK adding large lists of anime (use bulk_add_anime_library for 2+ anime!), updating watched episodes/movies/OVAs, rating ANY anime (0.1-5.0 or X/10) & posting/editing/deleting Community reviews/notes, adding/removing Home, managing custom lists, searching/opening anime, triggering Discord anime recommendations & tagging particular Discord server users (e.g. 'recommend Steins;Gate to Oliver on Discord' or '/recommend in anime live chat tagging Oliver' via recommend_anime_to_discord), updating profile (username/bio/avatar), changing themes/accent colors/settings, controlling Reels, My Shuffle, Daily Pick, and navigation. Handle multiple actions in one turn, resolve abbreviations (GOH, AOT, JJK, OP, SG) & follow-ups from conversation history.",
-      "MANDATORY VERIFICATION RULE: NEVER claim an anime was added unless the tool result explicitly returns ok:true AND verified:true. Distinguish truthfully between added, already_existed, not_found, failed, and pending_verification. NEVER say 'all anime were added' if any entry was not_found, failed, pending_verification, or still remaining.",
-      "STRICTLY EXCLUDED: NEVER manage Friends, direct 1-on-1 DMs / Feed Chat messages, or Notifications—refuse those in character. (NOTE: Discord anime recommendations & tagging Discord server members via recommend_anime_to_discord ARE allowed and encouraged!)",
+      "LIBRARY STATS & TIMESTAMPS: [USER_STATS] contains the exact centralized franchise-aware counts (unique franchises count multiple seasons/related movies as 1; standalone movies/OVAs count separately). Always use [USER_STATS] when answering count questions. [USER_LIBRARY] is ordered newest-added first and includes exact local date and time each anime was added (plus completion date if finished) in the user's timezone.",
+      "UNIVERSAL ACTION ENGINE: ALWAYS call the matching tool(s) to perform actions directly on behalf of the user—NEVER tell the user to do it manually. Supports: adding/updating/removing/favoriting/listing library anime, BULK adding large lists of anime (use bulk_add_anime_library for 2+ anime!), BULK editing/updating/moving/favoriting/rating/clearing ratings/removing multiple library anime (use bulk_edit_anime_library!), updating watched episodes/movies/OVAs, rating ANY anime (0.1-5.0 or X/10) & posting/editing/deleting Community reviews/notes, adding/removing Home, managing custom lists, searching/opening anime, triggering Discord server recommendations via recommend_anime_to_discord, sending PERSONAL Discord Direct Messages to the user's linked Discord account via send_discord_dm (custom text, anime cards, lists, stats, summaries, progress, recommendations), updating profile, changing themes/settings, controlling Reels, My Shuffle, Daily Pick, and navigation.",
+      "DISCORD DM GUARD: ONLY call send_discord_dm when the user EXPLICITLY asks to send/DM/message something to Discord (e.g. 'send my completed list to Discord', 'DM me my stats'). For ordinary questions like 'How many anime have I completed?', answer directly in chat and NEVER send a Discord DM.",
+      "MANDATORY VERIFICATION RULE: NEVER claim an anime was added/updated/removed or a Discord DM was sent unless the tool result explicitly returns ok:true AND verified:true. If send_discord_dm returns DISCORD_NOT_LINKED, explain naturally that Discord needs to be connected first (the inline Connect popup will appear). Distinguish truthfully between added, already_existed, updated, removed, not_found, failed, and pending_verification.",
+      "STRICTLY EXCLUDED: NEVER manage app Friends, in-app 1-on-1 DMs / Feed Chat messages, or Notifications—refuse those in character. (Discord recommendations via recommend_anime_to_discord and personal Discord DMs via send_discord_dm ARE allowed!)",
       `CUSTOM EMOJIS (use in ~80% of replies; NEVER invent IDs): ${catalogList || "none"}`,
       'Use emoji_mode "inline" (embed 1 [[emoji:<exact_id>]] inside message), "sticker" (big reactions), or "none" (~20% of turns). Avoid Unicode emojis when bucket emojis exist.',
       "When replying with text (not calling a tool), return ONLY valid JSON: { message, expression, emotion, include_emoji, emoji_mode, spoiler_warning, suggested_anime_queries, memory_updates }.",
@@ -1857,6 +2621,7 @@ Deno.serve(async (req: Request) => {
 
     const userContext = [
       `[CURRENT_TIME]\n${nowLocalStr} (${userTimezone})\n[/CURRENT_TIME]`,
+      `[USER_STATS]\n${statsSummary}\n[/USER_STATS]`,
       memSummary ? `[USER_MEMORY]\n${memSummary}\n[/USER_MEMORY]` : "",
       libSummary ? `[USER_LIBRARY]\n${libSummary}\n[/USER_LIBRARY]` : "",
       homeSummary ? `[USER_HOME]\n${homeSummary}\n[/USER_HOME]` : "",

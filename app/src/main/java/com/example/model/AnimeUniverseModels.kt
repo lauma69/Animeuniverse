@@ -823,6 +823,123 @@ object ProgressRules {
         return EpisodeInputValidation.Valid(parsed)
     }
 
+    data class CompletionResolution(
+        val effectiveStatus: WatchStatus,
+        val finalProgress: Int,
+        val previousProgressToStore: Int?
+    )
+
+    /**
+     * Synchronizes completion status and episode progress:
+     * - When transitioning into COMPLETED (or explicitly marking COMPLETED) and totalEpisodes > 0,
+     *   auto-sets progress to totalEpisodes and preserves previous episode progress for undo.
+     * - Never invents a total for ongoing or unknown-count anime.
+     * - When undoing COMPLETED back to an active status without an explicit different episode change,
+     *   restores previousEpisodeProgress if present and lower than totalEpisodes.
+     */
+    fun resolveCompletionProgress(
+        previousStatus: WatchStatus?,
+        previousWatched: Int,
+        storedPreviousProgress: Int?,
+        requestedStatus: WatchStatus,
+        requestedProgress: Int?,
+        officialStatus: String?,
+        totalEpisodes: Int?
+    ): CompletionResolution {
+        val knownTotal = totalEpisodes?.takeIf { it > 0 }
+        val baseProgress = clampEpisodeProgress(requestedProgress ?: previousWatched, knownTotal)
+
+        val undoingCompleted = previousStatus == WatchStatus.COMPLETED &&
+            requestedStatus != WatchStatus.COMPLETED &&
+            requestedStatus != WatchStatus.DROPPED
+        if (undoingCompleted) {
+            val userExplicitlyPickedDifferentEp = requestedProgress != null &&
+                requestedProgress != previousWatched &&
+                (knownTotal == null || requestedProgress < knownTotal)
+            if (userExplicitlyPickedDifferentEp) {
+                return CompletionResolution(
+                    effectiveStatus = requestedStatus,
+                    finalProgress = baseProgress,
+                    previousProgressToStore = null
+                )
+            }
+            if (storedPreviousProgress != null && (knownTotal == null || storedPreviousProgress < knownTotal)) {
+                return CompletionResolution(
+                    effectiveStatus = requestedStatus,
+                    finalProgress = clampEpisodeProgress(storedPreviousProgress, knownTotal),
+                    previousProgressToStore = null
+                )
+            }
+            return CompletionResolution(
+                effectiveStatus = requestedStatus,
+                finalProgress = baseProgress,
+                previousProgressToStore = null
+            )
+        }
+
+        val autoComplete = requestedStatus != WatchStatus.DROPPED &&
+            shouldAutoComplete(officialStatus, knownTotal, baseProgress)
+        val effectiveStatus = if (autoComplete) WatchStatus.COMPLETED else requestedStatus
+        val transitioningToCompleted = effectiveStatus == WatchStatus.COMPLETED && previousStatus != WatchStatus.COMPLETED
+
+        if (transitioningToCompleted) {
+            if (knownTotal != null) {
+                val savedPrev = if (previousWatched in 0 until knownTotal) previousWatched else storedPreviousProgress
+                return CompletionResolution(
+                    effectiveStatus = WatchStatus.COMPLETED,
+                    finalProgress = knownTotal,
+                    previousProgressToStore = savedPrev
+                )
+            }
+            return CompletionResolution(
+                effectiveStatus = WatchStatus.COMPLETED,
+                finalProgress = baseProgress,
+                previousProgressToStore = storedPreviousProgress
+            )
+        }
+
+        if (undoingCompleted) {
+            val userExplicitlyPickedDifferentEp = requestedProgress != null &&
+                requestedProgress != previousWatched &&
+                (knownTotal == null || requestedProgress < knownTotal)
+            if (userExplicitlyPickedDifferentEp) {
+                return CompletionResolution(
+                    effectiveStatus = effectiveStatus,
+                    finalProgress = baseProgress,
+                    previousProgressToStore = null
+                )
+            }
+            if (storedPreviousProgress != null && (knownTotal == null || storedPreviousProgress < knownTotal)) {
+                return CompletionResolution(
+                    effectiveStatus = effectiveStatus,
+                    finalProgress = clampEpisodeProgress(storedPreviousProgress, knownTotal),
+                    previousProgressToStore = null
+                )
+            }
+            return CompletionResolution(
+                effectiveStatus = effectiveStatus,
+                finalProgress = baseProgress,
+                previousProgressToStore = null
+            )
+        }
+
+        // Already completed: keep progress at knownTotal if user didn't explicitly lower it
+        if (effectiveStatus == WatchStatus.COMPLETED && knownTotal != null && baseProgress < knownTotal && (requestedProgress == null || requestedProgress == previousWatched)) {
+            val savedPrev = if (previousWatched in 0 until knownTotal) previousWatched else storedPreviousProgress
+            return CompletionResolution(
+                effectiveStatus = WatchStatus.COMPLETED,
+                finalProgress = knownTotal,
+                previousProgressToStore = savedPrev
+            )
+        }
+
+        return CompletionResolution(
+            effectiveStatus = effectiveStatus,
+            finalProgress = baseProgress,
+            previousProgressToStore = if (effectiveStatus == WatchStatus.COMPLETED) storedPreviousProgress else null
+        )
+    }
+
     /**
      * Enforces episode progress bounds: never negative, and never exceeds totalEpisodes when known (> 0).
      */

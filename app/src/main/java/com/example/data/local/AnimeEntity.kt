@@ -48,6 +48,9 @@ data class AnimeEntity(
     val isWatched: Boolean = false,
     val lastWatchedTime: Long? = null,
     val userNotes: String? = null,
+    val previousEpisodeProgress: Int? = null,
+    val franchiseId: Int? = null,
+    val parentAnimeId: Int? = null,
     val lastCachedAt: Long = System.currentTimeMillis()
 ) {
     val completionPercentage: Float?

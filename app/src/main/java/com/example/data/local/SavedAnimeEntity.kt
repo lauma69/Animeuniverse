@@ -44,6 +44,9 @@ data class SavedAnimeEntity(
     val isWatched: Boolean = false,
     val lastWatchedTime: Long? = null,
     val userNotes: String? = null,
+    val previousEpisodeProgress: Int? = null,
+    val franchiseId: Int? = null,
+    val parentAnimeId: Int? = null,
     val savedAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
@@ -94,6 +97,9 @@ fun AnimeEntity.toSavedAnimeEntity(existingSavedAt: Long? = null): SavedAnimeEnt
         isWatched = isWatched,
         lastWatchedTime = lastWatchedTime,
         userNotes = userNotes,
+        previousEpisodeProgress = previousEpisodeProgress,
+        franchiseId = franchiseId,
+        parentAnimeId = parentAnimeId,
         savedAt = existingSavedAt ?: now,
         updatedAt = now
     )
@@ -139,6 +145,9 @@ fun SavedAnimeEntity.toAnimeEntity(): AnimeEntity {
         isWatched = isWatched,
         lastWatchedTime = lastWatchedTime,
         userNotes = userNotes,
+        previousEpisodeProgress = previousEpisodeProgress,
+        franchiseId = franchiseId,
+        parentAnimeId = parentAnimeId,
         lastCachedAt = updatedAt
     )
 }

@@ -137,7 +137,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     @Volatile
     private var activeOwnerKey: String? = null
-    private val dirtyPendingSyncIds = mutableSetOf<Int>()
+    private val dirtyPendingSyncIds: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private var snapshotPersistJob: Job? = null
 
     // App Preferences (DataStore)
     val preferences: StateFlow<AppPreferencesState> = preferencesRepo.preferencesFlow
@@ -771,6 +772,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         ownerVaultStore.saveOwnerVault(key, items, deletedIds)
     }
 
+    private fun scheduleOwnerVaultSnapshotPersist() {
+        snapshotPersistJob?.cancel()
+        snapshotPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(250L)
+            persistCurrentOwnerVaultSnapshot()
+        }
+    }
+
     private suspend fun switchToOwnerVault(targetOwnerKey: String) {
         val currentKey = activeOwnerKey ?: ownerVaultStore.getLastActiveOwnerKey()
         if (currentKey != null && currentKey != targetOwnerKey) {
@@ -801,8 +810,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun syncDisplayedCatalogPersonalFlags() {
-        val trackedById = watchlist.value.associateBy { it.id }
+    private fun syncDisplayedCatalogPersonalFlags(overrides: Map<Int, AnimeEntity?> = emptyMap()) {
+        val trackedById = watchlist.value.associateBy { it.id }.toMutableMap<Int, AnimeEntity?>()
+        overrides.forEach { (id, entity) ->
+            if (entity != null && entity.inWatchlist) {
+                trackedById[id] = entity
+            } else {
+                trackedById.remove(id)
+            }
+        }
         fun clearFlags(entity: AnimeEntity): AnimeEntity {
             val mine = trackedById[entity.id]
             return if (mine != null) {
@@ -2857,63 +2873,67 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             val saved = repository.addToWatchlist(anime, status, addToHome = addToHome)
-            syncSingleEntryToCloud(saved)
-            val session = _authSession.value
-            if (session != null && saved.inHome) {
-                supabaseDb.addToHome(session, saved)
-            }
-            syncDisplayedCatalogPersonalFlags()
-            val syncText = if (session != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(saved.id to saved))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
-                title = "Added • $syncText",
+                title = "Added • Saved",
                 subtitle = "${saved.displayTitle} (${saved.watchStatusEnum.label})",
                 animeId = saved.id
             )
             _userMessage.value = "Added ${saved.displayTitle} to ${saved.watchStatusEnum.label}."
+            scheduleOwnerVaultSnapshotPersist()
+            val session = _authSession.value ?: return@launch
+            dirtyPendingSyncIds.add(saved.id)
+            viewModelScope.launch(Dispatchers.IO) {
+                val ok = supabaseDb.upsertUserAnimeEntry(session, saved).isSuccess
+                if (saved.inHome) {
+                    val homeOk = supabaseDb.addToHome(session, saved).isSuccess
+                    if (ok && homeOk) dirtyPendingSyncIds.remove(saved.id)
+                } else if (ok) {
+                    dirtyPendingSyncIds.remove(saved.id)
+                }
+            }
         }
     }
 
     fun addToHome(anime: AnimeEntity) {
         viewModelScope.launch {
             val saved = repository.addToHome(anime)
-            val session = _authSession.value
-            if (session != null) {
-                dirtyPendingSyncIds.add(saved.id)
-                supabaseDb.addToHome(session, saved).onSuccess {
-                    dirtyPendingSyncIds.remove(saved.id)
-                }
-            }
-            persistCurrentOwnerVaultSnapshot()
-            syncDisplayedCatalogPersonalFlags()
-            val syncText = if (session != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(saved.id to saved))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
-                title = "Added to Home • $syncText",
+                title = "Added to Home",
                 subtitle = saved.displayTitle,
                 animeId = saved.id
             )
             _userMessage.value = "Added ${saved.displayTitle} to Home tracking."
+            scheduleOwnerVaultSnapshotPersist()
+            val session = _authSession.value ?: return@launch
+            dirtyPendingSyncIds.add(saved.id)
+            viewModelScope.launch(Dispatchers.IO) {
+                supabaseDb.addToHome(session, saved).onSuccess {
+                    dirtyPendingSyncIds.remove(saved.id)
+                }
+            }
         }
     }
 
     fun removeFromHome(animeId: Int) {
         viewModelScope.launch {
             val updated = repository.removeFromHomeOnly(animeId) ?: return@launch
-            val session = _authSession.value
-            if (session != null) {
-                dirtyPendingSyncIds.add(animeId)
-                supabaseDb.removeFromHome(session, animeId).onSuccess {
-                    dirtyPendingSyncIds.remove(animeId)
-                }
-            }
-            persistCurrentOwnerVaultSnapshot()
-            syncDisplayedCatalogPersonalFlags()
-            val syncText = if (session != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(animeId to updated))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
-                title = "Removed from Home • $syncText",
+                title = "Removed from Home",
                 subtitle = "${updated.displayTitle} kept in Library",
                 animeId = updated.id
             )
             _userMessage.value = "Removed ${updated.displayTitle} from Home. Kept in Library."
+            scheduleOwnerVaultSnapshotPersist()
+            val session = _authSession.value ?: return@launch
+            dirtyPendingSyncIds.add(animeId)
+            viewModelScope.launch(Dispatchers.IO) {
+                supabaseDb.removeFromHome(session, animeId).onSuccess {
+                    dirtyPendingSyncIds.remove(animeId)
+                }
+            }
         }
     }
 
@@ -2923,18 +2943,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             val prevEpisode = before.watchedEpisodeCount
             val prevStatus = before.watchStatusEnum
             val updated = repository.incrementEpisode(animeId) ?: return@launch
-            syncSingleEntryToCloud(updated)
-            val session = _authSession.value
-            if (session != null && before.inHome && !updated.inHome) {
-                supabaseDb.removeFromHome(session, updated.id)
-            }
-            val syncText = if (session != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(updated.id to updated))
             val autoCompleted = prevStatus != WatchStatus.COMPLETED && updated.watchStatusEnum == WatchStatus.COMPLETED
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
                 title = if (autoCompleted) {
-                    "Completed • $syncText"
+                    "Completed"
                 } else {
-                    "Ep ${updated.watchedEpisodeCount} Logged • $syncText"
+                    "Ep ${updated.watchedEpisodeCount} Logged"
                 },
                 subtitle = if (autoCompleted) "${updated.displayTitle} moved to Library" else updated.displayTitle,
                 animeId = updated.id,
@@ -2946,6 +2961,19 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 "Completed ${updated.displayTitle}! Removed from Home and kept in Library."
             } else {
                 "${updated.displayTitle}: Ep ${updated.watchedEpisodeCount}"
+            }
+            scheduleOwnerVaultSnapshotPersist()
+            val session = _authSession.value ?: return@launch
+            val removedFromHome = before.inHome && !updated.inHome
+            dirtyPendingSyncIds.add(updated.id)
+            viewModelScope.launch(Dispatchers.IO) {
+                val ok = supabaseDb.upsertUserAnimeEntry(session, updated).isSuccess
+                if (removedFromHome) {
+                    val homeOk = supabaseDb.removeFromHome(session, updated.id).isSuccess
+                    if (ok && homeOk) dirtyPendingSyncIds.remove(updated.id)
+                } else if (ok) {
+                    dirtyPendingSyncIds.remove(updated.id)
+                }
             }
         }
     }
@@ -2965,16 +2993,16 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 notes = before.userNotes,
                 isFavorite = before.isFavorite
             ) ?: return@launch
-            syncSingleEntryToCloud(updated)
-            val syncText = if (_authSession.value != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(updated.id to updated))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
-                title = "Ep ${updated.watchedEpisodeCount} Logged • $syncText",
+                title = "Ep ${updated.watchedEpisodeCount} Logged",
                 subtitle = updated.displayTitle,
                 animeId = updated.id,
                 previousEpisode = prevEpisode,
                 previousStatus = prevStatus,
                 canUndo = true
             )
+            syncSingleEntryToCloudAsync(updated)
         }
     }
 
@@ -3100,13 +3128,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 notes = notes,
                 isFavorite = isFavorite
             ) ?: return@launch
-            syncSingleEntryToCloud(updated)
-            val session = _authSession.value
-            if (session != null && before?.inHome == true && !updated.inHome) {
-                supabaseDb.removeFromHome(session, updated.id)
-            }
-            syncDisplayedCatalogPersonalFlags()
-            val syncText = if (session != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(updated.id to updated))
             val hadPreviousScore = (before?.userScore ?: 0) > 0
             val newStars = StarRatingUtils.score100ToStars(updated.userScore)
             val ratingBanner = when {
@@ -3120,7 +3142,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             }
             _ratingFeedbackMessage.value = ratingBanner
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
-                title = "$ratingBanner • $syncText",
+                title = ratingBanner,
                 subtitle = "${updated.displayTitle} (S${updated.effectiveSeasonNumber} • ${updated.watchStatusEnum.label})",
                 animeId = updated.id
             )
@@ -3128,6 +3150,19 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 updated.watchStatusEnum == WatchStatus.DROPPED && before?.inHome == true ->
                     "Marked ${updated.displayTitle} as Dropped. Removed from Home and preserved in Library."
                 else -> ratingBanner
+            }
+            scheduleOwnerVaultSnapshotPersist()
+            val session = _authSession.value ?: return@launch
+            val removedFromHome = before?.inHome == true && !updated.inHome
+            dirtyPendingSyncIds.add(updated.id)
+            viewModelScope.launch(Dispatchers.IO) {
+                val ok = supabaseDb.upsertUserAnimeEntry(session, updated).isSuccess
+                if (removedFromHome) {
+                    val homeOk = supabaseDb.removeFromHome(session, updated.id).isSuccess
+                    if (ok && homeOk) dirtyPendingSyncIds.remove(updated.id)
+                } else if (ok) {
+                    dirtyPendingSyncIds.remove(updated.id)
+                }
             }
         }
     }
@@ -3143,49 +3178,61 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 seasonNumber = seasonNumber,
                 resetEpisodes = resetEpisodes
             ) ?: return@launch
-            syncSingleEntryToCloud(updated)
-            val syncText = if (_authSession.value != null) "Synced" else "Saved"
+            syncDisplayedCatalogPersonalFlags(mapOf(updated.id to updated))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
-                title = "Season ${updated.effectiveSeasonNumber} • $syncText",
+                title = "Season ${updated.effectiveSeasonNumber}",
                 subtitle = if (resetEpisodes) "${updated.displayTitle} • Ready for Ep 1" else updated.displayTitle,
                 animeId = updated.id
             )
+            syncSingleEntryToCloudAsync(updated)
         }
     }
 
     fun toggleFavorite(animeId: Int, isFavorite: Boolean) {
         viewModelScope.launch {
             val updated = repository.toggleFavorite(animeId, isFavorite) ?: return@launch
-            syncSingleEntryToCloud(updated)
+            syncDisplayedCatalogPersonalFlags(mapOf(updated.id to updated))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
                 title = if (isFavorite) "Favorited" else "Removed Favorite",
                 subtitle = updated.displayTitle,
                 animeId = updated.id
             )
+            syncSingleEntryToCloudAsync(updated)
         }
     }
 
     fun removeFromWatchlist(animeId: Int) {
         viewModelScope.launch {
             repository.removeFromWatchlist(animeId)
-            _searchResults.value = _searchResults.value.map { item ->
-                if (item.id == animeId) {
-                    item.copy(inHome = false, inWatchlist = false, isWishlist = false, isPinned = false, isWatched = false, userStatus = null)
-                } else item
-            }
-            val session = _authSession.value
-            if (session != null) {
-                dirtyPendingSyncIds.remove(animeId)
-                supabaseDb.removeFromHome(session, animeId)
-                supabaseDb.deleteUserAnimeEntry(session, animeId)
-            }
-            persistCurrentOwnerVaultSnapshot()
+            syncDisplayedCatalogPersonalFlags(mapOf(animeId to null))
             _dynamicIslandFeedback.value = DynamicIslandFeedback(
                 title = "Removed from List",
                 subtitle = "Watchlist entry cleared",
                 animeId = animeId
             )
             _userMessage.value = "Removed from My List. Community notes remain preserved."
+            scheduleOwnerVaultSnapshotPersist()
+            val session = _authSession.value ?: return@launch
+            dirtyPendingSyncIds.remove(animeId)
+            viewModelScope.launch(Dispatchers.IO) {
+                coroutineScope {
+                    val homeJob = async { supabaseDb.removeFromHome(session, animeId) }
+                    val entryJob = async { supabaseDb.deleteUserAnimeEntry(session, animeId) }
+                    homeJob.await()
+                    entryJob.await()
+                }
+            }
+        }
+    }
+
+    private fun syncSingleEntryToCloudAsync(entity: AnimeEntity) {
+        scheduleOwnerVaultSnapshotPersist()
+        val session = _authSession.value ?: return
+        dirtyPendingSyncIds.add(entity.id)
+        viewModelScope.launch(Dispatchers.IO) {
+            supabaseDb.upsertUserAnimeEntry(session, entity).onSuccess {
+                dirtyPendingSyncIds.remove(entity.id)
+            }
         }
     }
 
@@ -3380,15 +3427,16 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addAnimeToCollection(collectionId: String, anime: AnimeEntity) {
         val session = _authSession.value ?: return
-        viewModelScope.launch {
-            supabaseDb.addAnimeToCollection(session, collectionId, anime).onSuccess {
-                _collections.value = _collections.value.map { col ->
-                    if (col.id == collectionId && !col.animeIds.contains(anime.id)) {
-                        col.copy(animeIds = col.animeIds + anime.id)
-                    } else col
-                }
-                _userMessage.value = "Added to collection."
-            }.onFailure { err ->
+        val previousCollections = _collections.value
+        _collections.value = previousCollections.map { col ->
+            if (col.id == collectionId && !col.animeIds.contains(anime.id)) {
+                col.copy(animeIds = col.animeIds + anime.id)
+            } else col
+        }
+        _userMessage.value = "Added to collection."
+        viewModelScope.launch(Dispatchers.IO) {
+            supabaseDb.addAnimeToCollection(session, collectionId, anime).onFailure { err ->
+                _collections.value = previousCollections
                 _userMessage.value = ErrorSanitizer.sanitize(err, "Failed to add to collection.")
             }
         }
@@ -3420,11 +3468,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeAnimeFromCollection(collectionId: String, animeId: Int) {
         val session = _authSession.value ?: return
-        viewModelScope.launch {
-            supabaseDb.removeAnimeFromCollection(session, collectionId, animeId).onSuccess {
-                _collections.value = _collections.value.map { col ->
-                    if (col.id == collectionId) col.copy(animeIds = col.animeIds.filterNot { it == animeId }) else col
-                }
+        val previousCollections = _collections.value
+        _collections.value = previousCollections.map { col ->
+            if (col.id == collectionId) col.copy(animeIds = col.animeIds.filterNot { it == animeId }) else col
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            supabaseDb.removeAnimeFromCollection(session, collectionId, animeId).onFailure { err ->
+                _collections.value = previousCollections
+                _userMessage.value = ErrorSanitizer.sanitize(err, "Failed to remove from collection.")
             }
         }
     }
@@ -5126,6 +5177,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val bulkEdit = com.example.service.YukiBulkEditor.parseBulkEditRequest(clean)
+        if (bulkEdit != null) {
+            runYukiBulkEditFlow(bulkEdit, isConfirmed = clean.contains("confirm", ignoreCase = true))
+            return
+        }
+
         val requestToken = yukiRequestSeq.incrementAndGet()
         val isOnline = yukiService.isNetworkConnected()
         _isYukiSending.value = isOnline
@@ -5356,6 +5413,80 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     YukiEmotionCategory.ANNOYED,
                     persist = true
                 )
+            } finally {
+                isYukiBulkRunning = false
+                _isYukiSending.value = false
+            }
+        }
+    }
+
+    private fun runYukiBulkEditFlow(
+        spec: com.example.service.YukiBulkEditSpec,
+        isConfirmed: Boolean
+    ) {
+        if (spec.requiresConfirmAll && !isConfirmed) {
+            val warnMsg = YukiChatMessage(
+                id = "y_bedit_confirm_${System.currentTimeMillis()}",
+                isUser = false,
+                text = "W-Whoa, hold on! That would delete your ENTIRE library! If you're really sure, say \"confirm delete all anime\"—or tell me a specific category like \"remove all dropped anime\".",
+                emotion = YukiEmotionCategory.SURPRISED
+            )
+            val next = (_yukiMessages.value + warnMsg).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
+            return
+        }
+        val session = _authSession.value
+        if (session == null || !com.example.config.AppConfig.isSupabaseConfigured) {
+            val errMsg = YukiChatMessage(
+                id = "y_bedit_auth_${System.currentTimeMillis()}",
+                isUser = false,
+                text = "Sign in first so I can safely bulk edit your cloud library!",
+                emotion = YukiEmotionCategory.ANNOYED,
+                isError = true
+            )
+            val next = (_yukiMessages.value + errMsg).takeLast(40)
+            _yukiMessages.value = next
+            yukiService.persistMessages(next)
+            return
+        }
+        if (isYukiBulkRunning) return
+        val msgId = "y_bedit_${System.currentTimeMillis()}"
+        fun updateBubble(text: String, emotion: YukiEmotionCategory, persist: Boolean = false) {
+            val cur = _yukiMessages.value
+            val idx = cur.indexOfFirst { it.id == msgId }
+            val resolvedUrl = yukiService.resolveExpressionUrl(null, emotion, _yukiExpressions.value)
+            val msg = YukiChatMessage(
+                id = msgId,
+                isUser = false,
+                text = text,
+                expressionId = emotion.key,
+                expressionUrl = resolvedUrl,
+                showExpression = false,
+                emotion = emotion
+            )
+            val next = if (idx >= 0) cur.toMutableList().apply { set(idx, msg) } else (cur + msg).takeLast(40)
+            _yukiMessages.value = next
+            if (persist) yukiService.persistMessages(next)
+        }
+        isYukiBulkRunning = true
+        _isYukiSending.value = true
+        viewModelScope.launch {
+            try {
+                updateBubble("Checking matching anime in your library...", YukiEmotionCategory.THINKING)
+                val res = com.example.service.YukiBulkEditor.executeBulkEdit(
+                    session = session,
+                    spec = spec,
+                    onProgress = { note -> updateBubble(note, YukiEmotionCategory.THINKING) }
+                )
+                val emo = if (res.failed > 0 || !res.ok) YukiEmotionCategory.ANNOYED else YukiEmotionCategory.CELEBRATING
+                _yukiCurrentEmotion.value = emo
+                updateBubble(com.example.service.YukiBulkEditor.formatResult(res, spec), emo, persist = true)
+                if (res.updated > 0 || res.removed > 0) {
+                    triggerSilentCloudSync()
+                }
+            } catch (e: Exception) {
+                updateBubble("Bulk edit hit an unexpected error: ${e.message ?: "Unknown error"}", YukiEmotionCategory.ANNOYED, persist = true)
             } finally {
                 isYukiBulkRunning = false
                 _isYukiSending.value = false

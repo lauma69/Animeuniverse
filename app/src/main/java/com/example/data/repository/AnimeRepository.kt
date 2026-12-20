@@ -344,19 +344,23 @@ class AnimeRepository(
         explicitInHome: Boolean? = null
     ): AnimeEntity? = withContext(Dispatchers.IO) {
         val existing = getAnimeByIdSync(animeId) ?: return@withContext null
-        val clampedProgress = ProgressRules.clampEpisodeProgress(
-            episodeProgress ?: existing.watchedEpisodeCount,
-            existing.totalEpisodes
-        )
         val clampedSeason = seasonNumber?.let { SeasonRules.clampSeason(it) } ?: existing.effectiveSeasonNumber
-        val autoComplete = status != WatchStatus.DROPPED &&
-            ProgressRules.shouldAutoComplete(existing.status, existing.totalEpisodes, clampedProgress)
-        val effectiveStatus = if (autoComplete) WatchStatus.COMPLETED else status
-        val finalProgress = if (episodeProgress == null && effectiveStatus == WatchStatus.COMPLETED && (existing.totalEpisodes ?: 0) > 0) {
-            existing.totalEpisodes!!
+        val previousStatus = if (existing.inWatchlist || !existing.userStatus.isNullOrBlank()) {
+            existing.watchStatusEnum
         } else {
-            clampedProgress
+            null
         }
+        val resolution = ProgressRules.resolveCompletionProgress(
+            previousStatus = previousStatus,
+            previousWatched = existing.watchedEpisodeCount,
+            storedPreviousProgress = existing.previousEpisodeProgress,
+            requestedStatus = status,
+            requestedProgress = episodeProgress,
+            officialStatus = existing.status,
+            totalEpisodes = existing.totalEpisodes
+        )
+        val effectiveStatus = resolution.effectiveStatus
+        val finalProgress = resolution.finalProgress
         val autoRemoveFromHome = ProgressRules.shouldRemoveFromHome(
             watchStatus = effectiveStatus,
             officialStatus = existing.status,
@@ -376,6 +380,7 @@ class AnimeRepository(
             isFavorite = isFavorite ?: existing.isFavorite,
             userStatus = effectiveStatus.dbValue,
             watchedEpisodeCount = finalProgress,
+            previousEpisodeProgress = resolution.previousProgressToStore,
             userSeason = clampedSeason,
             userScore = score ?: existing.userScore,
             userNotes = notes ?: existing.userNotes,
@@ -682,7 +687,10 @@ class AnimeRepository(
                     isPinned = existing.isPinned || saved.isPinned,
                     userStatus = existing.userStatus ?: saved.userStatus,
                     userScore = existing.userScore ?: saved.userScore,
-                    userNotes = existing.userNotes ?: saved.userNotes
+                    userNotes = existing.userNotes ?: saved.userNotes,
+                    previousEpisodeProgress = existing.previousEpisodeProgress ?: saved.previousEpisodeProgress,
+                    franchiseId = existing.franchiseId ?: saved.franchiseId,
+                    parentAnimeId = existing.parentAnimeId ?: saved.parentAnimeId
                 )
             } else {
                 saved.toAnimeEntity()

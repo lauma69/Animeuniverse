@@ -165,11 +165,11 @@ fun ProfileScreen(
     androidx.compose.runtime.LaunchedEffect(profile?.id, userXp) {
         viewModel.checkAndNotifyCustomizationUnlock(profile?.id, userXp)
     }
-    val watchedAnimeCount = remember(watchlist) { watchlist.count { it.watchedEpisodeCount >= 1 } }
-    val meanScore = remember(watchlist) {
-        val scored = watchlist.mapNotNull { it.userScore?.takeIf { s -> s > 0 } }
-        if (scored.isEmpty()) "—" else {
-            val avgStars = StarRatingUtils.score100ToStars(scored.average().toInt())
+    val libraryStats = remember(watchlist) { com.example.model.LibraryStatsCalculator.calculate(watchlist) }
+    val meanScore = remember(libraryStats.meanRating100) {
+        val avg = libraryStats.meanRating100
+        if (avg == null) "—" else {
+            val avgStars = StarRatingUtils.score100ToStars(avg)
             "★ ${StarRatingUtils.formatStars(avgStars)}"
         }
     }
@@ -360,16 +360,24 @@ fun ProfileScreen(
                     }
                 }
 
-                // 4-Tile Editorial Stats Grid
+                // 4-Tile Editorial Stats Grid (powered by centralized LibraryStatsCalculator)
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ProfileStatTile("XP", userXp.toString(), Modifier.weight(1f))
-                        ProfileStatTile("WATCHED", watchedAnimeCount.toString(), Modifier.weight(1f))
-                        ProfileStatTile("SAVED", watchlist.size.toString(), Modifier.weight(1f))
-                        ProfileStatTile("MEAN", meanScore, Modifier.weight(1f))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ProfileStatTile("XP", userXp.toString(), Modifier.weight(1f))
+                            ProfileStatTile("ANIME", libraryStats.uniqueFranchises.toString(), Modifier.weight(1f))
+                            ProfileStatTile("COMPLETED", libraryStats.completedFranchises.toString(), Modifier.weight(1f))
+                            ProfileStatTile("MEAN", meanScore, Modifier.weight(1f))
+                        }
+                        Text(
+                            text = "${libraryStats.totalEntries} entries • ${libraryStats.totalSeasons} seasons • ${libraryStats.totalMovies} movies • ${libraryStats.totalEpisodesWatched} eps",
+                            fontSize = 11.sp,
+                            color = colors.textMuted,
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
+                        )
                     }
                 }
 

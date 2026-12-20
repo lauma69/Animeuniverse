@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -67,13 +69,22 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.AnimeEntity
+import com.example.model.ExploreAnimeEntry
+import com.example.model.ExploreHubSnapshot
+import com.example.model.ExploreSection
 import com.example.model.WatchStatus
 import com.example.model.WatchlistLayoutMode
+import com.example.service.ExploreDataService
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
@@ -297,6 +308,8 @@ fun DiscoverScreen(
     val preferences by viewModel.preferences.collectAsState()
     val watchlist by viewModel.watchlist.collectAsState()
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val savedIds = remember(watchlist) { watchlist.map { it.id }.toSet() }
     var showFilterSheet by remember { mutableStateOf(false) }
     var contextAnime by remember { mutableStateOf<AnimeEntity?>(null) }
@@ -305,6 +318,85 @@ fun DiscoverScreen(
     val curYear = remember { Year.now().value }
     val activeSectionTitle = remember(filterState, curSeason, curYear) {
         DISCOVERY_SECTIONS.firstOrNull { it.isActive(filterState, curSeason, curYear) }?.label ?: "Catalog Results"
+    }
+
+    // Explore section state (Catalog preserved as default)
+    var activeExploreSection by remember { mutableStateOf(ExploreSection.CATALOG) }
+    var showExploreMenu by remember { mutableStateOf(false) }
+    var exploreSnapshot by remember { mutableStateOf(ExploreHubSnapshot()) }
+    var exploreLoading by remember { mutableStateOf(false) }
+    var exploreError by remember { mutableStateOf<String?>(null) }
+    var exploreSeason by remember { mutableStateOf(curSeason.ifBlank { "WINTER" }) }
+    var exploreYear by remember { mutableStateOf(curYear.coerceIn(2025, 2027)) }
+    var selectedExploreEntry by remember { mutableStateOf<ExploreAnimeEntry?>(null) }
+    var bookmarkedAnimeIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedAnimeIds(context)) }
+    var bookmarkedNewsIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedNewsIds(context)) }
+    var followedAlertIds by remember { mutableStateOf(ExploreDataService.loadFollowedAlertIds(context)) }
+
+    val loadExploreData: (Boolean, String, Int) -> Unit = remember(preferences.safeModeEnabled) {
+        { force, seasonArg, yearArg ->
+            scope.launch {
+                exploreLoading = true
+                exploreError = null
+                try {
+                    val includeAdult = !preferences.safeModeEnabled
+                    val nextSnap = coroutineScope {
+                        val newsDef = async { ExploreDataService.fetchNews(forceRefresh = force) }
+                        val seasonalDef = async { ExploreDataService.fetchSeasonal(seasonArg, yearArg, includeAdult, forceRefresh = force) }
+                        val upcomingDef = async { ExploreDataService.fetchUpcoming(includeAdult, forceRefresh = force) }
+                        val sequelsDef = async { ExploreDataService.fetchSequels(includeAdult, forceRefresh = force) }
+                        val moviesDef = async { ExploreDataService.fetchMovies(includeAdult, forceRefresh = force) }
+                        val news = newsDef.await()
+                        val seasonal = seasonalDef.await()
+                        val upcoming = upcomingDef.await()
+                        val sequels = sequelsDef.await()
+                        val movies = moviesDef.await()
+                        val dubs = ExploreDataService.fetchDubExplorerEntries(seasonal, upcoming, news)
+                        ExploreHubSnapshot(
+                            news = news,
+                            seasonal = seasonal,
+                            upcoming = upcoming,
+                            sequels = sequels,
+                            movies = movies,
+                            dubs = dubs,
+                            lastUpdatedEpochMs = System.currentTimeMillis(),
+                            seasonalKey = "${seasonArg}_$yearArg"
+                        )
+                    }
+                    exploreSnapshot = nextSnap
+                    if (nextSnap.news.isEmpty() && nextSnap.seasonal.isEmpty()) {
+                        exploreError = "Unable to reach live anime feeds right now."
+                    }
+                } catch (e: Exception) {
+                    exploreError = e.message ?: "Failed to load Explore feed."
+                } finally {
+                    exploreLoading = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(activeExploreSection) {
+        if (activeExploreSection != ExploreSection.CATALOG && exploreSnapshot.lastUpdatedEpochMs == 0L && !exploreLoading) {
+            loadExploreData(false, exploreSeason, exploreYear)
+        }
+    }
+
+    BackHandler(enabled = showExploreMenu || activeExploreSection != ExploreSection.CATALOG) {
+        if (showExploreMenu) showExploreMenu = false
+        else activeExploreSection = ExploreSection.CATALOG
+    }
+
+    val exploreCounts = remember(results.size, exploreSnapshot) {
+        mapOf(
+            ExploreSection.CATALOG to results.size,
+            ExploreSection.NEWS to exploreSnapshot.news.size,
+            ExploreSection.SEASONAL to exploreSnapshot.seasonal.size,
+            ExploreSection.UPCOMING to exploreSnapshot.upcoming.size,
+            ExploreSection.SEQUELS to exploreSnapshot.sequels.size,
+            ExploreSection.MOVIES to exploreSnapshot.movies.size,
+            ExploreSection.DUB_EXPLORER to exploreSnapshot.dubs.size
+        )
     }
 
     val isGrid = preferences.watchlistLayout == WatchlistLayoutMode.GRID
@@ -364,48 +456,72 @@ fun DiscoverScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     ObsidianTopBar(
-                        title = "Discover",
-                        subtitle = "The Global Catalog",
+                        title = if (activeExploreSection == ExploreSection.CATALOG) "Discover" else "Explore",
+                        subtitle = if (activeExploreSection == ExploreSection.CATALOG) "The Global Catalog" else activeExploreSection.label,
                         userProfile = userProfile,
                         onOpenProfile = onNavigateToProfile,
                         actions = {
-                            AppIconButton(
-                                icon = if (preferences.watchlistLayout == WatchlistLayoutMode.GRID) {
-                                    Icons.Filled.ViewList
-                                } else {
-                                    Icons.Filled.GridView
-                                },
-                                contentDescription = "Toggle grid or list view",
-                                onClick = {
-                                    val nextLayout = if (preferences.watchlistLayout == WatchlistLayoutMode.GRID) {
-                                        WatchlistLayoutMode.LIST
+                            if (activeExploreSection == ExploreSection.CATALOG) {
+                                AppIconButton(
+                                    icon = if (preferences.watchlistLayout == WatchlistLayoutMode.GRID) {
+                                        Icons.Filled.ViewList
                                     } else {
-                                        WatchlistLayoutMode.GRID
+                                        Icons.Filled.GridView
+                                    },
+                                    contentDescription = "Toggle grid or list view",
+                                    onClick = {
+                                        val nextLayout = if (preferences.watchlistLayout == WatchlistLayoutMode.GRID) {
+                                            WatchlistLayoutMode.LIST
+                                        } else {
+                                            WatchlistLayoutMode.GRID
+                                        }
+                                        viewModel.setWatchlistLayout(nextLayout)
                                     }
-                                    viewModel.setWatchlistLayout(nextLayout)
-                                }
-                            )
+                                )
 
-                            val totalActiveFilters = filterState.activeFilterCount + if (!preferences.safeModeEnabled) 1 else 0
-                            BadgedBox(
-                                badge = {
-                                    if (totalActiveFilters > 0) {
-                                        Badge(containerColor = colors.accentPrimary, contentColor = colors.onAccentPrimary) {
-                                            Text(totalActiveFilters.toString())
+                                val totalActiveFilters = filterState.activeFilterCount + if (!preferences.safeModeEnabled) 1 else 0
+                                BadgedBox(
+                                    badge = {
+                                        if (totalActiveFilters > 0) {
+                                            Badge(containerColor = colors.accentPrimary, contentColor = colors.onAccentPrimary) {
+                                                Text(totalActiveFilters.toString())
+                                            }
                                         }
                                     }
+                                ) {
+                                    AppIconButton(
+                                        icon = Icons.Filled.FilterList,
+                                        contentDescription = "Open filter tab",
+                                        onClick = { showFilterSheet = !showFilterSheet },
+                                        modifier = Modifier.testTag("discover_filter_button")
+                                    )
                                 }
-                            ) {
-                                AppIconButton(
-                                    icon = Icons.Filled.FilterList,
-                                    contentDescription = "Open filter tab",
-                                    onClick = { showFilterSheet = !showFilterSheet },
-                                    modifier = Modifier.testTag("discover_filter_button")
-                                )
                             }
                         }
                     )
 
+                    ExploreMenuTriggerBar(
+                        activeSection = activeExploreSection,
+                        counts = exploreCounts,
+                        isExpanded = showExploreMenu,
+                        lastUpdatedEpochMs = exploreSnapshot.lastUpdatedEpochMs,
+                        isLoading = exploreLoading,
+                        onToggleMenu = { showExploreMenu = !showExploreMenu },
+                        onRefresh = { loadExploreData(true, exploreSeason, exploreYear) }
+                    )
+
+                    AnimatedVisibility(visible = showExploreMenu) {
+                        ExploreNavMenuPanel(
+                            activeSection = activeExploreSection,
+                            counts = exploreCounts,
+                            onSelectSection = { section ->
+                                activeExploreSection = section
+                                showExploreMenu = false
+                            }
+                        )
+                    }
+
+                    if (activeExploreSection == ExploreSection.CATALOG) {
                     AppSearchField(
                         value = searchQuery,
                         onValueChange = { viewModel.updateSearchQuery(it) },
@@ -523,8 +639,84 @@ fun DiscoverScreen(
                             )
                         }
                     }
+                    } // end Catalog header controls
                 }
 
+                if (activeExploreSection != ExploreSection.CATALOG) {
+                    when (activeExploreSection) {
+                        ExploreSection.NEWS -> ExploreNewsView(
+                            articles = exploreSnapshot.news,
+                            bookmarkedIds = bookmarkedNewsIds,
+                            isLoading = exploreLoading,
+                            errorMessage = exploreError,
+                            onToggleBookmark = { id -> bookmarkedNewsIds = ExploreDataService.toggleBookmarkedNews(context, id) },
+                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                        )
+                        ExploreSection.SEASONAL -> ExploreSeasonalView(
+                            selectedSeason = exploreSeason,
+                            selectedYear = exploreYear,
+                            entries = exploreSnapshot.seasonal,
+                            bookmarkedAnimeIds = bookmarkedAnimeIds,
+                            followedAlertIds = followedAlertIds,
+                            isLoading = exploreLoading,
+                            onChangeSeasonYear = { s, y ->
+                                exploreSeason = s
+                                exploreYear = y
+                                loadExploreData(false, s, y)
+                            },
+                            onOpenDetail = { selectedExploreEntry = it },
+                            onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
+                            onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
+                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                        )
+                        ExploreSection.UPCOMING -> ExploreAnimeListView(
+                            title = "Upcoming Anime",
+                            subtitleTag = "ANNOUNCED • ANILIST",
+                            entries = exploreSnapshot.upcoming,
+                            bookmarkedAnimeIds = bookmarkedAnimeIds,
+                            followedAlertIds = followedAlertIds,
+                            isLoading = exploreLoading,
+                            emptyDescription = "No upcoming releases returned right now.",
+                            onOpenDetail = { selectedExploreEntry = it },
+                            onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
+                            onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
+                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                        )
+                        ExploreSection.SEQUELS -> ExploreAnimeListView(
+                            title = "Confirmed Sequels",
+                            subtitleTag = "VERIFIED PREQUEL EDGE",
+                            entries = exploreSnapshot.sequels,
+                            bookmarkedAnimeIds = bookmarkedAnimeIds,
+                            followedAlertIds = followedAlertIds,
+                            isLoading = exploreLoading,
+                            emptyDescription = "Only anime with verified AniList prequel relations appear here.",
+                            onOpenDetail = { selectedExploreEntry = it },
+                            onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
+                            onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
+                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                        )
+                        ExploreSection.MOVIES -> ExploreAnimeListView(
+                            title = "Anime Movies",
+                            subtitleTag = "THEATRICAL & STREAMING",
+                            entries = exploreSnapshot.movies,
+                            bookmarkedAnimeIds = bookmarkedAnimeIds,
+                            followedAlertIds = followedAlertIds,
+                            isLoading = exploreLoading,
+                            emptyDescription = "No upcoming or releasing anime movies returned right now.",
+                            onOpenDetail = { selectedExploreEntry = it },
+                            onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
+                            onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
+                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                        )
+                        ExploreSection.DUB_EXPLORER -> ExploreDubExplorerView(
+                            dubs = exploreSnapshot.dubs,
+                            isLoading = exploreLoading,
+                            onOpenAnimeById = { animeId -> onSelectAnime(animeId) },
+                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                        )
+                        ExploreSection.CATALOG -> Unit
+                    }
+                } else {
                 PullToRefreshBox(
                     isRefreshing = isSearching && results.isNotEmpty(),
                     onRefresh = { viewModel.performSearch(resetPage = true) },
@@ -682,8 +874,24 @@ fun DiscoverScreen(
                         }
                     }
                 }
+                } // end Catalog content
             }
         }
+    }
+
+    selectedExploreEntry?.let { entry ->
+        ExploreAnimeDetailSheet(
+            entry = entry,
+            isBookmarked = bookmarkedAnimeIds.contains(entry.id),
+            isFollowingAlerts = followedAlertIds.contains(entry.id),
+            onToggleBookmark = { bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, entry.id) },
+            onToggleFollowAlert = { followedAlertIds = ExploreDataService.toggleFollowedAlert(context, entry.id) },
+            onOpenFullProfile = { id ->
+                selectedExploreEntry = null
+                onSelectAnime(id)
+            },
+            onDismiss = { selectedExploreEntry = null }
+        )
     }
 
     // Inline DiscoverFilterTabPanel is rendered at the top of the screen when showFilterSheet is true

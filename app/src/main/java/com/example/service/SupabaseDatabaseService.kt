@@ -97,6 +97,10 @@ class SupabaseDatabaseService {
     private val syncedCatalogHashes = ConcurrentHashMap<Int, Int>()
     @Volatile
     private var supportsUserSeasonColumn = true
+    @Volatile
+    private var supportsPrevEpColumn = true
+    @Volatile
+    private var supportsFranchiseColumns = true
 
     private fun requestBuilder(path: String, token: String): Request.Builder {
         return Request.Builder()
@@ -1296,7 +1300,7 @@ class SupabaseDatabaseService {
         try {
             val genresArr = JSONArray(genresList)
             val studiosArr = JSONArray(studiosList)
-            val payload = JSONObject()
+            fun buildCatalogPayload(includeFranchise: Boolean): JSONObject = JSONObject()
                 .put("anilist_id", anime.id)
                 .put("title_english", anime.titleEnglish ?: JSONObject.NULL)
                 .put("title_romaji", anime.titleRomaji)
@@ -1315,19 +1319,39 @@ class SupabaseDatabaseService {
                 .put("studios", studiosArr)
                 .put("next_airing_at", anime.airingTimeUnix ?: JSONObject.NULL)
                 .put("next_episode_number", anime.nextEpisodeNumber ?: JSONObject.NULL)
-
-            val req = requestBuilder("/rest/v1/anime?on_conflict=anilist_id", session.accessToken)
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    Result.failure(Exception(parsePostgrestError(body, "Failed to sync anime catalog.")))
-                } else {
-                    syncedCatalogHashes[anime.id] = catalogSignature
-                    Result.success(Unit)
+                .apply {
+                    if (includeFranchise) {
+                        if (anime.parentAnimeId != null && anime.parentAnimeId > 0) {
+                            put("parent_anime_id", anime.parentAnimeId)
+                        }
+                        if (anime.franchiseId != null && anime.franchiseId > 0) {
+                            put("franchise_id", anime.franchiseId)
+                        }
+                    }
                 }
+
+            fun executeCatalogUpsert(includeFranchise: Boolean): Pair<Boolean, String> {
+                val req = requestBuilder("/rest/v1/anime?on_conflict=anilist_id", session.accessToken)
+                    .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
+                    .post(buildCatalogPayload(includeFranchise).toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                return client.newCall(req).execute().use { resp ->
+                    resp.isSuccessful to resp.body?.string().orEmpty()
+                }
+            }
+
+            var (ok, body) = executeCatalogUpsert(supportsFranchiseColumns)
+            if (!ok && supportsFranchiseColumns && (body.contains("parent_anime_id", ignoreCase = true) || body.contains("franchise_id", ignoreCase = true) || body.contains("PGRST204"))) {
+                supportsFranchiseColumns = false
+                val retry = executeCatalogUpsert(false)
+                ok = retry.first
+                body = retry.second
+            }
+            if (!ok) {
+                Result.failure(Exception(parsePostgrestError(body, "Failed to sync anime catalog.")))
+            } else {
+                syncedCatalogHashes[anime.id] = catalogSignature
+                Result.success(Unit)
             }
         } catch (e: Exception) {
             Result.failure(Exception(ErrorSanitizer.sanitize(e, "Failed to sync anime catalog.")))
@@ -1342,7 +1366,7 @@ class SupabaseDatabaseService {
             val clampedProgress = com.example.model.ProgressRules.clampEpisodeProgress(anime.watchedEpisodeCount, anime.totalEpisodes)
             val clampedSeason = com.example.model.SeasonRules.clampSeason(anime.effectiveSeasonNumber)
 
-            fun buildPayload(includeSeason: Boolean): JSONObject {
+            fun buildPayload(includeSeason: Boolean, includePrevEp: Boolean): JSONObject {
                 val compactNotes = (anime.userNotes ?: "").trim().take(500)
                 return JSONObject()
                     .put("user_id", session.userId)
@@ -1355,23 +1379,29 @@ class SupabaseDatabaseService {
                     .put("is_favorite", anime.isFavorite)
                     .apply {
                         if (includeSeason) put("user_season", clampedSeason)
+                        if (includePrevEp) put("previous_episode_progress", anime.previousEpisodeProgress ?: JSONObject.NULL)
                     }
             }
 
-            fun executeUpsert(includeSeason: Boolean): Pair<Boolean, String> {
+            fun executeUpsert(includeSeason: Boolean, includePrevEp: Boolean): Pair<Boolean, String> {
                 val req = requestBuilder("/rest/v1/user_anime?on_conflict=user_id,anime_id", session.accessToken)
                     .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                    .post(buildPayload(includeSeason).toString().toRequestBody("application/json".toMediaType()))
+                    .post(buildPayload(includeSeason, includePrevEp).toString().toRequestBody("application/json".toMediaType()))
                     .build()
                 return client.newCall(req).execute().use { resp ->
                     resp.isSuccessful to resp.body?.string().orEmpty()
                 }
             }
 
-            var (ok, body) = executeUpsert(supportsUserSeasonColumn)
-            if (!ok && supportsUserSeasonColumn && (body.contains("user_season", ignoreCase = true) || body.contains("PGRST204"))) {
-                supportsUserSeasonColumn = false
-                val retry = executeUpsert(false)
+            var (ok, body) = executeUpsert(supportsUserSeasonColumn, supportsPrevEpColumn)
+            if (!ok && (supportsUserSeasonColumn || supportsPrevEpColumn) && (body.contains("user_season", ignoreCase = true) || body.contains("previous_episode_progress", ignoreCase = true) || body.contains("PGRST204"))) {
+                if (body.contains("user_season", ignoreCase = true)) supportsUserSeasonColumn = false
+                if (body.contains("previous_episode_progress", ignoreCase = true)) supportsPrevEpColumn = false
+                if (body.contains("PGRST204")) {
+                    supportsUserSeasonColumn = false
+                    supportsPrevEpColumn = false
+                }
+                val retry = executeUpsert(supportsUserSeasonColumn, supportsPrevEpColumn)
                 ok = retry.first
                 body = retry.second
             }
@@ -1579,15 +1609,36 @@ class SupabaseDatabaseService {
             } else {
                 null
             }
-            val compactSelect = "id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,updated_at," +
-                "anime(anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number)"
-            val req = requestBuilder(
-                "/rest/v1/user_anime?user_id=eq.$targetUserId&select=$compactSelect&order=updated_at.desc",
-                session.accessToken
-            ).get().build()
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) return@withContext Result.failure(Exception(parsePostgrestError(body, "Failed to fetch watchlist")))
+            val compactSelectBase = "id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,updated_at"
+            val animeSelectBase = "anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number"
+            fun buildSelect(withPrevEp: Boolean, withFranchise: Boolean): String {
+                val userCols = if (withPrevEp) "$compactSelectBase,previous_episode_progress" else compactSelectBase
+                val animeCols = if (withFranchise) "$animeSelectBase,parent_anime_id,franchise_id" else animeSelectBase
+                return "$userCols,anime($animeCols)"
+            }
+            fun executeFetch(withPrevEp: Boolean, withFranchise: Boolean): Pair<Boolean, String> {
+                val req = requestBuilder(
+                    "/rest/v1/user_anime?user_id=eq.$targetUserId&select=${buildSelect(withPrevEp, withFranchise)}&order=updated_at.desc",
+                    session.accessToken
+                ).get().build()
+                return client.newCall(req).execute().use { resp ->
+                    resp.isSuccessful to resp.body?.string().orEmpty()
+                }
+            }
+            var (fetchOk, body) = executeFetch(supportsPrevEpColumn, supportsFranchiseColumns)
+            if (!fetchOk && (supportsPrevEpColumn || supportsFranchiseColumns) && (body.contains("previous_episode_progress", ignoreCase = true) || body.contains("parent_anime_id", ignoreCase = true) || body.contains("franchise_id", ignoreCase = true) || body.contains("42703"))) {
+                if (body.contains("previous_episode_progress", ignoreCase = true)) supportsPrevEpColumn = false
+                if (body.contains("parent_anime_id", ignoreCase = true) || body.contains("franchise_id", ignoreCase = true)) supportsFranchiseColumns = false
+                if (body.contains("42703")) {
+                    supportsPrevEpColumn = false
+                    supportsFranchiseColumns = false
+                }
+                val retry = executeFetch(supportsPrevEpColumn, supportsFranchiseColumns)
+                fetchOk = retry.first
+                body = retry.second
+            }
+            if (!fetchOk) return@withContext Result.failure(Exception(parsePostgrestError(body, "Failed to fetch watchlist")))
+            run {
                 val arr = JSONArray(body)
                 val items = buildList {
                     for (i in 0 until arr.length()) {
@@ -1648,6 +1699,15 @@ class SupabaseDatabaseService {
                         } else {
                             watchStatus == WatchStatus.WATCHING && !autoRemoveFromHome
                         }
+                        val prevEp = if (row.has("previous_episode_progress") && !row.isNull("previous_episode_progress")) {
+                            row.optInt("previous_episode_progress")
+                        } else null
+                        val parentId = if (a.has("parent_anime_id") && !a.isNull("parent_anime_id")) {
+                            a.optInt("parent_anime_id").takeIf { it > 0 }
+                        } else null
+                        val franchiseIdVal = if (a.has("franchise_id") && !a.isNull("franchise_id")) {
+                            a.optInt("franchise_id").takeIf { it > 0 }
+                        } else null
 
                         add(
                             AnimeEntity(
@@ -1680,7 +1740,10 @@ class SupabaseDatabaseService {
                                 isWishlist = watchStatus == WatchStatus.PLAN_TO_WATCH,
                                 isFavorite = row.optBoolean("is_favorite", false),
                                 isWatched = watchStatus == WatchStatus.COMPLETED,
-                                userNotes = row.optString("review_notes").takeIf { it.isNotBlank() && it != "null" }
+                                userNotes = row.optString("review_notes").takeIf { it.isNotBlank() && it != "null" },
+                                previousEpisodeProgress = prevEp,
+                                franchiseId = franchiseIdVal,
+                                parentAnimeId = parentId
                             )
                         )
                     }
