@@ -916,7 +916,7 @@ fun ExploreDubExplorerView(
                     )
                 }
             }
-            Text("RELEASE STATUS & YEAR", style = MicroUpperLabel, color = colors.textMuted)
+            Text("RELEASE STATUS", style = MicroUpperLabel, color = colors.textMuted)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(DubReleaseStatus.entries) { status ->
                     ExploreFilterPill(
@@ -927,12 +927,43 @@ fun ExploreDubExplorerView(
                         testTagName = "dub_status_${status.id}"
                     )
                 }
+            }
+            Text("YEAR", style = MicroUpperLabel, color = colors.textMuted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(listOf<Int?>(null, 2026, 2027)) { yr ->
                     ExploreFilterPill(
                         label = yr?.toString() ?: "All Years",
                         selected = selectedYear == yr,
                         onClick = { selectedYear = yr },
                         testTagName = "dub_year_${yr ?: "all"}"
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = colors.elevatedSurface.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Dub data © MyDubList (CC BY 4.0)",
+                        fontSize = 11.sp,
+                        color = colors.textSecondary,
+                        modifier = Modifier
+                            .clickable { runCatching { uriHandler.openUri("https://mydublist.com") } }
+                    )
+                    Text(
+                        text = "Report issue",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.accentPrimary,
+                        modifier = Modifier
+                            .clickable { runCatching { uriHandler.openUri("https://github.com/Joelis57/MyDubList/issues/new/choose") } }
                     )
                 }
             }

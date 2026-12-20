@@ -57,12 +57,35 @@ const SEASON_YEARS = [2025, 2026, 2027];
 const STORAGE_KEYS = {
   bookmarkAnime: 'au_explore_bookmark_anime',
   bookmarkNews: 'au_explore_bookmark_news',
-  followAlerts: 'au_explore_follow_alerts'
+  followAlerts: 'au_explore_follow_alerts',
+  newsCache: 'au_explore_news_cache_v2',
+  myDubListCache: 'au_explore_mydublist_v1'
 };
+
+const NEWS_CACHE_TTL_MS = 10 * 60 * 1000;
+const MYDUBLIST_BASE = 'https://raw.githubusercontent.com/Joelis57/MyDubList/main/dubs/counts';
+const MYDUBLIST_HOME = 'https://mydublist.com';
+const MYDUBLIST_ISSUES = 'https://github.com/Joelis57/MyDubList/issues/new/choose';
+const MYDUBLIST_OTHER_LANGS = [
+  { id: 'spanish', label: 'Spanish' },
+  { id: 'german', label: 'German' },
+  { id: 'french', label: 'French' },
+  { id: 'italian', label: 'Italian' },
+  { id: 'portuguese', label: 'Portuguese' },
+  { id: 'korean', label: 'Korean' },
+  { id: 'chinese', label: 'Chinese' },
+  { id: 'tagalog', label: 'Tagalog' },
+  { id: 'arabic', label: 'Arabic' },
+  { id: 'polish', label: 'Polish' },
+  { id: 'russian', label: 'Russian' },
+  { id: 'thai', label: 'Thai' },
+  { id: 'indonesian', label: 'Indonesian' }
+];
 
 const ANILIST_URL = 'https://graphql.anilist.co';
 const ANILIST_MEDIA_FIELDS = `
   id
+  idMal
   title { romaji english }
   coverImage { large extraLarge }
   bannerImage
@@ -82,8 +105,16 @@ const ANILIST_MEDIA_FIELDS = `
   studios(isMain: true) { nodes { name } }
   externalLinks { site url type language }
   relations { edges { relationType node { id title { english romaji } format } } }
-  characters(perPage: 1, sort: ROLE) { edges { voiceActors { languageV2 } } }
+  characters(perPage: 6, sort: ROLE) { edges { voiceActors { languageV2 } } }
 `;
+
+const LIVE_RSS_FEEDS = [
+  { url: 'https://www.animenewsnetwork.com/all/rss.xml?ann-edition=w', source: 'Anime News Network', max: 15 },
+  { url: 'https://news.google.com/rss/search?q=anime+hindi+dub+crunchyroll+OR+netflix&hl=en-IN&gl=IN&ceid=IN:en', source: 'Anime Dub News', max: 10 },
+  { url: 'https://news.google.com/rss/search?q=anime+announcement+season+trailer+when:14d&hl=en-US&gl=US&ceid=US:en', source: 'Anime News', max: 10 },
+  { url: 'https://news.google.com/rss/search?q=anime+tamil+telugu+malayalam+dub&hl=en-IN&gl=IN&ceid=IN:en', source: 'Regional Dub News', max: 10 },
+  { url: 'https://news.google.com/rss/search?q=anime+english+dub+premiere+crunchyroll+OR+netflix+when:60d&hl=en-US&gl=US&ceid=US:en', source: 'English Dub News', max: 10 }
+];
 
 export function isSafeExternalUrl(raw) {
   return /^https?:\/\//i.test(String(raw || '').trim());
@@ -176,7 +207,12 @@ export function createInitialExploreState() {
     dubLang: 'all',
     dubStatus: 'all',
     dubYear: 'all',
+    dubOtherLang: 'spanish',
     dubSearch: '',
+    dubsLoadingMore: false,
+    myDubListLoadedLangs: {},
+    myDubListEntries: [],
+    myDubListCounts: {},
     news: [],
     seasonal: [],
     upcoming: [],
@@ -271,33 +307,55 @@ export function buildDubEntries({ seasonal = [], upcoming = [], news = [], lastU
 
   for (const article of news || []) {
     const lower = `${article.headline || ''} ${article.summary || ''}`.toLowerCase();
-    if (!/\b(dub|dubs|dubbed|english cast|voice cast|audio)\b/.test(lower)) continue;
+    const mentionsDub = /\b(dub|dubs|dubbed|english cast|voice cast|audio|indian languages|hindi|tamil|telugu|malayalam)\b/.test(lower);
+    const mentionsAnimeContext = /\b(anime|crunchyroll|netflix|cartoon network|animated|muse|ani-one|manga|season|dub|dubbed|dubs|voice cast|english cast)\b/.test(lower);
+    if (!mentionsDub || !mentionsAnimeContext) continue;
+    // Skip articles that only discuss cinema/manga influence without dubs
+    if (!/\b(dub|dubs|dubbed|voice cast|english cast|audio)\b/.test(lower)) continue;
+
     const langs = [];
     if (lower.includes('hindi')) langs.push({ id: 'hindi', label: 'Hindi' });
     if (lower.includes('tamil')) langs.push({ id: 'tamil', label: 'Tamil' });
     if (lower.includes('telugu')) langs.push({ id: 'telugu', label: 'Telugu' });
     if (lower.includes('malayalam')) langs.push({ id: 'malayalam', label: 'Malayalam' });
     if (lower.includes('english')) langs.push({ id: 'english', label: 'English' });
-    if (/\b(spanish|french|german|portuguese|italian|korean|mandarin)\b/.test(lower)) langs.push({ id: 'other', label: 'Other' });
+    if (/\b(spanish|french|german|portuguese|italian|korean|mandarin|south indian|indian languages)\b/.test(lower) && !langs.some((l) => ['tamil', 'telugu', 'malayalam'].includes(l.id))) {
+      langs.push({ id: 'other', label: 'Other' });
+    }
+    if (lower.includes('5 indian languages') || lower.includes('south indian languages')) {
+      for (const extra of [
+        { id: 'hindi', label: 'Hindi' },
+        { id: 'tamil', label: 'Tamil' },
+        { id: 'telugu', label: 'Telugu' },
+        { id: 'malayalam', label: 'Malayalam' }
+      ]) {
+        if (lower.includes('south indian') && extra.id === 'hindi') continue;
+        if (!langs.some((l) => l.id === extra.id)) langs.push(extra);
+      }
+    }
     if (langs.length === 0) langs.push({ id: 'english', label: 'English' });
 
     const ym = lower.match(/\b(2025|2026|2027|2028)\b/);
-    const platform = ['Crunchyroll', 'Netflix', 'Disney+', 'Prime Video', 'HIDIVE', 'Hulu', 'Muse Asia', 'Ani-One']
+    const pubYm = String(article.publishedAtLabel || '').match(/\b(2025|2026|2027|2028)\b/);
+    const inferredYear = ym ? Number(ym[1]) : pubYm ? Number(pubYm[1]) : null;
+    const platform = ['Crunchyroll', 'Netflix', 'Disney+', 'Prime Video', 'HIDIVE', 'Hulu', 'Muse Asia', 'Ani-One', 'Cartoon Network', 'JioHotstar']
       .find((p) => lower.includes(p.toLowerCase())) || null;
     const status = article.isRumoured
       ? 'rumoured'
       : /delay|postpone/.test(lower)
       ? 'delayed'
-      : /now streaming|streams|available now/.test(lower)
+      : /now streaming|streams|available now|complete list|watch on ott|airs/.test(lower)
       ? 'released'
       : /date tba|\btba\b/.test(lower)
       ? 'date_tba'
-      : /premiere|debut|launches/.test(lower)
+      : /premiere|debut|launches|arrives|upcoming|lineup/.test(lower)
       ? 'upcoming'
       : 'confirmed';
 
+    const titleKey = String(article.headline || '').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 48);
     for (const lang of langs) {
-      const key = `rss_${article.id}_${lang.id}`;
+      const key = `rss_${titleKey}_${lang.id}`;
+      if (map.has(key)) continue;
       map.set(key, {
         id: key,
         animeId: null,
@@ -308,7 +366,7 @@ export function buildDubEntries({ seasonal = [], upcoming = [], news = [], lastU
         languageId: lang.id,
         languageLabel: lang.label,
         releaseDateLabel: article.publishedAtLabel || 'Date TBA',
-        releaseYear: ym ? Number(ym[1]) : null,
+        releaseYear: inferredYear,
         releaseStatus: status,
         streamingPlatform: platform,
         sourceName: article.sourceName || 'Anime News Network',
@@ -328,11 +386,13 @@ export function buildDubEntries({ seasonal = [], upcoming = [], news = [], lastU
  * Pure filter helper (exported for automated Node tests).
  * Strictly separates verified releases from rumoured reports.
  */
-export function filterDubEntries(dubs, { lang = 'all', status = 'all', year = 'all', query = '' } = {}) {
+export function filterDubEntries(dubs, { lang = 'all', status = 'all', year = 'all', query = '', otherLang = '' } = {}) {
   const q = String(query || '').trim().toLowerCase();
   const yNum = year !== 'all' ? Number(year) : null;
+  const ol = String(otherLang || '').trim().toLowerCase();
   const matching = (dubs || []).filter((entry) => {
     if (lang !== 'all' && entry.languageId !== lang) return false;
+    if (lang === 'other' && ol && entry.isMyDubList && String(entry.languageLabel || '').toLowerCase() !== ol) return false;
     if (status !== 'all' && entry.releaseStatus !== status) return false;
     if (yNum && Number(entry.releaseYear) !== yNum) return false;
     if (q && !String(entry.title || '').toLowerCase().includes(q) && !String(entry.languageLabel || '').toLowerCase().includes(q)) return false;
@@ -389,6 +449,7 @@ function normalizeAniListMedia(obj, todayLabel) {
 
   return {
     id: obj.id,
+    idMal: obj.idMal || null,
     title: obj?.title?.english || obj?.title?.romaji || `Anime #${obj.id}`,
     titleRomaji: obj?.title?.romaji || null,
     coverImage: obj?.coverImage?.extraLarge || obj?.coverImage?.large || '',
@@ -437,6 +498,235 @@ async function queryAniList(query, variables, todayLabel) {
   }
 }
 
+function splitHeadlineSource(rawTitle, fallbackSource) {
+  const clean = stripHtml(rawTitle);
+  const idx = clean.lastIndexOf(' - ');
+  if (idx > 14 && clean.length - idx <= 42) {
+    return {
+      headline: clean.slice(0, idx).trim(),
+      sourceName: clean.slice(idx + 3).trim() || fallbackSource
+    };
+  }
+  return { headline: clean, sourceName: fallbackSource };
+}
+
+function classifyNewsItem(headline, summary, cat = '') {
+  const lower = `${headline} ${summary} ${cat}`.toLowerCase();
+  const isRumoured = /\b(rumou?r|leak|alleged|unconfirmed|reportedly|speculat)\b/.test(lower);
+  const categoryTag = isRumoured
+    ? 'Rumoured'
+    : /\b(dub|dubs|dubbed|english cast|hindi|tamil|telugu|malayalam|voice cast)\b/.test(lower)
+    ? 'Dub'
+    : /\b(season [2-9]|sequel|2nd season|3rd season|4th season|part 2)\b/.test(lower)
+    ? 'Sequel'
+    : /\b(film|movie|theatrical)\b/.test(lower)
+    ? 'Movie'
+    : /\b(announces|reveals|confirmed|green-?lit|trailer|premiere|lineup)\b/.test(lower)
+    ? 'Official'
+    : cat || 'Industry';
+  return { isRumoured, categoryTag };
+}
+
+function readCachedNews() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.newsCache);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.items) && parsed.items.length && Date.now() - Number(parsed.ts || 0) < NEWS_CACHE_TTL_MS) {
+      return parsed.items;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCachedNews(items) {
+  try {
+    if (Array.isArray(items) && items.length) {
+      localStorage.setItem(STORAGE_KEYS.newsCache, JSON.stringify({ ts: Date.now(), items }));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
+
+async function fetchSingleRssViaJson(feed) {
+  try {
+    const resp = await fetch(`https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(feed.url)}`);
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    if (!Array.isArray(data?.items)) return [];
+    const out = [];
+    for (const it of data.items.slice(0, feed.max || 10)) {
+      const { headline, sourceName } = splitHeadlineSource(it?.title || '', feed.source);
+      const link = String(it?.link || '').trim();
+      if (!headline || !isSafeExternalUrl(link)) continue;
+      const summaryRaw = stripHtml(it?.description || '');
+      const summary = summaryRaw.toLowerCase() === headline.toLowerCase() ? '' : summaryRaw.slice(0, 260);
+      const rawDate = String(it?.pubDate || '');
+      const iso = rawDate.includes(' ') ? `${rawDate.replace(' ', 'T')}Z` : rawDate;
+      const pubMs = Date.parse(iso) || Date.parse(rawDate) || 0;
+      const pubLabel =
+        pubMs > 0
+          ? new Date(pubMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+          : rawDate.slice(0, 10);
+      const imgMatch = String(it?.description || '').match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+      const cover = isSafeExternalUrl(it?.thumbnail) ? it.thumbnail : imgMatch && isSafeExternalUrl(imgMatch[1]) ? imgMatch[1] : null;
+      const { isRumoured, categoryTag } = classifyNewsItem(headline, summary);
+      out.push({
+        id: String(it?.guid || link),
+        headline,
+        summary,
+        coverImage: cover,
+        publishedAtLabel: pubLabel,
+        publishedSortKey: pubMs,
+        sourceName,
+        sourceUrl: link,
+        categoryTag,
+        isRumoured
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchLiveBrowserNews(force = false) {
+  if (!force) {
+    const cached = readCachedNews();
+    if (cached) return cached;
+  }
+  // Gentle 2-batch fetch to avoid rss2json burst rate limits
+  const batch1 = await Promise.all(LIVE_RSS_FEEDS.slice(0, 2).map(fetchSingleRssViaJson));
+  await new Promise((r) => setTimeout(r, 250));
+  const batch2 = await Promise.all(LIVE_RSS_FEEDS.slice(2).map(fetchSingleRssViaJson));
+
+  const seen = new Set();
+  const merged = [];
+  for (const list of [...batch1, ...batch2]) {
+    for (const item of list) {
+      const key = String(item.headline || '').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 56);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  merged.sort((a, b) => Number(b.publishedSortKey || 0) - Number(a.publishedSortKey || 0));
+  if (merged.length) writeCachedNews(merged);
+  return merged;
+}
+
+async function fetchMyDubListCounts(langKey) {
+  const safeKey = String(langKey || '').toLowerCase().replace(/[^a-z]/g, '');
+  if (!safeKey) return null;
+  try {
+    const resp = await fetch(`${MYDUBLIST_BASE}/dubbed_${safeKey}.json`);
+    if (!resp.ok) return null;
+    const raw = await resp.json();
+    const partial = new Set(Array.isArray(raw?.partial) ? raw.partial.map(Number) : []);
+    const entries = Object.keys(raw || {})
+      .filter((k) => /^[0-9]+$/.test(k))
+      .map((k) => ({ malId: Number(k), sourceCount: Number(raw[k]) || 1 }))
+      .filter((item) => item.malId > 0 && !partial.has(item.malId))
+      .sort((a, b) => b.malId - a.malId); // newest anime first
+    return { langKey: safeKey, total: entries.length, entries };
+  } catch {
+    return null;
+  }
+}
+
+export async function loadMyDubListForLanguage(exState, langKey, { includeAdult = false, maxTitles = 50 } = {}) {
+  const safeKey = String(langKey || '').toLowerCase();
+  if (!safeKey || !['hindi', 'english', 'spanish', 'german', 'french', 'italian', 'portuguese', 'korean', 'chinese', 'tagalog', 'arabic', 'polish', 'russian', 'thai', 'indonesian'].includes(safeKey)) {
+    return [];
+  }
+  const todayLabel = exState.lastUpdatedLabel || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const countsData = await fetchMyDubListCounts(safeKey);
+  if (!countsData || !countsData.entries.length) return [];
+
+  exState.myDubListCounts[safeKey] = countsData.total;
+  const countMap = new Map(countsData.entries.map((e) => [e.malId, e.sourceCount]));
+  // Fetch the newest MAL IDs first (up to maxTitles, batched in chunks of 50)
+  const targetIds = countsData.entries.slice(0, maxTitles).map((e) => e.malId);
+  const chunks = [];
+  for (let i = 0; i < targetIds.length; i += 50) chunks.push(targetIds.slice(i, i + 50));
+
+  const query = `query ($ids: [Int], $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, idMal_in: $ids, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`;
+  const results = [];
+  for (const chunk of chunks) {
+    const media = await queryAniList(query, includeAdult ? { ids: chunk } : { ids: chunk, isAdult: false }, todayLabel);
+    results.push(...media);
+  }
+
+  const uiLangId = safeKey === 'hindi' ? 'hindi' : safeKey === 'english' ? 'english' : 'other';
+  const uiLangLabel = safeKey.charAt(0).toUpperCase() + safeKey.slice(1);
+  const built = [];
+  for (const item of results) {
+    const srcCount = countMap.get(Number(item.idMal)) || 1;
+    const statusRaw = String(item.status || '').toUpperCase();
+    const releaseStatus =
+      statusRaw === 'FINISHED' || statusRaw === 'RELEASING'
+        ? 'released'
+        : statusRaw === 'NOT_YET_RELEASED'
+        ? item.releaseDateLabel === 'Date TBA'
+          ? 'date_tba'
+          : 'upcoming'
+        : 'confirmed';
+    built.push({
+      id: `mdl_${item.idMal}_${safeKey}`,
+      animeId: item.id,
+      malId: item.idMal,
+      title: item.title,
+      coverImage: item.coverImage || '',
+      format: item.format || 'TV',
+      genres: Array.isArray(item.genres) ? item.genres : [],
+      languageId: uiLangId,
+      languageLabel: uiLangLabel,
+      releaseDateLabel: item.releaseDateLabel || 'Date TBA',
+      releaseYear: item.seasonYear || null,
+      releaseStatus,
+      streamingPlatform: item.streamingLinks?.[0]?.site || null,
+      sourceName: `MyDubList (${srcCount} ${srcCount === 1 ? 'source' : 'sources'})`,
+      sourceUrl: item.idMal ? `https://myanimelist.net/anime/${item.idMal}` : MYDUBLIST_HOME,
+      publishedAtLabel: item.releaseDateLabel || 'Date TBA',
+      lastUpdatedLabel: todayLabel,
+      isRumoured: false,
+      isMyDubList: true,
+      note: `Verified ${uiLangLabel} dub via MyDubList (CC BY 4.0)`
+    });
+  }
+
+  // Merge without duplicates
+  const existing = new Map((exState.myDubListEntries || []).map((d) => [d.id, d]));
+  for (const entry of built) existing.set(entry.id, entry);
+  exState.myDubListEntries = Array.from(existing.values());
+  exState.myDubListLoadedLangs[safeKey] = true;
+  mergeAllDubEntries(exState);
+  return built;
+}
+
+function mergeAllDubEntries(exState) {
+  const base = buildDubEntries({
+    seasonal: exState.seasonal,
+    upcoming: exState.upcoming,
+    news: exState.news,
+    lastUpdatedLabel: exState.lastUpdatedLabel
+  });
+  const byKey = new Map();
+  // Put MyDubList entries FIRST so authoritative MAL-verified dubs take priority!
+  for (const entry of exState.myDubListEntries || []) {
+    byKey.set(entry.id, entry);
+  }
+  for (const entry of base) {
+    // Skip duplicate AniList audio row if MyDubList already covers that anime+language
+    const dupMdl = entry.animeId && Array.from(byKey.values()).some((m) => m.isMyDubList && m.animeId === entry.animeId && m.languageId === entry.languageId);
+    if (!dupMdl && !byKey.has(entry.id)) byKey.set(entry.id, entry);
+  }
+  exState.dubs = Array.from(byKey.values());
+}
+
 export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', includeAdult = false, force = false } = {}) {
   const todayLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
   exState.loading = true;
@@ -482,7 +772,7 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
     }
 
     if (!loadedFromEdge) {
-      const [seasonal, upcoming, movies] = await Promise.all([
+      const [seasonal, upcoming, movies, liveNews] = await Promise.all([
         queryAniList(
           `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
           includeAdult ? { season: exState.season, year: exState.seasonYear } : { season: exState.season, year: exState.seasonYear, isAdult: false },
@@ -497,26 +787,34 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
           `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, format: MOVIE, status_in: [NOT_YET_RELEASED, RELEASING], isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
           includeAdult ? {} : { isAdult: false },
           todayLabel
-        )
+        ),
+        fetchLiveBrowserNews(force)
       ]);
       exState.seasonal = seasonal;
       exState.upcoming = upcoming;
       exState.sequels = upcoming.filter((m) => m.isConfirmedSequel);
       exState.movies = movies;
+      exState.news = liveNews;
       exState.lastUpdatedLabel = todayLabel;
       exState.lastUpdatedMs = Date.now();
-      exState.newsSourceNote = 'Deploy the explore-hub Supabase Edge Function to enable live Anime News Network RSS headlines on Web.';
+    } else if (!exState.news.length) {
+      exState.news = await fetchLiveBrowserNews(force);
     }
 
-    exState.dubs = buildDubEntries({
-      seasonal: exState.seasonal,
-      upcoming: exState.upcoming,
-      news: exState.news,
-      lastUpdatedLabel: exState.lastUpdatedLabel
-    });
+    // Load authoritative MyDubList Hindi (latest 100) + English (latest 50) in parallel!
+    if (force) {
+      exState.myDubListLoadedLangs = {};
+      exState.myDubListEntries = [];
+    }
+    await Promise.all([
+      !exState.myDubListLoadedLangs.hindi ? loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 }) : Promise.resolve(),
+      !exState.myDubListLoadedLangs.english ? loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 }) : Promise.resolve()
+    ]);
+
+    mergeAllDubEntries(exState);
 
     if (exState.seasonal.length === 0 && exState.upcoming.length === 0 && exState.news.length === 0) {
-      exState.error = 'Unable to reach live anime feeds right now.';
+      exState.error = 'Unable to reach live anime feeds right now. Tap refresh to try again.';
     }
   } finally {
     exState.loading = false;
@@ -835,7 +1133,8 @@ function renderDubExplorerBodyHtml(exState) {
     lang: exState.dubLang,
     status: exState.dubStatus,
     year: exState.dubYear,
-    query: exState.dubSearch
+    query: exState.dubSearch,
+    otherLang: exState.dubLang === 'other' ? exState.dubOtherLang : ''
   });
 
   const renderCard = (d) => {
@@ -866,11 +1165,31 @@ function renderDubExplorerBodyHtml(exState) {
     <div class="ex-pill-row">
       ${DUB_LANGUAGES.map((l) => `<button type="button" class="ex-pill ${exState.dubLang === l.id ? 'active' : ''}" data-ex-dub-lang="${l.id}">${esc(l.label)}</button>`).join('')}
     </div>
-    <div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">RELEASE STATUS &amp; YEAR</div>
+    ${
+      exState.dubLang === 'other'
+        ? `<div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">OTHER MYDUBLIST LANGUAGE</div>
+           <div class="ex-pill-row">
+             ${MYDUBLIST_OTHER_LANGS.map((l) => `<button type="button" class="ex-pill ${exState.dubOtherLang === l.id ? 'active' : ''}" data-ex-dub-other="${l.id}">${esc(l.label)}</button>`).join('')}
+           </div>`
+        : ''
+    }
+    <div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">RELEASE STATUS</div>
     <div class="ex-pill-row">
       ${DUB_STATUSES.map((s) => `<button type="button" class="ex-pill ${s.id === 'rumoured' ? 'rumour' : ''} ${exState.dubStatus === s.id ? 'active' : ''}" data-ex-dub-status="${s.id}">${esc(s.label)}</button>`).join('')}
+    </div>
+    <div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">YEAR</div>
+    <div class="ex-pill-row">
       ${DUB_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.dubYear === y.id ? 'active' : ''}" data-ex-dub-year="${y.id}">${esc(y.label)}</button>`).join('')}
     </div>
+    <div style="margin:6px 0 4px;padding:8px 11px;border-radius:12px;font-size:11px;color:var(--text-secondary);background:var(--surface-subtle);border:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <span>Dub data © <a href="${MYDUBLIST_HOME}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:none;font-weight:600;">MyDubList</a> (CC BY 4.0)${exState.dubLang === 'hindi' && exState.myDubListCounts.hindi ? ` • ${exState.myDubListCounts.hindi} total Hindi entries` : exState.dubLang === 'english' && exState.myDubListCounts.english ? ` • ${exState.myDubListCounts.english} total English entries` : ''}</span>
+      <a href="${MYDUBLIST_ISSUES}" target="_blank" rel="noopener noreferrer" style="color:var(--text-muted);text-decoration:underline;">Report inaccurate dub</a>
+    </div>
+    ${
+      exState.dubsLoadingMore
+        ? `<div style="padding:18px;text-align:center;color:var(--accent-primary);font-size:12.5px;">Loading verified MyDubList entries...</div>`
+        : ''
+    }
     ${
       exState.loading && !exState.dubs.length
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">Loading verified audio &amp; dub database...</div>`
@@ -1047,9 +1366,45 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onOpen
   });
 
   document.querySelectorAll('[data-ex-dub-lang]').forEach((btn) => {
-    btn.onclick = () => {
-      exState.dubLang = btn.getAttribute('data-ex-dub-lang') || 'all';
+    btn.onclick = async () => {
+      const nextLang = btn.getAttribute('data-ex-dub-lang') || 'all';
+      exState.dubLang = nextLang;
       onRender();
+      if (nextLang === 'hindi' && !exState.myDubListLoadedLangs.hindi) {
+        exState.dubsLoadingMore = true;
+        onRender();
+        await loadMyDubListForLanguage(exState, 'hindi', { maxTitles: 100 });
+        exState.dubsLoadingMore = false;
+        onRender();
+      } else if (nextLang === 'english' && !exState.myDubListLoadedLangs.english) {
+        exState.dubsLoadingMore = true;
+        onRender();
+        await loadMyDubListForLanguage(exState, 'english', { maxTitles: 50 });
+        exState.dubsLoadingMore = false;
+        onRender();
+      } else if (nextLang === 'other' && !exState.myDubListLoadedLangs[exState.dubOtherLang]) {
+        exState.dubsLoadingMore = true;
+        onRender();
+        await loadMyDubListForLanguage(exState, exState.dubOtherLang, { maxTitles: 50 });
+        exState.dubsLoadingMore = false;
+        onRender();
+      }
+    };
+  });
+
+  document.querySelectorAll('[data-ex-dub-other]').forEach((btn) => {
+    btn.onclick = async () => {
+      const otherKey = btn.getAttribute('data-ex-dub-other') || 'spanish';
+      exState.dubOtherLang = otherKey;
+      exState.dubSearch = '';
+      onRender();
+      if (!exState.myDubListLoadedLangs[otherKey]) {
+        exState.dubsLoadingMore = true;
+        onRender();
+        await loadMyDubListForLanguage(exState, otherKey, { maxTitles: 50 });
+        exState.dubsLoadingMore = false;
+        onRender();
+      }
     };
   });
 

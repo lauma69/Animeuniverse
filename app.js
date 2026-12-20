@@ -41,7 +41,7 @@ import {
   loadExploreHubData,
   renderExploreHeaderHtml,
   renderExploreSectionBodyHtml
-} from './explore-hub.js?v=2.99.7';
+} from './explore-hub.js?v=2.99.9';
 
 const exploreState = createInitialExploreState();
 

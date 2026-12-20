@@ -62,6 +62,7 @@ object ExploreDataService {
 
     private val ANILIST_MEDIA_FIELDS = """
         id
+        idMal
         title { romaji english }
         coverImage { large extraLarge }
         bannerImage
@@ -86,7 +87,7 @@ object ExploreDataService {
             node { id title { english romaji } format }
           }
         }
-        characters(perPage: 1, sort: ROLE) {
+        characters(perPage: 6, sort: ROLE) {
           edges {
             voiceActors { languageV2 }
           }
@@ -103,26 +104,125 @@ object ExploreDataService {
         if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.fetchedAtMs < CACHE_TTL_MS) {
             return@withContext cached.data
         }
-        try {
-            val req = Request.Builder()
-                .url(ANN_RSS_URL)
-                .header("User-Agent", "AnimeUniverseApp/1.0")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext cached?.data.orEmpty()
-                val xml = resp.body?.string().orEmpty()
-                val parsed = parseAnnRss(xml)
-                if (parsed.isNotEmpty()) {
-                    newsCache["ann"] = CacheEntry(parsed, System.currentTimeMillis())
-                }
-                parsed
+        val feeds = listOf(
+            "https://news.google.com/rss/search?q=anime+announcement+season+trailer+when:14d&hl=en-US&gl=US&ceid=US:en" to "Anime News",
+            "https://news.google.com/rss/search?q=anime+hindi+dub+crunchyroll+OR+netflix&hl=en-IN&gl=IN&ceid=IN:en" to "Anime Dub News",
+            "https://news.google.com/rss/search?q=anime+tamil+telugu+malayalam+dub&hl=en-IN&gl=IN&ceid=IN:en" to "Regional Dub News",
+            "https://news.google.com/rss/search?q=anime+english+dub+premiere+crunchyroll+OR+netflix+when:60d&hl=en-US&gl=US&ceid=US:en" to "English Dub News"
+        )
+        val merged = coroutineScope {
+            val annDeferred = async { fetchAnnWithFallback() }
+            val gDeferreds = feeds.map { (url, label) -> async { fetchRssXmlSafe(url, label, 12) } }
+            val all = mutableListOf<ExploreNewsArticle>()
+            all.addAll(annDeferred.await())
+            gDeferreds.forEach { all.addAll(it.await()) }
+            all
+        }
+        val seen = HashSet<String>()
+        val deduped = merged
+            .sortedByDescending { it.publishedSortKey }
+            .filter { art ->
+                val key = art.headline.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "").take(56)
+                key.isNotBlank() && seen.add(key)
             }
-        } catch (_: Exception) {
+            .take(60)
+        if (deduped.isNotEmpty()) {
+            newsCache["ann"] = CacheEntry(deduped, System.currentTimeMillis())
+            deduped
+        } else {
             cached?.data.orEmpty()
         }
     }
 
-    private fun parseAnnRss(xml: String): List<ExploreNewsArticle> {
+    private fun fetchAnnWithFallback(): List<ExploreNewsArticle> {
+        val direct = fetchRssXmlSafe(ANN_RSS_URL, "Anime News Network", 25)
+        if (direct.isNotEmpty()) return direct
+        return fetchRssViaJson(ANN_RSS_URL, "Anime News Network", 15)
+    }
+
+    private fun fetchRssXmlSafe(url: String, defaultSource: String, maxItems: Int): List<ExploreNewsArticle> {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "AnimeUniverseApp/1.0")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val xml = resp.body?.string().orEmpty()
+                if (!xml.contains("<item", ignoreCase = true)) return emptyList()
+                parseAnnRss(xml, defaultSource, maxItems)
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun fetchRssViaJson(rssUrl: String, defaultSource: String, maxItems: Int): List<ExploreNewsArticle> {
+        return try {
+            val encoded = java.net.URLEncoder.encode(rssUrl, "UTF-8")
+            val req = Request.Builder()
+                .url("https://api.rss2json.com/v1/api.json?rss_url=$encoded")
+                .header("User-Agent", "AnimeUniverseApp/1.0")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("items") ?: return emptyList()
+                val outFmt = SimpleDateFormat("MMM d, yyyy", Locale.US)
+                val inFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+                buildList {
+                    for (i in 0 until minOf(arr.length(), maxItems)) {
+                        val it = arr.optJSONObject(i) ?: continue
+                        val (headline, sourceName) = splitHeadlineSource(it.optString("title"), defaultSource)
+                        val link = it.optString("link").trim()
+                        if (headline.isBlank() || !isSafeExternalUrl(link)) continue
+                        val rawSum = stripHtml(it.optString("description"))
+                        val summary = if (rawSum.equals(headline, true)) "" else rawSum.take(260)
+                        val pubRaw = it.optString("pubDate")
+                        val ms = runCatching { inFmt.parse(pubRaw)?.time ?: 0L }.getOrDefault(0L)
+                        val dateLabel = if (ms > 0L) outFmt.format(ms) else pubRaw.take(10)
+                        val lower = "$headline $summary".lowercase(Locale.US)
+                        val isRumour = Regex("\\b(rumou?r|leak|alleged|unconfirmed|reportedly|speculat)\\b").containsMatchIn(lower)
+                        val tagLabel = when {
+                            isRumour -> "Rumoured"
+                            Regex("\\b(dub|dubs|dubbed|english cast|hindi|tamil|telugu|malayalam|voice cast)\\b").containsMatchIn(lower) -> "Dub"
+                            Regex("\\b(season [2-9]|sequel|2nd season|3rd season|4th season|part 2)\\b").containsMatchIn(lower) -> "Sequel"
+                            Regex("\\b(film|movie|theatrical)\\b").containsMatchIn(lower) -> "Movie"
+                            Regex("\\b(announces|reveals|confirmed|green-?lit|trailer|premiere|lineup)\\b").containsMatchIn(lower) -> "Official"
+                            else -> "Industry"
+                        }
+                        add(
+                            ExploreNewsArticle(
+                                id = it.optString("guid").ifBlank { link },
+                                headline = headline,
+                                summary = summary,
+                                coverImage = it.optString("thumbnail").takeIf(::isSafeExternalUrl),
+                                publishedAtLabel = dateLabel,
+                                publishedSortKey = ms,
+                                sourceName = sourceName,
+                                sourceUrl = link,
+                                categoryTag = tagLabel,
+                                isRumoured = isRumour
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun splitHeadlineSource(rawTitle: String, fallback: String): Pair<String, String> {
+        val clean = stripHtml(rawTitle)
+        val idx = clean.lastIndexOf(" - ")
+        return if (idx > 14 && clean.length - idx <= 42) {
+            clean.substring(0, idx).trim() to clean.substring(idx + 3).trim().ifBlank { fallback }
+        } else {
+            clean to fallback
+        }
+    }
+
+    private fun parseAnnRss(xml: String, defaultSource: String = "Anime News Network", maxItems: Int = 25): List<ExploreNewsArticle> {
         if (xml.isBlank()) return emptyList()
         val items = mutableListOf<ExploreNewsArticle>()
         val parser = Xml.newPullParser()
@@ -168,17 +268,19 @@ object ExploreDataService {
                     if (inItem && parser.name.equals("item", ignoreCase = true)) {
                         inItem = false
                         if (title.isNotBlank() && isSafeExternalUrl(link)) {
-                            val cleanSummary = stripHtml(description).take(260)
+                            val (headlineClean, parsedSource) = splitHeadlineSource(title, defaultSource)
+                            val rawSummary = stripHtml(description)
+                            val cleanSummary = if (rawSummary.equals(headlineClean, true)) "" else rawSummary.take(260)
                             val parsedMs = runCatching { rfc822.parse(pubDate)?.time ?: 0L }.getOrDefault(0L)
                             val dateLabel = if (parsedMs > 0L) outFmt.format(parsedMs) else pubDate.take(16)
-                            val lower = "$title $cleanSummary $category".lowercase(Locale.US)
+                            val lower = "$headlineClean $cleanSummary $category".lowercase(Locale.US)
                             val isRumour = Regex("\\b(rumou?r|leak|alleged|unconfirmed|reportedly|speculat)\\b").containsMatchIn(lower)
                             val tagLabel = when {
                                 isRumour -> "Rumoured"
-                                Regex("\\b(dub|english cast|hindi|tamil|telugu|malayalam|voice cast)\\b").containsMatchIn(lower) -> "Dub"
+                                Regex("\\b(dub|dubs|dubbed|english cast|hindi|tamil|telugu|malayalam|voice cast)\\b").containsMatchIn(lower) -> "Dub"
                                 Regex("\\b(season [2-9]|sequel|2nd season|3rd season|4th season|part 2)\\b").containsMatchIn(lower) -> "Sequel"
                                 Regex("\\b(film|movie|theatrical)\\b").containsMatchIn(lower) -> "Movie"
-                                Regex("\\b(announces|reveals|confirmed|green-?lit|trailer|premiere)\\b").containsMatchIn(lower) -> "Official"
+                                Regex("\\b(announces|reveals|confirmed|green-?lit|trailer|premiere|lineup)\\b").containsMatchIn(lower) -> "Official"
                                 else -> category.ifBlank { "Industry" }
                             }
                             if (imageUrl.isNullOrBlank()) {
@@ -188,12 +290,12 @@ object ExploreDataService {
                             items.add(
                                 ExploreNewsArticle(
                                     id = guid.ifBlank { link },
-                                    headline = stripHtml(title),
+                                    headline = headlineClean,
                                     summary = cleanSummary,
                                     coverImage = imageUrl?.takeIf(::isSafeExternalUrl),
                                     publishedAtLabel = dateLabel,
                                     publishedSortKey = parsedMs,
-                                    sourceName = "Anime News Network",
+                                    sourceName = parsedSource,
                                     sourceUrl = link,
                                     categoryTag = tagLabel,
                                     isRumoured = isRumour
@@ -205,7 +307,7 @@ object ExploreDataService {
             }
             event = parser.next()
         }
-        return items.sortedByDescending { it.publishedSortKey }.take(40)
+        return items.sortedByDescending { it.publishedSortKey }.take(maxItems)
     }
 
     suspend fun fetchSeasonal(
@@ -332,6 +434,19 @@ object ExploreDataService {
         val todayLabel = SimpleDateFormat("MMM d, yyyy", Locale.US).format(System.currentTimeMillis())
         val out = LinkedHashMap<String, ExploreDubEntry>()
 
+        // 0. Prioritize authoritative MyDubList (CC BY 4.0) datasets for Hindi, English & Other
+        val myDubResults = coroutineScope {
+            val hiDef = async { runCatching { fetchMyDubListLanguage("hindi", DubLanguage.HINDI, 100) }.getOrDefault(emptyList()) }
+            val enDef = async { runCatching { fetchMyDubListLanguage("english", DubLanguage.ENGLISH, 50) }.getOrDefault(emptyList()) }
+            val esDef = async { runCatching { fetchMyDubListLanguage("spanish", DubLanguage.OTHER, 25) }.getOrDefault(emptyList()) }
+            hiDef.await() + enDef.await() + esDef.await()
+        }
+        val mdlSeenAnimeLang = HashSet<String>()
+        for (mdl in myDubResults) {
+            out[mdl.id] = mdl
+            if (mdl.animeId != null) mdlSeenAnimeLang.add("${mdl.animeId}_${mdl.language.id}")
+        }
+
         // 1. Add verified AniList audio entries (Japanese original + verified VA languages)
         val combinedMedia = (seasonal + upcoming).distinctBy { it.id }
         for (item in combinedMedia) {
@@ -343,6 +458,7 @@ object ExploreDataService {
             val streamName = item.streamingLinks.firstOrNull()?.site
             for (langName in item.confirmedAudioLanguages) {
                 val langEnum = mapLangName(langName)
+                if (mdlSeenAnimeLang.contains("${item.id}_${langEnum.id}")) continue
                 val key = "al_${item.id}_${langEnum.id}"
                 out.putIfAbsent(
                     key,
@@ -370,11 +486,12 @@ object ExploreDataService {
             }
         }
 
-        // 2. Add real ANN RSS dub announcements (Hindi, Tamil, Telugu, Malayalam, English, Other)
+        // 2. Add real RSS dub announcements (Hindi, Tamil, Telugu, Malayalam, English, Other)
         for (article in news) {
             val lower = "${article.headline} ${article.summary}".lowercase(Locale.US)
             val mentionsDub = Regex("\\b(dub|dubs|dubbed|english cast|voice cast|audio)\\b").containsMatchIn(lower)
-            if (!mentionsDub) continue
+            val mentionsAnime = Regex("\\b(anime|crunchyroll|netflix|cartoon network|animated|muse|ani-one|season|dub|dubbed|dubs|voice cast|english cast)\\b").containsMatchIn(lower)
+            if (!mentionsDub || !mentionsAnime) continue
 
             val matchedLangs = mutableListOf<DubLanguage>()
             if (lower.contains("hindi")) matchedLangs.add(DubLanguage.HINDI)
@@ -382,43 +499,54 @@ object ExploreDataService {
             if (lower.contains("telugu")) matchedLangs.add(DubLanguage.TELUGU)
             if (lower.contains("malayalam")) matchedLangs.add(DubLanguage.MALAYALAM)
             if (lower.contains("english")) matchedLangs.add(DubLanguage.ENGLISH)
+            if (lower.contains("5 indian languages") || lower.contains("south indian languages")) {
+                if (!lower.contains("south indian") && DubLanguage.HINDI !in matchedLangs) matchedLangs.add(DubLanguage.HINDI)
+                if (DubLanguage.TAMIL !in matchedLangs) matchedLangs.add(DubLanguage.TAMIL)
+                if (DubLanguage.TELUGU !in matchedLangs) matchedLangs.add(DubLanguage.TELUGU)
+                if (DubLanguage.MALAYALAM !in matchedLangs) matchedLangs.add(DubLanguage.MALAYALAM)
+            }
             if (Regex("\\b(spanish|french|german|portuguese|italian|korean|mandarin)\\b").containsMatchIn(lower)) {
                 matchedLangs.add(DubLanguage.OTHER)
             }
             if (matchedLangs.isEmpty()) matchedLangs.add(DubLanguage.ENGLISH)
 
             val yearMatch = Regex("\\b(2025|2026|2027|2028)\\b").find(lower)?.value?.toIntOrNull()
-            val platform = listOf("Crunchyroll", "Netflix", "Disney+", "Prime Video", "HIDIVE", "Hulu", "Muse Asia", "Ani-One")
+                ?: Regex("\\b(2025|2026|2027|2028)\\b").find(article.publishedAtLabel)?.value?.toIntOrNull()
+            val platform = listOf("Crunchyroll", "Netflix", "Disney+", "Prime Video", "HIDIVE", "Hulu", "Muse Asia", "Ani-One", "Cartoon Network", "JioHotstar")
                 .firstOrNull { lower.contains(it.lowercase(Locale.US)) }
             val status = when {
                 article.isRumoured -> DubReleaseStatus.RUMOURED
                 lower.contains("delay") || lower.contains("postpone") -> DubReleaseStatus.DELAYED
-                lower.contains("now streaming") || lower.contains("streams") || lower.contains("available now") -> DubReleaseStatus.RELEASED
+                lower.contains("now streaming") || lower.contains("streams") || lower.contains("available now") || lower.contains("complete list") || lower.contains("watch on ott") || lower.contains("airs") -> DubReleaseStatus.RELEASED
                 lower.contains("date tba") || lower.contains("tba") -> DubReleaseStatus.DATE_TBA
-                lower.contains("premiere") || lower.contains("debut") || lower.contains("launches") -> DubReleaseStatus.UPCOMING
+                lower.contains("premiere") || lower.contains("debut") || lower.contains("launches") || lower.contains("arrives") || lower.contains("lineup") -> DubReleaseStatus.UPCOMING
                 else -> DubReleaseStatus.CONFIRMED
             }
+            val titleKey = article.headline.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "").take(48)
             for (lang in matchedLangs) {
-                val key = "rss_${article.id}_${lang.id}"
-                out[key] = ExploreDubEntry(
-                    id = key,
-                    animeId = null,
-                    title = article.headline,
-                    coverImage = article.coverImage.orEmpty(),
-                    format = if (lower.contains("film") || lower.contains("movie")) "MOVIE" else "TV",
-                    genres = listOf(if (article.isRumoured) "Rumoured" else "Dub News"),
-                    language = lang,
-                    languageLabel = lang.label,
-                    releaseDateLabel = article.publishedAtLabel,
-                    releaseYear = yearMatch,
-                    releaseStatus = status,
-                    streamingPlatform = platform,
-                    sourceName = article.sourceName,
-                    sourceUrl = article.sourceUrl,
-                    publishedAtLabel = article.publishedAtLabel,
-                    lastUpdatedLabel = todayLabel,
-                    isRumoured = article.isRumoured,
-                    note = article.summary
+                val key = "rss_${titleKey}_${lang.id}"
+                out.putIfAbsent(
+                    key,
+                    ExploreDubEntry(
+                        id = key,
+                        animeId = null,
+                        title = article.headline,
+                        coverImage = article.coverImage.orEmpty(),
+                        format = if (lower.contains("film") || lower.contains("movie")) "MOVIE" else "TV",
+                        genres = listOf(if (article.isRumoured) "Rumoured" else "Dub News"),
+                        language = lang,
+                        languageLabel = lang.label,
+                        releaseDateLabel = article.publishedAtLabel,
+                        releaseYear = yearMatch,
+                        releaseStatus = status,
+                        streamingPlatform = platform,
+                        sourceName = article.sourceName,
+                        sourceUrl = article.sourceUrl,
+                        publishedAtLabel = article.publishedAtLabel,
+                        lastUpdatedLabel = todayLabel,
+                        isRumoured = article.isRumoured,
+                        note = article.summary
+                    )
                 )
             }
         }
@@ -435,6 +563,143 @@ object ExploreDataService {
         dubVaCache["top"]?.data?.forEach { out.putIfAbsent(it.id, it) }
 
         out.values.toList()
+    }
+
+    private suspend fun fetchMyDubListLanguage(
+        langKey: String,
+        langEnum: DubLanguage,
+        maxTitles: Int
+    ): List<ExploreDubEntry> = withContext(Dispatchers.IO) {
+        val cacheKey = "mdl_$langKey"
+        val cached = dubVaCache[cacheKey]
+        if (cached != null && System.currentTimeMillis() - cached.fetchedAtMs < CACHE_TTL_MS) {
+            return@withContext cached.data
+        }
+        val countsUrl = "https://raw.githubusercontent.com/Joelis57/MyDubList/main/dubs/counts/dubbed_$langKey.json"
+        val req = Request.Builder()
+            .url(countsUrl)
+            .header("User-Agent", "AnimeUniverseApp/1.0")
+            .build()
+        val rawJson = client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext emptyList()
+            JSONObject(resp.body?.string().orEmpty())
+        }
+        val partialSet = HashSet<Int>()
+        val partialArr = rawJson.optJSONArray("partial")
+        if (partialArr != null) {
+            for (i in 0 until partialArr.length()) partialSet.add(partialArr.optInt(i, -1))
+        }
+        val countMap = HashMap<Int, Int>()
+        val keys = rawJson.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val malId = k.toIntOrNull() ?: continue
+            if (malId > 0 && !partialSet.contains(malId)) {
+                countMap[malId] = rawJson.optInt(k, 1).coerceAtLeast(1)
+            }
+        }
+        val newestMalIds = countMap.keys.sortedDescending().take(maxTitles)
+        if (newestMalIds.isEmpty()) return@withContext emptyList()
+
+        val todayLabel = SimpleDateFormat("MMM d, yyyy", Locale.US).format(System.currentTimeMillis())
+        val langLabel = langKey.replaceFirstChar { it.uppercase() }
+        val built = mutableListOf<ExploreDubEntry>()
+        for (chunk in newestMalIds.chunked(50)) {
+            val query = """
+                query (${"$"}ids: [Int]) {
+                  Page(page: 1, perPage: 50) {
+                    media(type: ANIME, idMal_in: ${"$"}ids, isAdult: false, sort: POPULARITY_DESC) {
+                      $ANILIST_MEDIA_FIELDS
+                    }
+                  }
+                }
+            """.trimIndent()
+            val vars = JSONObject().put("ids", JSONArray(chunk))
+            val body = JSONObject().put("query", query).put("variables", vars)
+            val gqlReq = Request.Builder()
+                .url(ANILIST_URL)
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .header("Accept", "application/json")
+                .build()
+            val mediaArr = runCatching {
+                client.newCall(gqlReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    JSONObject(resp.body?.string().orEmpty())
+                        .optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
+                }
+            }.getOrNull() ?: continue
+
+            for (i in 0 until mediaArr.length()) {
+                val obj = mediaArr.optJSONObject(i) ?: continue
+                val aniId = obj.optInt("id", 0)
+                val malId = obj.optInt("idMal", 0)
+                if (aniId <= 0 || malId <= 0) continue
+                val tObj = obj.optJSONObject("title")
+                val title = tObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: tObj?.optString("romaji").orEmpty().ifBlank { "Anime #$aniId" }
+                val cover = obj.optJSONObject("coverImage")?.let {
+                    it.optString("extraLarge").takeIf { s -> s.isNotBlank() } ?: it.optString("large")
+                }.orEmpty()
+                val sd = obj.optJSONObject("startDate")
+                val y = sd?.optInt("year", 0)?.takeIf { it > 0 }
+                val m = sd?.optInt("month", 0)?.takeIf { it > 0 }
+                val d = sd?.optInt("day", 0)?.takeIf { it > 0 }
+                val dateLabel = formatFuzzyDate(y, m, d)
+                val statusStr = obj.optString("status", "")
+                val releaseStatus = when {
+                    statusStr.equals("FINISHED", true) || statusStr.equals("RELEASING", true) -> DubReleaseStatus.RELEASED
+                    statusStr.equals("NOT_YET_RELEASED", true) -> if (dateLabel == "Date TBA") DubReleaseStatus.DATE_TBA else DubReleaseStatus.UPCOMING
+                    else -> DubReleaseStatus.CONFIRMED
+                }
+                val genresArr = obj.optJSONArray("genres")
+                val genres = buildList {
+                    if (genresArr != null) {
+                        for (g in 0 until genresArr.length()) {
+                            val gv = genresArr.optString(g).trim()
+                            if (gv.isNotBlank()) add(gv)
+                        }
+                    }
+                }
+                val extArr = obj.optJSONArray("externalLinks")
+                var streamSite: String? = null
+                if (extArr != null) {
+                    for (e in 0 until extArr.length()) {
+                        val link = extArr.optJSONObject(e) ?: continue
+                        if (link.optString("type").equals("STREAMING", true)) {
+                            streamSite = link.optString("site").takeIf { it.isNotBlank() }
+                            if (streamSite != null) break
+                        }
+                    }
+                }
+                val srcCount = countMap[malId] ?: 1
+                built.add(
+                    ExploreDubEntry(
+                        id = "mdl_${malId}_$langKey",
+                        animeId = aniId,
+                        title = title,
+                        coverImage = cover,
+                        format = obj.optString("format", "TV").ifBlank { "TV" },
+                        genres = genres,
+                        language = langEnum,
+                        languageLabel = langLabel,
+                        releaseDateLabel = dateLabel,
+                        releaseYear = obj.optInt("seasonYear", 0).takeIf { it > 0 } ?: y,
+                        releaseStatus = releaseStatus,
+                        streamingPlatform = streamSite,
+                        sourceName = "MyDubList ($srcCount ${if (srcCount == 1) "source" else "sources"})",
+                        sourceUrl = "https://myanimelist.net/anime/$malId",
+                        publishedAtLabel = dateLabel,
+                        lastUpdatedLabel = todayLabel,
+                        isRumoured = false,
+                        note = "Verified $langLabel dub via MyDubList (CC BY 4.0)"
+                    )
+                )
+            }
+        }
+        if (built.isNotEmpty()) {
+            dubVaCache[cacheKey] = CacheEntry(built, System.currentTimeMillis())
+        }
+        built
     }
 
     private suspend fun fetchVerifiedReleasedDubs(): List<ExploreDubEntry> = withContext(Dispatchers.IO) {
