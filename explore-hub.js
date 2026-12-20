@@ -59,10 +59,14 @@ const STORAGE_KEYS = {
   bookmarkNews: 'au_explore_bookmark_news',
   followAlerts: 'au_explore_follow_alerts',
   newsCache: 'au_explore_news_cache_v2',
-  myDubListCache: 'au_explore_mydublist_v1'
+  snapshotCache: 'au_explore_snapshot_v3'
 };
 
-const NEWS_CACHE_TTL_MS = 10 * 60 * 1000;
+const NEWS_CACHE_TTL_MS = 15 * 60 * 1000;
+const SNAPSHOT_TTL_MS = 15 * 60 * 1000;
+const EDGE_OFF_SESSION_KEY = 'au_explore_edge_off';
+let activeFullLoadPromise = null;
+const activeSeasonalPromises = new Map();
 const MYDUBLIST_BASE = 'https://raw.githubusercontent.com/Joelis57/MyDubList/main/dubs/counts';
 const MYDUBLIST_HOME = 'https://mydublist.com';
 const MYDUBLIST_ISSUES = 'https://github.com/Joelis57/MyDubList/issues/new/choose';
@@ -87,8 +91,7 @@ const ANILIST_MEDIA_FIELDS = `
   id
   idMal
   title { romaji english }
-  coverImage { large extraLarge }
-  bannerImage
+  coverImage { large }
   description(asHtml: false)
   format
   status
@@ -99,13 +102,26 @@ const ANILIST_MEDIA_FIELDS = `
   genres
   isAdult
   popularity
-  averageScore
   siteUrl
   countryOfOrigin
   studios(isMain: true) { nodes { name } }
-  externalLinks { site url type language }
+  externalLinks { site url type }
   relations { edges { relationType node { id title { english romaji } format } } }
-  characters(perPage: 6, sort: ROLE) { edges { voiceActors { languageV2 } } }
+  characters(perPage: 2, sort: ROLE) { edges { voiceActors { languageV2 } } }
+`;
+
+// Ultra-light query for MyDubList enrichment (~80% smaller payload — MyDubList already verifies the dub language!)
+const MYDUBLIST_MEDIA_FIELDS = `
+  id
+  idMal
+  title { romaji english }
+  coverImage { large }
+  format
+  status
+  seasonYear
+  startDate { year month day }
+  genres
+  externalLinks { site url type }
 `;
 
 const LIVE_RSS_FEEDS = [
@@ -189,18 +205,59 @@ function writeIdSet(key, set) {
   }
 }
 
+function readSnapshotCache() {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(STORAGE_KEYS.snapshotCache);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSnapshotCache(exState) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const payload = {
+      ts: exState.lastUpdatedMs || Date.now(),
+      lastUpdatedLabel: exState.lastUpdatedLabel || '',
+      season: exState.season,
+      seasonYear: exState.seasonYear,
+      news: (exState.news || []).slice(0, 50),
+      seasonalByKey: exState.seasonalByKey || {},
+      upcoming: (exState.upcoming || []).slice(0, 50),
+      sequels: (exState.sequels || []).slice(0, 50),
+      movies: (exState.movies || []).slice(0, 50),
+      myDubListEntries: (exState.myDubListEntries || []).slice(0, 220),
+      myDubListCounts: exState.myDubListCounts || {},
+      myDubListLoadedLangs: exState.myDubListLoadedLangs || {}
+    };
+    localStorage.setItem(STORAGE_KEYS.snapshotCache, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function createInitialExploreState() {
   const curYear = new Date().getFullYear();
-  return {
+  const defaultSeason = getExploreCurrentSeason();
+  const defaultYear = SEASON_YEARS.includes(curYear) ? curYear : 2026;
+  const cached = readSnapshotCache();
+  const seasonalByKey = cached?.seasonalByKey && typeof cached.seasonalByKey === 'object' ? cached.seasonalByKey : {};
+  const initKey = `${defaultSeason}_${defaultYear}`;
+  const state = {
     activeSection: 'catalog',
     menuOpen: false,
     loading: false,
+    seasonalLoading: false,
     error: null,
     newsSourceNote: '',
-    lastUpdatedMs: 0,
-    lastUpdatedLabel: '',
-    season: getExploreCurrentSeason(),
-    seasonYear: SEASON_YEARS.includes(curYear) ? curYear : 2026,
+    lastUpdatedMs: Number(cached?.ts || 0),
+    lastUpdatedLabel: cached?.lastUpdatedLabel || '',
+    season: defaultSeason,
+    seasonYear: defaultYear,
     searchQuery: '',
     sortMode: 'release_date',
     newsFilter: 'All',
@@ -210,20 +267,25 @@ export function createInitialExploreState() {
     dubOtherLang: 'spanish',
     dubSearch: '',
     dubsLoadingMore: false,
-    myDubListLoadedLangs: {},
-    myDubListEntries: [],
-    myDubListCounts: {},
-    news: [],
-    seasonal: [],
-    upcoming: [],
-    sequels: [],
-    movies: [],
+    myDubListLoadedLangs: cached?.myDubListLoadedLangs || {},
+    myDubListEntries: Array.isArray(cached?.myDubListEntries) ? cached.myDubListEntries : [],
+    myDubListCounts: cached?.myDubListCounts || {},
+    news: Array.isArray(cached?.news) ? cached.news : [],
+    seasonalByKey,
+    seasonal: Array.isArray(seasonalByKey[initKey]) ? seasonalByKey[initKey] : [],
+    upcoming: Array.isArray(cached?.upcoming) ? cached.upcoming : [],
+    sequels: Array.isArray(cached?.sequels) ? cached.sequels : [],
+    movies: Array.isArray(cached?.movies) ? cached.movies : [],
     dubs: [],
     selectedEntry: null,
     bookmarkAnimeIds: readIdSet(STORAGE_KEYS.bookmarkAnime),
     bookmarkNewsIds: readIdSet(STORAGE_KEYS.bookmarkNews),
     followAlertIds: readIdSet(STORAGE_KEYS.followAlerts)
   };
+  if (state.seasonal.length || state.upcoming.length || state.news.length || state.myDubListEntries.length) {
+    mergeAllDubEntries(state);
+  }
+  return state;
 }
 
 export function toggleExploreBookmarkAnime(exState, animeId) {
@@ -653,12 +715,12 @@ export async function loadMyDubListForLanguage(exState, langKey, { includeAdult 
   const chunks = [];
   for (let i = 0; i < targetIds.length; i += 50) chunks.push(targetIds.slice(i, i + 50));
 
-  const query = `query ($ids: [Int], $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, idMal_in: $ids, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`;
-  const results = [];
-  for (const chunk of chunks) {
-    const media = await queryAniList(query, includeAdult ? { ids: chunk } : { ids: chunk, isAdult: false }, todayLabel);
-    results.push(...media);
-  }
+  const query = `query ($ids: [Int], $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, idMal_in: $ids, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MYDUBLIST_MEDIA_FIELDS} } } }`;
+  // Run chunks in parallel instead of sequentially!
+  const chunkArrays = await Promise.all(
+    chunks.map((chunk) => queryAniList(query, includeAdult ? { ids: chunk } : { ids: chunk, isAdult: false }, todayLabel))
+  );
+  const results = chunkArrays.flat();
 
   const uiLangId = safeKey === 'hindi' ? 'hindi' : safeKey === 'english' ? 'english' : 'other';
   const uiLangLabel = safeKey.charAt(0).toUpperCase() + safeKey.slice(1);
@@ -704,6 +766,7 @@ export async function loadMyDubListForLanguage(exState, langKey, { includeAdult 
   exState.myDubListEntries = Array.from(existing.values());
   exState.myDubListLoadedLangs[safeKey] = true;
   mergeAllDubEntries(exState);
+  writeSnapshotCache(exState);
   return built;
 }
 
@@ -719,106 +782,233 @@ function mergeAllDubEntries(exState) {
   for (const entry of exState.myDubListEntries || []) {
     byKey.set(entry.id, entry);
   }
+  const mdlKeySet = new Set(
+    (exState.myDubListEntries || []).filter((m) => m.animeId).map((m) => `${m.animeId}_${m.languageId}`)
+  );
   for (const entry of base) {
-    // Skip duplicate AniList audio row if MyDubList already covers that anime+language
-    const dupMdl = entry.animeId && Array.from(byKey.values()).some((m) => m.isMyDubList && m.animeId === entry.animeId && m.languageId === entry.languageId);
-    if (!dupMdl && !byKey.has(entry.id)) byKey.set(entry.id, entry);
+    if (entry.animeId && mdlKeySet.has(`${entry.animeId}_${entry.languageId}`)) continue;
+    if (!byKey.has(entry.id)) byKey.set(entry.id, entry);
   }
   exState.dubs = Array.from(byKey.values());
 }
 
-export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', includeAdult = false, force = false } = {}) {
+/**
+ * Fetches ONLY the requested season/year and caches it per key.
+ * Switching Winter / Spring / Summer / Fall / Year is instant once visited!
+ */
+export async function loadExploreSeasonalOnly(exState, { includeAdult = false, force = false, onProgress } = {}) {
+  const key = `${exState.season}_${exState.seasonYear}`;
+  if (!force && Array.isArray(exState.seasonalByKey[key]) && exState.seasonalByKey[key].length > 0) {
+    exState.seasonal = exState.seasonalByKey[key];
+    mergeAllDubEntries(exState);
+    if (typeof onProgress === 'function') onProgress();
+    return exState.seasonal;
+  }
+  if (activeSeasonalPromises.has(key)) return activeSeasonalPromises.get(key);
+  const todayLabel = exState.lastUpdatedLabel || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  exState.seasonalLoading = true;
+  if (typeof onProgress === 'function') onProgress();
+  const promise = queryAniList(
+    `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
+    includeAdult ? { season: exState.season, year: exState.seasonYear } : { season: exState.season, year: exState.seasonYear, isAdult: false },
+    todayLabel
+  )
+    .then((arr) => {
+      if (arr.length) {
+        exState.seasonalByKey[key] = arr;
+        exState.seasonal = arr;
+        mergeAllDubEntries(exState);
+        writeSnapshotCache(exState);
+      }
+      return arr;
+    })
+    .finally(() => {
+      exState.seasonalLoading = false;
+      activeSeasonalPromises.delete(key);
+      if (typeof onProgress === 'function') onProgress();
+    });
+  activeSeasonalPromises.set(key, promise);
+  return promise;
+}
+
+export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', includeAdult = false, force = false, onProgress } = {}) {
+  const hasWarmCache =
+    exState.lastUpdatedMs > 0 &&
+    (exState.seasonal.length > 0 || exState.news.length > 0 || exState.dubs.length > 0);
+  const isFresh = hasWarmCache && Date.now() - exState.lastUpdatedMs < SNAPSHOT_TTL_MS;
+
+  // Instant 0ms return when cache is still fresh and user didn't tap Refresh!
+  if (!force && isFresh) {
+    if (typeof onProgress === 'function') onProgress();
+    return;
+  }
+
+  // Deduplicate simultaneous calls
+  if (activeFullLoadPromise && !force) return activeFullLoadPromise;
+
   const todayLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-  exState.loading = true;
+  const notify = () => {
+    if (typeof onProgress === 'function') onProgress();
+  };
+
+  // Only show full loading spinner if we have NOTHING cached to display yet
+  exState.loading = !hasWarmCache;
   exState.error = null;
   exState.newsSourceNote = '';
+  notify();
 
-  try {
-    let loadedFromEdge = false;
-    if (baseUrl) {
-      try {
-        const headers = { 'Content-Type': 'application/json' };
-        if (anonKey) {
-          headers.apikey = anonKey;
-          headers.Authorization = `Bearer ${anonKey}`;
+  const run = (async () => {
+    try {
+      const seasonKey = `${exState.season}_${exState.seasonYear}`;
+      const skipEdge = (() => {
+        try {
+          return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(EDGE_OFF_SESSION_KEY) === '1';
+        } catch {
+          return false;
         }
-        const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/functions/v1/explore-hub`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            section: 'all',
-            season: exState.season,
-            year: exState.seasonYear,
-            includeAdult,
-            force
-          })
-        });
-        if (resp.ok) {
-          const payload = await resp.json();
-          if (payload?.ok) {
-            exState.news = Array.isArray(payload.news) ? payload.news : [];
-            exState.seasonal = Array.isArray(payload.seasonal) ? payload.seasonal : [];
-            exState.upcoming = Array.isArray(payload.upcoming) ? payload.upcoming : [];
-            exState.sequels = Array.isArray(payload.sequels) ? payload.sequels : [];
-            exState.movies = Array.isArray(payload.movies) ? payload.movies : [];
-            exState.lastUpdatedLabel = payload.lastUpdated || todayLabel;
-            exState.lastUpdatedMs = payload.lastUpdatedMs || Date.now();
-            loadedFromEdge = true;
+      })();
+
+      let loadedFromEdge = false;
+      if (baseUrl && !skipEdge && !hasWarmCache) {
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          if (anonKey) {
+            headers.apikey = anonKey;
+            headers.Authorization = `Bearer ${anonKey}`;
           }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 3500);
+          const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/functions/v1/explore-hub`, {
+            method: 'POST',
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+              section: 'all',
+              season: exState.season,
+              year: exState.seasonYear,
+              includeAdult,
+              force
+            })
+          });
+          clearTimeout(timer);
+          if (resp.ok) {
+            const payload = await resp.json();
+            if (payload?.ok) {
+              exState.news = Array.isArray(payload.news) ? payload.news : [];
+              exState.seasonal = Array.isArray(payload.seasonal) ? payload.seasonal : [];
+              exState.seasonalByKey[seasonKey] = exState.seasonal;
+              exState.upcoming = Array.isArray(payload.upcoming) ? payload.upcoming : [];
+              exState.sequels = Array.isArray(payload.sequels) ? payload.sequels : [];
+              exState.movies = Array.isArray(payload.movies) ? payload.movies : [];
+              exState.lastUpdatedLabel = payload.lastUpdated || todayLabel;
+              exState.lastUpdatedMs = payload.lastUpdatedMs || Date.now();
+              loadedFromEdge = true;
+              mergeAllDubEntries(exState);
+              notify();
+            }
+          } else if (resp.status === 404 || resp.status === 401 || resp.status === 403) {
+            try { sessionStorage.setItem(EDGE_OFF_SESSION_KEY, '1'); } catch {}
+          }
+        } catch {
+          try { sessionStorage.setItem(EDGE_OFF_SESSION_KEY, '1'); } catch {}
+          loadedFromEdge = false;
         }
-      } catch {
-        loadedFromEdge = false;
       }
-    }
 
-    if (!loadedFromEdge) {
-      const [seasonal, upcoming, movies, liveNews] = await Promise.all([
-        queryAniList(
-          `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-          includeAdult ? { season: exState.season, year: exState.seasonYear } : { season: exState.season, year: exState.seasonYear, isAdult: false },
-          todayLabel
-        ),
-        queryAniList(
-          `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, status: NOT_YET_RELEASED, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-          includeAdult ? {} : { isAdult: false },
-          todayLabel
-        ),
-        queryAniList(
-          `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, format: MOVIE, status_in: [NOT_YET_RELEASED, RELEASING], isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-          includeAdult ? {} : { isAdult: false },
-          todayLabel
-        ),
-        fetchLiveBrowserNews(force)
-      ]);
-      exState.seasonal = seasonal;
-      exState.upcoming = upcoming;
-      exState.sequels = upcoming.filter((m) => m.isConfirmedSequel);
-      exState.movies = movies;
-      exState.news = liveNews;
+      if (force) {
+        exState.myDubListLoadedLangs = {};
+        exState.myDubListEntries = [];
+      }
+
+      // Run ALL sources in parallel and render EACH section the instant it completes!
+      const tasks = [];
+      if (!loadedFromEdge) {
+        tasks.push(
+          queryAniList(
+            `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
+            includeAdult ? { season: exState.season, year: exState.seasonYear } : { season: exState.season, year: exState.seasonYear, isAdult: false },
+            todayLabel
+          ).then((arr) => {
+            if (arr.length) {
+              exState.seasonal = arr;
+              exState.seasonalByKey[seasonKey] = arr;
+              mergeAllDubEntries(exState);
+              notify();
+            }
+          })
+        );
+        tasks.push(
+          queryAniList(
+            `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, status: NOT_YET_RELEASED, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
+            includeAdult ? {} : { isAdult: false },
+            todayLabel
+          ).then((arr) => {
+            if (arr.length) {
+              exState.upcoming = arr;
+              exState.sequels = arr.filter((m) => m.isConfirmedSequel);
+              mergeAllDubEntries(exState);
+              notify();
+            }
+          })
+        );
+        tasks.push(
+          queryAniList(
+            `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, format: MOVIE, status_in: [NOT_YET_RELEASED, RELEASING], isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
+            includeAdult ? {} : { isAdult: false },
+            todayLabel
+          ).then((arr) => {
+            if (arr.length) {
+              exState.movies = arr;
+              notify();
+            }
+          })
+        );
+        tasks.push(
+          fetchLiveBrowserNews(force).then((items) => {
+            if (items.length) {
+              exState.news = items;
+              mergeAllDubEntries(exState);
+              notify();
+            }
+          })
+        );
+      } else if (!exState.news.length) {
+        tasks.push(
+          fetchLiveBrowserNews(force).then((items) => {
+            if (items.length) {
+              exState.news = items;
+              mergeAllDubEntries(exState);
+              notify();
+            }
+          })
+        );
+      }
+
+      if (!exState.myDubListLoadedLangs.hindi) {
+        tasks.push(loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 }).then(() => notify()));
+      }
+      if (!exState.myDubListLoadedLangs.english) {
+        tasks.push(loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 }).then(() => notify()));
+      }
+
+      await Promise.allSettled(tasks);
       exState.lastUpdatedLabel = todayLabel;
       exState.lastUpdatedMs = Date.now();
-    } else if (!exState.news.length) {
-      exState.news = await fetchLiveBrowserNews(force);
-    }
+      mergeAllDubEntries(exState);
+      writeSnapshotCache(exState);
 
-    // Load authoritative MyDubList Hindi (latest 100) + English (latest 50) in parallel!
-    if (force) {
-      exState.myDubListLoadedLangs = {};
-      exState.myDubListEntries = [];
+      if (exState.seasonal.length === 0 && exState.upcoming.length === 0 && exState.news.length === 0) {
+        exState.error = 'Unable to reach live anime feeds right now. Tap refresh to try again.';
+      }
+    } finally {
+      exState.loading = false;
+      activeFullLoadPromise = null;
+      notify();
     }
-    await Promise.all([
-      !exState.myDubListLoadedLangs.hindi ? loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 }) : Promise.resolve(),
-      !exState.myDubListLoadedLangs.english ? loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 }) : Promise.resolve()
-    ]);
+  })();
 
-    mergeAllDubEntries(exState);
-
-    if (exState.seasonal.length === 0 && exState.upcoming.length === 0 && exState.news.length === 0) {
-      exState.error = 'Unable to reach live anime feeds right now. Tap refresh to try again.';
-    }
-  } finally {
-    exState.loading = false;
-  }
+  activeFullLoadPromise = run;
+  return run;
 }
 
 export function getExploreCounts(exState, catalogCount = 0) {
@@ -1284,7 +1474,7 @@ export function renderExploreSectionBodyHtml(exState) {
   return '';
 }
 
-export function bindExploreSectionEvents(exState, { onRender, onLoadData, onOpenAnimeDetail }) {
+export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoadSeasonal, onOpenAnimeDetail }) {
   const toggleBtn = document.getElementById('btn-explore-menu-toggle');
   if (toggleBtn) {
     toggleBtn.onclick = () => {
@@ -1305,8 +1495,10 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onOpen
       exState.menuOpen = false;
       exState.selectedEntry = null;
       onRender();
-      if (exState.activeSection !== 'catalog' && !exState.lastUpdatedMs && !exState.loading) {
-        onLoadData(false);
+      if (exState.activeSection !== 'catalog') {
+        const isStale = !exState.lastUpdatedMs || Date.now() - exState.lastUpdatedMs >= SNAPSHOT_TTL_MS;
+        if (isStale && !exState.loading) onLoadData(false);
+        else if (exState.activeSection === 'seasonal' && !exState.seasonal.length && typeof onLoadSeasonal === 'function') onLoadSeasonal(false);
       }
     };
   });
@@ -1347,14 +1539,16 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onOpen
   document.querySelectorAll('[data-ex-season]').forEach((btn) => {
     btn.onclick = () => {
       exState.season = btn.getAttribute('data-ex-season') || 'WINTER';
-      onLoadData(false);
+      if (typeof onLoadSeasonal === 'function') onLoadSeasonal(false);
+      else onLoadData(false);
     };
   });
 
   document.querySelectorAll('[data-ex-season-year]').forEach((btn) => {
     btn.onclick = () => {
       exState.seasonYear = Number(btn.getAttribute('data-ex-season-year')) || 2026;
-      onLoadData(false);
+      if (typeof onLoadSeasonal === 'function') onLoadSeasonal(false);
+      else onLoadData(false);
     };
   });
 

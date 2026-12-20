@@ -42,16 +42,19 @@ object ExploreDataService {
     private const val KEY_BOOKMARK_ANIME = "bookmark_anime_ids"
     private const val KEY_BOOKMARK_NEWS = "bookmark_news_ids"
     private const val KEY_FOLLOW_ALERTS = "follow_alert_anime_ids"
-    private const val CACHE_TTL_MS = 10 * 60 * 1000L
+    private const val CACHE_TTL_MS = 15 * 60 * 1000L
 
     private val client by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .build()
     }
 
     private data class CacheEntry<T>(val data: T, val fetchedAtMs: Long)
+
+    @Volatile
+    var cachedSnapshot: com.example.model.ExploreHubSnapshot = com.example.model.ExploreHubSnapshot()
 
     private val seasonalCache = ConcurrentHashMap<String, CacheEntry<List<ExploreAnimeEntry>>>()
     private val newsCache = ConcurrentHashMap<String, CacheEntry<List<ExploreNewsArticle>>>()
@@ -87,11 +90,25 @@ object ExploreDataService {
             node { id title { english romaji } format }
           }
         }
-        characters(perPage: 6, sort: ROLE) {
+        characters(perPage: 2, sort: ROLE) {
           edges {
             voiceActors { languageV2 }
           }
         }
+    """.trimIndent()
+
+    // Lightweight query for MyDubList enrichment (~80% smaller payload)
+    private val MYDUBLIST_MEDIA_FIELDS = """
+        id
+        idMal
+        title { romaji english }
+        coverImage { large }
+        format
+        status
+        seasonYear
+        startDate { year month day }
+        genres
+        externalLinks { site url type }
     """.trimIndent()
 
     fun isSafeExternalUrl(raw: String?): Boolean {
@@ -604,30 +621,36 @@ object ExploreDataService {
         val todayLabel = SimpleDateFormat("MMM d, yyyy", Locale.US).format(System.currentTimeMillis())
         val langLabel = langKey.replaceFirstChar { it.uppercase() }
         val built = mutableListOf<ExploreDubEntry>()
-        for (chunk in newestMalIds.chunked(50)) {
-            val query = """
-                query (${"$"}ids: [Int]) {
-                  Page(page: 1, perPage: 50) {
-                    media(type: ANIME, idMal_in: ${"$"}ids, isAdult: false, sort: POPULARITY_DESC) {
-                      $ANILIST_MEDIA_FIELDS
-                    }
-                  }
+        val mediaArrays = coroutineScope {
+            newestMalIds.chunked(50).map { chunk ->
+                async {
+                    val query = """
+                        query (${"$"}ids: [Int]) {
+                          Page(page: 1, perPage: 50) {
+                            media(type: ANIME, idMal_in: ${"$"}ids, isAdult: false, sort: POPULARITY_DESC) {
+                              $MYDUBLIST_MEDIA_FIELDS
+                            }
+                          }
+                        }
+                    """.trimIndent()
+                    val vars = JSONObject().put("ids", JSONArray(chunk))
+                    val body = JSONObject().put("query", query).put("variables", vars)
+                    val gqlReq = Request.Builder()
+                        .url(ANILIST_URL)
+                        .post(body.toString().toRequestBody("application/json".toMediaType()))
+                        .header("Accept", "application/json")
+                        .build()
+                    runCatching {
+                        client.newCall(gqlReq).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            JSONObject(resp.body?.string().orEmpty())
+                                .optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
+                        }
+                    }.getOrNull()
                 }
-            """.trimIndent()
-            val vars = JSONObject().put("ids", JSONArray(chunk))
-            val body = JSONObject().put("query", query).put("variables", vars)
-            val gqlReq = Request.Builder()
-                .url(ANILIST_URL)
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .header("Accept", "application/json")
-                .build()
-            val mediaArr = runCatching {
-                client.newCall(gqlReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    JSONObject(resp.body?.string().orEmpty())
-                        .optJSONObject("data")?.optJSONObject("Page")?.optJSONArray("media")
-                }
-            }.getOrNull() ?: continue
+            }.mapNotNull { it.await() }
+        }
+        for (mediaArr in mediaArrays) {
 
             for (i in 0 until mediaArr.length()) {
                 val obj = mediaArr.optJSONObject(i) ?: continue

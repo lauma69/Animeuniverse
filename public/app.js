@@ -39,9 +39,10 @@ import {
   bindExploreSectionEvents,
   createInitialExploreState,
   loadExploreHubData,
+  loadExploreSeasonalOnly,
   renderExploreHeaderHtml,
   renderExploreSectionBodyHtml
-} from './explore-hub.js?v=2.99.9';
+} from './explore-hub.js?v=2.99.10';
 
 const exploreState = createInitialExploreState();
 
@@ -22540,17 +22541,28 @@ function bindAppEvents() {
   }
 
   if (state.tab === 'discover') {
+    const safeProgressRender = () => {
+      const activeId = document.activeElement?.id || '';
+      if (activeId === 'inp-explore-search' || activeId === 'inp-explore-dub-search') return;
+      if (state.tab === 'discover') renderApp();
+    };
     bindExploreSectionEvents(exploreState, {
       onRender: () => renderApp(),
       onLoadData: async (force = false) => {
-        renderApp();
         await loadExploreHubData(exploreState, {
           baseUrl: getVaultBaseUrl(),
           anonKey: getVaultPublicKey(),
           includeAdult: Boolean(state.prefs.showAdultContent),
-          force
+          force,
+          onProgress: safeProgressRender
         });
-        renderApp();
+      },
+      onLoadSeasonal: async (force = false) => {
+        await loadExploreSeasonalOnly(exploreState, {
+          includeAdult: Boolean(state.prefs.showAdultContent),
+          force,
+          onProgress: safeProgressRender
+        });
       },
       onOpenAnimeDetail: (animeId) => openAnimeDetail(animeId)
     });

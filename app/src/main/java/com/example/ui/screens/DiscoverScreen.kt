@@ -323,7 +323,7 @@ fun DiscoverScreen(
     // Explore section state (Catalog preserved as default)
     var activeExploreSection by remember { mutableStateOf(ExploreSection.CATALOG) }
     var showExploreMenu by remember { mutableStateOf(false) }
-    var exploreSnapshot by remember { mutableStateOf(ExploreHubSnapshot()) }
+    var exploreSnapshot by remember { mutableStateOf(ExploreDataService.cachedSnapshot) }
     var exploreLoading by remember { mutableStateOf(false) }
     var exploreError by remember { mutableStateOf<String?>(null) }
     var exploreSeason by remember { mutableStateOf(curSeason.ifBlank { "WINTER" }) }
@@ -333,39 +333,95 @@ fun DiscoverScreen(
     var bookmarkedNewsIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedNewsIds(context)) }
     var followedAlertIds by remember { mutableStateOf(ExploreDataService.loadFollowedAlertIds(context)) }
 
+    val loadSeasonalOnly: (String, Int) -> Unit = remember(preferences.safeModeEnabled) {
+        { seasonArg, yearArg ->
+            scope.launch {
+                val includeAdult = !preferences.safeModeEnabled
+                exploreLoading = exploreSnapshot.seasonal.isEmpty()
+                runCatching {
+                    val items = ExploreDataService.fetchSeasonal(seasonArg, yearArg, includeAdult, forceRefresh = false)
+                    val updated = exploreSnapshot.copy(
+                        seasonal = items,
+                        seasonalKey = "${seasonArg}_$yearArg",
+                        lastUpdatedEpochMs = System.currentTimeMillis()
+                    )
+                    exploreSnapshot = updated
+                    ExploreDataService.cachedSnapshot = updated
+                }
+                exploreLoading = false
+            }
+        }
+    }
+
     val loadExploreData: (Boolean, String, Int) -> Unit = remember(preferences.safeModeEnabled) {
         { force, seasonArg, yearArg ->
             scope.launch {
-                exploreLoading = true
+                val hasWarm = exploreSnapshot.lastUpdatedEpochMs > 0L &&
+                    (exploreSnapshot.seasonal.isNotEmpty() || exploreSnapshot.news.isNotEmpty() || exploreSnapshot.dubs.isNotEmpty())
+                val isFresh = hasWarm && System.currentTimeMillis() - exploreSnapshot.lastUpdatedEpochMs < 15 * 60 * 1000L
+                if (!force && isFresh) return@launch
+
+                exploreLoading = !hasWarm
                 exploreError = null
                 try {
                     val includeAdult = !preferences.safeModeEnabled
-                    val nextSnap = coroutineScope {
-                        val newsDef = async { ExploreDataService.fetchNews(forceRefresh = force) }
-                        val seasonalDef = async { ExploreDataService.fetchSeasonal(seasonArg, yearArg, includeAdult, forceRefresh = force) }
-                        val upcomingDef = async { ExploreDataService.fetchUpcoming(includeAdult, forceRefresh = force) }
-                        val sequelsDef = async { ExploreDataService.fetchSequels(includeAdult, forceRefresh = force) }
-                        val moviesDef = async { ExploreDataService.fetchMovies(includeAdult, forceRefresh = force) }
+                    coroutineScope {
+                        val newsDef = async {
+                            val items = ExploreDataService.fetchNews(forceRefresh = force)
+                            if (items.isNotEmpty()) {
+                                exploreSnapshot = exploreSnapshot.copy(news = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                                ExploreDataService.cachedSnapshot = exploreSnapshot
+                            }
+                            items
+                        }
+                        val seasonalDef = async {
+                            val items = ExploreDataService.fetchSeasonal(seasonArg, yearArg, includeAdult, forceRefresh = force)
+                            if (items.isNotEmpty()) {
+                                exploreSnapshot = exploreSnapshot.copy(seasonal = items, seasonalKey = "${seasonArg}_$yearArg", lastUpdatedEpochMs = System.currentTimeMillis())
+                                ExploreDataService.cachedSnapshot = exploreSnapshot
+                            }
+                            items
+                        }
+                        val upcomingDef = async {
+                            val items = ExploreDataService.fetchUpcoming(includeAdult, forceRefresh = force)
+                            if (items.isNotEmpty()) {
+                                exploreSnapshot = exploreSnapshot.copy(upcoming = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                                ExploreDataService.cachedSnapshot = exploreSnapshot
+                            }
+                            items
+                        }
+                        val sequelsDef = async {
+                            val items = ExploreDataService.fetchSequels(includeAdult, forceRefresh = force)
+                            if (items.isNotEmpty()) {
+                                exploreSnapshot = exploreSnapshot.copy(sequels = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                                ExploreDataService.cachedSnapshot = exploreSnapshot
+                            }
+                            items
+                        }
+                        val moviesDef = async {
+                            val items = ExploreDataService.fetchMovies(includeAdult, forceRefresh = force)
+                            if (items.isNotEmpty()) {
+                                exploreSnapshot = exploreSnapshot.copy(movies = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                                ExploreDataService.cachedSnapshot = exploreSnapshot
+                            }
+                            items
+                        }
                         val news = newsDef.await()
                         val seasonal = seasonalDef.await()
                         val upcoming = upcomingDef.await()
-                        val sequels = sequelsDef.await()
-                        val movies = moviesDef.await()
+                        sequelsDef.await()
+                        moviesDef.await()
                         val dubs = ExploreDataService.fetchDubExplorerEntries(seasonal, upcoming, news)
-                        ExploreHubSnapshot(
-                            news = news,
-                            seasonal = seasonal,
-                            upcoming = upcoming,
-                            sequels = sequels,
-                            movies = movies,
+                        val finalSnap = exploreSnapshot.copy(
                             dubs = dubs,
                             lastUpdatedEpochMs = System.currentTimeMillis(),
                             seasonalKey = "${seasonArg}_$yearArg"
                         )
-                    }
-                    exploreSnapshot = nextSnap
-                    if (nextSnap.news.isEmpty() && nextSnap.seasonal.isEmpty()) {
-                        exploreError = "Unable to reach live anime feeds right now."
+                        exploreSnapshot = finalSnap
+                        ExploreDataService.cachedSnapshot = finalSnap
+                        if (finalSnap.news.isEmpty() && finalSnap.seasonal.isEmpty()) {
+                            exploreError = "Unable to reach live anime feeds right now."
+                        }
                     }
                 } catch (e: Exception) {
                     exploreError = e.message ?: "Failed to load Explore feed."
@@ -377,8 +433,10 @@ fun DiscoverScreen(
     }
 
     LaunchedEffect(activeExploreSection) {
-        if (activeExploreSection != ExploreSection.CATALOG && exploreSnapshot.lastUpdatedEpochMs == 0L && !exploreLoading) {
-            loadExploreData(false, exploreSeason, exploreYear)
+        if (activeExploreSection != ExploreSection.CATALOG && !exploreLoading) {
+            val isStale = exploreSnapshot.lastUpdatedEpochMs == 0L ||
+                System.currentTimeMillis() - exploreSnapshot.lastUpdatedEpochMs >= 15 * 60 * 1000L
+            if (isStale) loadExploreData(false, exploreSeason, exploreYear)
         }
     }
 
@@ -662,7 +720,7 @@ fun DiscoverScreen(
                             onChangeSeasonYear = { s, y ->
                                 exploreSeason = s
                                 exploreYear = y
-                                loadExploreData(false, s, y)
+                                loadSeasonalOnly(s, y)
                             },
                             onOpenDetail = { selectedExploreEntry = it },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
