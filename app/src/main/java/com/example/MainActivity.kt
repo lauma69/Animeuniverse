@@ -100,9 +100,14 @@ import com.example.ui.widgets.MidnightCompactRail
 import com.example.ui.widgets.MidnightDesktopSidebar
 import com.example.ui.widgets.NavDestinationItem
 import com.example.ui.widgets.QuickSearchBottomSheet
+import com.example.push.AppVisibilityTracker
+import com.example.push.InAppNotificationBannerData
 import com.example.push.PushTokenSyncManager
+import com.example.ui.components.InAppNotificationBanner
+import com.example.model.NotificationJumpTarget
 import com.example.viewmodel.AnimeViewModel
 import com.example.viewmodel.OnboardingStage
+import kotlinx.coroutines.delay
 import com.example.worker.ScheduleUpdateWorker
 import java.util.concurrent.TimeUnit
 
@@ -121,6 +126,11 @@ enum class MainNavTab(
 
 class MainActivity : ComponentActivity() {
     private val viewModel: AnimeViewModel by viewModels()
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        AppVisibilityTracker.onWindowFocusChanged(hasFocus)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -216,12 +226,15 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(showWorkspace, isRestoringSession) {
                     if (showWorkspace && !isRestoringSession && !requestedPostNotifications) {
                         requestedPostNotifications = true
+                        val permPrefs = getSharedPreferences("anime_universe_fcm_push_prefs", MODE_PRIVATE)
+                        val alreadyPrompted = permPrefs.getBoolean("os_notif_permission_prompted_v1", false)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             val granted = ContextCompat.checkSelfPermission(
                                 this@MainActivity,
                                 Manifest.permission.POST_NOTIFICATIONS
                             ) == PackageManager.PERMISSION_GRANTED
-                            if (!granted) {
+                            if (!granted && !alreadyPrompted) {
+                                permPrefs.edit().putBoolean("os_notif_permission_prompted_v1", true).apply()
                                 runCatching {
                                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 }
@@ -661,11 +674,56 @@ private fun AnimeUniverseMainScaffold(
                 }
             }
 
+            var activeInAppBanner by remember { mutableStateOf<InAppNotificationBannerData?>(null) }
+            LaunchedEffect(Unit) {
+                AppVisibilityTracker.foregroundAlerts.collect { alert ->
+                    if (!AppVisibilityTracker.isViewingConversation(alert.animeId, alert.isFeedChat)) {
+                        activeInAppBanner = alert
+                    }
+                }
+            }
+            LaunchedEffect(activeInAppBanner?.id) {
+                val shownId = activeInAppBanner?.id ?: return@LaunchedEffect
+                delay(6_000L)
+                if (activeInAppBanner?.id == shownId) {
+                    activeInAppBanner = null
+                }
+            }
+
             // Action Feedback Toast Banner (+ Undo)
             ActionFeedbackBanner(
                 feedback = feedback,
                 onUndo = { viewModel.undoLastEpisodeAction() },
                 onDismiss = { viewModel.dismissDynamicIslandFeedback() },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .widthIn(max = 560.dp)
+            )
+
+            // Foreground In-App Notification Banner (never fires OS notification while app is active)
+            InAppNotificationBanner(
+                banner = activeInAppBanner,
+                onOpen = { banner ->
+                    activeInAppBanner = null
+                    if (banner.id.isNotBlank()) {
+                        viewModel.markNotificationRead(banner.id)
+                    }
+                    if (banner.animeId > 0) {
+                        viewModel.setPendingNotificationJump(
+                            NotificationJumpTarget(
+                                animeId = banner.animeId,
+                                commentId = banner.commentId,
+                                threadId = banner.threadId,
+                                replyId = banner.replyId
+                            )
+                        )
+                        navController.navigate("detail/${banner.animeId}")
+                    } else {
+                        navigateToTab(MainNavTab.Community)
+                    }
+                },
+                onDismiss = { activeInAppBanner = null },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()

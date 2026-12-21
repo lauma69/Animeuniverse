@@ -903,6 +903,36 @@ fn category_allowed(prefs: &LocalNotifPreferences, notif_type: &str) -> bool {
 }
 
 #[cfg(desktop)]
+fn is_main_window_active_and_focused(app: &AppHandle) -> bool {
+    let Some(win) = app.get_webview_window("main") else {
+        return false;
+    };
+    let visible = win.is_visible().unwrap_or(false);
+    let minimized = win.is_minimized().unwrap_or(false);
+    let focused = win.is_focused().unwrap_or(false);
+    visible && !minimized && focused
+}
+
+#[cfg(desktop)]
+fn push_foreground_alert_to_webview(app: &AppHandle, id: &str, title: &str, body: &str, notif_type: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let payload = serde_json::json!({
+            "id": id,
+            "title": title,
+            "body": body,
+            "type": notif_type,
+        });
+        if let Ok(json_str) = serde_json::to_string(&payload) {
+            let script = format!(
+                "window.__onAnimeNativeForegroundAlert && window.__onAnimeNativeForegroundAlert({});",
+                json_str
+            );
+            let _ = win.eval(&script);
+        }
+    }
+}
+
+#[cfg(desktop)]
 fn start_desktop_notification_poller(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let client = match reqwest::Client::builder()
@@ -1007,12 +1037,8 @@ fn start_desktop_notification_poller(app: AppHandle) {
             let mut changed = false;
 
             if !primed && seen.is_empty() {
-                let window_hidden = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .map(|vis| !vis)
-                    .unwrap_or(false);
-                if window_hidden {
+                let window_inactive = !is_main_window_active_and_focused(&app);
+                if window_inactive {
                     if let Some(first) = rows.first() {
                         let row_id = match &first.id {
                             serde_json::Value::String(s) => s.clone(),
@@ -1092,7 +1118,12 @@ fn start_desktop_notification_poller(app: AppHandle) {
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
                         .unwrap_or("You have a new notification in Anime Universe.");
-                    let _ = dispatch_os_notification(&app, &row_id, title, body);
+                    if is_main_window_active_and_focused(&app) {
+                        // Never fire an OS toast while the app window is visible, unminimized, and focused.
+                        push_foreground_alert_to_webview(&app, &row_id, title, body, ntype);
+                    } else {
+                        let _ = dispatch_os_notification(&app, &row_id, title, body);
+                    }
                 }
             }
 

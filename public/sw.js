@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.11';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.12';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const STATIC_ASSETS = [
   '/',
@@ -74,14 +74,27 @@ self.addEventListener('push', (event) => {
   const title = payload.title || 'Anime Universe';
   const body = payload.body || 'You have a new community notification.';
   const data = payload.data || {};
+  const notifId = data.notificationId || data.notification_id || '';
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      icon: '/icon-192.png',
-      badge: '/icon-192.png',
-      tag: data.notificationId ? `au-notif-${data.notificationId}` : 'au-notif',
-      renotify: true,
-      data
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      const focusedClient = clientList.find(
+        (c) => c && c.focused && c.visibilityState === 'visible'
+      );
+      if (focusedClient) {
+        focusedClient.postMessage({
+          type: 'AU_FOREGROUND_PUSH',
+          payload: { title, body, data }
+        });
+        return undefined;
+      }
+      return self.registration.showNotification(title, {
+        body,
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
+        tag: notifId ? `au-notif-${notifId}` : 'au-notif',
+        renotify: true,
+        data
+      });
     })
   );
 });

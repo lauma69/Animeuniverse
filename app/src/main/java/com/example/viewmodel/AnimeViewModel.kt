@@ -13,6 +13,8 @@ import com.example.auth.AuthCallbackOutcome
 import com.example.auth.SignUpOutcome
 import com.example.auth.SupabaseAuthService
 import com.example.config.AppConfig
+import com.example.push.AppVisibilityTracker
+import com.example.push.InAppNotificationBannerData
 import com.example.push.PushTokenSyncManager
 import com.example.data.local.AnimeEntity
 import com.example.data.local.AppDatabase
@@ -1131,7 +1133,27 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 if (outcome.delta != 0) {
                     _unreadNotificationCount.value = outcome.unreadCount
                     if (!ev.isRead && ev.id.isNotBlank()) {
+                        val appCtx = getApplication<Application>().applicationContext
+                        val isNew = PushTokenSyncManager.markSeenIfNew(appCtx, ev.id)
                         alertedSystemNotificationIds.add(ev.id)
+                        when {
+                            AppVisibilityTracker.isViewingConversation(ev.animeId) -> {
+                                // Already viewing this exact conversation: update silently and clear unread flag.
+                                markNotificationRead(ev.id)
+                            }
+                            isNew && AppVisibilityTracker.isAppActiveAndFocused -> {
+                                val preview = ev.previewText.trim().ifEmpty { "Open Anime Universe to view your new message." }
+                                AppVisibilityTracker.emitForegroundAlert(
+                                    InAppNotificationBannerData(
+                                        id = ev.id,
+                                        title = "Anime Universe • Community Alert",
+                                        body = preview,
+                                        type = "message",
+                                        animeId = ev.animeId
+                                    )
+                                )
+                            }
+                        }
                     }
                     reconcileUnseenAnimeMetadataOnly(currentSession)
                 }
@@ -3902,6 +3924,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         stopAnimeChatRealtime()
         activeDiscussionAnimeId = animeId
         activeRealtimeAnimeId = animeId
+        AppVisibilityTracker.setActiveDiscussionAnime(animeId)
         activeChatRealtimeSocket = supabaseDiscussion.subscribeToAnimeChatRealtime(session, animeId) { ev ->
             viewModelScope.launch {
                 if (activeDiscussionAnimeId != animeId) return@launch
@@ -3962,6 +3985,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { activeChatRealtimeSocket?.close(1000, "closed") }
         activeChatRealtimeSocket = null
         activeRealtimeAnimeId = null
+        AppVisibilityTracker.setActiveDiscussionAnime(null)
     }
 
     fun refreshUnseenDiscussionAnime() {

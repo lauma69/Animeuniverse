@@ -82,11 +82,6 @@ class AnimePushMessagingService : FirebaseMessagingService() {
             return
         }
 
-        // Do not post OS notification bar alerts while the app is open on screen.
-        if (AppVisibilityTracker.isAppInForeground) {
-            return
-        }
-
         val title = (remoteMessage.notification?.title
             ?: data["title"]
             ?: "Anime Universe").trim().ifEmpty { "Anime Universe" }
@@ -95,6 +90,33 @@ class AnimePushMessagingService : FirebaseMessagingService() {
             ?: "You have a new notification in Anime Universe.").trim()
             .ifEmpty { "You have a new notification in Anime Universe." }
         val type = (data["type"] ?: "message").trim().lowercase()
+        val animeId = data["anime_id"]?.trim()?.toIntOrNull() ?: 0
+        val screen = (data["screen"] ?: data["target_screen"] ?: "notifications").trim().lowercase()
+        val subtab = data["subtab"]?.trim()?.lowercase().orEmpty()
+        val isFeedChat = screen == "feed" || subtab == "chat"
+
+        // If user is already focused inside the exact conversation, update silently.
+        if (AppVisibilityTracker.isViewingConversation(animeId = animeId, isFeedChat = isFeedChat)) {
+            return
+        }
+
+        // If the app is active and focused on screen, never send an OS notification — show in-app banner.
+        if (AppVisibilityTracker.isAppActiveAndFocused) {
+            AppVisibilityTracker.emitForegroundAlert(
+                InAppNotificationBannerData(
+                    id = notificationId,
+                    title = title,
+                    body = body,
+                    type = type,
+                    animeId = animeId,
+                    commentId = (data["comment_id"] ?: data["message_id"]).orEmpty(),
+                    threadId = data["thread_id"]?.takeIf { it.isNotBlank() },
+                    replyId = data["reply_id"]?.takeIf { it.isNotBlank() },
+                    isFeedChat = isFeedChat
+                )
+            )
+            return
+        }
 
         val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)

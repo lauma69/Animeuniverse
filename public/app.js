@@ -27184,7 +27184,8 @@ const NativeNotificationBridge = {
 
     const osDelivered = await this.sendOsNotificationBar(title, message, {
       notificationId: testId,
-      type: 'system'
+      type: 'system',
+      explicitTest: true
     });
 
     if (!osDelivered) {
@@ -27297,6 +27298,12 @@ const NativeNotificationBridge = {
 
   async sendOsNotificationBar(title, body, data = {}) {
     if (!this.isCategoryEnabled(data?.type)) return false;
+    // Never trigger an OS notification bar alert while the app/tab is actively visible and focused,
+    // unless the user explicitly clicked the "Send Test Notification" button.
+    const vis = this.getVisibilityState();
+    if (vis.isActiveAndFocused && !data?.explicitTest) {
+      return false;
+    }
     const actualPerm = await this.detectActualOsPermission();
     if (actualPerm !== 'granted') return false;
 
@@ -27365,27 +27372,107 @@ const NativeNotificationBridge = {
     return false;
   },
 
+  getVisibilityState() {
+    const visible = typeof document !== 'undefined' ? document.visibilityState === 'visible' && !document.hidden : false;
+    const focused =
+      typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+        ? document.hasFocus()
+        : visible;
+    return {
+      visible,
+      focused,
+      isActiveAndFocused: visible && focused
+    };
+  },
+
+  _loadPersistentSeenIds() {
+    try {
+      const raw = localStorage.getItem('au_seen_notif_ids_v1');
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr.map(String) : [];
+    } catch (_) {
+      return [];
+    }
+  },
+
+  hasSeenPersistent(id) {
+    const clean = String(id || '').trim();
+    if (!clean) return false;
+    if (this.alertedIds.has(clean)) return true;
+    return this._loadPersistentSeenIds().includes(clean);
+  },
+
+  markSeenPersistent(id) {
+    const clean = String(id || '').trim();
+    if (!clean) return;
+    this.alertedIds.add(clean);
+    this.knownUnreadIds.add(clean);
+    try {
+      const list = this._loadPersistentSeenIds().filter((x) => x !== clean);
+      list.push(clean);
+      localStorage.setItem('au_seen_notif_ids_v1', JSON.stringify(list.slice(-250)));
+    } catch (_) {}
+  },
+
+  isViewingConversation(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    const targetScreen = String(payload.targetScreen || payload.screen || '').trim().toLowerCase();
+    const subtab = String(payload.subtab || '').trim().toLowerCase();
+    const isFeedAlert = targetScreen === 'feed' || subtab === 'chat';
+    if (isFeedAlert) {
+      if (state.tab !== 'feed') return false;
+      try {
+        const feedInst = typeof getUnifiedFeedInstance === 'function' ? getUnifiedFeedInstance() : null;
+        if (feedInst && typeof feedInst.getActiveSubTab === 'function') {
+          return feedInst.getActiveSubTab() === 'chat';
+        }
+      } catch (_) {}
+      const chatPane = typeof document !== 'undefined' ? document.getElementById('au-feed-pane-chat') : null;
+      return Boolean(chatPane && chatPane.classList.contains('is-active'));
+    }
+    const aid = Number(payload.animeId || payload.anime_id || 0);
+    if (aid > 0 && Number(state.communityCommentsAnimeId || 0) === aid) {
+      return String(state.communityCommentsTab || 'discussion').toLowerCase() === 'discussion';
+    }
+    return false;
+  },
+
   async dispatchAlert(payload) {
     if (!this.isCategoryEnabled(payload?.type)) return;
-    const nid = String(payload?.id || '');
-    if (!payload?.forceShow && nid && this.alertedIds.has(nid)) return;
+    const nid = String(payload?.id || '').trim();
+    if (!payload?.forceShow && nid && this.hasSeenPersistent(nid)) return;
     if (nid) {
-      this.alertedIds.add(nid);
-      this.knownUnreadIds.add(nid);
+      this.markSeenPersistent(nid);
     }
-    this.showInAppBanner(payload);
-    // Never fire an OS notification bar alert while the app/tab is open and focused on screen.
-    const isAppOpen =
-      typeof document !== 'undefined' &&
-      document.visibilityState === 'visible' &&
-      (typeof document.hasFocus !== 'function' || document.hasFocus());
-    const shouldSendOsAlert = Boolean(payload?.forceOsNotification) || !isAppOpen;
-    if (!shouldSendOsAlert) {
+
+    const vis = this.getVisibilityState();
+    const viewingChat = vis.isActiveAndFocused && this.isViewingConversation(payload);
+
+    // 1. User is actively viewing the exact chat/conversation:
+    //    Update silently — NO OS notification and NO in-app banner.
+    if (viewingChat && !payload?.forceShow) {
+      if (nid) {
+        this.markSeenInNative([nid]);
+        if (typeof markNotificationRead === 'function') {
+          markNotificationRead(nid).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    // 2. App is active and focused (elsewhere in app):
+    //    Show in-app banner ONLY — NEVER send an OS notification.
+    if (vis.isActiveAndFocused && !payload?.forceOsNotification) {
+      this.showInAppBanner(payload);
       if (nid) {
         this.markSeenInNative([nid]);
       }
       return;
     }
+
+    // 3. App is minimized, unfocused, hidden, or backgrounded:
+    //    Send native OS notification (skip in-app banner clutter while unfocused).
     const delivered = await this.sendOsNotificationBar(payload.title, payload.body, {
       notificationId: nid,
       type: payload.type || 'message',
@@ -27464,10 +27551,32 @@ if (typeof window !== 'undefined') {
     if (!clickPayload || typeof clickPayload !== 'object') return;
     NativeNotificationBridge.routeNotificationClickPayload(clickPayload).catch(() => {});
   };
+  window.__onAnimeNativeForegroundAlert = (alertPayload) => {
+    if (!alertPayload || typeof alertPayload !== 'object') return;
+    NativeNotificationBridge.dispatchAlert(alertPayload).catch(() => {});
+  };
 }
 
 if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
   navigator.serviceWorker.addEventListener('message', (event) => {
+    if (event?.data?.type === 'AU_FOREGROUND_PUSH' && event.data.payload) {
+      const p = event.data.payload;
+      const d = p.data || {};
+      NativeNotificationBridge.dispatchAlert({
+        id: String(d.notificationId || d.notification_id || ''),
+        title: p.title || 'Anime Universe',
+        body: p.body || 'You have a new notification.',
+        type: d.type || 'message',
+        targetScreen: d.targetScreen || d.target_screen || d.screen || '',
+        subtab: d.subtab || '',
+        animeId: d.animeId || d.anime_id || null,
+        commentId: d.commentId || d.comment_id || null,
+        threadId: d.threadId || d.thread_id || null,
+        replyId: d.replyId || d.reply_id || null,
+        messageId: d.messageId || d.message_id || null
+      }).catch(() => {});
+      return;
+    }
     if (event?.data?.type === 'AU_NOTIFICATION_CLICK') {
       const d = event.data.data || {};
       NativeNotificationBridge.routeNotificationClickPayload(d).catch(() => {});
