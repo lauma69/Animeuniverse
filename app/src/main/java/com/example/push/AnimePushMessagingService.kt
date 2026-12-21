@@ -82,6 +82,11 @@ class AnimePushMessagingService : FirebaseMessagingService() {
             return
         }
 
+        // Do not post OS notification bar alerts while the app is open on screen.
+        if (AppVisibilityTracker.isAppInForeground) {
+            return
+        }
+
         val title = (remoteMessage.notification?.title
             ?: data["title"]
             ?: "Anime Universe").trim().ifEmpty { "Anime Universe" }
@@ -128,7 +133,8 @@ class AnimePushMessagingService : FirebaseMessagingService() {
             .build()
 
         runCatching {
-            NotificationManagerCompat.from(applicationContext).notify(notificationId.hashCode(), notification)
+            val tag = "au_$notificationId"
+            NotificationManagerCompat.from(applicationContext).notify(tag, 0, notification)
         }
     }
 }

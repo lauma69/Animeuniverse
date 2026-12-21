@@ -15,6 +15,8 @@ import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.example.data.local.AppDatabase
 import com.example.data.repository.AnimeRepository
+import com.example.push.AppVisibilityTracker
+import com.example.push.PushTokenSyncManager
 import java.time.LocalDate
 
 class ScheduleUpdateWorker(
@@ -115,6 +117,7 @@ class ScheduleUpdateWorker(
             title: String,
             episodeNumber: Int
         ) {
+            if (AppVisibilityTracker.isAppInForeground) return
             if (!hasNotificationPermission(context)) return
             createNotificationChannel(context)
             val notificationManager =
@@ -136,9 +139,11 @@ class ScheduleUpdateWorker(
             title: String,
             message: String
         ) {
+            if (AppVisibilityTracker.isAppInForeground) return
             if (!hasNotificationPermission(context)) return
             runCatching {
                 createNotificationChannel(context)
+                PushTokenSyncManager.ensureNotificationChannels(context)
                 val notificationManager =
                     context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -156,7 +161,7 @@ class ScheduleUpdateWorker(
                 val cleanTitle = title.ifBlank { "Anime Universe • New Notification" }
                 val cleanBody = message.ifBlank { "Open Anime Universe to view your notification." }
 
-                val builder = NotificationCompat.Builder(context, COMMUNITY_CHANNEL_ID)
+                val builder = NotificationCompat.Builder(context, PushTokenSyncManager.CHANNEL_COMMUNITY_ALERTS)
                     .setSmallIcon(android.R.drawable.ic_popup_reminder)
                     .setContentTitle(cleanTitle)
                     .setContentText(cleanBody)
@@ -164,13 +169,13 @@ class ScheduleUpdateWorker(
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                     .setDefaults(NotificationCompat.DEFAULT_ALL)
-                    .setOnlyAlertOnce(false)
+                    .setOnlyAlertOnce(true)
                     .setWhen(System.currentTimeMillis())
                     .setShowWhen(true)
                     .setAutoCancel(true)
                     .setContentIntent(pendingIntent)
 
-                notificationManager.notify(notificationId.hashCode(), builder.build())
+                notificationManager.notify("au_$notificationId", 0, builder.build())
             }
         }
     }

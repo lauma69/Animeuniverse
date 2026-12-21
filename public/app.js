@@ -26845,17 +26845,17 @@ const NativeNotificationBridge = {
       } catch (_) {}
     }
 
-    // If JS still doesn't have a push_token locally, check if Supabase already has a non-null token row
-    // for this user & platform (e.g., synced directly by Kotlin background service) so we adopt it and NEVER overwrite it with null.
-    if (!state.deviceRegistration.push_token) {
+    // Only Android clients should adopt an existing non-null FCM token from user_devices
+    // so Web/PWA rows never hijack an Android device's FCM token.
+    if (!state.deviceRegistration.push_token && platform === 'android') {
       try {
         const existingTokenRows = await supabaseRequest(
-          `/rest/v1/user_devices?select=device_id,push_token,push_provider&user_id=eq.${encodeURIComponent(state.session.userId)}&platform=eq.${encodeURIComponent(platform)}&push_token=not.is.null&limit=1`,
+          `/rest/v1/user_devices?select=device_id,push_token,push_provider&user_id=eq.${encodeURIComponent(state.session.userId)}&platform=eq.android&push_token=not.is.null&limit=1`,
           'GET'
         );
         if (Array.isArray(existingTokenRows) && existingTokenRows[0]?.push_token) {
           state.deviceRegistration.push_token = String(existingTokenRows[0].push_token).trim();
-          state.deviceRegistration.push_provider = existingTokenRows[0].push_provider || (platform === 'android' ? 'fcm' : 'tauri_local');
+          state.deviceRegistration.push_provider = 'fcm';
         }
       } catch (_) {}
     }
@@ -26865,7 +26865,7 @@ const NativeNotificationBridge = {
       pushToken
         ? (platform === 'android' ? 'fcm' : platform === 'macos' ? 'apns' : platform === 'windows' ? 'wns' : 'webpush')
         : 'tauri_local';
-    const pushProvider = pushToken ? defaultProvider : (state.deviceRegistration.push_provider || defaultProvider);
+    const pushProvider = pushToken ? defaultProvider : (platform === 'web' ? 'tauri_local' : (state.deviceRegistration.push_provider || defaultProvider));
 
     state.deviceRegistration.permission_status = perm;
     state.deviceRegistration.is_active = perm === 'granted' && state.notificationSettings.master_enabled !== false;
@@ -27374,6 +27374,18 @@ const NativeNotificationBridge = {
       this.knownUnreadIds.add(nid);
     }
     this.showInAppBanner(payload);
+    // Never fire an OS notification bar alert while the app/tab is open and focused on screen.
+    const isAppOpen =
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'visible' &&
+      (typeof document.hasFocus !== 'function' || document.hasFocus());
+    const shouldSendOsAlert = Boolean(payload?.forceOsNotification) || !isAppOpen;
+    if (!shouldSendOsAlert) {
+      if (nid) {
+        this.markSeenInNative([nid]);
+      }
+      return;
+    }
     const delivered = await this.sendOsNotificationBar(payload.title, payload.body, {
       notificationId: nid,
       type: payload.type || 'message',

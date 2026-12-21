@@ -9,10 +9,12 @@ import coil.decode.ImageDecoderDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
+import com.example.push.AppVisibilityTracker
 
 class AnimeApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
+        registerActivityLifecycleCallbacks(AppVisibilityTracker)
         val appCacheDir = cacheDir
         Thread({
             try {

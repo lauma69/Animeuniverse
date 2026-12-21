@@ -350,9 +350,14 @@ function buildFcmV1Message(
 }
 
 function deduplicateDevicesByToken(devices: UserDeviceRow[]): UserDeviceRow[] {
+  const prioritized = [...devices].sort((a, b) => {
+    const aIsFcm = a.push_provider === "fcm" || a.platform === "android" ? 0 : 1;
+    const bIsFcm = b.push_provider === "fcm" || b.platform === "android" ? 0 : 1;
+    return aIsFcm - bIsFcm;
+  });
   const seenTokens = new Set<string>();
   const out: UserDeviceRow[] = [];
-  for (const device of devices) {
+  for (const device of prioritized) {
     const token = (device.push_token ?? "").trim();
     if (!token) continue;
     if (seenTokens.has(token)) continue;

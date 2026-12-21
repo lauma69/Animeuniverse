@@ -1130,16 +1130,10 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (outcome.delta != 0) {
                     _unreadNotificationCount.value = outcome.unreadCount
-                    if (!ev.isRead && ev.id.isNotBlank() && alertedSystemNotificationIds.add(ev.id)) {
-                        val preview = ev.previewText.trim().ifEmpty { "You have a new reply or mention in Anime Universe." }
-                        ScheduleUpdateWorker.sendCommunityNotification(
-                            context = getApplication(),
-                            notificationId = ev.id,
-                            title = "Anime Universe • Community Alert",
-                            message = preview
-                        )
+                    if (!ev.isRead && ev.id.isNotBlank()) {
+                        alertedSystemNotificationIds.add(ev.id)
                     }
-                    reconcileUnseenAnimeMetadataOnly(currentSession, newlyInsertedNotificationId = ev.id)
+                    reconcileUnseenAnimeMetadataOnly(currentSession)
                 }
             }
             is NotificationRealtimeEvent.Update -> {
@@ -1175,10 +1169,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun reconcileUnseenAnimeMetadataOnly(
-        session: AuthSession,
-        newlyInsertedNotificationId: String? = null
-    ) {
+    private fun reconcileUnseenAnimeMetadataOnly(session: AuthSession) {
         val capturedUserId = session.userId
         val startGen = notificationSyncReducer.currentGeneration()
         viewModelScope.launch {
@@ -1186,18 +1177,6 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 if (_authSession.value?.userId != capturedUserId) return@onSuccess
                 if (startGen < notificationSyncReducer.currentGeneration()) return@onSuccess
                 _unseenDiscussionAnime.value = if (_unreadNotificationCount.value == 0) emptyList() else summary.anime
-                val top = summary.anime.firstOrNull()
-                if (!newlyInsertedNotificationId.isNullOrBlank() && top != null) {
-                    val action = if (top.latestNotificationType == "thread_reply") "replied to you" else "tagged you"
-                    val richTitle = "${top.latestSenderUsername} $action • ${top.animeTitle}"
-                    val richBody = top.latestPreview.trim().ifEmpty { "Open Anime Universe to view the discussion." }
-                    ScheduleUpdateWorker.sendCommunityNotification(
-                        context = getApplication(),
-                        notificationId = newlyInsertedNotificationId,
-                        title = richTitle,
-                        message = richBody
-                    )
-                }
             }
         }
     }
@@ -1250,25 +1229,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                         summaryAnime?.filter { (snap.unreadCountByAnime[it.animeId] ?: 0) > 0 }
                             ?: _unseenDiscussionAnime.value.filter { (snap.unreadCountByAnime[it.animeId] ?: 0) > 0 }
                     }
-                    if (newlyDetectedIds.isNotEmpty()) {
-                        val top = summaryAnime?.firstOrNull()
-                        val action = if (top?.latestNotificationType == "thread_reply") "replied to you" else "tagged you"
-                        val title = if (top != null && top.animeTitle.isNotBlank()) {
-                            "${top.latestSenderUsername} $action • ${top.animeTitle}"
-                        } else {
-                            "Anime Universe • New Notification"
-                        }
-                        val body = top?.latestPreview?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: "Open Anime Universe to view your new notification."
-                        newlyDetectedIds.take(5).forEach { notifId ->
-                            ScheduleUpdateWorker.sendCommunityNotification(
-                                context = getApplication(),
-                                notificationId = notifId,
-                                title = title,
-                                message = body
-                            )
-                        }
-                    }
+                    // Foreground polling updates in-app badges only; FCM delivers background OS alerts.
                 }
             } else {
                 summaryRes.onSuccess { summary ->
