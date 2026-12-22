@@ -8,14 +8,32 @@
 export const DISCORD_API_BASE = "https://discord.com/api/v10";
 export const ANILIST_API_URL = "https://graphql.anilist.co";
 
-export const RELEASE_CONFIRM_DELAY_MS = 24 * 60 * 60 * 1000; // 24 hours minimum
+export const RELEASE_CONFIRM_DELAY_MS = 24 * 60 * 60 * 1000; // 24 hours default
+export const WEEKLY_RELEASE_BUFFER_MS = 60 * 60 * 1000; // 1 hour confirmation buffer for weekly job
 export const VERIFICATION_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_VERIFICATION_ATTEMPTS = 5;
 export const REMINDER_COOLDOWN_MS = 72 * 60 * 60 * 1000; // 72h after "Not yet"
 export const SENT_UNANSWERED_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000; // 7 days if unanswered
 
+export const DISCORD_COMPONENTS_V2_FLAG = 1 << 15; // 32768
+export const YUKI_REMINDER_ACCENT_COLOR = 0xc084fc; // Soft lavender/purple accent matching approved design
+export const DEFAULT_ANIME_UNIVERSE_SITE = "https://animeuniverse.pages.dev";
+export const WEEKLY_REMINDER_DEFAULT_DAY = 0; // Sunday (legacy fallback)
+export const WEEKLY_REMINDER_DEFAULT_HOUR = 18; // Legacy fallback
+export const REMINDER_DEFAULT_TIMEZONE = "Asia/Kolkata"; // IST
+export const DAILY_REMINDER_DEFAULT_HOUR = 0; // 12:00 AM
+export const DAILY_REMINDER_DEFAULT_MINUTE = 1; // 12:01 AM
+export const FINISHED_REMINDER_DEFAULT_DAY = 0; // Sunday (0 = Sun ... 6 = Sat)
+export const FINISHED_REMINDER_DEFAULT_HOUR = 0; // 12:00 AM
+export const FINISHED_REMINDER_DEFAULT_MINUTE = 1; // 12:01 AM
+
 export const SUPPORTED_MONITOR_STATUSES = new Set(["watching", "rewatching"]);
+export const EXCLUDED_HOME_LIBRARY_STATUSES = new Set(["plan_to_watch", "completed", "on_hold", "dropped"]);
 const OFFICIAL_FINISHED_STATUSES = new Set(["FINISHED", "FINISHED_AIRING", "COMPLETED"]);
+
+export function isFinishedAnimeStatus(raw?: string | null): boolean {
+  return OFFICIAL_FINISHED_STATUSES.has(String(raw || "").trim().toUpperCase());
+}
 
 // ── Security & Validation Helpers ────────────────────────────────────────────
 
@@ -177,6 +195,237 @@ export function isWithinQuietHours(
   }
   // Overnight window (e.g. 23 -> 8)
   return hour >= startHour || hour < endHour;
+}
+
+export interface LocalTimezoneParts {
+  year: number;
+  month: number;
+  day: number;
+  weekday: number; // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  hour: number;
+  weekKey: string; // ISO-8601 week key in local timezone, e.g. "2026-W52"
+}
+
+const WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+export function getLocalDatePartsInTimezone(date: Date, timezone: string): LocalTimezoneParts {
+  const tz = validateIanaTimezone(timezone);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+
+  const pick = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const year = parseInt(pick("year"), 10) || date.getUTCFullYear();
+  const month = parseInt(pick("month"), 10) || (date.getUTCMonth() + 1);
+  const day = parseInt(pick("day"), 10) || date.getUTCDate();
+  const rawHour = parseInt(pick("hour"), 10);
+  const hour = Number.isFinite(rawHour) ? (rawHour === 24 ? 0 : rawHour % 24) : date.getUTCHours();
+  const weekday = WEEKDAY_MAP[pick("weekday")] ?? date.getUTCDay();
+
+  // Compute ISO-8601 week number from the local calendar date (independent of server timezone)
+  const utcRef = new Date(Date.UTC(year, month - 1, day));
+  const isoDay = utcRef.getUTCDay() || 7; // Mon=1 .. Sun=7
+  utcRef.setUTCDate(utcRef.getUTCDate() + 4 - isoDay);
+  const isoYear = utcRef.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const weekNum = Math.ceil((((utcRef.getTime() - yearStart.getTime()) / 86_400_000) + 1) / 7);
+  const weekKey = `${isoYear}-W${String(weekNum).padStart(2, "0")}`;
+
+  return { year, month, day, weekday, hour, weekKey };
+}
+
+/**
+ * Returns true when `date` falls inside the user's single weekly reminder slot
+ * in their own timezone (default: Sunday 18:00–23:59 local time; deduped by weekKey).
+ */
+export function isUserWeeklyReminderDue(
+  date: Date,
+  timezone: string,
+  targetWeekday = WEEKLY_REMINDER_DEFAULT_DAY,
+  targetHour = WEEKLY_REMINDER_DEFAULT_HOUR,
+): { due: boolean; parts: LocalTimezoneParts } {
+  const parts = getLocalDatePartsInTimezone(date, timezone);
+  const safeDay = Number.isInteger(targetWeekday) && targetWeekday >= 0 && targetWeekday <= 6
+    ? targetWeekday
+    : WEEKLY_REMINDER_DEFAULT_DAY;
+  const safeHour = Number.isInteger(targetHour) && targetHour >= 0 && targetHour <= 23
+    ? targetHour
+    : WEEKLY_REMINDER_DEFAULT_HOUR;
+  return {
+    due: parts.weekday === safeDay && parts.hour >= safeHour,
+    parts,
+  };
+}
+
+export function buildAnimeUniverseDetailUrl(baseUrl: string | undefined | null, animeId: number): string {
+  const cleanBase = String(baseUrl || DEFAULT_ANIME_UNIVERSE_SITE).trim().replace(/\/+$/, "");
+  const validBase = /^https?:\/\//i.test(cleanBase) ? cleanBase : DEFAULT_ANIME_UNIVERSE_SITE;
+  const safeId = Math.max(0, Math.floor(Number(animeId) || 0));
+  if (safeId <= 0) return validBase;
+  try {
+    const url = new URL(validBase);
+    url.searchParams.set("anime", String(safeId));
+    return url.toString();
+  } catch {
+    return `${DEFAULT_ANIME_UNIVERSE_SITE}/?anime=${encodeURIComponent(String(safeId))}`;
+  }
+}
+
+export function getLocalDateKeyInTimezone(date: Date, timezone: string): string {
+  const tz = validateIanaTimezone(timezone);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const pick = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  const year = pick("year") || String(date.getUTCFullYear());
+  const month = pick("month").padStart(2, "0");
+  const day = pick("day").padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Returns true when `date` falls inside the daily 12:01 AM delivery window
+ * in the user's timezone (default: 00:01–00:59 local time, e.g. 12:01 AM IST).
+ */
+export function isDailyReminderWindowDue(
+  date: Date,
+  timezone: string,
+  targetHour = DAILY_REMINDER_DEFAULT_HOUR,
+  targetMinute = DAILY_REMINDER_DEFAULT_MINUTE,
+): { due: boolean; parts: LocalTimezoneParts; minute: number; dateKey: string } {
+  const tz = validateIanaTimezone(timezone);
+  const parts = getLocalDatePartsInTimezone(date, tz);
+  const mParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const rawMin = parseInt(mParts.find((p) => p.type === "minute")?.value ?? "0", 10);
+  const minute = Number.isFinite(rawMin) ? rawMin % 60 : date.getUTCMinutes();
+  const safeHour = Number.isInteger(targetHour) && targetHour >= 0 && targetHour <= 23
+    ? targetHour
+    : DAILY_REMINDER_DEFAULT_HOUR;
+  const safeMin = Number.isInteger(targetMinute) && targetMinute >= 0 && targetMinute <= 59
+    ? targetMinute
+    : DAILY_REMINDER_DEFAULT_MINUTE;
+  const dateKey = getLocalDateKeyInTimezone(date, tz);
+  return {
+    due: parts.hour === safeHour && minute >= safeMin,
+    parts,
+    minute,
+    dateKey,
+  };
+}
+
+/**
+ * Selects confirmed past episodes strictly greater than currentProgress whose
+ * local release calendar date is at least 1 day before `now` (e.g. released Mon -> eligible Tue 12:01 AM IST).
+ */
+export function computeEligibleDayAfterReleases(
+  releases: ConfirmedRelease[],
+  currentProgress: number,
+  now: Date,
+  timezone: string,
+): MissedEpisodePlan | null {
+  const safeProgress = Math.max(0, Math.floor(Number(currentProgress) || 0));
+  const nowMs = now.getTime();
+  const todayKey = getLocalDateKeyInTimezone(now, timezone);
+
+  const eligible = (releases || [])
+    .filter((r) => {
+      const ep = Math.floor(Number(r?.episode_number) || 0);
+      if (ep <= safeProgress) return false;
+      const airedMs = Date.parse(String(r?.aired_at || ""));
+      if (!Number.isFinite(airedMs) || airedMs > nowMs) return false;
+      const airedKey = getLocalDateKeyInTimezone(new Date(airedMs), timezone);
+      return airedKey < todayKey;
+    })
+    .sort((a, b) => a.episode_number - b.episode_number);
+
+  if (!eligible.length) return null;
+  const uniqueEps = Array.from(new Set(eligible.map((e) => Math.floor(e.episode_number))));
+  const latestAired = eligible.reduce(
+    (best, curr) => (Date.parse(curr.aired_at) > Date.parse(best) ? curr.aired_at : best),
+    eligible[0].aired_at,
+  );
+  return {
+    fromEpisode: uniqueEps[0],
+    toEpisode: uniqueEps[uniqueEps.length - 1],
+    episodes: uniqueEps,
+    latestAiredAt: latestAired,
+  };
+}
+
+/**
+ * Returns true when `date` falls inside the user's finished-anime weekly reminder slot
+ * (default: Sunday 12:01 AM IST / 00:01–00:59 in user's timezone; customizable via Yuki chat).
+ */
+export function isFinishedReminderWindowDue(
+  date: Date,
+  timezone: string,
+  targetDay = FINISHED_REMINDER_DEFAULT_DAY,
+  targetHour = FINISHED_REMINDER_DEFAULT_HOUR,
+  targetMinute = FINISHED_REMINDER_DEFAULT_MINUTE,
+): { due: boolean; parts: LocalTimezoneParts; minute: number } {
+  const tz = validateIanaTimezone(timezone);
+  const parts = getLocalDatePartsInTimezone(date, tz);
+  const mParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const rawMin = parseInt(mParts.find((p) => p.type === "minute")?.value ?? "0", 10);
+  const minute = Number.isFinite(rawMin) ? rawMin % 60 : date.getUTCMinutes();
+  const safeDay = Number.isInteger(targetDay) && targetDay >= 0 && targetDay <= 6
+    ? targetDay
+    : FINISHED_REMINDER_DEFAULT_DAY;
+  const safeHour = Number.isInteger(targetHour) && targetHour >= 0 && targetHour <= 23
+    ? targetHour
+    : FINISHED_REMINDER_DEFAULT_HOUR;
+  const safeMin = Number.isInteger(targetMinute) && targetMinute >= 0 && targetMinute <= 59
+    ? targetMinute
+    : FINISHED_REMINDER_DEFAULT_MINUTE;
+  return {
+    due: parts.weekday === safeDay && parts.hour === safeHour && minute >= safeMin,
+    parts,
+    minute,
+  };
+}
+
+/** Computes remaining unwatched episodes for a FINISHED anime (works even without airingSchedule). */
+export function computeEligibleFinishedEpisodes(
+  totalEpisodes: number | null | undefined,
+  currentProgress: number,
+): MissedEpisodePlan | null {
+  const safeTotal = Math.floor(Number(totalEpisodes) || 0);
+  const safeProgress = Math.max(0, Math.floor(Number(currentProgress) || 0));
+  if (safeTotal <= 0 || safeProgress >= safeTotal) return null;
+  const fromEpisode = safeProgress + 1;
+  const toEpisode = safeTotal;
+  const count = Math.min(toEpisode - fromEpisode + 1, 2000);
+  return {
+    fromEpisode,
+    toEpisode,
+    episodes: Array.from({ length: count }, (_, i) => fromEpisode + i),
+    latestAiredAt: "",
+  };
 }
 
 // ── Release Confirmation & Combining Rules ───────────────────────────────────
@@ -384,6 +633,141 @@ export function buildReminderActionRows(reminderId: string, targetEpisode: numbe
   ];
 }
 
+export function getYukiReminderCatchupLine(language?: string | null, intensity?: string | null): string {
+  const lang = normLang(language);
+  const spicy = String(intensity || "classic").toLowerCase() === "spicy";
+  if (lang === "hinglish") return spicy ? "Arre! Abhi tak nahi dekha?" : "Arre! Catch up karne ka time hai.";
+  if (lang === "hi") return "अरे! अब आगे देखने का समय है।";
+  if (lang === "ja") return "おい！そろそろ追いつく時間だよ。";
+  if (lang === "es") return "¡Oye! Hora de ponerse al día.";
+  return spicy ? "Oi! Still haven't caught up?" : "Oi! Time to catch up.";
+}
+
+export interface CompactPosterReminderCardInput {
+  animeId: number;
+  animeTitle: string;
+  posterUrl?: string | null;
+  currentProgress: number;
+  totalEpisodes?: number | null;
+  fromEpisode: number;
+  toEpisode: number;
+  missedCount: number;
+  detailUrl: string;
+  language?: string | null;
+  intensity?: string | null;
+}
+
+function formatEpisodeBehindLines(input: CompactPosterReminderCardInput) {
+  const fromEp = Math.max(1, Math.floor(input.fromEpisode));
+  const toEp = Math.max(fromEp, Math.floor(input.toEpisode));
+  const missed = Math.max(1, Math.floor(input.missedCount || (toEp - fromEp + 1)));
+  const progress = Math.max(0, Math.floor(input.currentProgress));
+  const totalRaw = Number(input.totalEpisodes || 0);
+  const totalText = Number.isFinite(totalRaw) && totalRaw > 0 ? `${Math.floor(totalRaw)}` : "";
+  const epLabel = toEp > fromEp ? `Episodes ${fromEp}–${toEp}` : `Episode ${toEp}`;
+  const progressLabel = totalText ? `Progress ${progress}/${totalText}` : `Progress ${progress}`;
+  const behindLabel = missed === 1 ? "1 episode behind" : `${missed} episodes behind`;
+  return {
+    catchupLine: getYukiReminderCatchupLine(input.language, input.intensity),
+    metaLine: `${epLabel} · ${progressLabel}`,
+    behindLabel,
+  };
+}
+
+/**
+ * Approved compact poster Discord card (Components V2 Container + Section Thumbnail
+ * + full-width "Update progress ↗" Link button opening the exact anime detail page).
+ */
+export function buildYukiCompactPosterCardV2(input: CompactPosterReminderCardInput): Record<string, unknown> {
+  const safeTitle = String(input.animeTitle || "Anime").trim().slice(0, 140);
+  const posterUrl = input.posterUrl && /^https:\/\//i.test(input.posterUrl.trim())
+    ? input.posterUrl.trim()
+    : null;
+  const { catchupLine, metaLine, behindLabel } = formatEpisodeBehindLines(input);
+  const textContent = [
+    "-# **YUKI REMINDER**",
+    `*${catchupLine}*`,
+    `## ${safeTitle}`,
+    metaLine,
+    behindLabel,
+  ].join("\n");
+
+  const containerChildren: Array<Record<string, unknown>> = [
+    posterUrl
+      ? {
+          type: 9, // Section (text beside compact vertical poster thumbnail)
+          components: [{ type: 10, content: textContent }],
+          accessory: {
+            type: 11, // Thumbnail
+            media: { url: posterUrl },
+            description: `${safeTitle} poster`,
+          },
+        }
+      : { type: 10, content: textContent },
+    {
+      type: 1, // ActionRow with full-width Link button
+      components: [
+        {
+          type: 2,
+          style: 5, // Link button -> opens exact anime detail page
+          label: "Update progress ↗",
+          url: input.detailUrl,
+        },
+      ],
+    },
+  ];
+
+  return {
+    flags: DISCORD_COMPONENTS_V2_FLAG,
+    allowed_mentions: { parse: [] },
+    components: [
+      {
+        type: 17, // Container (dark rounded card with purple accent border)
+        accent_color: YUKI_REMINDER_ACCENT_COLOR,
+        components: containerChildren,
+      },
+    ],
+  };
+}
+
+/** Classic embed fallback matching the same compact poster layout and link button. */
+export function buildYukiCompactPosterEmbedFallback(input: CompactPosterReminderCardInput): Record<string, unknown> {
+  const safeTitle = String(input.animeTitle || "Anime").trim().slice(0, 140);
+  const posterUrl = input.posterUrl && /^https:\/\//i.test(input.posterUrl.trim())
+    ? input.posterUrl.trim()
+    : null;
+  const { catchupLine, metaLine, behindLabel } = formatEpisodeBehindLines(input);
+
+  const embed: Record<string, unknown> = {
+    color: YUKI_REMINDER_ACCENT_COLOR,
+    author: { name: "YUKI REMINDER" },
+    title: safeTitle,
+    url: input.detailUrl,
+    description: [`*${catchupLine}*`, "", metaLine, behindLabel].join("\n"),
+  };
+  if (posterUrl) {
+    embed.thumbnail = { url: posterUrl };
+  }
+
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [embed],
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 5,
+            label: "Update progress ↗",
+            url: input.detailUrl,
+          },
+        ],
+      },
+    ],
+  };
+}
+
 export function buildConfirmActionRows(reminderId: string, targetEpisode: number) {
   return [
     {
@@ -556,7 +940,7 @@ export async function searchSharedGuildMembers(
 export async function sendDiscordDm(
   botToken: string,
   discordUserId: string,
-  payload: { content: string; components?: unknown[] },
+  payload: Record<string, unknown>,
 ): Promise<DiscordDmResult> {
   if (!botToken) return { ok: false, error: "YUKI_DISCORD_BOT_TOKEN is missing." };
   if (!isValidDiscordSnowflake(discordUserId)) return { ok: false, error: "Invalid Discord user ID." };
@@ -585,8 +969,7 @@ export async function sendDiscordDm(
     {
       method: "POST",
       body: JSON.stringify({
-        content: payload.content,
-        ...(payload.components ? { components: payload.components } : {}),
+        ...payload,
         allowed_mentions: { parse: [] },
       }),
     },
@@ -610,6 +993,20 @@ export async function sendDiscordDm(
     channelId: String(chData.id),
     messageId: String(msgData.id),
   };
+}
+
+/** Sends the approved compact poster card via Components V2, falling back to classic embed on 4xx. */
+export async function sendDiscordReminderCardDm(
+  botToken: string,
+  discordUserId: string,
+  input: CompactPosterReminderCardInput,
+): Promise<DiscordDmResult> {
+  const first = await sendDiscordDm(botToken, discordUserId, buildYukiCompactPosterCardV2(input));
+  if (first.ok || first.dmsClosed) return first;
+  if (first.status && first.status >= 400 && first.status < 500) {
+    return await sendDiscordDm(botToken, discordUserId, buildYukiCompactPosterEmbedFallback(input));
+  }
+  return first;
 }
 
 // ── Shared Library Progress Update (Mirrors public.update_episode_progress) ──
@@ -717,25 +1114,34 @@ export async function insertFallbackNotification(admin: any, params: {
       return false;
     }
 
-    const { error } = await admin.from("notifications").upsert(
-      {
-        user_id: params.userId,
-        sender_user_id: null,
-        title: `Yuki Reminder: ${params.animeTitle}`.slice(0, 200),
-        message: params.message.replace(/\*\*/g, "").slice(0, 2000),
-        type: "reminder",
-        is_read: false,
-        metadata: {
-          source: "yuki_discord_fallback",
-          anime_id: params.animeId,
-          from_episode: params.fromEpisode,
-          to_episode: params.toEpisode,
-        },
-        dedupe_key: params.dedupeKey,
+    // Check existing row first because idx_notifications_user_dedupe is a partial unique index
+    // (WHERE dedupe_key IS NOT NULL), which PostgREST upsert onConflict cannot target directly (42P10).
+    const { data: existing } = await admin
+      .from("notifications")
+      .select("id")
+      .eq("user_id", params.userId)
+      .eq("dedupe_key", params.dedupeKey)
+      .maybeSingle();
+
+    if (existing?.id) return true;
+
+    const { error } = await admin.from("notifications").insert({
+      user_id: params.userId,
+      sender_user_id: null,
+      title: `Yuki Reminder: ${params.animeTitle}`.slice(0, 200),
+      message: params.message.replace(/\*\*/g, "").slice(0, 2000),
+      type: "reminder",
+      is_read: false,
+      metadata: {
+        source: "yuki_discord_fallback",
+        anime_id: params.animeId,
+        from_episode: params.fromEpisode,
+        to_episode: params.toEpisode,
       },
-      { onConflict: "user_id,dedupe_key", ignoreDuplicates: true },
-    );
-    return !error;
+      dedupe_key: params.dedupeKey,
+    });
+    if (!error) return true;
+    return String(error.code || "") === "23505";
   } catch {
     return false;
   }
@@ -748,6 +1154,7 @@ export interface AniListBatchMedia {
   status: string | null;
   episodes: number | null;
   title?: { english?: string | null; romaji?: string | null };
+  coverImage?: { extraLarge?: string | null; large?: string | null };
   airingSchedule?: {
     pageInfo?: { hasNextPage?: boolean | null };
     nodes?: Array<{ episode?: number | null; airingAt?: number | null }>;
@@ -770,6 +1177,7 @@ export async function fetchConfirmedReleasesBatch(
           status
           episodes
           title { english romaji }
+          coverImage { extraLarge large }
           airingSchedule(notYetAired: false, page: 1, perPage: 50) {
             pageInfo { hasNextPage }
             nodes {

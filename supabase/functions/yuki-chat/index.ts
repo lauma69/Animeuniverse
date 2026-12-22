@@ -217,7 +217,7 @@ const YUKI_TOOLS = [
   { name: "manage_collections", description: "Manage custom anime lists: list, create, delete, add_anime, remove_anime.", parameters: { type: "OBJECT", properties: { operation: S("list|create|delete|add_anime|remove_anime"), collection_name: S("List name"), anime_title: S("Anime title"), anime_id: I("AniList ID"), visibility: S("private|community") }, required: ["operation"] } },
   { name: "search_and_inspect_anime", description: "Search anime on AniList, get details + user library status, optionally open detail page.", parameters: { type: "OBJECT", properties: { query: S("Search query"), anime_id: I("AniList ID"), open_detail: B("Open detail page") } } },
   { name: "update_user_profile", description: "Update user's own username, bio, or avatar preset.", parameters: { type: "OBJECT", properties: { username: S("2..30 chars"), bio: S("Up to 300 chars"), avatar_key: S("avatar_1..avatar_12") } } },
-  { name: "update_appearance_and_settings", description: "Change theme_mode, accent_color, title_language, watchlist_layout, safe_mode, or Yuki settings.", parameters: { type: "OBJECT", properties: { theme_mode: S("DARK|LIGHT|SYSTEM"), accent_color: S("Color name or #RRGGBB"), title_language: S("ENGLISH|ROMAJI|NATIVE"), watchlist_layout: S("GRID|LIST"), safe_mode: B("Hide 18+"), yuki_language: S("en|hinglish|hi|ja|es"), yuki_animate_expressions: B("Toggle expressions"), yuki_personality_intensity: S("mild|classic|spicy") } } },
+  { name: "update_appearance_and_settings", description: "Change theme_mode, accent_color, title_language, watchlist_layout, safe_mode, Yuki settings, or the finished-anime weekly Discord reminder schedule (day/time/enabled). Default finished-anime reminder is Sunday 12:01 AM IST.", parameters: { type: "OBJECT", properties: { theme_mode: S("DARK|LIGHT|SYSTEM"), accent_color: S("Color name or #RRGGBB"), title_language: S("ENGLISH|ROMAJI|NATIVE"), watchlist_layout: S("GRID|LIST"), safe_mode: B("Hide 18+"), yuki_language: S("en|hinglish|hi|ja|es"), yuki_animate_expressions: B("Toggle expressions"), yuki_personality_intensity: S("mild|classic|spicy"), finished_reminder_enabled: B("Enable or pause weekly finished-anime Discord reminders"), finished_reminder_day: S("sunday|monday|tuesday|wednesday|thursday|friday|saturday"), finished_reminder_hour: I("Hour 0-23 in user timezone (0 = 12 AM, 20 = 8 PM)"), finished_reminder_minute: I("Minute 0-59 (default 1)") } } },
   { name: "control_reels", description: "Open or control Anime Reels playback. NEVER use for chat.", parameters: { type: "OBJECT", properties: { command: S("open|play|pause|toggle_play_pause|next|previous|mute|unmute|toggle_mute") }, required: ["command"] } },
   { name: "open_discovery_or_page", description: "Navigate to allowed app page/discovery feature. NEVER friends, chat, or notifications.", parameters: { type: "OBJECT", properties: { destination: S("home|discover|library|community|profile|settings|my_shuffle|daily_pick|top_anime|search|anime_detail"), search_query: S("Search query"), anime_title: S("Title"), anime_id: I("AniList ID"), library_filter_status: S("watching|completed|plan_to_watch|on_hold|dropped|all"), trigger_shuffle: B("Roll shuffle") }, required: ["destination"] } },
   { name: "recommend_anime_to_discord", description: "Trigger Discord anime recommendation (or search Discord server members) using Anime Universe's /recommend command. Can tag 1-5 specific Discord user(s) by name/username/ID (e.g. Oliver) OR tag the server role if target_users is empty, and also posts /recommend in that anime's Live Chat.", parameters: { type: "OBJECT", properties: { operation: S("recommend|search_members (default recommend)"), anime_title: S("Anime title or abbreviation to recommend"), anime_id: I("AniList ID if known"), target_users: { type: "ARRAY", items: { type: "STRING" }, description: "Discord member names, usernames, display names, or user IDs to tag (e.g. ['Oliver']). Leave empty to tag default server role." }, query: S("Member name query when operation=search_members"), note: S("Optional short recommendation note"), echo_live_chat: B("Also echo /recommend command in the anime's Live Chat (default true)") } } },
@@ -2009,8 +2009,35 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
       if (typeof args.yuki_language === "string" && args.yuki_language.trim()) { payload.yuki_language = args.yuki_language.trim().slice(0, 32); sp.preferred_language = payload.yuki_language; applied.push(`lang=${payload.yuki_language}`); }
       if (typeof args.yuki_animate_expressions === "boolean") { payload.yuki_animate_expressions = args.yuki_animate_expressions; sp.animate_expressions = args.yuki_animate_expressions; applied.push("expressions"); }
       if (typeof args.yuki_personality_intensity === "string" && ["mild", "classic", "spicy"].includes(args.yuki_personality_intensity.trim().toLowerCase())) { payload.yuki_personality_intensity = args.yuki_personality_intensity.trim().toLowerCase(); sp.personality_intensity = payload.yuki_personality_intensity; applied.push("intensity"); }
+      const FIN_DAY_MAP: Record<string, number> = { sunday: 0, sun: 0, monday: 1, mon: 1, tuesday: 2, tue: 2, wednesday: 3, wed: 3, thursday: 4, thu: 4, friday: 5, fri: 5, saturday: 6, sat: 6 };
+      const FIN_DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      if (typeof args.finished_reminder_enabled === "boolean") {
+        sp.finished_reminder_enabled = args.finished_reminder_enabled;
+        applied.push(`finished_reminder=${args.finished_reminder_enabled ? "on" : "off"}`);
+      }
+      if (typeof args.finished_reminder_day === "string") {
+        const dKey = args.finished_reminder_day.trim().toLowerCase();
+        if (dKey in FIN_DAY_MAP) {
+          sp.finished_reminder_day = FIN_DAY_MAP[dKey];
+          applied.push(`finished_day=${FIN_DAY_NAMES[FIN_DAY_MAP[dKey]]}`);
+        }
+      }
+      if (args.finished_reminder_hour !== undefined && args.finished_reminder_hour !== null) {
+        const h = Math.floor(Number(args.finished_reminder_hour));
+        if (Number.isFinite(h) && h >= 0 && h <= 23) {
+          sp.finished_reminder_hour = h;
+          applied.push(`finished_hour=${h}`);
+        }
+      }
+      if (args.finished_reminder_minute !== undefined && args.finished_reminder_minute !== null) {
+        const m = Math.floor(Number(args.finished_reminder_minute));
+        if (Number.isFinite(m) && m >= 0 && m <= 59) {
+          sp.finished_reminder_minute = m;
+          applied.push(`finished_minute=${String(m).padStart(2, "0")}`);
+        }
+      }
       if (!applied.length) return fail("No valid setting changes specified.", "No changes");
-      return ok({ applied, ...payload }, `Updated settings (${applied.join(", ")})`, ["settings"], [{ type: "update_settings", payload }], [], Object.keys(sp).length ? sp : undefined);
+      return ok({ applied, ...payload, ...(Object.keys(sp).length ? { saved_preferences: sp } : {}) }, `Updated settings (${applied.join(", ")})`, ["settings"], [{ type: "update_settings", payload }], [], Object.keys(sp).length ? sp : undefined);
     }
 
     case "control_reels": {
@@ -2135,11 +2162,11 @@ async function executeAction(call: ActionCall, ctx: ActionCtx): Promise<ActionRe
       // 1. Verify authenticated user has a linked Discord account (strict ownership: eq user_id = ctx.userId)
       const { data: linkRow, error: linkErr } = await ctx.admin
         .from("yuki_discord_links")
-        .select("discord_user_id,discord_username,verified_at")
+        .select("discord_user_id,discord_username,linked_at")
         .eq("user_id", ctx.userId)
         .maybeSingle();
       if (linkErr) return fail("Could not verify your Discord link right now.", "Discord link check failed");
-      if (!linkRow || !linkRow.discord_user_id || !linkRow.verified_at) {
+      if (!linkRow || !linkRow.discord_user_id || !linkRow.linked_at) {
         return {
           tool,
           ok: false,
@@ -2619,8 +2646,19 @@ Deno.serve(async (req: Request) => {
       "When replying with text (not calling a tool), return ONLY valid JSON: { message, expression, emotion, include_emoji, emoji_mode, spoiler_warning, suggested_anime_queries, memory_updates }.",
     ].join("\n");
 
+    const finDays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const finDayIdx = typeof settings.finished_reminder_day === "number" && settings.finished_reminder_day >= 0 && settings.finished_reminder_day <= 6 ? settings.finished_reminder_day : 0;
+    const finHr = typeof settings.finished_reminder_hour === "number" && settings.finished_reminder_hour >= 0 && settings.finished_reminder_hour <= 23 ? settings.finished_reminder_hour : 0;
+    const finMin = typeof settings.finished_reminder_minute === "number" && settings.finished_reminder_minute >= 0 && settings.finished_reminder_minute <= 59 ? settings.finished_reminder_minute : 1;
+    const finHr12 = finHr % 12 === 0 ? 12 : finHr % 12;
+    const finAmPm = finHr < 12 ? "AM" : "PM";
+    const finScheduleStr = settings.finished_reminder_enabled === false
+      ? "Paused"
+      : `${finDays[finDayIdx]} at ${finHr12}:${String(finMin).padStart(2, "0")} ${finAmPm}`;
+
     const userContext = [
       `[CURRENT_TIME]\n${nowLocalStr} (${userTimezone})\n[/CURRENT_TIME]`,
+      `[REMINDER_SCHEDULES]\nAiring Home anime: daily check at 12:01 AM (1 day after release, max once/week per anime)\nFinished Home anime: ${finScheduleStr} (editable via update_appearance_and_settings)\n[/REMINDER_SCHEDULES]`,
       `[USER_STATS]\n${statsSummary}\n[/USER_STATS]`,
       memSummary ? `[USER_MEMORY]\n${memSummary}\n[/USER_MEMORY]` : "",
       libSummary ? `[USER_LIBRARY]\n${libSummary}\n[/USER_LIBRARY]` : "",

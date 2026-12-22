@@ -117,6 +117,25 @@ Deno.serve(async (req: Request) => {
             }
           : null,
         yuki_reminders_enabled: mem?.user_settings?.reminders_enabled !== false,
+        finished_reminder_enabled: mem?.user_settings?.finished_reminder_enabled !== false,
+        finished_reminder_day:
+          typeof mem?.user_settings?.finished_reminder_day === "number" &&
+          mem.user_settings.finished_reminder_day >= 0 &&
+          mem.user_settings.finished_reminder_day <= 6
+            ? Math.floor(mem.user_settings.finished_reminder_day)
+            : 0,
+        finished_reminder_hour:
+          typeof mem?.user_settings?.finished_reminder_hour === "number" &&
+          mem.user_settings.finished_reminder_hour >= 0 &&
+          mem.user_settings.finished_reminder_hour <= 23
+            ? Math.floor(mem.user_settings.finished_reminder_hour)
+            : 0,
+        finished_reminder_minute:
+          typeof mem?.user_settings?.finished_reminder_minute === "number" &&
+          mem.user_settings.finished_reminder_minute >= 0 &&
+          mem.user_settings.finished_reminder_minute <= 59
+            ? Math.floor(mem.user_settings.finished_reminder_minute)
+            : 1,
       });
     }
 
@@ -434,40 +453,96 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // ── UPDATE PREFERENCES (REMINDERS TOGGLE & TIMEZONE) ─────────────────────
+    // ── UPDATE PREFERENCES (REMINDERS, TIMEZONE & FINISHED SCHEDULE) ─────────
     if (action === "update_prefs") {
-      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      const linkPatch: Record<string, unknown> = {};
       if (typeof body?.reminders_enabled === "boolean") {
-        patch.reminders_enabled = body.reminders_enabled;
+        linkPatch.reminders_enabled = body.reminders_enabled;
       }
       if (body?.timezone !== undefined) {
-        patch.timezone = validateIanaTimezone(body.timezone);
+        linkPatch.timezone = validateIanaTimezone(body.timezone);
       }
 
-      const { data: updated, error: updErr } = await admin
-        .from("yuki_discord_links")
-        .update(patch)
-        .eq("user_id", user.id)
-        .select("discord_user_id,discord_username,discord_display_name,discord_avatar_url,reminders_enabled,timezone,dm_available,last_dm_error,linked_at")
-        .maybeSingle();
+      const memPatch: Record<string, unknown> = {};
+      if (typeof body?.finished_reminder_enabled === "boolean") {
+        memPatch.finished_reminder_enabled = body.finished_reminder_enabled;
+      }
+      if (body?.finished_reminder_day !== undefined && body?.finished_reminder_day !== null) {
+        const d = Math.floor(Number(body.finished_reminder_day));
+        if (Number.isFinite(d) && d >= 0 && d <= 6) memPatch.finished_reminder_day = d;
+      }
+      if (body?.finished_reminder_hour !== undefined && body?.finished_reminder_hour !== null) {
+        const h = Math.floor(Number(body.finished_reminder_hour));
+        if (Number.isFinite(h) && h >= 0 && h <= 23) memPatch.finished_reminder_hour = h;
+      }
+      if (body?.finished_reminder_minute !== undefined && body?.finished_reminder_minute !== null) {
+        const m = Math.floor(Number(body.finished_reminder_minute));
+        if (Number.isFinite(m) && m >= 0 && m <= 59) memPatch.finished_reminder_minute = m;
+      }
 
-      if (updErr || !updated) {
-        return jsonRes({ ok: false, error: "Link a Discord account first before updating Discord preferences." }, 404);
+      let updatedLink: Record<string, unknown> | null = null;
+      if (Object.keys(linkPatch).length > 0) {
+        linkPatch.updated_at = new Date().toISOString();
+        const { data: updated, error: updErr } = await admin
+          .from("yuki_discord_links")
+          .update(linkPatch)
+          .eq("user_id", user.id)
+          .select("discord_user_id,discord_username,discord_display_name,discord_avatar_url,reminders_enabled,timezone,dm_available,last_dm_error,linked_at")
+          .maybeSingle();
+
+        if (updErr || !updated) {
+          return jsonRes({ ok: false, error: "Link a Discord account first before updating Discord preferences." }, 404);
+        }
+        updatedLink = updated as Record<string, unknown>;
+      } else {
+        const { data: existing } = await admin
+          .from("yuki_discord_links")
+          .select("discord_user_id,discord_username,discord_display_name,discord_avatar_url,reminders_enabled,timezone,dm_available,last_dm_error,linked_at")
+          .eq("user_id", user.id)
+          .maybeSingle();
+        updatedLink = (existing as Record<string, unknown>) || null;
+      }
+
+      let savedSettings: Record<string, unknown> | null = null;
+      if (Object.keys(memPatch).length > 0) {
+        const { data: curMem } = await admin
+          .from("yuki_user_memory")
+          .select("user_settings")
+          .eq("user_id", user.id)
+          .maybeSingle();
+        const merged = {
+          ...((curMem?.user_settings && typeof curMem.user_settings === "object") ? curMem.user_settings : {}),
+          ...memPatch,
+        };
+        const nowIso = new Date().toISOString();
+        const { error: memErr } = await admin
+          .from("yuki_user_memory")
+          .upsert({ user_id: user.id, user_settings: merged, updated_at: nowIso }, { onConflict: "user_id" });
+        if (memErr) {
+          return jsonRes({ ok: false, error: "Could not save finished-anime reminder schedule." }, 500);
+        }
+        savedSettings = merged;
       }
 
       return jsonRes({
         ok: true,
-        link: {
-          discord_id_masked: maskDiscordId(updated.discord_user_id),
-          discord_username: updated.discord_username,
-          discord_display_name: updated.discord_display_name,
-          discord_avatar_url: updated.discord_avatar_url,
-          reminders_enabled: updated.reminders_enabled,
-          timezone: updated.timezone,
-          dm_available: updated.dm_available,
-          last_dm_error: updated.last_dm_error,
-          linked_at: updated.linked_at,
-        },
+        link: updatedLink
+          ? {
+              discord_id_masked: maskDiscordId(String(updatedLink.discord_user_id || "")),
+              discord_username: updatedLink.discord_username,
+              discord_display_name: updatedLink.discord_display_name,
+              discord_avatar_url: updatedLink.discord_avatar_url,
+              reminders_enabled: updatedLink.reminders_enabled,
+              timezone: updatedLink.timezone,
+              dm_available: updatedLink.dm_available,
+              last_dm_error: updatedLink.last_dm_error,
+              linked_at: updatedLink.linked_at,
+            }
+          : null,
+        finished_reminder_enabled: savedSettings ? savedSettings.finished_reminder_enabled !== false : undefined,
+        finished_reminder_day: savedSettings && typeof savedSettings.finished_reminder_day === "number" ? savedSettings.finished_reminder_day : undefined,
+        finished_reminder_hour: savedSettings && typeof savedSettings.finished_reminder_hour === "number" ? savedSettings.finished_reminder_hour : undefined,
+        finished_reminder_minute: savedSettings && typeof savedSettings.finished_reminder_minute === "number" ? savedSettings.finished_reminder_minute : undefined,
       });
     }
 

@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.2';
+} from './yuki-assistant.js?v=2.99.14';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -3784,6 +3784,28 @@ function extractPendingWebOAuthCallback() {
   state.authError = '';
   state.authInfo = '';
   return parsed;
+}
+
+function extractPendingAnimeDeepLink() {
+  if (typeof window === 'undefined' || !window.location) return 0;
+  try {
+    const query = new URLSearchParams(String(window.location.search || '').replace(/^\?/, ''));
+    const rawHash = String(window.location.hash || '').replace(/^#/, '');
+    const hashParams =
+      rawHash && !rawHash.startsWith('/') ? new URLSearchParams(rawHash) : new URLSearchParams();
+    const rawId = query.get('anime') || query.get('anime_id') || hashParams.get('anime') || hashParams.get('anime_id') || '';
+    const animeId = Math.floor(Number(rawId));
+    if (!Number.isFinite(animeId) || animeId <= 0) return 0;
+
+    query.delete('anime');
+    query.delete('anime_id');
+    const qs = query.toString();
+    const cleanUrl = `${window.location.pathname || '/'}${qs ? `?${qs}` : ''}`;
+    window.history.replaceState(null, '', cleanUrl);
+    return animeId;
+  } catch (_) {
+    return 0;
+  }
 }
 
 async function finalizeExternalSupabaseAuthSession({
@@ -26169,6 +26191,7 @@ appRouterBridge = {
 };
 state.vault = normalizeVaultAutoCompletionsLocal(state.vault);
 const pendingWebOAuthCallback = extractPendingWebOAuthCallback();
+const pendingAnimeDeepLinkId = extractPendingAnimeDeepLink();
 useAndroidBack(appRouterBridge);
 if (typeof document !== 'undefined' && !window.__auLiveChatTypeToFocusBound) {
   window.__auLiveChatTypeToFocusBound = true;
@@ -26200,7 +26223,9 @@ const runPostPaintStartupFetches = async () => {
       .then(() => refreshSessionTokenIfNeeded(false))
       .then(() => {
         if (!state.session) return;
-        loadCloudData(false);
+        loadCloudData(false).finally(() => {
+          if (pendingAnimeDeepLinkId > 0) openAnimeDetail(pendingAnimeDeepLinkId);
+        });
         NativeNotificationBridge.syncAuthToTauri(state.session);
         NativeNotificationBridge.ensurePermissionSilently();
         NotificationRealtimeManager.ensureConnected();
@@ -26210,7 +26235,9 @@ const runPostPaintStartupFetches = async () => {
       })
       .catch(() => {
         if (state.session) {
-          loadCloudData(false);
+          loadCloudData(false).finally(() => {
+            if (pendingAnimeDeepLinkId > 0) openAnimeDetail(pendingAnimeDeepLinkId);
+          });
           ensureYukiInitialized(true);
         }
       });
@@ -26219,6 +26246,9 @@ const runPostPaintStartupFetches = async () => {
     ensureYukiInitialized(false);
     if (state.isGuestMode && Array.isArray(state.vault) && state.vault.length > 0) {
       syncVaultMetadataAndAutoComplete().catch(() => {});
+    }
+    if (pendingAnimeDeepLinkId > 0) {
+      openAnimeDetail(pendingAnimeDeepLinkId);
     }
   }
 };

@@ -11,6 +11,12 @@
 // anti-repeat cooldown, broken-URL tracking, transparent inline sticker UI)
 // ============================================================================
 
+import {
+  renderYukiCapabilitiesDockHtml,
+  renderYukiCapabilitiesOverlayHtml,
+  createYukiCapabilitiesController
+} from './yuki-capabilities.js?v=2.99.14';
+
 const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
 const YUKI_CHAT_HISTORY_KEY = 'au_yuki_chat_history_v1';
@@ -140,7 +146,11 @@ const DEFAULT_SETTINGS = {
   personality_intensity: 'classic',
   preferred_language: '',
   discord_invites_enabled: true,
-  discord_invite_dismissed: false
+  discord_invite_dismissed: false,
+  finished_reminder_enabled: true,
+  finished_reminder_day: 0,
+  finished_reminder_hour: 0,
+  finished_reminder_minute: 1
 };
 
 const YUKI_LANGUAGE_PRESETS = [
@@ -7043,6 +7053,7 @@ function syncYukiModalDom() {
   if (typeof document === 'undefined') return;
   const root = document.getElementById('yuki-assistant-root');
   if (!root) return;
+  yukiCapabilitiesCtrl?.sync?.();
 
   const headerImg = document.getElementById('yuki-header-portrait');
   const statusEl = document.getElementById('yuki-presence-status');
@@ -7255,6 +7266,10 @@ function focusYukiInputNoScroll(inputEl) {
 function handleYukiKeydown(e) {
   if (!yukiStore.isOpen) return;
   if (e.key === 'Escape') {
+    if (yukiCapabilitiesCtrl?.isOpen?.()) {
+      yukiCapabilitiesCtrl.handleBack();
+      return;
+    }
     closeYukiModal();
     return;
   }
@@ -7275,6 +7290,97 @@ export function isYukiModalOpen() {
 }
 
 let yukiViewportCleanup = null;
+let yukiCapabilitiesCtrl = null;
+
+async function saveYukiFinishedReminderPrefs(patch) {
+  const clean = {};
+  if (typeof patch?.finished_reminder_enabled === 'boolean') {
+    clean.finished_reminder_enabled = patch.finished_reminder_enabled;
+  }
+  if (patch?.finished_reminder_day !== undefined && patch?.finished_reminder_day !== null) {
+    const d = Math.floor(Number(patch.finished_reminder_day));
+    if (Number.isFinite(d) && d >= 0 && d <= 6) clean.finished_reminder_day = d;
+  }
+  if (patch?.finished_reminder_hour !== undefined && patch?.finished_reminder_hour !== null) {
+    const h = Math.floor(Number(patch.finished_reminder_hour));
+    if (Number.isFinite(h) && h >= 0 && h <= 23) clean.finished_reminder_hour = h;
+  }
+  if (patch?.finished_reminder_minute !== undefined && patch?.finished_reminder_minute !== null) {
+    const m = Math.floor(Number(patch.finished_reminder_minute));
+    if (Number.isFinite(m) && m >= 0 && m <= 59) clean.finished_reminder_minute = m;
+  }
+  if (!Object.keys(clean).length) return { ok: true };
+
+  const prev = { ...yukiStore.settings };
+  yukiStore.settings = { ...yukiStore.settings, ...clean };
+  writeLocalSettings(yukiStore.settings);
+
+  const bridge = yukiStore.bridge;
+  const session = bridge?.getSession?.();
+  if (!session?.accessToken) {
+    return { ok: false, error: 'Sign in first to save your reminder schedule.' };
+  }
+
+  // Primary: yuki-discord-link Edge Function (service-role write to yuki_user_memory.user_settings)
+  const edgeRes = await callYukiDiscordLink({ action: 'update_prefs', ...clean });
+  const confirmedByEdge =
+    edgeRes?.ok &&
+    Object.keys(clean).every((k) => edgeRes[k] !== undefined);
+  if (confirmedByEdge) {
+    bridge?.onStateUpdated?.();
+    return { ok: true };
+  }
+
+  // Fallback for older deployed edge function: RLS-scoped read-merge-PATCH on yuki_user_memory
+  const baseUrl = String(bridge.getBaseUrl?.() || '').replace(/\/+$/, '');
+  const anonKey = bridge.getAnonKey?.() || '';
+  if (baseUrl) {
+    try {
+      const headers = {
+        apikey: anonKey,
+        Authorization: `Bearer ${session.accessToken}`,
+        'Content-Type': 'application/json'
+      };
+      const getRes = await fetchWithTimeout(
+        `${baseUrl}/rest/v1/yuki_user_memory?select=user_settings&user_id=eq.${encodeURIComponent(session.userId)}`,
+        { method: 'GET', headers },
+        8000
+      );
+      if (getRes.ok) {
+        const rows = await getRes.json().catch(() => []);
+        const current = rows?.[0]?.user_settings && typeof rows[0].user_settings === 'object' ? rows[0].user_settings : {};
+        const merged = { ...current, ...clean };
+        const patchRes = rows?.length
+          ? await fetchWithTimeout(
+              `${baseUrl}/rest/v1/yuki_user_memory?user_id=eq.${encodeURIComponent(session.userId)}`,
+              {
+                method: 'PATCH',
+                headers: { ...headers, Prefer: 'return=minimal' },
+                body: JSON.stringify({ user_settings: merged, updated_at: new Date().toISOString() })
+              },
+              8000
+            )
+          : await fetchWithTimeout(
+              `${baseUrl}/rest/v1/yuki_user_memory`,
+              {
+                method: 'POST',
+                headers: { ...headers, Prefer: 'return=minimal' },
+                body: JSON.stringify({ user_id: session.userId, user_settings: merged, updated_at: new Date().toISOString() })
+              },
+              8000
+            );
+        if (patchRes.ok) {
+          bridge?.onStateUpdated?.();
+          return { ok: true };
+        }
+      }
+    } catch (_) {}
+  }
+
+  yukiStore.settings = prev;
+  writeLocalSettings(prev);
+  return { ok: false, error: edgeRes?.error || 'Could not save your finished-anime reminder schedule.' };
+}
 
 function detachYukiViewportLock() {
   if (typeof yukiViewportCleanup === 'function') {
@@ -7439,6 +7545,8 @@ export function closeYukiModal({ skipHistoryBack = false } = {}) {
   yukiStore.isOpen = false;
   yukiStore.langMenuOpen = false;
   clearYukiDiscordInviteTimer();
+  yukiCapabilitiesCtrl?.destroy?.();
+  yukiCapabilitiesCtrl = null;
   detachYukiViewportLock();
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', handleYukiKeydown);
@@ -7509,6 +7617,7 @@ export function openYukiModal() {
       </header>
 
       <div class="comm-bot-stage-wrap yuki-stage-wrap">
+        ${renderYukiCapabilitiesDockHtml()}
         <div class="comm-bot-messages yuki-messages-stream" id="yuki-messages-list"></div>
       </div>
 
@@ -7527,10 +7636,36 @@ export function openYukiModal() {
           </button>
         </div>
       </form>
+
+      ${renderYukiCapabilitiesOverlayHtml(YUKI_LANGUAGE_PRESETS)}
     </div>
   `;
 
   document.body.appendChild(root);
+  yukiCapabilitiesCtrl?.destroy?.();
+  yukiCapabilitiesCtrl = createYukiCapabilitiesController(root, {
+    getSettings: () => yukiStore.settings,
+    mergeLocalSettings: (patch) => {
+      yukiStore.settings = { ...yukiStore.settings, ...patch };
+      writeLocalSettings(yukiStore.settings);
+    },
+    updateSettings: (patch) => updateYukiSettings(patch),
+    saveFinishedReminderPrefs: (patch) => saveYukiFinishedReminderPrefs(patch),
+    normalizeLanguage: (code) => normalizeYukiLanguage(code),
+    selectLanguage: (code) => selectYukiLanguage(code, { fromChat: false, echoUserPill: false }),
+    getDiscordFlow: () => yukiStore.discordFlow,
+    getSession: () => yukiStore.bridge?.getSession?.() || null,
+    callDiscordLink: (payload) => callYukiDiscordLink(payload),
+    onDiscordLinked: () => {
+      writeDiscordInviteFlags({ linkedKnown: true }, getActiveYukiUserId());
+      resolveOpenDiscordInviteMessages('linked');
+      syncYukiModalDom();
+    },
+    onDiscordUnlinked: () => {
+      writeDiscordInviteFlags({ linkedKnown: false }, getActiveYukiUserId());
+      syncYukiModalDom();
+    }
+  });
   attachExpressionErrorGuards(root);
   document.addEventListener('keydown', handleYukiKeydown);
 
