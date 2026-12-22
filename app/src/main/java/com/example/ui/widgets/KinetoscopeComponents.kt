@@ -1617,8 +1617,8 @@ fun MidnightDesktopSidebar(
                         }
                     )
                     val fgBrush = Brush.linearGradient(
-                        if (isDark) listOf(Color(0xFFC4B5FD), Color(0xFFF9A8D4))
-                        else listOf(Color(0xFF4F46E5), Color(0xFFBE185D))
+                        if (isDark) listOf(Color(0xFFDDD6FE), Color(0xFFFBCFE8))
+                        else listOf(Color(0xFF4338CA), Color(0xFFBE185D))
                     )
                     Box(
                         modifier = Modifier
@@ -1639,7 +1639,9 @@ fun MidnightDesktopSidebar(
                         contentAlignment = Alignment.CenterStart
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = AppSpacing.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = AppSpacing.sm),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)
                         ) {
@@ -1658,10 +1660,13 @@ fun MidnightDesktopSidebar(
                             Text(
                                 text = stringResource(R.string.yuki_ai_desk),
                                 style = MaterialTheme.typography.labelLarge.copy(
+                                    fontSize = 14.sp,
+                                    lineHeight = 18.sp,
                                     fontWeight = FontWeight.Bold,
                                     brush = fgBrush
                                 ),
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )

@@ -432,30 +432,42 @@ svg {
 /* Yuki AI Desk — two-tone gradient sidebar & compact rail entry */
 .sidebar-item.sidebar-item-yuki {
   margin-top: 8px;
-  border: 1.25px solid transparent;
+  border: 1.5px solid transparent;
+  background-color: transparent;
   background-image:
-    linear-gradient(135deg, rgba(124, 108, 246, 0.22), rgba(244, 114, 182, 0.20)),
+    linear-gradient(135deg, rgba(124, 108, 246, 0.22), rgba(244, 114, 182, 0.18)),
+    linear-gradient(var(--bg-secondary), var(--bg-secondary)),
     linear-gradient(135deg, #8B7CF8, #F472B6);
   background-origin: border-box;
-  background-clip: padding-box, border-box;
-  box-shadow: 0 4px 16px -6px rgba(124, 108, 246, 0.34), 0 2px 10px -6px rgba(244, 114, 182, 0.26);
+  background-clip: padding-box, padding-box, border-box;
+  box-shadow: 0 4px 16px -6px rgba(124, 108, 246, 0.36), 0 2px 10px -6px rgba(244, 114, 182, 0.28);
   font-weight: 700;
   position: relative;
   overflow: hidden;
+  flex-shrink: 0;
 }
 .sidebar-item.sidebar-item-yuki:hover {
   transform: translateY(-1px) scale(1.015);
   background-image:
-    linear-gradient(135deg, rgba(124, 108, 246, 0.30), rgba(244, 114, 182, 0.28)),
+    linear-gradient(135deg, rgba(124, 108, 246, 0.32), rgba(244, 114, 182, 0.26)),
+    linear-gradient(var(--bg-secondary), var(--bg-secondary)),
     linear-gradient(135deg, #A78BFA, #FB7185);
-  box-shadow: 0 8px 22px -6px rgba(124, 108, 246, 0.44), 0 4px 14px -6px rgba(244, 114, 182, 0.34);
+  box-shadow: 0 8px 22px -6px rgba(124, 108, 246, 0.46), 0 4px 14px -6px rgba(244, 114, 182, 0.36);
 }
 .sidebar-item.sidebar-item-yuki:active {
   transform: scale(0.985);
 }
+.sidebar-item.sidebar-item-yuki svg,
+.rail-item.rail-item-yuki svg {
+  flex-shrink: 0;
+}
 .sidebar-item.sidebar-item-yuki .yuki-desk-label,
 .rail-item.rail-item-yuki .yuki-desk-label {
-  background: linear-gradient(135deg, #C4B5FD, #F9A8D4);
+  display: inline-block;
+  line-height: 1.25;
+  padding: 2px 0;
+  white-space: nowrap;
+  background: linear-gradient(135deg, #DDD6FE, #FBCFE8);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -465,30 +477,42 @@ svg {
 }
 .rail-item.rail-item-yuki {
   margin-top: 6px;
-  border: 1.25px solid transparent;
+  border: 1.5px solid transparent;
+  background-color: transparent;
   background-image:
-    linear-gradient(135deg, rgba(124, 108, 246, 0.20), rgba(244, 114, 182, 0.18)),
+    linear-gradient(135deg, rgba(124, 108, 246, 0.22), rgba(244, 114, 182, 0.18)),
+    linear-gradient(var(--bg-secondary), var(--bg-secondary)),
     linear-gradient(135deg, #8B7CF8, #F472B6);
   background-origin: border-box;
-  background-clip: padding-box, border-box;
-  box-shadow: 0 4px 14px -6px rgba(124, 108, 246, 0.30);
+  background-clip: padding-box, padding-box, border-box;
+  box-shadow: 0 4px 14px -6px rgba(124, 108, 246, 0.32);
+  flex-shrink: 0;
 }
 .rail-item.rail-item-yuki:hover {
   transform: scale(1.03);
   background-image:
-    linear-gradient(135deg, rgba(124, 108, 246, 0.28), rgba(244, 114, 182, 0.26)),
+    linear-gradient(135deg, rgba(124, 108, 246, 0.32), rgba(244, 114, 182, 0.26)),
+    linear-gradient(var(--bg-secondary), var(--bg-secondary)),
     linear-gradient(135deg, #A78BFA, #FB7185);
 }
 html[data-theme="light"] .sidebar-item.sidebar-item-yuki,
 html[data-theme="light"] .rail-item.rail-item-yuki {
   background-image:
-    linear-gradient(135deg, rgba(91, 76, 224, 0.13), rgba(219, 39, 119, 0.11)),
+    linear-gradient(135deg, rgba(91, 76, 224, 0.12), rgba(219, 39, 119, 0.10)),
+    linear-gradient(var(--bg-secondary), var(--bg-secondary)),
     linear-gradient(135deg, #6366F1, #DB2777);
   box-shadow: 0 4px 14px -6px rgba(91, 76, 224, 0.22);
 }
+html[data-theme="light"] .sidebar-item.sidebar-item-yuki:hover,
+html[data-theme="light"] .rail-item.rail-item-yuki:hover {
+  background-image:
+    linear-gradient(135deg, rgba(91, 76, 224, 0.18), rgba(219, 39, 119, 0.15)),
+    linear-gradient(var(--bg-secondary), var(--bg-secondary)),
+    linear-gradient(135deg, #4F46E5, #BE185D);
+}
 html[data-theme="light"] .sidebar-item.sidebar-item-yuki .yuki-desk-label,
 html[data-theme="light"] .rail-item.rail-item-yuki .yuki-desk-label {
-  background: linear-gradient(135deg, #4F46E5, #BE185D);
+  background: linear-gradient(135deg, #4338CA, #BE185D);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -496,7 +520,7 @@ html[data-theme="light"] .rail-item.rail-item-yuki .yuki-desk-label {
 }
 html[data-theme="light"] .sidebar-item.sidebar-item-yuki stop:first-child,
 html[data-theme="light"] .rail-item.rail-item-yuki stop:first-child {
-  stop-color: #4F46E5;
+  stop-color: #4338CA;
 }
 html[data-theme="light"] .sidebar-item.sidebar-item-yuki stop:last-child,
 html[data-theme="light"] .rail-item.rail-item-yuki stop:last-child {
