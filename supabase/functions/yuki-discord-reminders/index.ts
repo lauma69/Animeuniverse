@@ -198,7 +198,7 @@ Deno.serve(async (req: Request) => {
     const dueWindowByUser = new Map<string, { airingDue: boolean; finishedDue: boolean }>();
     const dueLinks = eligibleLinks.filter((l) => {
       const s = settingsByUser.get(l.user_id) || {};
-      const tz = l.timezone || REMINDER_DEFAULT_TIMEZONE;
+      const tz = REMINDER_DEFAULT_TIMEZONE;
       const dailyHour = typeof s.daily_reminder_hour === "number" ? s.daily_reminder_hour : DAILY_REMINDER_DEFAULT_HOUR;
       const dailyMinute = typeof s.daily_reminder_minute === "number" ? s.daily_reminder_minute : DAILY_REMINDER_DEFAULT_MINUTE;
       const finEnabled = s.finished_reminder_enabled !== false;
@@ -383,12 +383,12 @@ Deno.serve(async (req: Request) => {
       const knownTotalForPlan = Number(libRow?.total_episodes || animeMeta?.episodes || totalEpsByAnime.get(animeId) || 0);
       const plan = isFinished
         ? (computeEligibleFinishedEpisodes(knownTotalForPlan, initialProgress) ||
-            computeEligibleDayAfterReleases(animeReleases, initialProgress, now, link.timezone || REMINDER_DEFAULT_TIMEZONE))
+            computeEligibleDayAfterReleases(animeReleases, initialProgress, now, REMINDER_DEFAULT_TIMEZONE))
         : computeEligibleDayAfterReleases(
             animeReleases,
             initialProgress,
             now,
-            link.timezone || REMINDER_DEFAULT_TIMEZONE,
+            REMINDER_DEFAULT_TIMEZONE,
           );
       if (!plan) {
         stats.skipped_no_unwatched_released++;
@@ -440,7 +440,6 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      const animeMeta = Array.isArray(homeRow.anime) ? homeRow.anime[0] : homeRow.anime;
       const animeTitle =
         titleByAnime.get(animeId) ||
         String(animeMeta?.title_english || animeMeta?.title_romaji || `Anime #${animeId}`).slice(0, 180);

@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.14';
+} from './yuki-assistant.js?v=2.99.16';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -1682,7 +1682,9 @@ function shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes) {
 }
 
 function shouldRemoveFromHome(userStatus, mediaStatus, totalEpisodes, watchedEpisodes) {
-  if (String(userStatus || '').trim().toLowerCase() === 'dropped') return true;
+  const norm = String(userStatus || '').trim().toLowerCase();
+  if (norm === 'on_hold' || norm === 'dropped' || norm === 'plan_to_watch' || norm === 'completed') return true;
+  if (norm && norm !== 'watching' && norm !== 'rewatching') return true;
   return shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes);
 }
 
@@ -4727,6 +4729,7 @@ async function loadCloudData(silent = false) {
       );
       const localHomeWasEmpty = !state.homeTrackingHydrated && state.homeTrackingIds.size === 0;
       const autoCompletedItems = [];
+      const staleHomeIdsToRemove = [];
       let homeIdsUpdatedForAutoComplete = false;
       state.vault = normRows
         .filter((r) => !r.user_id || r.user_id === activeUserId)
@@ -4744,26 +4747,28 @@ async function loadCloudData(silent = false) {
           const watchedEp = r.episode_progress || 0;
           const rawUserStatus = r.status || 'watching';
           const userStatus = resolveAutoCompletedVaultStatus(rawUserStatus, mediaStatus, totalEp, watchedEp);
+          const aidNum = Number(r.anime_id);
+          const excludedFromHome = shouldRemoveFromHome(userStatus, mediaStatus, totalEp, watchedEp);
 
-          if (userStatus !== rawUserStatus) {
-            if (state.homeTrackingIds.delete(Number(r.anime_id))) {
+          if (userStatus !== rawUserStatus || excludedFromHome) {
+            if (state.homeTrackingIds.delete(aidNum)) {
               homeIdsUpdatedForAutoComplete = true;
+              if (hasServerHomeTable && excludedFromHome) {
+                staleHomeIdsToRemove.push(aidNum);
+              }
             }
           }
 
           if (!hasServerHomeTable && localHomeWasEmpty) {
             const eligiblePreMigration =
-              userStatus !== 'dropped' &&
-              userStatus !== 'completed' &&
+              (userStatus === 'watching' || userStatus === 'rewatching') &&
               !shouldAutoComplete(mediaStatus, totalEp, watchedEp);
             if (eligiblePreMigration) {
-              state.homeTrackingIds.add(Number(r.anime_id));
+              state.homeTrackingIds.add(aidNum);
             }
           }
 
-          const onHome =
-            state.homeTrackingIds.has(Number(r.anime_id)) &&
-            !shouldRemoveFromHome(userStatus, mediaStatus, totalEp, watchedEp);
+          const onHome = state.homeTrackingIds.has(aidNum) && !excludedFromHome;
 
           const vaultItem = {
             ownerId: activeUserId,
@@ -4821,6 +4826,9 @@ async function loadCloudData(silent = false) {
       saveLocalVault();
       if (autoCompletedItems.length > 0) {
         persistAutoCompletedVaultItems(autoCompletedItems, activeUserId).catch(() => {});
+      }
+      if (staleHomeIdsToRemove.length > 0) {
+        Promise.allSettled(staleHomeIdsToRemove.map((aid) => syncRemoveFromHomeCloud(aid))).catch(() => {});
       }
     }
 
@@ -12645,7 +12653,8 @@ async function addToHome(item) {
   const animeId = Number(item.animeId);
   const existing = state.vault.find((v) => Number(v.animeId) === animeId);
   const base = existing ? { ...existing, ...item } : { ...item, status: 'watching', watchedEpisodes: 0 };
-  if (base.status === 'dropped') {
+  const normStatus = String(base.status || '').trim().toLowerCase();
+  if (normStatus !== 'watching' && normStatus !== 'rewatching') {
     base.status = 'watching';
   }
   state.homeTrackingIds.add(animeId);

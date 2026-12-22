@@ -200,8 +200,8 @@ const YUKI_CAP_TOPICS = {
       {
         h: 'Home-List Reminders',
         items: [
-          { t: 'Airing anime (daily check)', d: 'Sends 1 day after release at 12:01 AM IST for unwatched episodes in Home (max once/week per anime).' },
-          { t: 'Finished anime (weekly)', d: 'Reminds you on Sunday 12:01 AM IST by default for unfinished completed series in Home. Editable in Discord settings or chat.' },
+          { t: 'Airing anime', d: 'Reminder in Discord DM for unwatched episodes in your Home list.' },
+          { t: 'Finished anime', d: 'Weekly reminder in Discord DM for unfinished completed series in your Home list. Choose the day in Discord settings or chat.' },
           { t: 'Direct deep-link button', d: 'Tap “Update progress ↗” in Discord to open that exact anime’s detail page.' }
         ]
       },
@@ -217,24 +217,7 @@ const YUKI_CAP_TOPICS = {
 };
 
 const YUKI_CAP_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-const YUKI_CAP_HOURS = [
-  { h: 0, m: 1, label: '12:01 AM' },
-  { h: 6, m: 0, label: '6:00 AM' },
-  { h: 9, m: 0, label: '9:00 AM' },
-  { h: 12, m: 0, label: '12:00 PM' },
-  { h: 18, m: 0, label: '6:00 PM' },
-  { h: 20, m: 0, label: '8:00 PM' },
-  { h: 21, m: 0, label: '9:00 PM' },
-  { h: 22, m: 0, label: '10:00 PM' }
-];
-const YUKI_CAP_TIMEZONES = [
-  { id: 'Asia/Kolkata', label: 'IST (Asia/Kolkata)' },
-  { id: 'UTC', label: 'UTC' },
-  { id: 'America/New_York', label: 'EST/EDT (New York)' },
-  { id: 'America/Los_Angeles', label: 'PST/PDT (Los Angeles)' },
-  { id: 'Europe/London', label: 'GMT/BST (London)' },
-  { id: 'Asia/Tokyo', label: 'JST (Tokyo)' }
-];
+const YUKI_CAP_FIXED_TZ = 'Asia/Kolkata';
 
 const YUKI_CAP_AVATAR_GRADIENTS = [
   'linear-gradient(150deg,#D9A7F5,#9C6FD6)',
@@ -274,10 +257,6 @@ function capAvatarInnerHtml(name, avatarUrl) {
   return capEscape(capInitial(name));
 }
 
-function capHourValue(h, m) {
-  return `${Math.max(0, Math.min(23, Number(h) || 0))}:${Math.max(0, Math.min(59, Number(m) || 0))}`;
-}
-
 export function renderYukiCapabilitiesDockHtml() {
   return `
     <div class="yuki-cap-slot" id="yuki-cap-slot">
@@ -304,12 +283,6 @@ export function renderYukiCapabilitiesOverlayHtml(languagePresets = []) {
     .join('');
 
   const dayOptions = YUKI_CAP_DAYS.map((name, idx) => `<option value="${idx}">${name}</option>`).join('');
-  const hourOptions = YUKI_CAP_HOURS.map(
-    (t) => `<option value="${capHourValue(t.h, t.m)}">${t.label}</option>`
-  ).join('');
-  const tzOptions = YUKI_CAP_TIMEZONES.map(
-    (tz) => `<option value="${capEscape(tz.id)}">${capEscape(tz.label)}</option>`
-  ).join('');
 
   return `
     <section class="yuki-cap-overlay" id="yuki-cap-overlay" aria-hidden="true" aria-label="Yuki Capabilities">
@@ -504,23 +477,28 @@ export function renderYukiCapabilitiesOverlayHtml(languagePresets = []) {
             </div>
 
             <div class="yuki-cap-msection">
-              <div class="yuki-cap-msection-head">${YUKI_CAP_ICONS.calendar}<h3>Home-list reminders</h3></div>
+              <div class="yuki-cap-msection-head">${YUKI_CAP_ICONS.bell}<h3>Airing anime</h3></div>
               <div class="yuki-cap-mcard">
                 <div class="yuki-cap-mrow">
                   <div class="yuki-cap-mrow-text">
                     <span class="yuki-cap-mrow-title">Airing anime</span>
-                    <span class="yuki-cap-mrow-sub">Daily check at 12:01 AM for episodes released 1 day earlier (Home list only, max once/week per show).</span>
+                    <span class="yuki-cap-mrow-sub">Reminder in Discord DM.</span>
                   </div>
                   <label class="yuki-cap-switch" style="--sw-rgb:145,185,255">
                     <input type="checkbox" id="yuki-cap-airing-toggle" aria-label="Airing anime Discord reminders" />
                     <span class="yuki-cap-track"></span>
                   </label>
                 </div>
+              </div>
+            </div>
 
+            <div class="yuki-cap-msection">
+              <div class="yuki-cap-msection-head">${YUKI_CAP_ICONS.calendar}<h3>Finished anime</h3></div>
+              <div class="yuki-cap-mcard">
                 <div class="yuki-cap-mrow">
                   <div class="yuki-cap-mrow-text">
                     <span class="yuki-cap-mrow-title">Finished anime</span>
-                    <span class="yuki-cap-mrow-sub">Weekly reminder for completed series still unfinished in your Home list.</span>
+                    <span class="yuki-cap-mrow-sub">Weekly reminder in Discord DM.</span>
                   </div>
                   <label class="yuki-cap-switch" style="--sw-rgb:145,185,255">
                     <input type="checkbox" id="yuki-cap-finished-toggle" aria-label="Finished anime weekly reminder" />
@@ -534,27 +512,6 @@ export function renderYukiCapabilitiesOverlayHtml(languagePresets = []) {
                     <span class="yuki-cap-mrow-sub">Default: Sunday. Also editable by asking Yuki in chat.</span>
                   </div>
                   <select class="yuki-cap-select" id="yuki-cap-finished-day" aria-label="Finished anime reminder day">${dayOptions}</select>
-                </div>
-
-                <div class="yuki-cap-mrow is-sub">
-                  <div class="yuki-cap-mrow-text">
-                    <span class="yuki-cap-mrow-title">Reminder time</span>
-                    <span class="yuki-cap-mrow-sub">Default: 12:01 AM in your timezone.</span>
-                  </div>
-                  <select class="yuki-cap-select" id="yuki-cap-finished-time" aria-label="Finished anime reminder time">${hourOptions}</select>
-                </div>
-              </div>
-            </div>
-
-            <div class="yuki-cap-msection">
-              <div class="yuki-cap-msection-head">${YUKI_CAP_ICONS.clock}<h3>Timezone</h3></div>
-              <div class="yuki-cap-mcard">
-                <div class="yuki-cap-mrow">
-                  <div class="yuki-cap-mrow-text">
-                    <span class="yuki-cap-mrow-title">Reminder timezone</span>
-                    <span class="yuki-cap-mrow-sub">Used to calculate daily and weekly reminder windows.</span>
-                  </div>
-                  <select class="yuki-cap-select" id="yuki-cap-timezone" aria-label="Reminder timezone">${tzOptions}</select>
                 </div>
               </div>
             </div>
@@ -670,8 +627,6 @@ export function createYukiCapabilitiesController(root, deps) {
   const airingToggle = root.querySelector('#yuki-cap-airing-toggle');
   const finishedToggle = root.querySelector('#yuki-cap-finished-toggle');
   const finishedDay = root.querySelector('#yuki-cap-finished-day');
-  const finishedTime = root.querySelector('#yuki-cap-finished-time');
-  const tzSelect = root.querySelector('#yuki-cap-timezone');
 
   const langSelect = root.querySelector('#yuki-cap-lang-select');
   const intensitySeg = root.querySelector('#yuki-cap-intensity-seg');
@@ -794,30 +749,11 @@ export function createYukiCapabilitiesController(root, deps) {
     const finDay = typeof s.finished_reminder_day === 'number' && s.finished_reminder_day >= 0 && s.finished_reminder_day <= 6
       ? Math.floor(s.finished_reminder_day)
       : 0;
-    const finHour = typeof s.finished_reminder_hour === 'number' && s.finished_reminder_hour >= 0 && s.finished_reminder_hour <= 23
-      ? Math.floor(s.finished_reminder_hour)
-      : 0;
-    const finMin = typeof s.finished_reminder_minute === 'number' && s.finished_reminder_minute >= 0 && s.finished_reminder_minute <= 59
-      ? Math.floor(s.finished_reminder_minute)
-      : 1;
 
     if (finishedToggle) finishedToggle.checked = finEnabled;
     if (finishedDay) {
       finishedDay.value = String(finDay);
       finishedDay.disabled = !finEnabled;
-    }
-    if (finishedTime) {
-      const targetVal = capHourValue(finHour, finMin);
-      if (!Array.from(finishedTime.options).some((o) => o.value === targetVal)) {
-        const opt = document.createElement('option');
-        opt.value = targetVal;
-        const h12 = finHour % 12 || 12;
-        const ampm = finHour < 12 ? 'AM' : 'PM';
-        opt.textContent = `${h12}:${String(finMin).padStart(2, '0')} ${ampm}`;
-        finishedTime.appendChild(opt);
-      }
-      finishedTime.value = targetVal;
-      finishedTime.disabled = !finEnabled;
     }
   }
 
@@ -873,16 +809,6 @@ export function createYukiCapabilitiesController(root, deps) {
         discAvatar.innerHTML = capAvatarInnerHtml(display, link.discord_avatar_url);
       }
       if (airingToggle) airingToggle.checked = link.reminders_enabled !== false;
-      if (tzSelect) {
-        const tz = String(link.timezone || 'Asia/Kolkata');
-        if (!Array.from(tzSelect.options).some((o) => o.value === tz)) {
-          const opt = document.createElement('option');
-          opt.value = tz;
-          opt.textContent = tz;
-          tzSelect.appendChild(opt);
-        }
-        tzSelect.value = tz;
-      }
       if (dmWarnRow) {
         const dmBlocked = link.dm_available === false;
         dmWarnRow.hidden = !dmBlocked;
@@ -1297,11 +1223,15 @@ export function createYukiCapabilitiesController(root, deps) {
   unlinkYes?.addEventListener('click', doUnlink);
   manageUnlinkBtn?.addEventListener('click', doUnlink);
 
-  // Airing reminder toggle + timezone (persisted on yuki_discord_links)
+  // Airing reminder toggle (fixed IST behind the scenes)
   airingToggle?.addEventListener('change', async () => {
     const nextVal = Boolean(airingToggle.checked);
     airingToggle.disabled = true;
-    const res = await deps.callDiscordLink({ action: 'update_prefs', reminders_enabled: nextVal });
+    const res = await deps.callDiscordLink({
+      action: 'update_prefs',
+      reminders_enabled: nextVal,
+      timezone: YUKI_CAP_FIXED_TZ
+    });
     airingToggle.disabled = false;
     if (!res.ok || !res.link) {
       airingToggle.checked = !nextVal;
@@ -1312,27 +1242,15 @@ export function createYukiCapabilitiesController(root, deps) {
     showBanner(nextVal ? 'Airing anime reminders enabled.' : 'Airing anime reminders paused.', 'ok');
   });
 
-  tzSelect?.addEventListener('change', async () => {
-    const prevTz = deps.getDiscordFlow().link?.timezone || 'Asia/Kolkata';
-    const nextTz = tzSelect.value;
-    tzSelect.disabled = true;
-    const res = await deps.callDiscordLink({ action: 'update_prefs', timezone: nextTz });
-    tzSelect.disabled = false;
-    if (!res.ok || !res.link) {
-      tzSelect.value = prevTz;
-      showBanner(res.error || 'Could not update timezone.', 'error');
-      return;
-    }
-    deps.getDiscordFlow().link = res.link;
-    showBanner(`Timezone updated to ${res.link.timezone}.`, 'ok');
-  });
-
-  // Finished anime weekly schedule (persisted in yuki_user_memory.user_settings)
+  // Finished anime weekly schedule (day only; time & IST fixed behind the scenes)
   async function saveFinishedPatch(patch, okMsg) {
     if (finishedToggle) finishedToggle.disabled = true;
     if (finishedDay) finishedDay.disabled = true;
-    if (finishedTime) finishedTime.disabled = true;
-    const res = await deps.saveFinishedReminderPrefs(patch);
+    const res = await deps.saveFinishedReminderPrefs({
+      ...patch,
+      finished_reminder_hour: 0,
+      finished_reminder_minute: 1
+    });
     if (finishedToggle) finishedToggle.disabled = false;
     syncReminderScheduleControls();
     if (!res?.ok) {
@@ -1356,17 +1274,6 @@ export function createYukiCapabilitiesController(root, deps) {
     saveFinishedPatch(
       { finished_reminder_day: dayIdx },
       `Finished-anime reminder moved to ${YUKI_CAP_DAYS[dayIdx]}.`
-    );
-  });
-
-  finishedTime?.addEventListener('change', () => {
-    const [hStr, mStr] = String(finishedTime.value || '0:1').split(':');
-    const h = Math.max(0, Math.min(23, Math.floor(Number(hStr) || 0)));
-    const m = Math.max(0, Math.min(59, Math.floor(Number(mStr) || 0)));
-    const optText = finishedTime.options[finishedTime.selectedIndex]?.text || `${h}:${String(m).padStart(2, '0')}`;
-    saveFinishedPatch(
-      { finished_reminder_hour: h, finished_reminder_minute: m },
-      `Finished-anime reminder time set to ${optText}.`
     );
   });
 

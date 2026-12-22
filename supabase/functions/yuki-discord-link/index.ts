@@ -20,7 +20,6 @@ import {
   searchSharedGuildMembers,
   sendDiscordDm,
   timingSafeEqualStr,
-  validateIanaTimezone,
 } from "../_shared/yuki-discord-core.ts";
 
 const CORS = {
@@ -406,7 +405,7 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      const timezone = validateIanaTimezone(body?.timezone);
+      const timezone = "Asia/Kolkata";
       const { data: linkedRow, error: linkErr } = await admin
         .from("yuki_discord_links")
         .upsert(
@@ -460,7 +459,7 @@ Deno.serve(async (req: Request) => {
         linkPatch.reminders_enabled = body.reminders_enabled;
       }
       if (body?.timezone !== undefined) {
-        linkPatch.timezone = validateIanaTimezone(body.timezone);
+        linkPatch.timezone = "Asia/Kolkata";
       }
 
       const memPatch: Record<string, unknown> = {};

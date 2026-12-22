@@ -257,11 +257,7 @@ class AnimeRepository(
         val base = existing ?: anime
         val targetTotal = anime.totalEpisodes ?: existing?.totalEpisodes
         val progress = ProgressRules.clampEpisodeProgress(base.watchedEpisodeCount, targetTotal)
-        val resolvedStatus = when {
-            base.userStatus.isNullOrBlank() -> WatchStatus.WATCHING
-            base.watchStatusEnum == WatchStatus.DROPPED || base.watchStatusEnum == WatchStatus.COMPLETED -> WatchStatus.WATCHING
-            else -> base.watchStatusEnum
-        }
+        val resolvedStatus = WatchStatus.WATCHING
         val resolvedSeason = SeasonRules.resolveInitialSeason(base.userSeason, base.displayTitle)
         val updated = base.copy(
             inHome = true,

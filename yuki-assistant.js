@@ -15,7 +15,7 @@ import {
   renderYukiCapabilitiesDockHtml,
   renderYukiCapabilitiesOverlayHtml,
   createYukiCapabilitiesController
-} from './yuki-capabilities.js?v=2.99.14';
+} from './yuki-capabilities.js?v=2.99.16';
 
 const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';

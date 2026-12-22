@@ -788,7 +788,7 @@ object ProgressRules {
         totalEpisodes: Int?,
         watchedEpisodes: Int
     ): Boolean {
-        if (watchStatus == WatchStatus.DROPPED || watchStatus == WatchStatus.COMPLETED) return true
+        if (watchStatus != WatchStatus.WATCHING) return true
         return shouldAutoComplete(officialStatus, totalEpisodes, watchedEpisodes)
     }
 
