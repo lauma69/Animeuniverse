@@ -64,6 +64,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -107,8 +108,10 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -120,6 +123,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
@@ -135,6 +139,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
+import com.example.R
 import com.example.data.local.AnimeEntity
 import com.example.model.BuiltInAvatar
 import com.example.model.ProgressRules
@@ -1272,6 +1277,7 @@ fun MidnightCompactRail(
     currentRoute: String?,
     onSelect: (NavDestinationItem) -> Unit,
     onOpenQuickSearch: () -> Unit,
+    onOpenYuki: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
@@ -1380,6 +1386,74 @@ fun MidnightCompactRail(
                     }
                 }
 
+                if (onOpenYuki != null) {
+                    val yukiInteraction = remember { MutableInteractionSource() }
+                    val yukiHovered by yukiInteraction.collectIsHoveredAsState()
+                    val yukiScale by animateFloatAsState(
+                        targetValue = if (yukiHovered) 1.04f else 1f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                        label = "compact_rail_yuki_scale"
+                    )
+                    val isDark = colors.isDark
+                    val bgStart = if (isDark) Color(0xFF7C6CF6).copy(alpha = if (yukiHovered) 0.28f else 0.20f) else Color(0xFF5B4CE0).copy(alpha = if (yukiHovered) 0.18f else 0.13f)
+                    val bgEnd = if (isDark) Color(0xFFF472B6).copy(alpha = if (yukiHovered) 0.26f else 0.18f) else Color(0xFFDB2777).copy(alpha = if (yukiHovered) 0.16f else 0.11f)
+                    val borderBrush = Brush.linearGradient(
+                        if (isDark) listOf(Color(0xFF8B7CF8), Color(0xFFF472B6))
+                        else listOf(Color(0xFF6366F1), Color(0xFFDB2777))
+                    )
+                    val fgBrush = Brush.linearGradient(
+                        if (isDark) listOf(Color(0xFFC4B5FD), Color(0xFFF9A8D4))
+                        else listOf(Color(0xFF4F46E5), Color(0xFFBE185D))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 6.dp)
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .graphicsLayer {
+                                scaleX = yukiScale
+                                scaleY = yukiScale
+                            }
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Brush.linearGradient(listOf(bgStart, bgEnd)))
+                            .border(BorderStroke(1.25.dp, borderBrush), RoundedCornerShape(16.dp))
+                            .hoverable(yukiInteraction)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = yukiInteraction, indication = null, onClick = onOpenYuki)
+                            .testTag("compact_rail_item_yuki_ai_desk"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = stringResource(R.string.open_yuki_ai_desk),
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                    .drawWithContent {
+                                        drawContent()
+                                        drawRect(brush = fgBrush, blendMode = BlendMode.SrcAtop)
+                                    }
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = stringResource(R.string.yuki_ai_desk_short),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    brush = fgBrush
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.weight(1f))
             }
             Box(
@@ -1398,6 +1472,7 @@ fun MidnightDesktopSidebar(
     currentRoute: String?,
     onSelect: (NavDestinationItem) -> Unit,
     onOpenQuickSearch: () -> Unit,
+    onOpenYuki: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
@@ -1518,6 +1593,78 @@ fun MidnightDesktopSidebar(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                if (onOpenYuki != null) {
+                    val yukiInteraction = remember { MutableInteractionSource() }
+                    val yukiHovered by yukiInteraction.collectIsHoveredAsState()
+                    val yukiScale by animateFloatAsState(
+                        targetValue = if (yukiHovered) 1.025f else 1f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                        label = "sidebar_yuki_scale"
+                    )
+                    val isDark = colors.isDark
+                    val bgStart = if (isDark) Color(0xFF7C6CF6).copy(alpha = if (yukiHovered) 0.30f else 0.22f) else Color(0xFF5B4CE0).copy(alpha = if (yukiHovered) 0.19f else 0.13f)
+                    val bgEnd = if (isDark) Color(0xFFF472B6).copy(alpha = if (yukiHovered) 0.28f else 0.20f) else Color(0xFFDB2777).copy(alpha = if (yukiHovered) 0.17f else 0.11f)
+                    val borderBrush = Brush.linearGradient(
+                        if (isDark) {
+                            if (yukiHovered) listOf(Color(0xFFA78BFA), Color(0xFFFB7185))
+                            else listOf(Color(0xFF8B7CF8), Color(0xFFF472B6))
+                        } else {
+                            listOf(Color(0xFF6366F1), Color(0xFFDB2777))
+                        }
+                    )
+                    val fgBrush = Brush.linearGradient(
+                        if (isDark) listOf(Color(0xFFC4B5FD), Color(0xFFF9A8D4))
+                        else listOf(Color(0xFF4F46E5), Color(0xFFBE185D))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .padding(top = AppSpacing.xs)
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .graphicsLayer {
+                                scaleX = yukiScale
+                                scaleY = yukiScale
+                            }
+                            .clip(RoundedCornerShape(AppRadius.md))
+                            .background(Brush.linearGradient(listOf(bgStart, bgEnd)))
+                            .border(BorderStroke(1.25.dp, borderBrush), RoundedCornerShape(AppRadius.md))
+                            .hoverable(yukiInteraction)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable(interactionSource = yukiInteraction, indication = null, onClick = onOpenYuki)
+                            .testTag("rail_item_yuki_ai_desk"),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = AppSpacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = stringResource(R.string.open_yuki_ai_desk),
+                                tint = Color.White,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                    .drawWithContent {
+                                        drawContent()
+                                        drawRect(brush = fgBrush, blendMode = BlendMode.SrcAtop)
+                                    }
+                            )
+                            Text(
+                                text = stringResource(R.string.yuki_ai_desk),
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    brush = fgBrush
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
                 }

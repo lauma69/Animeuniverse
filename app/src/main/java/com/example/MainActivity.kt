@@ -539,7 +539,12 @@ private fun AnimeUniverseMainScaffold(
                         onSelect = { dest ->
                             MainNavTab.entries.firstOrNull { it.route == dest.route }?.let(navigateToTab)
                         },
-                        onOpenQuickSearch = { showQuickSearch = true }
+                        onOpenQuickSearch = { showQuickSearch = true },
+                        onOpenYuki = {
+                            navController.navigate("yuki_assistant") {
+                                launchSingleTop = true
+                            }
+                        }
                     )
                 } else {
                     MidnightCompactRail(
@@ -548,7 +553,12 @@ private fun AnimeUniverseMainScaffold(
                         onSelect = { dest ->
                             MainNavTab.entries.firstOrNull { it.route == dest.route }?.let(navigateToTab)
                         },
-                        onOpenQuickSearch = { showQuickSearch = true }
+                        onOpenQuickSearch = { showQuickSearch = true },
+                        onOpenYuki = {
+                            navController.navigate("yuki_assistant") {
+                                launchSingleTop = true
+                            }
+                        }
                     )
                 }
             }

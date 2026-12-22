@@ -3,4 +3,7 @@
     <string name="brand_headline">ANIME UNIVERSE</string>
     <string name="brand_tagline">TRACK ANIME &amp; SHARE TASTE</string>
     <string name="supabase_setup_required">Cloud sync is currently offline. Your library remains saved locally.</string>
+    <string name="yuki_ai_desk">Yuki AI Desk</string>
+    <string name="yuki_ai_desk_short">Yuki</string>
+    <string name="open_yuki_ai_desk">Open Yuki AI Desk</string>
 </resources>

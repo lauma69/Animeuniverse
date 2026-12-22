@@ -429,6 +429,80 @@ svg {
   color: var(--accent-primary);
 }
 
+/* Yuki AI Desk — two-tone gradient sidebar & compact rail entry */
+.sidebar-item.sidebar-item-yuki {
+  margin-top: 8px;
+  border: 1.25px solid transparent;
+  background-image:
+    linear-gradient(135deg, rgba(124, 108, 246, 0.22), rgba(244, 114, 182, 0.20)),
+    linear-gradient(135deg, #8B7CF8, #F472B6);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  box-shadow: 0 4px 16px -6px rgba(124, 108, 246, 0.34), 0 2px 10px -6px rgba(244, 114, 182, 0.26);
+  font-weight: 700;
+  position: relative;
+  overflow: hidden;
+}
+.sidebar-item.sidebar-item-yuki:hover {
+  transform: translateY(-1px) scale(1.015);
+  background-image:
+    linear-gradient(135deg, rgba(124, 108, 246, 0.30), rgba(244, 114, 182, 0.28)),
+    linear-gradient(135deg, #A78BFA, #FB7185);
+  box-shadow: 0 8px 22px -6px rgba(124, 108, 246, 0.44), 0 4px 14px -6px rgba(244, 114, 182, 0.34);
+}
+.sidebar-item.sidebar-item-yuki:active {
+  transform: scale(0.985);
+}
+.sidebar-item.sidebar-item-yuki .yuki-desk-label,
+.rail-item.rail-item-yuki .yuki-desk-label {
+  background: linear-gradient(135deg, #C4B5FD, #F9A8D4);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.rail-item.rail-item-yuki {
+  margin-top: 6px;
+  border: 1.25px solid transparent;
+  background-image:
+    linear-gradient(135deg, rgba(124, 108, 246, 0.20), rgba(244, 114, 182, 0.18)),
+    linear-gradient(135deg, #8B7CF8, #F472B6);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  box-shadow: 0 4px 14px -6px rgba(124, 108, 246, 0.30);
+}
+.rail-item.rail-item-yuki:hover {
+  transform: scale(1.03);
+  background-image:
+    linear-gradient(135deg, rgba(124, 108, 246, 0.28), rgba(244, 114, 182, 0.26)),
+    linear-gradient(135deg, #A78BFA, #FB7185);
+}
+html[data-theme="light"] .sidebar-item.sidebar-item-yuki,
+html[data-theme="light"] .rail-item.rail-item-yuki {
+  background-image:
+    linear-gradient(135deg, rgba(91, 76, 224, 0.13), rgba(219, 39, 119, 0.11)),
+    linear-gradient(135deg, #6366F1, #DB2777);
+  box-shadow: 0 4px 14px -6px rgba(91, 76, 224, 0.22);
+}
+html[data-theme="light"] .sidebar-item.sidebar-item-yuki .yuki-desk-label,
+html[data-theme="light"] .rail-item.rail-item-yuki .yuki-desk-label {
+  background: linear-gradient(135deg, #4F46E5, #BE185D);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+html[data-theme="light"] .sidebar-item.sidebar-item-yuki stop:first-child,
+html[data-theme="light"] .rail-item.rail-item-yuki stop:first-child {
+  stop-color: #4F46E5;
+}
+html[data-theme="light"] .sidebar-item.sidebar-item-yuki stop:last-child,
+html[data-theme="light"] .rail-item.rail-item-yuki stop:last-child {
+  stop-color: #BE185D;
+}
+
 .universe-stage {
   flex: 1;
   min-width: 0;

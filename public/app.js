@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.16';
+} from './yuki-assistant.js?v=2.99.17';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -961,7 +961,8 @@ const SVG_ICONS = {
   clock: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/></svg>`,
   checkCircle: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>`,
   comment: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12z"/></svg>`,
-  bell: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>`
+  bell: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>`,
+  yukiSparkle: (gradId, c1 = '#C4B5FD', c2 = '#F9A8D4') => `<svg viewBox="0 0 24 24" fill="none"><defs><linearGradient id="${gradId}" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs><path fill="url(#${gradId})" d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>`
 };
 
 function getCurrentAnimeSeason() {
@@ -21216,6 +21217,10 @@ function renderApp() {
             </button>`
           )
           .join('')}
+        <button type="button" class="sidebar-item sidebar-item-yuki" id="btn-sidebar-yuki" data-yuki-desk-btn aria-label="Open Yuki AI Desk">
+          ${SVG_ICONS.yukiSparkle('yuki-desk-grad-sidebar')}
+          <span class="yuki-desk-label">Yuki AI Desk</span>
+        </button>
         ${
           isPcSandroneEnvironment()
             ? `<div class="sidebar-sandrone-slot">
@@ -21242,6 +21247,10 @@ function renderApp() {
             </button>`
           )
           .join('')}
+        <button type="button" class="rail-item rail-item-yuki" id="btn-rail-yuki" data-yuki-desk-btn aria-label="Open Yuki AI Desk">
+          ${SVG_ICONS.yukiSparkle('yuki-desk-grad-rail')}
+          <span class="yuki-desk-label">Yuki</span>
+        </button>
       </aside>
 
       <!-- Main Content Stage -->
@@ -22087,6 +22096,13 @@ function bindAppEvents() {
           loadTopAnimeCatalog(false);
         }
       }
+    };
+  });
+
+  document.querySelectorAll('[data-yuki-desk-btn]').forEach((el) => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      openYukiModal();
     };
   });
 
