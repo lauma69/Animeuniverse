@@ -21377,7 +21377,7 @@ function renderApp() {
   const root = document.getElementById('app');
   if (!root) return;
 
-  if (state.tab === 'downloads') {
+  if (state.tab === 'downloads' && isTauriAppEnvironment()) {
     state.tab = 'home';
   }
 
