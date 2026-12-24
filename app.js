@@ -16218,22 +16218,19 @@ function renderHomeScreen() {
     title: 'ANIME ',
     accentTitleTail: 'UNIVERSE',
     subtitle: 'WEEKLY SCHEDULE',
-    actionsHtml: `
+    actionsHtml: !isTauriAppEnvironment()
+      ? `
+      <a class="app-icon-btn home-install-icon-btn" id="btn-home-install-apps" href="https://drive.google.com/drive/folders/1C39fi-SY0I-3H_3VTTimql0LGEinjvH7" target="_blank" rel="noopener noreferrer" title="Install Anime Universe (Android, Windows, macOS, Linux)" aria-label="Install Anime Universe">${SVG_ICONS.download}</a>
+    `
+      : `
       <button class="app-icon-btn" id="btn-open-quick-search" title="Quick Search">${SVG_ICONS.search}</button>
     `
   });
 
-  const installBtnHtml = !isTauriAppEnvironment()
-    ? `<a class="library-jump-pill home-install-pill" id="btn-home-install-apps" href="https://drive.google.com/drive/folders/1C39fi-SY0I-3H_3VTTimql0LGEinjvH7" target="_blank" rel="noopener noreferrer" title="Install Anime Universe apps (Android, Windows, macOS, Linux)">${SVG_ICONS.download}<span>Install</span></a>`
-    : '';
-
   const weekStripHtml = `
     <div class="section-header-row">
       <h2 class="serif-heading" style="font-size:28px;">This Week</h2>
-      <div class="home-section-actions">
-        ${installBtnHtml}
-        <button class="library-jump-pill" data-nav="mylist">LIBRARY ›</button>
-      </div>
+      <button class="library-jump-pill" data-nav="mylist">LIBRARY ›</button>
     </div>
     <div class="week-strip" data-hscroll-key="home-week-strip">
       <button class="week-day-pill all-pill ${state.homeAllWeekDays ? 'selected' : ''}" id="btn-home-all-days">

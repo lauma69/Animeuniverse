@@ -767,31 +767,15 @@ html[data-theme="light"] .rail-item.rail-item-yuki stop:last-child {
   border-color: var(--accent-border);
 }
 
-.home-section-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.home-install-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.home-install-icon-btn {
   text-decoration: none;
-  background: var(--accent-soft, rgba(216, 183, 120, 0.14));
-  border-color: var(--accent-border);
   color: var(--accent-primary);
-  transition: transform 0.16s ease, filter 0.16s ease;
+  border-color: var(--accent-border);
+  background: var(--accent-soft, rgba(216, 183, 120, 0.14));
 }
-.home-install-pill:hover {
-  transform: translateY(-1px);
+.home-install-icon-btn:hover {
+  transform: scale(1.06);
   filter: brightness(1.08);
-}
-.home-install-pill svg {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
 }
 
 .show-count-pill {
