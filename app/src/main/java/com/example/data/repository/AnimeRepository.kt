@@ -173,7 +173,7 @@ class AnimeRepository(
                 val resolvedStatusText = item.status?.takeIf { it.isNotBlank() } ?: existing.status
                 val clampedWatched = ProgressRules.clampEpisodeProgress(existing.watchedEpisodeCount, resolvedTotal)
                 val autoComplete = existing.inWatchlist &&
-                    existing.watchStatusEnum != WatchStatus.DROPPED &&
+                    existing.watchStatusEnum == WatchStatus.WATCHING &&
                     ProgressRules.shouldAutoComplete(resolvedStatusText, resolvedTotal, clampedWatched)
                 val effectiveWatchStatus = if (autoComplete) WatchStatus.COMPLETED else existing.watchStatusEnum
                 val effectiveInHome = existing.inHome && !ProgressRules.shouldRemoveFromHome(
@@ -183,6 +183,8 @@ class AnimeRepository(
                     clampedWatched
                 )
                 item.copy(
+                    franchiseId = item.franchiseId ?: existing.franchiseId,
+                    parentAnimeId = item.parentAnimeId ?: existing.parentAnimeId,
                     genres = compactedGenres.ifBlank { existing.genres },
                     studios = compactedStudios.ifBlank { existing.studios },
                     synopsis = compactedSynopsis,
@@ -223,7 +225,7 @@ class AnimeRepository(
         val base = existing ?: anime
         val targetTotal = anime.totalEpisodes ?: existing?.totalEpisodes
         val progress = ProgressRules.clampEpisodeProgress(existing?.watchedEpisodeCount ?: anime.watchedEpisodeCount, targetTotal)
-        val autoComplete = initialStatus != WatchStatus.DROPPED &&
+        val autoComplete = initialStatus == WatchStatus.WATCHING &&
             ProgressRules.shouldAutoComplete(base.status, targetTotal, progress)
         val effectiveStatus = if (autoComplete) WatchStatus.COMPLETED else initialStatus
         val shouldBeInHome = addToHome && !ProgressRules.shouldRemoveFromHome(
@@ -566,7 +568,7 @@ class AnimeRepository(
                 val mapped = AniListMetadataProvider.mapMediaToEntity(media, existing).let { entity ->
                     val at = sched.airingAt ?: entity.airingTimeUnix
                     val dow = if (at != null && at > 0) {
-                        Instant.ofEpochSecond(at).atZone(ZoneId.systemDefault()).dayOfWeek.value
+                        com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(at)
                     } else entity.airingDayOfWeek
                     entity.copy(
                         airingTimeUnix = at,

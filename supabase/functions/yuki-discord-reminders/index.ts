@@ -125,15 +125,14 @@ Deno.serve(async (req: Request) => {
   };
 
   try {
-    // 1. Load all Discord-linked users with reminders enabled
+    // 1. Load all Discord-linked users (airing & finished toggles are evaluated separately below)
     const { data: links, error: linksErr } = await admin
       .from("yuki_discord_links")
-      .select("user_id,discord_user_id,reminders_enabled,timezone,dm_available")
-      .eq("reminders_enabled", true);
+      .select("user_id,discord_user_id,reminders_enabled,timezone,dm_available");
 
     if (linksErr) return json({ ok: false, error: linksErr.message }, 500);
     if (!Array.isArray(links) || !links.length) {
-      return json({ ok: true, stats, note: "No linked users with reminders enabled." });
+      return json({ ok: true, stats, note: "No Discord-linked users found." });
     }
 
     const userIds = links.map((l) => l.user_id);
@@ -186,11 +185,15 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // 3. Determine which linked users are inside their daily 12:01 AM local-time window (default IST)
+    // 3. Determine which linked users are inside their daily 12:01 AM IST window
+    //    Note: do NOT gate Discord reminders on user_settings.reminders_enabled
+    //    (that flag is for separate in-app nudges and defaults to false).
     const eligibleLinks = links.filter((l) => {
       const s = settingsByUser.get(l.user_id) || {};
-      if (s.enabled === false || s.reminders_enabled === false) return false;
-      return true;
+      if (s.enabled === false) return false;
+      const airingEnabled = l.reminders_enabled !== false;
+      const finEnabled = s.finished_reminder_enabled !== false;
+      return airingEnabled || finEnabled;
     });
     stats.linked_users_checked = eligibleLinks.length;
 
@@ -199,6 +202,7 @@ Deno.serve(async (req: Request) => {
     const dueLinks = eligibleLinks.filter((l) => {
       const s = settingsByUser.get(l.user_id) || {};
       const tz = REMINDER_DEFAULT_TIMEZONE;
+      const airingEnabled = l.reminders_enabled !== false;
       const dailyHour = typeof s.daily_reminder_hour === "number" ? s.daily_reminder_hour : DAILY_REMINDER_DEFAULT_HOUR;
       const dailyMinute = typeof s.daily_reminder_minute === "number" ? s.daily_reminder_minute : DAILY_REMINDER_DEFAULT_MINUTE;
       const finEnabled = s.finished_reminder_enabled !== false;
@@ -212,8 +216,8 @@ Deno.serve(async (req: Request) => {
         : { due: false, parts: airingCheck.parts, minute: airingCheck.minute };
 
       weekKeyByUser.set(l.user_id, airingCheck.parts.weekKey);
-      const airingDue = forceWeeklyWindow || airingCheck.due;
-      const finishedDue = forceWeeklyWindow || (finEnabled && finishedCheck.due);
+      const airingDue = airingEnabled && (forceWeeklyWindow || airingCheck.due);
+      const finishedDue = finEnabled && (forceWeeklyWindow || finishedCheck.due);
       dueWindowByUser.set(l.user_id, { airingDue, finishedDue });
 
       if (!airingDue && !finishedDue) {
@@ -369,17 +373,6 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      // Prevent duplicate reminders for the same anime within the same weekly cycle
-      const alreadySentThisWeek = priorReminders.some(
-        (pr) =>
-          pr.weekly_cycle_key === weekKey &&
-          (pr.status === "pending" || pr.status === "sent" || pr.status === "acknowledged" || pr.status === "completed"),
-      );
-      if (alreadySentThisWeek) {
-        stats.skipped_duplicate_week++;
-        continue;
-      }
-
       const knownTotalForPlan = Number(libRow?.total_episodes || animeMeta?.episodes || totalEpsByAnime.get(animeId) || 0);
       const plan = isFinished
         ? (computeEligibleFinishedEpisodes(knownTotalForPlan, initialProgress) ||
@@ -393,6 +386,39 @@ Deno.serve(async (req: Request) => {
       if (!plan) {
         stats.skipped_no_unwatched_released++;
         continue;
+      }
+
+      // Airing shows dedupe per episode within the week (so new episodes later in the
+      // same week still send at 12:01 AM IST). Finished shows dedupe once per week.
+      // Manual test runs (force: true) store weekly_cycle_key = null so they never
+      // block the real schedule.
+      const cycleKey = forceWeeklyWindow
+        ? null
+        : isFinished
+          ? weekKey
+          : `${weekKey}:ep${plan.toEpisode}`;
+
+      if (!forceWeeklyWindow && cycleKey) {
+        const alreadySent = priorReminders.some((pr) => {
+          if (
+            pr.status !== "pending" &&
+            pr.status !== "sent" &&
+            pr.status !== "acknowledged" &&
+            pr.status !== "completed"
+          ) {
+            return false;
+          }
+          if (pr.weekly_cycle_key === cycleKey) return true;
+          // Honor legacy plain weekKey rows only if they already covered up to this episode
+          if (!isFinished && pr.weekly_cycle_key === weekKey && pr.missed_episodes_to >= plan.toEpisode) {
+            return true;
+          }
+          return false;
+        });
+        if (alreadySent) {
+          stats.skipped_duplicate_week++;
+          continue;
+        }
       }
 
       // Re-verify LIVE Home membership & Library progress right before sending
@@ -428,10 +454,10 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
-      // Archive any prior-week active reminder row to preserve history while respecting
-      // idx_yuki_reminder_one_active for the new weekly reminder row
+      // Archive any prior active reminder row to preserve history while respecting
+      // idx_yuki_reminder_one_active for the new reminder row
       for (const pr of priorReminders) {
-        if ((pr.status === "pending" || pr.status === "sent") && pr.weekly_cycle_key !== weekKey) {
+        if ((pr.status === "pending" || pr.status === "sent") && (forceWeeklyWindow || pr.weekly_cycle_key !== cycleKey)) {
           await admin
             .from("yuki_episode_reminders")
             .update({ status: "acknowledged", updated_at: nowIso })
@@ -453,7 +479,7 @@ Deno.serve(async (req: Request) => {
       const language = String(userSettings.preferred_language || "en");
       const intensity = String(userSettings.personality_intensity || "classic");
 
-      // Reserve weekly reminder history row idempotently first (prevents concurrent double-send)
+      // Reserve reminder history row idempotently first (prevents concurrent double-send)
       const { data: created, error: createErr } = await admin
         .from("yuki_episode_reminders")
         .insert({
@@ -463,8 +489,8 @@ Deno.serve(async (req: Request) => {
           baseline_progress: freshProgress,
           missed_episodes_from: Math.max(freshProgress + 1, plan.fromEpisode),
           missed_episodes_to: plan.toEpisode,
-          weekly_cycle_key: weekKey,
-          source: "home_tracking",
+          weekly_cycle_key: cycleKey,
+          source: forceWeeklyWindow ? "manual_test" : "home_tracking",
           status: "pending",
           delivery_channel: "discord_dm",
         })
@@ -526,7 +552,9 @@ Deno.serve(async (req: Request) => {
           language,
           intensity,
         });
-        const dedupeKey = `yuki_ep_rem_wk:${animeId}:${weekKey}`;
+        const dedupeKey = forceWeeklyWindow
+          ? `yuki_ep_rem_test:${animeId}:${nowMs}`
+          : `yuki_ep_rem_wk:${animeId}:${cycleKey}`;
         const fallbackOk = await insertFallbackNotification(admin, {
           userId: homeRow.user_id,
           animeId,

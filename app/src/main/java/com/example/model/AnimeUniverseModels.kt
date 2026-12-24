@@ -689,7 +689,7 @@ data class AnimeMovieOvaEntry(
 
 data class AnimeSeasonEntry(
     val id: Int,
-    val seasonNumber: Int,
+    val seasonNumber: Int? = null,
     val title: String,
     val coverImage: String,
     val format: String?,
@@ -698,11 +698,17 @@ data class AnimeSeasonEntry(
     val seasonYear: Int?,
     val isCurrent: Boolean,
     val partNumber: Int? = null,
-    val shortLabel: String = seasonNumber.toString(),
-    val displayLabel: String = if (partNumber != null && partNumber > 1) {
-        "Season $seasonNumber • Part $partNumber"
-    } else {
-        "Season $seasonNumber"
+    val shortLabel: String = when {
+        seasonNumber != null && partNumber != null -> "S$seasonNumber P$partNumber"
+        seasonNumber != null -> "S$seasonNumber"
+        partNumber != null -> "P$partNumber"
+        else -> seasonYear?.toString() ?: title.take(14)
+    },
+    val displayLabel: String = when {
+        seasonNumber != null && partNumber != null -> "Season $seasonNumber • Part $partNumber"
+        seasonNumber != null -> "Season $seasonNumber"
+        partNumber != null -> "$title (Part $partNumber)"
+        else -> title
     },
     val subEntries: List<AnimeSeasonSegment> = emptyList(),
     val isMergedContinuousRun: Boolean = subEntries.size > 1
@@ -781,6 +787,12 @@ object ProgressRules {
     /**
      * Determines whether an anime should be automatically removed from Home
      * (while preserving Library entry, progress, notes, ratings, and Community).
+     *
+     * AniList airing status (`officialStatus`) alone MUST NEVER remove Planned,
+     * Watching, or On Hold anime from Home. Automatic removal applies ONLY when:
+     * 1. The user explicitly marked the anime COMPLETED or DROPPED, OR
+     * 2. The user is actively WATCHING and has actually completed all known episodes
+     *    of an officially FINISHED series (strict 3-condition auto-complete rule).
      */
     fun shouldRemoveFromHome(
         watchStatus: WatchStatus,
@@ -788,7 +800,8 @@ object ProgressRules {
         totalEpisodes: Int?,
         watchedEpisodes: Int
     ): Boolean {
-        if (watchStatus != WatchStatus.WATCHING) return true
+        if (watchStatus == WatchStatus.COMPLETED || watchStatus == WatchStatus.DROPPED) return true
+        if (watchStatus != WatchStatus.WATCHING) return false
         return shouldAutoComplete(officialStatus, totalEpisodes, watchedEpisodes)
     }
 
@@ -877,7 +890,7 @@ object ProgressRules {
             )
         }
 
-        val autoComplete = requestedStatus != WatchStatus.DROPPED &&
+        val autoComplete = requestedStatus == WatchStatus.WATCHING &&
             shouldAutoComplete(officialStatus, knownTotal, baseProgress)
         val effectiveStatus = if (autoComplete) WatchStatus.COMPLETED else requestedStatus
         val transitioningToCompleted = effectiveStatus == WatchStatus.COMPLETED && previousStatus != WatchStatus.COMPLETED
@@ -1289,6 +1302,18 @@ object DailyAnimeFormatters {
 
     fun getCurrentIstDateString(): String {
         return java.time.LocalDate.now(IST_ZONE).toString()
+    }
+
+    fun currentIstDate(): java.time.LocalDate {
+        return java.time.LocalDate.now(IST_ZONE)
+    }
+
+    fun currentIstDayOfWeek(): Int {
+        return java.time.LocalDate.now(IST_ZONE).dayOfWeek.value
+    }
+
+    fun dayOfWeekFromUnixSeconds(unixSeconds: Long): Int {
+        return java.time.Instant.ofEpochSecond(unixSeconds).atZone(IST_ZONE).dayOfWeek.value
     }
 
     fun millisUntilNextIstMidnight(): Long {

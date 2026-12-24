@@ -160,7 +160,7 @@ internal fun formatCommunityTimestamp(raw: String): String {
             secs < 3600L -> "${secs / 60L}m ago"
             secs < 86400L -> "${secs / 3600L}h ago"
             secs < 86400L * 7L -> "${secs / 86400L}d ago"
-            else -> REVIEW_DATE_FORMATTER.format(instant.atZone(ZoneId.systemDefault()))
+            else -> REVIEW_DATE_FORMATTER.format(instant.atZone(com.example.model.DailyAnimeFormatters.IST_ZONE))
         }
     }.getOrElse {
         raw.take(10)

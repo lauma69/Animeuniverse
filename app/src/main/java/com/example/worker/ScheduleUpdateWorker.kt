@@ -47,7 +47,7 @@ class ScheduleUpdateWorker(
     }
 
     private suspend fun checkAndNotifyUpcoming(context: Context, database: AppDatabase) {
-        val todayValue = LocalDate.now().dayOfWeek.value
+        val todayValue = com.example.model.DailyAnimeFormatters.currentIstDayOfWeek()
         val nowSeconds = System.currentTimeMillis() / 1000
         val animeList = database.animeDao().getAllAnimeSync()
         val todayAnime = animeList.filter { it.inWatchlist && it.notificationsEnabled && it.airingDayOfWeek == todayValue }

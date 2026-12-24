@@ -173,11 +173,12 @@ fun MyListScreen(
                     .statusBarsPadding()
                     .testTag("mylist_screen")
             ) {
+                val libraryStats = remember(watchlist) { com.example.model.LibraryStatsCalculator.calculate(watchlist) }
                 // Header
                 Box(modifier = Modifier.padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs)) {
                     ObsidianTopBar(
                         title = "Library",
-                        subtitle = "${watchlist.size} Tracked • ${collections.size} Collections",
+                        subtitle = "${libraryStats.uniqueFranchises} Anime • ${libraryStats.totalEntries} Entries • ${collections.size} Collections",
                         userProfile = profile,
                         onOpenProfile = onNavigateToProfile,
                         actions = {
@@ -215,7 +216,15 @@ fun MyListScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     itemsIndexed(statusTabs) { idx, st ->
-                        val count = if (st == null) watchlist.size else watchlist.count { it.watchStatusEnum == st }
+                        val count = if (st == null) {
+                            libraryStats.uniqueFranchises
+                        } else {
+                            watchlist.asSequence()
+                                .filter { it.watchStatusEnum == st }
+                                .map { com.example.model.LibraryStatsCalculator.franchiseKeyFor(it) }
+                                .distinct()
+                                .count()
+                        }
                         val selected = selectedTabIndex == idx
                         val bgBrush = if (selected) {
                             Brush.linearGradient(listOf(colors.accentPrimary.copy(alpha = 0.22f), colors.accentPrimary.copy(alpha = 0.08f)))

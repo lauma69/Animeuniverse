@@ -694,10 +694,84 @@ object SeasonChainResolver {
             )
         }
 
-        val finalSeasons = groupedMainNodes.mapIndexed { index, groupNodes ->
-            val seasonNum = index + 1
+        // Resolve authentic season & part metadata from original titles instead of sequential array positions
+        data class GroupMeta(
+            val groupNodes: List<AniListMedia>,
+            val leadNode: AniListMedia,
+            val cleanTitle: String,
+            val explicitSeason: Int?,
+            val explicitPart: Int?,
+            val hasFinalSeasonMarker: Boolean
+        )
+
+        var lastExplicitSeason: Int? = null
+        var lastExplicitBaseNode: AniListMedia? = null
+        val initialMetas = groupedMainNodes.map { groupNodes ->
             val leadNode = groupNodes.firstOrNull { it.id == rootMedia.id } ?: groupNodes.first()
+            val primaryParsed = extractSeasonAndPart(groupNodes.first())
+            val leadParsed = if (leadNode.id != groupNodes.first().id) extractSeasonAndPart(leadNode) else primaryParsed
+            var season = primaryParsed.explicitSeasonNumber
+                ?: leadParsed.explicitSeasonNumber
+                ?: groupNodes.firstNotNullOfOrNull { extractSeasonAndPart(it).explicitSeasonNumber }
+            var part = primaryParsed.explicitPartNumber
+                ?: leadParsed.explicitPartNumber
+                ?: if (groupNodes.size == 1) primaryParsed.explicitPartNumber else null
+            val hasFinal = primaryParsed.hasFinalSeasonMarker ||
+                leadParsed.hasFinalSeasonMarker ||
+                groupNodes.any { extractSeasonAndPart(it).hasFinalSeasonMarker }
+
+            // Only inherit season number for an explicit split part (e.g. "Part 2") linked to same series
+            if (season == null && part != null && lastExplicitSeason != null && lastExplicitBaseNode != null) {
+                if (sharesSameBaseTitle(lastExplicitBaseNode!!, groupNodes.first())) {
+                    season = lastExplicitSeason
+                }
+            }
+            if (season != null) {
+                lastExplicitSeason = season
+                lastExplicitBaseNode = groupNodes.first()
+            } else if (hasFinal) {
+                lastExplicitSeason = null
+                lastExplicitBaseNode = null
+            }
+
+            // If merged into a single group containing multiple parts, do not stamp a single part label
+            if (groupNodes.size > 1) {
+                part = null
+            }
+
+            GroupMeta(
+                groupNodes = groupNodes,
+                leadNode = leadNode,
+                cleanTitle = resolveCleanTitle(groupNodes.first()),
+                explicitSeason = season,
+                explicitPart = part,
+                hasFinalSeasonMarker = hasFinal
+            )
+        }
+
+        // Detect split seasons: if a season has an explicit Part >= 2 entry, label its unparted sibling as Part 1
+        val seasonsWithHigherParts = initialMetas
+            .filter { it.explicitSeason != null && it.explicitPart != null && it.explicitPart >= 2 && it.groupNodes.size == 1 }
+            .mapNotNull { it.explicitSeason }
+            .toSet()
+        val hasFinalHigherPart = initialMetas.any {
+            it.explicitSeason == null && it.hasFinalSeasonMarker && it.explicitPart != null && it.explicitPart >= 2 && it.groupNodes.size == 1
+        }
+        val unnumberedMetas = initialMetas.filter { it.explicitSeason == null && !it.hasFinalSeasonMarker }
+        val unnumberedYears = unnumberedMetas.mapNotNull { it.groupNodes.first().seasonYear ?: it.groupNodes.first().startDate?.year }
+        val unnumberedYearsAreUnique = unnumberedYears.size == unnumberedMetas.size && unnumberedYears.distinct().size == unnumberedYears.size
+
+        val finalSeasons = initialMetas.map { meta ->
+            val groupNodes = meta.groupNodes
+            val leadNode = meta.leadNode
             val isCurrentSeason = groupNodes.any { it.id == rootMedia.id }
+            val resolvedPart = when {
+                groupNodes.size > 1 -> null
+                meta.explicitPart != null -> meta.explicitPart
+                meta.explicitSeason != null && meta.explicitSeason in seasonsWithHigherParts -> 1
+                meta.explicitSeason == null && meta.hasFinalSeasonMarker && hasFinalHigherPart -> 1
+                else -> null
+            }
 
             var runningOffset = 0
             var allSegmentsHaveKnownEpisodes = true
@@ -736,26 +810,42 @@ object SeasonChainResolver {
                 else -> leadNode.status
             }
 
-            val shortLabel = seasonNum.toString()
-            val displayLabel = if (groupNodes.size > 1) {
-                "Season $seasonNum (${groupNodes.size} Parts Merged)"
-            } else {
-                "Season $seasonNum"
+            val yearVal = groupNodes.first().seasonYear ?: groupNodes.first().startDate?.year
+            val seasonNum = meta.explicitSeason
+            val shortLabel = when {
+                seasonNum != null && resolvedPart != null -> "S$seasonNum P$resolvedPart"
+                seasonNum != null -> "S$seasonNum"
+                meta.hasFinalSeasonMarker && resolvedPart != null -> "Final P$resolvedPart"
+                meta.hasFinalSeasonMarker -> "Final"
+                resolvedPart != null -> "P$resolvedPart"
+                unnumberedYearsAreUnique && yearVal != null -> yearVal.toString()
+                else -> meta.cleanTitle.take(16).trimEnd()
+            }
+            val displayLabel = when {
+                seasonNum != null && groupNodes.size > 1 -> "Season $seasonNum (${groupNodes.size} Parts Merged)"
+                seasonNum != null && resolvedPart != null -> "Season $seasonNum • Part $resolvedPart"
+                seasonNum != null -> "Season $seasonNum"
+                meta.hasFinalSeasonMarker && groupNodes.size > 1 -> "Final Season (${groupNodes.size} Parts Merged)"
+                meta.hasFinalSeasonMarker && resolvedPart != null -> "Final Season • Part $resolvedPart"
+                meta.hasFinalSeasonMarker -> "Final Season"
+                groupNodes.size > 1 -> "${meta.cleanTitle} (${groupNodes.size} Parts Merged)"
+                resolvedPart != null -> "${meta.cleanTitle} • Part $resolvedPart"
+                else -> meta.cleanTitle
             }
 
             AnimeSeasonEntry(
                 id = leadNode.id,
                 seasonNumber = seasonNum,
-                title = resolveCleanTitle(groupNodes.first()),
+                title = meta.cleanTitle,
                 coverImage = leadNode.coverImage?.extraLarge
                     ?: leadNode.coverImage?.large
                     ?: leadNode.coverImage?.medium.orEmpty(),
                 format = leadNode.format,
                 status = mergedStatus,
                 episodes = mergedTotalEpisodes,
-                seasonYear = groupNodes.first().seasonYear ?: groupNodes.first().startDate?.year,
+                seasonYear = yearVal,
                 isCurrent = isCurrentSeason,
-                partNumber = null,
+                partNumber = resolvedPart,
                 shortLabel = shortLabel,
                 displayLabel = displayLabel,
                 subEntries = segments,

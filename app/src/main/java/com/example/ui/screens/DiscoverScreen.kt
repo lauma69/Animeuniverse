@@ -229,7 +229,7 @@ private data class QuickDiscoveryMode(
 )
 
 private fun currentAnimeSeason(): String {
-    return when (LocalDate.now().monthValue) {
+    return when (com.example.model.DailyAnimeFormatters.currentIstDate().monthValue) {
         1, 2, 3 -> "WINTER"
         4, 5, 6 -> "SPRING"
         7, 8, 9 -> "SUMMER"

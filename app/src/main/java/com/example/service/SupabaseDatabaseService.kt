@@ -1655,7 +1655,7 @@ class SupabaseDatabaseService {
                         }
                         val progress = row.optInt("episode_progress", 0)
                         val watchStatus = if (
-                            rawWatchStatus != WatchStatus.DROPPED &&
+                            rawWatchStatus == WatchStatus.WATCHING &&
                             com.example.model.ProgressRules.shouldAutoComplete(
                                 officialStatus = officialStatus,
                                 totalEpisodes = totalEps,
@@ -1682,9 +1682,7 @@ class SupabaseDatabaseService {
 
                         val nextAiringAt = if (a.isNull("next_airing_at")) null else a.optLong("next_airing_at")
                         val resolvedDayOfWeek = if (nextAiringAt != null && nextAiringAt > 0L) {
-                            java.time.Instant.ofEpochSecond(nextAiringAt)
-                                .atZone(java.time.ZoneId.systemDefault())
-                                .dayOfWeek.value
+                            com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(nextAiringAt)
                         } else {
                             ((animeId.coerceAtLeast(1) % 7) + 1)
                         }

@@ -1007,7 +1007,7 @@ class AniListMetadataProvider(
 
             val airingTime = media.nextAiringEpisode?.airingAt ?: existing?.airingTimeUnix
             val dayOfWeek = if (airingTime != null && airingTime > 0) {
-                Instant.ofEpochSecond(airingTime).atZone(ZoneId.systemDefault()).dayOfWeek.value
+                com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(airingTime)
             } else {
                 existing?.airingDayOfWeek ?: 1
             }

@@ -254,7 +254,8 @@ fun PosterTrackerCard(
     val sentiment = SentimentCategory.fromScore100(anime.userScore)
     val isCompleted = isInUserList && (
         anime.watchStatusEnum == WatchStatus.COMPLETED ||
-            ProgressRules.shouldAutoComplete(anime.status, total, anime.watchedEpisodeCount)
+            (anime.watchStatusEnum == WatchStatus.WATCHING &&
+                ProgressRules.shouldAutoComplete(anime.status, total, anime.watchedEpisodeCount))
     )
     val canIncrement = !isInUserList || total == null || total <= 0 || anime.watchedEpisodeCount < total
     val canDecrement = isInUserList && anime.watchedEpisodeCount > 0
@@ -265,7 +266,7 @@ fun PosterTrackerCard(
     val airClockText = remember(anime.airingTimeUnix) {
         anime.airingTimeUnix?.takeIf { it > 0L }?.let { unix ->
             runCatching {
-                Instant.ofEpochSecond(unix).atZone(ZoneId.systemDefault()).format(POSTER_TIME_FORMATTER)
+                Instant.ofEpochSecond(unix).atZone(com.example.model.DailyAnimeFormatters.IST_ZONE).format(POSTER_TIME_FORMATTER)
             }.getOrNull()
         }
     }
@@ -876,7 +877,7 @@ fun TrackingEditorDialog(
         val clamped = ProgressRules.clampEpisodeProgress(target, anime.totalEpisodes)
         progress = clamped
         progressText = clamped.toString()
-        if (selectedStatus != WatchStatus.DROPPED && ProgressRules.shouldAutoComplete(anime.status, anime.totalEpisodes, clamped)) {
+        if (selectedStatus == WatchStatus.WATCHING && ProgressRules.shouldAutoComplete(anime.status, anime.totalEpisodes, clamped)) {
             selectedStatus = WatchStatus.COMPLETED
         }
     }

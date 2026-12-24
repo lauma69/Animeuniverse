@@ -425,11 +425,12 @@ fun AnimeDetailScreen(
                     val canDec = isTrackedInVault && effectiveWatched > 0
                     val isCompleted = isTrackedInVault && (
                         current.watchStatusEnum == WatchStatus.COMPLETED ||
-                            ProgressRules.shouldAutoComplete(
-                                activeSeasonEntry?.status ?: current.status,
-                                total,
-                                effectiveWatched
-                            )
+                            (current.watchStatusEnum == WatchStatus.WATCHING &&
+                                ProgressRules.shouldAutoComplete(
+                                    activeSeasonEntry?.status ?: current.status,
+                                    total,
+                                    effectiveWatched
+                                ))
                         )
 
                     val isFranchiseMergedAsOne = seasonEntries.size == 1 && (
@@ -453,7 +454,10 @@ fun AnimeDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             if (showSeasonsSelector) {
-                                val distinctSeasonCount = seasonEntries.map { it.seasonNumber }.distinct().size
+                                val knownSeasonNums = seasonEntries.mapNotNull { it.seasonNumber }.distinct()
+                                val unknownSeasonEntriesCount = seasonEntries.count { it.seasonNumber == null }
+                                val distinctSeasonCount = knownSeasonNums.size + unknownSeasonEntriesCount
+                                val allSeasonsNumbered = unknownSeasonEntriesCount == 0
                                 Column(
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.testTag("detail_seasons_section")
@@ -467,14 +471,13 @@ fun AnimeDetailScreen(
                                             DetailCardLabel("SEASONS")
                                             if (activeSeasonEntry != null) {
                                                 val yearText = activeSeasonEntry.seasonYear?.let { " • $it" }.orEmpty()
-                                                val totalText = if (distinctSeasonCount == 1) {
-                                                    if (activeSeasonEntry.subEntries.size > 1) {
+                                                val totalText = when {
+                                                    distinctSeasonCount == 1 && activeSeasonEntry.subEntries.size > 1 ->
                                                         "1 Continuous Season (${activeSeasonEntry.subEntries.size} Parts)"
-                                                    } else {
-                                                        "1 Season"
-                                                    }
-                                                } else {
-                                                    "$distinctSeasonCount Seasons"
+                                                    distinctSeasonCount == 1 ->
+                                                        if (allSeasonsNumbered) "1 Season" else "1 Entry"
+                                                    allSeasonsNumbered -> "$distinctSeasonCount Seasons"
+                                                    else -> "$distinctSeasonCount Entries"
                                                 }
                                                 Text(
                                                     text = "${activeSeasonEntry.displayLabel} • $totalText$yearText",
@@ -553,7 +556,7 @@ fun AnimeDetailScreen(
                                                     )
                                                     .clickable(enabled = !isSelected) { onSelectAnime(s.id) }
                                                     .padding(horizontal = 16.dp)
-                                                    .testTag("detail_season_pill_${s.seasonNumber}_${s.partNumber ?: 0}"),
+                                                    .testTag("detail_season_pill_${s.seasonNumber ?: s.id}_${s.partNumber ?: 0}"),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Row(

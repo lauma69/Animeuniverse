@@ -142,7 +142,7 @@ fun HomeScreen(
     var pendingRemoveFromHome by remember { mutableStateOf<AnimeEntity?>(null) }
 
     val savedIds = remember(watchlist) { watchlist.map { it.id }.toSet() }
-    val todayDate = remember { LocalDate.now() }
+    val todayDate = remember { com.example.model.DailyAnimeFormatters.currentIstDate() }
     val todayDow = todayDate.dayOfWeek.value
 
     val sortedHomeAnime = remember(homeAnime) {
@@ -156,7 +156,11 @@ fun HomeScreen(
 
     val dayCounts = remember(homeAnime) {
         (1..7).associateWith { day ->
-            homeAnime.count { it.airingDayOfWeek == day }
+            homeAnime.asSequence()
+                .filter { it.airingDayOfWeek == day }
+                .map { com.example.model.LibraryStatsCalculator.franchiseKeyFor(it) }
+                .distinct()
+                .count()
         }
     }
 
@@ -357,7 +361,10 @@ fun HomeScreen(
                             items(DAY_LABELS, key = { it.first }) { (dayInt, pair) ->
                                 val dayDate = todayDate.plusDays((dayInt - todayDow).toLong())
                                 val count = if (!showAllWeekDays && selectedDay == dayInt) {
-                                    dayAnime.size
+                                    dayAnime.asSequence()
+                                        .map { com.example.model.LibraryStatsCalculator.franchiseKeyFor(it) }
+                                        .distinct()
+                                        .count()
                                 } else {
                                     dayCounts[dayInt] ?: 0
                                 }
@@ -417,9 +424,15 @@ fun HomeScreen(
                         } else {
                             dayWiseSections.forEach { section ->
                                 item(key = "${section.key}_header") {
+                                    val uniqueSectionCount = remember(section.items) {
+                                        section.items.asSequence()
+                                            .map { com.example.model.LibraryStatsCalculator.franchiseKeyFor(it) }
+                                            .distinct()
+                                            .count()
+                                    }
                                     DaySectionHeader(
                                         title = section.title,
-                                        count = section.items.size,
+                                        count = uniqueSectionCount,
                                         isToday = section.isToday
                                     )
                                 }
@@ -448,9 +461,15 @@ fun HomeScreen(
                         }
                     } else {
                         item(key = "selected_day_header") {
+                            val uniqueDayCount = remember(dayAnime) {
+                                dayAnime.asSequence()
+                                    .map { com.example.model.LibraryStatsCalculator.franchiseKeyFor(it) }
+                                    .distinct()
+                                    .count()
+                            }
                             DaySectionHeader(
                                 title = if (selectedDay == todayDow) "Today • $selectedDayHeading" else selectedDayHeading,
-                                count = dayAnime.size,
+                                count = uniqueDayCount,
                                 isToday = selectedDay == todayDow
                             )
                         }

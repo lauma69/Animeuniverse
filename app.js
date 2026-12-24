@@ -965,8 +965,38 @@ const SVG_ICONS = {
   yukiSparkle: (gradId, c1 = '#C4B5FD', c2 = '#F9A8D4') => `<svg viewBox="0 0 24 24" fill="none"><defs><linearGradient id="${gradId}" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs><path fill="url(#${gradId})" d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>`
 };
 
+const AU_CANONICAL_TIME_ZONE = 'Asia/Kolkata';
+const AU_IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000; // UTC+05:30 (Asia/Kolkata, no DST)
+const AU_MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function getIstDateParts(input = Date.now()) {
+  const ms = input instanceof Date ? input.getTime() : Number(input);
+  if (!Number.isFinite(ms)) return null;
+  const shifted = new Date(ms + AU_IST_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+    dow: ((shifted.getUTCDay() + 6) % 7) + 1, // 1=Mon..7=Sun
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes()
+  };
+}
+
+function getIstTodayDow() {
+  const parts = getIstDateParts(Date.now());
+  return parts ? parts.dow : 1;
+}
+
+function getIstDayOfWeekFromUnix(unixSeconds) {
+  const sec = Number(unixSeconds);
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  const parts = getIstDateParts(sec * 1000);
+  return parts ? parts.dow : null;
+}
+
 function getCurrentAnimeSeason() {
-  const m = new Date().getMonth() + 1;
+  const m = getIstDateParts(Date.now())?.month || 1;
   if (m <= 3) return 'WINTER';
   if (m <= 6) return 'SPRING';
   if (m <= 9) return 'SUMMER';
@@ -974,23 +1004,43 @@ function getCurrentAnimeSeason() {
 }
 
 function getDayNumberForDow(dow) {
-  const now = new Date();
-  const todayDow = ((now.getDay() + 6) % 7) + 1; // 1=Mon..7=Sun
-  const diff = dow - todayDow;
-  const d = new Date(now);
-  d.setDate(now.getDate() + diff);
-  return String(d.getDate());
+  const nowParts = getIstDateParts(Date.now());
+  if (!nowParts) return '1';
+  const diff = dow - nowParts.dow;
+  const target = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + diff));
+  return String(target.getUTCDate());
+}
+
+function formatDateInIst(raw) {
+  if (!raw) return '';
+  const str = String(raw).trim();
+  // Pure date-only YYYY-MM-DD: format directly without timezone conversion
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${AU_MONTH_SHORT[m - 1]} ${d}, ${y}`;
+    }
+    return str;
+  }
+  try {
+    const d = new Date(str);
+    if (isNaN(d.getTime())) return str.slice(0, 10);
+    return d.toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      timeZone: AU_CANONICAL_TIME_ZONE
+    });
+  } catch (_) {
+    return str.slice(0, 10);
+  }
 }
 
 function formatReviewDate(isoStr) {
-  if (!isoStr) return '';
-  try {
-    const d = new Date(isoStr);
-    if (isNaN(d.getTime())) return String(isoStr).slice(0, 10);
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-  } catch (_) {
-    return String(isoStr).slice(0, 10);
-  }
+  return formatDateInIst(isoStr);
 }
 
 // Cleanup legacy shared storage keys that previously caused cross-user/guest data leakage
@@ -1192,7 +1242,7 @@ const state = {
 
   // Home Schedule State (Strictly independent from Library & Community)
   homeAllWeekDays: true,
-  selectedDay: ((new Date().getDay() + 6) % 7) + 1,
+  selectedDay: getIstTodayDow(),
   homeTrackingIds: new Set(readScopedArray('home_ids', initialSession, initialGuestMode, initialGuestId).map(Number)),
   homeTrackingHydrated: false,
 
@@ -1684,14 +1734,14 @@ function shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes) {
 
 function shouldRemoveFromHome(userStatus, mediaStatus, totalEpisodes, watchedEpisodes) {
   const norm = String(userStatus || '').trim().toLowerCase();
-  if (norm === 'on_hold' || norm === 'dropped' || norm === 'plan_to_watch' || norm === 'completed') return true;
-  if (norm && norm !== 'watching' && norm !== 'rewatching') return true;
+  if (norm === 'completed' || norm === 'dropped') return true;
+  if (norm !== 'watching' && norm !== 'rewatching') return false;
   return shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes);
 }
 
 function resolveAutoCompletedVaultStatus(userStatus, mediaStatus, totalEpisodes, watchedEpisodes) {
   const normalized = String(userStatus || 'watching').trim().toLowerCase() || 'watching';
-  if (normalized === 'dropped') return 'dropped';
+  if (normalized !== 'watching' && normalized !== 'rewatching') return normalized;
   if (shouldAutoComplete(mediaStatus, totalEpisodes, watchedEpisodes)) return 'completed';
   return normalized;
 }
@@ -1749,7 +1799,7 @@ function resolveCompletionProgress({
     };
   }
 
-  const autoComplete = normReqStatus !== 'dropped' && shouldAutoComplete(mediaStatus, knownTotal, baseEp);
+  const autoComplete = (normReqStatus === 'watching' || normReqStatus === 'rewatching') && shouldAutoComplete(mediaStatus, knownTotal, baseEp);
   const effectiveStatus = autoComplete ? 'completed' : normReqStatus;
   const transitioningToCompleted = effectiveStatus === 'completed' && normPrevStatus !== 'completed';
 
@@ -4656,8 +4706,9 @@ function formatCompactCountdown(airingUnix) {
 function formatAiringClock(airingUnix) {
   if (!airingUnix || airingUnix <= 0) return '';
   try {
-    const d = new Date(airingUnix * 1000);
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const parts = getIstDateParts(Number(airingUnix) * 1000);
+    if (!parts) return '';
+    return `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}`;
   } catch (_) {
     return '';
   }
@@ -4741,7 +4792,7 @@ async function loadCloudData(silent = false) {
           const rom = anime.title_romaji && anime.title_romaji !== 'null' ? anime.title_romaji : existingLocal.titleRomaji || '';
           const nextAir = anime.next_airing_at ? Number(anime.next_airing_at) : existingLocal.airingTimeUnix || null;
           const dow = nextAir && nextAir > 0
-            ? (((new Date(nextAir * 1000).getDay() + 6) % 7) + 1)
+            ? (getIstDayOfWeekFromUnix(nextAir) || existingLocal.airingDayOfWeek || ((r.anime_id % 7) + 1))
             : existingLocal.airingDayOfWeek || ((r.anime_id % 7) + 1);
           const mediaStatus = anime.status || existingLocal.mediaStatus || 'RELEASING';
           const totalEp = r.total_episodes || anime.episodes || existingLocal.totalEpisodes || null;
@@ -4751,10 +4802,10 @@ async function loadCloudData(silent = false) {
           const aidNum = Number(r.anime_id);
           const excludedFromHome = shouldRemoveFromHome(userStatus, mediaStatus, totalEp, watchedEp);
 
-          if (userStatus !== rawUserStatus || excludedFromHome) {
+          if (excludedFromHome && (userStatus === 'completed' || userStatus === 'dropped')) {
             if (state.homeTrackingIds.delete(aidNum)) {
               homeIdsUpdatedForAutoComplete = true;
-              if (hasServerHomeTable && excludedFromHome) {
+              if (hasServerHomeTable) {
                 staleHomeIdsToRemove.push(aidNum);
               }
             }
@@ -7927,7 +7978,7 @@ let discoverSearchDebounceTimer = null;
 function mapDiscoverMediaItem(m) {
   const airingAt = m.nextAiringEpisode?.airingAt || null;
   const nextEpNum = m.nextAiringEpisode?.episode || null;
-  const dow = airingAt ? (((new Date(airingAt * 1000).getDay() + 6) % 7) + 1) : ((m.id % 7) + 1);
+  const dow = airingAt ? (getIstDayOfWeekFromUnix(airingAt) || ((m.id % 7) + 1)) : ((m.id % 7) + 1);
   const rawTagNames = Array.isArray(m.tags)
     ? m.tags
         .filter((t) => t && t.name && (Boolean(m.isAdult) || !t.isAdult))
@@ -11975,10 +12026,81 @@ async function resolveFullSeasonChain(rootMedia, explicitOverrideMode = null) {
     }
   }
 
-  const seasons = groupedMainNodes.map((groupNodes, idx) => {
-    const seasonNum = idx + 1;
+  // Resolve authentic season & part metadata from original titles instead of sequential array positions
+  let lastExplicitSeason = null;
+  let lastExplicitBaseNode = null;
+  const initialMetas = groupedMainNodes.map((groupNodes) => {
     const leadNode = groupNodes.find((n) => Number(n.id) === rootId) || groupNodes[0];
+    const primaryParsed = extractWebSeasonAndPart(groupNodes[0]);
+    const leadParsed = Number(leadNode.id) !== Number(groupNodes[0].id) ? extractWebSeasonAndPart(leadNode) : primaryParsed;
+    let season = primaryParsed.seasonNumber ?? leadParsed.seasonNumber ?? null;
+    if (season === null) {
+      for (const seg of groupNodes) {
+        const sp = extractWebSeasonAndPart(seg);
+        if (sp.seasonNumber !== null) {
+          season = sp.seasonNumber;
+          break;
+        }
+      }
+    }
+    let part = groupNodes.length === 1 ? (primaryParsed.partNumber ?? leadParsed.partNumber ?? null) : null;
+    const hasFinal =
+      primaryParsed.hasFinalSeasonMarker ||
+      leadParsed.hasFinalSeasonMarker ||
+      groupNodes.some((seg) => extractWebSeasonAndPart(seg).hasFinalSeasonMarker);
+
+    // Only inherit season number for an explicit split part (e.g. "Part 2") linked to same series
+    if (season === null && part !== null && lastExplicitSeason !== null && lastExplicitBaseNode) {
+      if (sharesSameWebBaseTitle(lastExplicitBaseNode, groupNodes[0], rootIsDonghua)) {
+        season = lastExplicitSeason;
+      }
+    }
+    if (season !== null) {
+      lastExplicitSeason = season;
+      lastExplicitBaseNode = groupNodes[0];
+    } else if (hasFinal) {
+      lastExplicitSeason = null;
+      lastExplicitBaseNode = null;
+    }
+
+    const yearVal = groupNodes[0]?.seasonYear ?? groupNodes[0]?.startDate?.year ?? null;
+    return {
+      groupNodes,
+      leadNode,
+      cleanTitle: resolveCleanNodeTitle(groupNodes[0]),
+      explicitSeason: season,
+      explicitPart: part,
+      hasFinalSeasonMarker: hasFinal,
+      yearVal
+    };
+  });
+
+  // Detect split seasons: if a season has an explicit Part >= 2 entry, label its unparted sibling as Part 1
+  const seasonsWithHigherParts = new Set(
+    initialMetas
+      .filter((m) => m.explicitSeason !== null && m.explicitPart !== null && m.explicitPart >= 2 && m.groupNodes.length === 1)
+      .map((m) => m.explicitSeason)
+  );
+  const hasFinalHigherPart = initialMetas.some(
+    (m) => m.explicitSeason === null && m.hasFinalSeasonMarker && m.explicitPart !== null && m.explicitPart >= 2 && m.groupNodes.length === 1
+  );
+  const unnumberedMetas = initialMetas.filter((m) => m.explicitSeason === null && !m.hasFinalSeasonMarker);
+  const unnumberedYears = unnumberedMetas.map((m) => m.yearVal).filter((y) => y != null);
+  const unnumberedYearsAreUnique = unnumberedYears.length === unnumberedMetas.length && new Set(unnumberedYears).size === unnumberedYears.length;
+
+  const seasons = initialMetas.map((meta) => {
+    const { groupNodes, leadNode, cleanTitle, explicitSeason: seasonNum, hasFinalSeasonMarker, yearVal } = meta;
     const isCurrentSeason = groupNodes.some((n) => Number(n.id) === rootId);
+    const resolvedPart =
+      groupNodes.length > 1
+        ? null
+        : meta.explicitPart !== null
+        ? meta.explicitPart
+        : seasonNum !== null && seasonsWithHigherParts.has(seasonNum)
+        ? 1
+        : seasonNum === null && hasFinalSeasonMarker && hasFinalHigherPart
+        ? 1
+        : null;
 
     let runningOffset = 0;
     let knownEpisodesSum = 0;
@@ -12011,20 +12133,48 @@ async function resolveFullSeasonChain(rootMedia, explicitOverrideMode = null) {
       ? 'FINISHED'
       : leadNode?.status || null;
 
-    const shortLabel = String(seasonNum);
+    const shortLabel =
+      seasonNum !== null && resolvedPart !== null
+        ? `S${seasonNum} P${resolvedPart}`
+        : seasonNum !== null
+        ? `S${seasonNum}`
+        : hasFinalSeasonMarker && resolvedPart !== null
+        ? `Final P${resolvedPart}`
+        : hasFinalSeasonMarker
+        ? 'Final'
+        : resolvedPart !== null
+        ? `P${resolvedPart}`
+        : unnumberedYearsAreUnique && yearVal != null
+        ? String(yearVal)
+        : cleanTitle.slice(0, 16).trimEnd();
+
     const displayLabel =
-      groupNodes.length > 1
+      seasonNum !== null && groupNodes.length > 1
         ? `Season ${seasonNum} (${groupNodes.length} Parts Merged)`
-        : `Season ${seasonNum}`;
+        : seasonNum !== null && resolvedPart !== null
+        ? `Season ${seasonNum} • Part ${resolvedPart}`
+        : seasonNum !== null
+        ? `Season ${seasonNum}`
+        : hasFinalSeasonMarker && groupNodes.length > 1
+        ? `Final Season (${groupNodes.length} Parts Merged)`
+        : hasFinalSeasonMarker && resolvedPart !== null
+        ? `Final Season • Part ${resolvedPart}`
+        : hasFinalSeasonMarker
+        ? 'Final Season'
+        : groupNodes.length > 1
+        ? `${cleanTitle} (${groupNodes.length} Parts Merged)`
+        : resolvedPart !== null
+        ? `${cleanTitle} • Part ${resolvedPart}`
+        : cleanTitle;
 
     return {
       id: Number(leadNode.id),
       seasonNumber: seasonNum,
-      partNumber: null,
+      partNumber: resolvedPart,
       shortLabel,
       displayLabel,
-      title: resolveCleanNodeTitle(groupNodes[0], displayLabel),
-      seasonYear: groupNodes[0]?.seasonYear ?? groupNodes[0]?.startDate?.year ?? null,
+      title: cleanTitle,
+      seasonYear: yearVal,
       status: mergedStatus,
       format: leadNode?.format || null,
       episodes: mergedEpisodes,
@@ -12408,7 +12558,14 @@ async function openAnimeDetail(animeId) {
           }
           return v;
         });
-        if (vaultUpdated) saveLocalVault();
+        if (vaultUpdated) {
+          saveLocalVault();
+          if (state.session?.userId) {
+            state.vault
+              .filter((v) => linkedIds.has(Number(v.animeId)))
+              .forEach((v) => ensureCatalogAnimeSynced(v).catch(() => {}));
+          }
+        }
         if (state.detailAnime && Number(state.detailAnime.animeId) === Number(m.id)) {
           state.detailAnime = { ...state.detailAnime, franchiseId: resolvedFranchiseId };
         }
@@ -12426,7 +12583,7 @@ async function openAnimeDetail(animeId) {
 
 async function ensureCatalogAnimeSynced(item) {
   if (!state.session || !item || !item.animeId) return;
-  const catalogKey = `${item.titleEnglish || item.title}|${item.coverImage}|${item.totalEpisodes || 0}|${item.mediaStatus || ''}|${item.franchiseId || 0}`;
+  const catalogKey = `${item.titleEnglish || item.title}|${item.coverImage}|${item.totalEpisodes || 0}|${item.mediaStatus || ''}|${item.franchiseId || 0}|${item.parentAnimeId || 0}`;
   if (syncedCatalogHashes.get(item.animeId) === catalogKey) return;
   const baseBody = {
     anilist_id: Number(item.animeId),
@@ -13526,7 +13683,7 @@ function formatDiscussionTimestamp(isoStr) {
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
     if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}d ago`;
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return formatDateInIst(isoStr);
   } catch (_) {
     return String(isoStr).slice(0, 10);
   }
@@ -15654,8 +15811,9 @@ async function commitEpisodeProgress(animeId, targetEpisode) {
   const prevHomeHad = state.homeTrackingIds.has(aid);
   const totalEp = existing.totalEpisodes ? Number(existing.totalEpisodes) : null;
   const clamped = totalEp && totalEp > 0 ? Math.min(totalEp, Math.max(0, Number(targetEpisode))) : Math.max(0, Number(targetEpisode));
+  const normCurrStatus = String(existing.status || '').trim().toLowerCase();
   const autoCompleted =
-    String(existing.status || '').trim().toLowerCase() !== 'dropped' &&
+    (normCurrStatus === 'watching' || normCurrStatus === 'rewatching') &&
     shouldAutoComplete(existing.mediaStatus, totalEp, clamped);
   const nextStatus = autoCompleted ? 'completed' : existing.status;
   const nextInHome = autoCompleted ? false : prevHomeHad && !shouldRemoveFromHome(nextStatus, existing.mediaStatus, totalEp, clamped);
@@ -15930,7 +16088,8 @@ function renderPosterTrackerCard(item, showTrackingStepper = true) {
     : formatLabel;
   const airClock = formatAiringClock(effective.airingTimeUnix) || (effective.seasonYear ? String(effective.seasonYear) : '');
 
-  const isCompleted = isInUserList && (effective.status === 'completed' || shouldAutoComplete(effective.mediaStatus, total, watched));
+  const effSt = String(effective.status || '').trim().toLowerCase();
+  const isCompleted = isInUserList && (effSt === 'completed' || ((effSt === 'watching' || effSt === 'rewatching') && shouldAutoComplete(effective.mediaStatus, total, watched)));
   const progressPct = total && total > 0 ? Math.min(100, Math.round((watched / total) * 100)) : watched > 0 ? 50 : 4;
   const hasNote = Boolean(effective.reviewNotes && effective.reviewNotes.trim());
 
@@ -16007,7 +16166,7 @@ function renderPosterTrackerCard(item, showTrackingStepper = true) {
 // ============================================================================
 
 function renderHomeScreen() {
-  const todayDow = ((new Date().getDay() + 6) % 7) + 1;
+  const todayDow = getIstTodayDow();
   const activeShows = state.vault.filter((v) => isAnimeOnHome(v));
   const dayBuckets = {};
   for (let d = 1; d <= 7; d++) dayBuckets[d] = [];
@@ -16042,7 +16201,7 @@ function renderHomeScreen() {
         ${state.homeAllWeekDays ? `<span class="all-dot"></span>` : ''}
       </button>
       ${DAY_LABELS.map((d) => {
-        const count = (dayBuckets[d.dow] || []).length;
+        const count = new Set((dayBuckets[d.dow] || []).map((x) => getVerifiedFranchiseKey(x))).size;
         const isSelected = !state.homeAllWeekDays && state.selectedDay === d.dow;
         const isToday = d.dow === todayDow;
         return `
@@ -16079,13 +16238,14 @@ function renderHomeScreen() {
         if (list.length === 0) return '';
         const dInfo = DAY_LABELS.find((x) => x.dow === dow);
         const isToday = dow === todayDow;
+        const uniqueCount = new Set(list.map((x) => getVerifiedFranchiseKey(x))).size;
         return `
           <section style="margin-bottom:26px;">
             <div class="section-header-row" style="padding:2px 0;">
               <h3 class="serif-heading" style="font-size:26px;color:var(--text-primary);">
                 ${isToday ? `Today • ${dInfo.full}` : dInfo.full}
               </h3>
-              <span class="show-count-pill">${list.length} SHOW${list.length === 1 ? '' : 'S'}</span>
+              <span class="show-count-pill">${uniqueCount} SHOW${uniqueCount === 1 ? '' : 'S'}</span>
             </div>
             <div class="poster-grid">${list.map((it) => renderPosterTrackerCard(it, true)).join('')}</div>
           </section>
@@ -16099,7 +16259,7 @@ function renderHomeScreen() {
           <section style="margin-bottom:26px;">
             <div class="section-header-row">
               <h3 class="serif-heading" style="font-size:26px;">Anytime &amp; Completed</h3>
-              <span class="show-count-pill">${anytimeShows.length} SHOW${anytimeShows.length === 1 ? '' : 'S'}</span>
+              <span class="show-count-pill">${new Set(anytimeShows.map((x) => getVerifiedFranchiseKey(x))).size} SHOW${new Set(anytimeShows.map((x) => getVerifiedFranchiseKey(x))).size === 1 ? '' : 'S'}</span>
             </div>
             <div class="poster-grid">${anytimeShows.map((it) => renderPosterTrackerCard(it, true)).join('')}</div>
           </section>
@@ -16109,11 +16269,12 @@ function renderHomeScreen() {
   } else {
     const dInfo = DAY_LABELS.find((x) => x.dow === state.selectedDay) || DAY_LABELS[0];
     const list = dayBuckets[state.selectedDay] || [];
+    const uniqueDayCount = new Set(list.map((x) => getVerifiedFranchiseKey(x))).size;
     bodyHtml = `
       <section>
         <div class="section-header-row">
           <h3 class="serif-heading" style="font-size:26px;">${dInfo.full}</h3>
-          <span class="show-count-pill">${list.length} SHOW${list.length === 1 ? '' : 'S'}</span>
+          <span class="show-count-pill">${uniqueDayCount} SHOW${uniqueDayCount === 1 ? '' : 'S'}</span>
         </div>
         ${
           list.length === 0
@@ -16146,7 +16307,7 @@ function renderDiscoverFilterTabPanelHtml() {
   const selectedGenres = getEffectiveDiscoverGenres();
   const activeCount = getDiscoverActiveFilterCount();
   const subTab = state.discoverFilterSubTab || 'all';
-  const curYear = new Date().getFullYear();
+  const curYear = getIstDateParts(Date.now())?.year || new Date().getUTCFullYear();
   const quickYears = [curYear, curYear - 1, curYear - 2, curYear - 3, curYear - 4, curYear - 6];
 
   const subTabs = [
@@ -16751,10 +16912,10 @@ function renderMyListScreen() {
     <div class="capsule-strip">
       <button class="capsule-pill ${state.myListStatusFilter === 'ALL' ? 'active' : ''}" data-mylist-status="ALL">
         <span>ALL</span>
-        <span class="pill-count-circle">${libStats.totalEntries}</span>
+        <span class="pill-count-circle">${libStats.uniqueFranchises}</span>
       </button>
       ${WATCH_STATUSES.map((st) => {
-        const count = state.vault.filter((v) => v.status === st.dbValue).length;
+        const count = new Set(state.vault.filter((v) => v.status === st.dbValue).map((v) => getVerifiedFranchiseKey(v))).size;
         return `
           <button class="capsule-pill ${state.myListStatusFilter === st.dbValue ? 'active' : ''}" data-mylist-status="${st.dbValue}">
             <span>${st.label.toUpperCase()}</span>
@@ -18312,13 +18473,18 @@ function renderAnimeDetailScreen() {
                 const activeSeason = seasons.find(
                   (s) => s.isCurrent || s.id === a.animeId || (Array.isArray(s.subEntries) && s.subEntries.some((seg) => seg.id === a.animeId))
                 );
-                const distinctSeasonCount = new Set(seasons.map((s) => s.seasonNumber)).size;
+                const knownSeasonNums = new Set(seasons.map((s) => s.seasonNumber).filter((n) => n !== null && n !== undefined));
+                const unknownEntriesCount = seasons.filter((s) => s.seasonNumber === null || s.seasonNumber === undefined).length;
+                const distinctSeasonCount = knownSeasonNums.size + unknownEntriesCount;
+                const allNumbered = unknownEntriesCount === 0;
                 const totalLabel =
                   distinctSeasonCount === 1
-                    ? (activeSeason?.subEntries?.length > 1 ? `1 Continuous Season (${activeSeason.subEntries.length} Parts)` : '1 Season')
-                    : `${distinctSeasonCount} Seasons`;
+                    ? (activeSeason?.subEntries?.length > 1
+                        ? `1 Continuous Season (${activeSeason.subEntries.length} Parts)`
+                        : (allNumbered ? '1 Season' : '1 Entry'))
+                    : (allNumbered ? `${distinctSeasonCount} Seasons` : `${distinctSeasonCount} Entries`);
                 const activeMeta = activeSeason
-                  ? `${activeSeason.displayLabel || `Season ${activeSeason.seasonNumber}`} • ${totalLabel}${activeSeason.seasonYear ? ` • ${activeSeason.seasonYear}` : ''}`
+                  ? `${activeSeason.displayLabel || activeSeason.title || 'Season'} • ${totalLabel}${activeSeason.seasonYear ? ` • ${activeSeason.seasonYear}` : ''}`
                   : totalLabel;
                 const toggleLabel = isFranchiseMergedAsOne ? 'Split Seasons' : 'Merge as 1 Season';
                 return `
@@ -18343,10 +18509,10 @@ function renderAnimeDetailScreen() {
                       const isSel = Boolean(
                         s.isCurrent || s.id === a.animeId || (Array.isArray(s.subEntries) && s.subEntries.some((seg) => seg.id === a.animeId))
                       );
-                      const tooltip = `${s.title || s.displayLabel || `Season ${s.seasonNumber}`}${s.seasonYear ? ` (${s.seasonYear})` : ''}`;
+                      const tooltip = `${s.title || s.displayLabel || 'Season'}${s.seasonYear ? ` (${s.seasonYear})` : ''}`;
                       return `
                       <button class="capsule-pill gold-solid ${isSel ? 'active' : ''}" data-open-detail="${s.id}" title="${escapeHtml(tooltip)}" style="min-width:52px;height:44px;justify-content:center;font-size:14px;gap:6px;padding:0 14px;">
-                        <span>${escapeHtml(s.shortLabel || String(s.seasonNumber))}</span>
+                        <span>${escapeHtml(s.shortLabel || s.title || '')}</span>
                         ${s.isMergedContinuousRun && s.episodes ? `<span style="font-size:10px;opacity:0.85;">• ${s.episodes} EPS</span>` : ''}
                         ${isUpcoming && !isSel ? '<span style="width:6px;height:6px;border-radius:50%;background:var(--warning);display:inline-block;"></span>' : ''}
                       </button>`;

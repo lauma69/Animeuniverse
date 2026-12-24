@@ -478,7 +478,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     val favorites: StateFlow<List<AnimeEntity>> = repository.favorites
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
-    val selectedDay = MutableStateFlow(LocalDate.now().dayOfWeek.value)
+    val selectedDay = MutableStateFlow(com.example.model.DailyAnimeFormatters.currentIstDayOfWeek())
     @OptIn(ExperimentalCoroutinesApi::class)
     val dayAnime: StateFlow<List<AnimeEntity>> = selectedDay
         .flatMapLatest { day -> repository.getPlannerAnimeByDay(day) }
@@ -2697,11 +2697,20 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             richDetail.seasons.flatMap { s -> listOf(s.id) + s.subEntries.map { it.id } } +
                 richDetail.moviesAndOvas.map { it.id }
             ).distinct()
+        val resolvedFranchiseId = richDetail.franchiseId.takeIf { it > 0 }
         val toUpsert = mutableListOf<AnimeEntity>()
         for (cid in candidateIds) {
             val cachedMedia = metadataProvider.getCachedSeasonMedia(cid) ?: continue
             val existing = repository.getAnimeByIdSync(cid)
-            toUpsert.add(AniListMetadataProvider.mapMediaToEntity(cachedMedia, existing))
+            val mapped = AniListMetadataProvider.mapMediaToEntity(cachedMedia, existing)
+            toUpsert.add(
+                if (resolvedFranchiseId != null) {
+                    mapped.copy(
+                        franchiseId = resolvedFranchiseId,
+                        parentAnimeId = existing?.parentAnimeId ?: mapped.parentAnimeId
+                    )
+                } else mapped
+            )
         }
         if (toUpsert.isNotEmpty()) {
             repository.upsertCatalogItems(toUpsert)
@@ -3002,7 +3011,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             }
             is com.example.model.EpisodeInputValidation.Valid -> validation.episodes
         }
-        val autoComplete = before.watchStatusEnum != WatchStatus.DROPPED &&
+        val autoComplete = before.watchStatusEnum == WatchStatus.WATCHING &&
             com.example.model.ProgressRules.shouldAutoComplete(
                 officialStatus = before.status,
                 totalEpisodes = before.totalEpisodes,
