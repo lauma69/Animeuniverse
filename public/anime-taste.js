@@ -22,7 +22,7 @@ import {
   scoreCandidateAgainstProfile,
   selectDiversePage,
   shouldExcludeCandidate
-} from './anime-taste-engine.js?v=2.99.20';
+} from './anime-taste-engine.js?v=2.99.21';
 
 export {
   TASTE_ENGINE_CONFIG,
@@ -198,6 +198,11 @@ export async function hydrateMissingVaultGenres(ids = [], includeRecs = false) {
   if (missing.length === 0) return false;
   if (genreHydrationInFlight) return genreHydrationInFlight;
 
+  missing.forEach((id) => {
+    attemptedHydrationIds.add(id);
+    if (includeRecs) attemptedRecHydrationIds.add(id);
+  });
+
   genreHydrationInFlight = (async () => {
     try {
       const fields = buildMediaMetaFields(includeRecs);
@@ -216,28 +221,28 @@ export async function hydrateMissingVaultGenres(ids = [], includeRecs = false) {
         body: JSON.stringify({ query, variables: { ids: missing } })
       });
       if (!resp.ok) return false;
-      missing.forEach((id) => {
-        attemptedHydrationIds.add(id);
-        if (includeRecs) attemptedRecHydrationIds.add(id);
-      });
       const json = await resp.json();
       const media = json?.data?.Page?.media || [];
-      let changed = false;
+      let cachedAny = false;
+      let visibleGenresChanged = false;
       for (const m of media) {
         const compact = compactAniListMedia(m);
         if (!compact) continue;
-        if (compact.g.length > 0) {
+        cachedAny = true;
+        if (compact.g.length > 0 && !vaultGenreCache.has(compact.id)) {
           vaultGenreCache.set(compact.id, compact.g);
+          visibleGenresChanged = true;
         }
-        changed = true;
       }
-      if (changed) {
-        saveVaultGenreCache();
+      if (cachedAny) {
         persistMetadataCache();
+      }
+      if (visibleGenresChanged) {
+        saveVaultGenreCache();
         lastProfileSignature = '';
         lastComputedProfile = null;
       }
-      return changed;
+      return visibleGenresChanged;
     } catch (_) {
       return false;
     } finally {
@@ -262,8 +267,7 @@ function buildInputSignature(vault, communityReviews, currentUserId, feedback) {
     const fav = it.isFavorite || it.is_favorite ? 1 : 0;
     const st = String(it.status || '').charCodeAt(0) || 0;
     const gc = Array.isArray(it.genres) ? it.genres.length : 0;
-    const metaHit = getCachedAnimeMeta(id) ? 1 : 0;
-    vHash = ((vHash * 31) ^ (id * 17 + r * 7 + ep * 3 + fav * 11 + st + gc + metaHit * 29)) | 0;
+    vHash = ((vHash * 31) ^ (id * 17 + r * 7 + ep * 3 + fav * 11 + st + gc)) | 0;
   }
   let cCount = 0;
   let cHash = 0;
@@ -452,7 +456,11 @@ export function computeAnimeTasteProfile(
     completedIds: ext.completedIds,
     watchedFranchiseKeys: ext.watchedFranchiseKeys,
     excludedTitles: ext.excludedTitles,
-    missingGenreIds: ext.missingMetaIds,
+    // Strictly items with ZERO visible genres (prevents hidden-tag hydration from triggering UI re-renders)
+    missingGenreIds: Array.from(mergedEntries.values())
+      .filter((e) => e.animeId > 0 && e.genres.length === 0 && !vaultGenreCache.has(e.animeId))
+      .map((e) => e.animeId),
+    missingMetaIds: ext.missingMetaIds,
     genreColorMap,
     genreValueMap,
     genreRefMap,
@@ -614,8 +622,12 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
   const seenIds = cursor.seenIds instanceof Set ? cursor.seenIds : new Set();
   const divState = getOrCreateDiversityState(profile.signature);
 
-  // One-time silent anchor hydration to pull real hidden tags & AniList recommendation edges
-  if (!divState.anchorsHydrated && Array.isArray(profile.anchors) && profile.anchors.length > 0) {
+  // One-time silent background hydration for hidden tags/stats & anchor recommendation edges
+  // (never triggers full-page renderApp() or resets spiral chart / scroll position)
+  if (!divState.metaHydrated && Array.isArray(profile.missingMetaIds) && profile.missingMetaIds.length > 0) {
+    divState.metaHydrated = true;
+    hydrateMissingVaultGenres(profile.missingMetaIds.slice(0, 50), false).catch(() => {});
+  } else if (!divState.anchorsHydrated && Array.isArray(profile.anchors) && profile.anchors.length > 0) {
     divState.anchorsHydrated = true;
     const anchorIds = profile.anchors.slice(0, 6).map((a) => a.id);
     hydrateMissingVaultGenres(anchorIds, true).catch(() => {});

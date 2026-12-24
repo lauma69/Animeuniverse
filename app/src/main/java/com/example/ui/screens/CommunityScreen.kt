@@ -1665,10 +1665,10 @@ internal fun CommunityAnimeTemplateCard(
 
             // Editorial Quote Box: displays lead/latest written note (or summary if rating-only)
             val leadStars = StarRatingUtils.rating10ToStars(lead.rating)
-            val previewQuote = if (lead.reviewNotes.isNotBlank()) {
-                "“${lead.reviewNotes}”"
-            } else {
-                "Rated ${StarRatingUtils.formatStars(leadStars)}★ by ${lead.username}"
+            val previewQuote = when {
+                lead.reviewNotes.isNotBlank() -> "“${lead.reviewNotes}”"
+                leadStars > 0f -> "Rated ${StarRatingUtils.formatStars(leadStars)}★ by ${lead.username}"
+                else -> "${lead.username} shared this anime (Not Rated)"
             }
 
             com.example.ui.widgets.DecoratedMessageBubble(

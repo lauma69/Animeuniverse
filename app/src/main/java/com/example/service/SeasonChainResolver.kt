@@ -749,19 +749,49 @@ object SeasonChainResolver {
             )
         }
 
+        // Infer Season 1 for unnumbered opening entries (e.g. "Re:ZERO", "Attack on Titan", "SAO")
+        // when the chain continues with Season 2+, Final Season, or explicit Part 2+ with no explicit S1
+        val resolvedMetas = initialMetas.toMutableList()
+        if (resolvedMetas.size >= 2) {
+            val hasExplicitS1 = resolvedMetas.any { it.explicitSeason == 1 }
+            val hasAnyNumbered = resolvedMetas.any { it.explicitSeason != null }
+            val hasFinalMarker = resolvedMetas.any { it.hasFinalSeasonMarker }
+            val hasOpeningSplitPart = resolvedMetas.drop(1).any {
+                it.explicitSeason == null && it.explicitPart != null && it.explicitPart >= 2
+            }
+            val shouldInferOpeningS1 = !hasExplicitS1 &&
+                resolvedMetas[0].explicitSeason == null &&
+                !resolvedMetas[0].hasFinalSeasonMarker &&
+                (hasAnyNumbered || hasFinalMarker || hasOpeningSplitPart)
+            if (shouldInferOpeningS1) {
+                resolvedMetas[0] = resolvedMetas[0].copy(explicitSeason = 1)
+                for (i in 1 until resolvedMetas.size) {
+                    val cur = resolvedMetas[i]
+                    if (cur.explicitSeason != null || cur.hasFinalSeasonMarker) break
+                    if (cur.explicitPart != null && cur.explicitPart >= 2 &&
+                        sharesSameBaseTitle(resolvedMetas[0].groupNodes.first(), cur.groupNodes.first())
+                    ) {
+                        resolvedMetas[i] = cur.copy(explicitSeason = 1)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+
         // Detect split seasons: if a season has an explicit Part >= 2 entry, label its unparted sibling as Part 1
-        val seasonsWithHigherParts = initialMetas
+        val seasonsWithHigherParts = resolvedMetas
             .filter { it.explicitSeason != null && it.explicitPart != null && it.explicitPart >= 2 && it.groupNodes.size == 1 }
             .mapNotNull { it.explicitSeason }
             .toSet()
-        val hasFinalHigherPart = initialMetas.any {
+        val hasFinalHigherPart = resolvedMetas.any {
             it.explicitSeason == null && it.hasFinalSeasonMarker && it.explicitPart != null && it.explicitPart >= 2 && it.groupNodes.size == 1
         }
-        val unnumberedMetas = initialMetas.filter { it.explicitSeason == null && !it.hasFinalSeasonMarker }
+        val unnumberedMetas = resolvedMetas.filter { it.explicitSeason == null && !it.hasFinalSeasonMarker }
         val unnumberedYears = unnumberedMetas.mapNotNull { it.groupNodes.first().seasonYear ?: it.groupNodes.first().startDate?.year }
         val unnumberedYearsAreUnique = unnumberedYears.size == unnumberedMetas.size && unnumberedYears.distinct().size == unnumberedYears.size
 
-        val finalSeasons = initialMetas.map { meta ->
+        val finalSeasons = resolvedMetas.map { meta ->
             val groupNodes = meta.groupNodes
             val leadNode = meta.leadNode
             val isCurrentSeason = groupNodes.any { it.id == rootMedia.id }

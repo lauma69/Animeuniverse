@@ -15,7 +15,7 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.99.20';
+} from './anime-taste.js?v=2.99.21';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen
@@ -6108,13 +6108,15 @@ async function renderCommunityTemplateToPngBlob(grp) {
   const lead = grp.lead_review || (grp.reviews && grp.reviews[0]) || {};
   const reviews = Array.isArray(grp.reviews) && grp.reviews.length ? grp.reviews : [lead];
   const extraContributors = Math.max(0, reviews.length - 1);
+  const leadStarsNum = lead.rating ? rating10ToStars(lead.rating) || 0 : 0;
+  const leadStarsText = leadStarsNum > 0 ? leadStarsNum.toFixed(1) : '';
 
   const rawLeadNote = String(lead.review_notes || '').trim();
   const leadText =
     rawLeadNote.length > 0
       ? `“${rawLeadNote}”`
-      : starsText
-      ? `${lead.username || 'Member'} rated this ${starsText} ★`
+      : leadStarsText
+      ? `${lead.username || 'Member'} rated this ${leadStarsText} ★`
       : `${lead.username || 'Member'} shared this anime (Not Rated)`;
 
   const leadDecId = resolveAuthorEffectiveDecorationId(lead.user_id, lead.comment_decoration_id);
@@ -12075,6 +12077,37 @@ async function resolveFullSeasonChain(rootMedia, explicitOverrideMode = null) {
     };
   });
 
+  // Infer Season 1 for unnumbered opening entries (e.g. "Re:ZERO", "Attack on Titan", "SAO")
+  // when the chain continues with Season 2+, Final Season, or explicit Part 2+ with no explicit S1
+  if (initialMetas.length >= 2) {
+    const hasExplicitS1 = initialMetas.some((m) => m.explicitSeason === 1);
+    const earliestExplicit = initialMetas
+      .map((m) => m.explicitSeason)
+      .filter((n) => n !== null)
+      .reduce((min, n) => (min === null || n < min ? n : min), null);
+    const hasFinalMarker = initialMetas.some((m) => m.hasFinalSeasonMarker);
+    const hasOpeningSplitPart = initialMetas
+      .slice(1)
+      .some((m) => m.explicitSeason === null && m.explicitPart !== null && m.explicitPart >= 2);
+    const shouldInferOpeningS1 =
+      !hasExplicitS1 &&
+      initialMetas[0].explicitSeason === null &&
+      !initialMetas[0].hasFinalSeasonMarker &&
+      (earliestExplicit === 2 || hasFinalMarker || hasOpeningSplitPart || earliestExplicit !== null);
+    if (shouldInferOpeningS1) {
+      initialMetas[0].explicitSeason = 1;
+      for (let i = 1; i < initialMetas.length; i++) {
+        const cur = initialMetas[i];
+        if (cur.explicitSeason !== null || cur.hasFinalSeasonMarker) break;
+        if (cur.explicitPart !== null && cur.explicitPart >= 2 && sharesSameWebBaseTitle(initialMetas[0].groupNodes[0], cur.groupNodes[0], rootIsDonghua)) {
+          cur.explicitSeason = 1;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
   // Detect split seasons: if a season has an explicit Part >= 2 entry, label its unparted sibling as Part 1
   const seasonsWithHigherParts = new Set(
     initialMetas
@@ -17390,11 +17423,13 @@ function renderCommunityScreen() {
                 const sentiment = grp.average_rating10 ? sentimentFromRating10(grp.average_rating10) : null;
                 const lead = grp.lead_review || grp.reviews[0];
                 const extraContributors = Math.max(0, grp.reviews.length - 1);
+                const leadStarsNum = lead && lead.rating ? rating10ToStars(lead.rating) || 0 : 0;
+                const leadStars = leadStarsNum > 0 ? leadStarsNum.toFixed(1) : '';
                 const leadText =
                   lead && String(lead.review_notes || '').trim().length > 0
                     ? `“${escapeHtml(lead.review_notes)}”`
-                    : stars
-                    ? `${escapeHtml(lead?.username || 'Member')} rated this ${stars} ★`
+                    : leadStars
+                    ? `${escapeHtml(lead?.username || 'Member')} rated this ${leadStars} ★`
                     : `${escapeHtml(lead?.username || 'Member')} shared this anime (Not Rated)`;
                 const leadDecId = resolveAuthorEffectiveDecorationId(lead?.user_id, lead?.comment_decoration_id);
                 const leadDisplayMode = getCommentDecorationDisplayMode();
@@ -24154,10 +24189,13 @@ function bindAppEvents() {
       state.communityReviews,
       state.session?.userId
     );
-    if (activeProfile.missingGenreIds.length > 0) {
+    if (activeProfile.missingGenreIds.length > 0 && !activeProfile.hasRealTaste) {
       hydrateMissingVaultGenres(activeProfile.missingGenreIds).then((changed) => {
         if (changed && state.tab === 'taste') renderApp();
       });
+    } else if (activeProfile.missingGenreIds.length > 0) {
+      // Silently hydrate remaining genre-less entries without wiping the active Taste page DOM
+      hydrateMissingVaultGenres(activeProfile.missingGenreIds).catch(() => {});
     }
 
     if (tastePageEl.getAttribute('data-taste-active') === 'true' && activeProfile.hasRealTaste) {
@@ -24231,6 +24269,7 @@ function bindAppEvents() {
         let loading = false;
         let hasMore = cached ? cached.hasMore : true;
         let renderedCount = gridEl.children.length;
+        let consecutiveEmptyBatches = 0;
 
         const bindCardEl = (card) => {
           const openRec = () => {
@@ -24279,6 +24318,7 @@ function bindAppEvents() {
           hasMore = res.hasMore;
 
           if (res.items.length > 0) {
+            consecutiveEmptyBatches = 0;
             allLoadedItems.push(...res.items);
             updateCachedTasteRecommendations(
               activeProfile,
@@ -24301,6 +24341,11 @@ function bindAppEvents() {
             });
             gridEl.appendChild(frag);
             renderedCount += newCards.length;
+          } else if (!res.error) {
+            consecutiveEmptyBatches += 1;
+            if (consecutiveEmptyBatches >= 2) {
+              hasMore = false;
+            }
           }
 
           loading = false;
@@ -24311,12 +24356,17 @@ function bindAppEvents() {
           } else {
             setSentinelState('idle');
             const rect = sentinelEl.getBoundingClientRect();
-            if (rect.top < window.innerHeight + 360) {
-              loadNextTasteBatch();
+            if (rect.top < window.innerHeight + 360 && consecutiveEmptyBatches < 2) {
+              if (retryTimerId) clearTimeout(retryTimerId);
+              retryTimerId = setTimeout(() => {
+                retryTimerId = null;
+                loadNextTasteBatch();
+              }, res.items.length > 0 ? 0 : 280);
             }
           }
         };
 
+        let retryTimerId = null;
         let observer = null;
         if (typeof IntersectionObserver !== 'undefined') {
           observer = new IntersectionObserver(
@@ -24340,6 +24390,10 @@ function bindAppEvents() {
         window.addEventListener('scroll', onWindowScroll, { passive: true });
 
         tasteInfiniteCleanup = () => {
+          if (retryTimerId) {
+            clearTimeout(retryTimerId);
+            retryTimerId = null;
+          }
           if (observer) observer.disconnect();
           window.removeEventListener('scroll', onWindowScroll);
         };

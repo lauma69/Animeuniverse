@@ -384,8 +384,7 @@ private fun buildTasteInputSignature(
             .append(item.watchedEpisodeCount).append(':')
             .append(item.userScore ?: 0).append(':')
             .append(item.genres.length).append(':')
-            .append(item.lastWatchedTime ?: 0L).append(':')
-            .append(if (TasteMetadataCache.get(item.id)?.metaHydrated == true) '1' else '0').append(';')
+            .append(item.lastWatchedTime ?: 0L).append(';')
     }
     sb.append('|')
     for (rev in ownReviews) {
@@ -1038,6 +1037,7 @@ fun AnimeTasteFullScreenDialog(
         var hasMore by remember(taste.signature) { mutableStateOf(initialCache?.hasMore ?: taste.hasRealTaste) }
         var isLoadingMore by remember(taste.signature) { mutableStateOf(false) }
         var loadFailed by remember(taste.signature) { mutableStateOf(false) }
+        var consecutiveEmptyPages by remember(taste.signature) { mutableIntStateOf(0) }
 
         fun persistSessionCache() {
             TasteRecommendationSessionCache.put(
@@ -1064,11 +1064,14 @@ fun AnimeTasteFullScreenDialog(
                     seenIds = seenIds
                 )
                 if (res.items.isNotEmpty()) {
+                    consecutiveEmptyPages = 0
                     recommendations.addAll(res.items)
+                } else if (!res.failed) {
+                    consecutiveEmptyPages += 1
                 }
                 nextPage = res.nextPage
                 nextStage = res.nextStage
-                hasMore = res.hasMore
+                hasMore = res.hasMore && consecutiveEmptyPages < 2
                 loadFailed = res.failed
                 isLoadingMore = false
                 persistSessionCache()
