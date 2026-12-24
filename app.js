@@ -27648,15 +27648,25 @@ const NativeNotificationBridge = {
   },
 
   getVisibilityState() {
+    let nativeForeground = false;
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        window.AnimeNativeBridge &&
+        typeof window.AnimeNativeBridge.isAppInForeground === 'function'
+      ) {
+        nativeForeground = Boolean(window.AnimeNativeBridge.isAppInForeground());
+      }
+    } catch (_) {}
     const visible = typeof document !== 'undefined' ? document.visibilityState === 'visible' && !document.hidden : false;
     const focused =
       typeof document !== 'undefined' && typeof document.hasFocus === 'function'
         ? document.hasFocus()
         : visible;
     return {
-      visible,
-      focused,
-      isActiveAndFocused: visible && focused
+      visible: nativeForeground || visible,
+      focused: nativeForeground || focused,
+      isActiveAndFocused: nativeForeground || (visible && focused)
     };
   },
 

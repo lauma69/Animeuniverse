@@ -1,0 +1,150 @@
+name: Build Tauri v2 Desktop (Windows EXE, macOS DMG, Linux AppImage)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (leave blank to auto-generate)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag and create GitHub Release
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version || '1.0.0'")
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION}-desktop-${{ github.run_number }}"
+          fi
+          RELEASE_NAME="Anime Universe Desktop ${TAG}"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${RELEASE_NAME}" >> "$GITHUB_OUTPUT"
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "$RELEASE_NAME" \
+              --notes "Native Tauri v2 desktop installers for **ANIME UNIVERSE** (Windows \`.exe\`, macOS \`.dmg\`, Linux \`.AppImage\`) loading https://animeuniverse.pages.dev directly."
+          fi
+
+  build-desktop:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: '--bundles nsis'
+          - platform: macos-latest
+            args: '--target universal-apple-darwin --bundles dmg'
+          - platform: ubuntu-latest
+            args: '--bundles appimage'
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install Tauri CLI dependencies
+        run: npm install
+
+      - name: Ensure Tauri v2 project and icons are initialized
+        shell: bash
+        run: |
+          if [ ! -f "src-tauri/Cargo.toml" ]; then
+            cp src-tauri/tauri.conf.json /tmp/tauri.conf.json.bak || true
+            npx tauri init --ci \
+              --app-name "Anime Universe" \
+              --window-title "ANIME UNIVERSE" \
+              --frontend-dist "https://animeuniverse.pages.dev" \
+              --dev-url "https://animeuniverse.pages.dev" || true
+            if [ -f /tmp/tauri.conf.json.bak ]; then
+              cp /tmp/tauri.conf.json.bak src-tauri/tauri.conf.json
+            fi
+          fi
+          if [ ! -f "src-tauri/icons/icon.png" ] && [ -f "public/icon-512.png" ]; then
+            mkdir -p src-tauri/icons
+            cp public/icon-512.png src-tauri/icons/icon.png
+          fi
+          npx tauri icon src-tauri/icons/icon.png
+          node -e '
+            const fs = require("fs");
+            const p = "src-tauri/tauri.conf.json";
+            const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+            cfg.bundle = cfg.bundle || {};
+            cfg.bundle.icon = [
+              "icons/32x32.png",
+              "icons/128x128.png",
+              "icons/128x128@2x.png",
+              "icons/icon.icns",
+              "icons/icon.ico",
+              "icons/icon.png"
+            ];
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+      - name: Build and upload single best installer per OS (.exe / .dmg / .AppImage)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          NO_STRIP: 'true'
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag_name }}
+          releaseName: ${{ needs.prepare-release.outputs.release_name }}
+          releaseBody: 'Native Tauri v2 desktop installers for **ANIME UNIVERSE** (Windows `.exe`, macOS `.dmg`, Linux `.AppImage`) loading https://animeuniverse.pages.dev directly.'
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: false
+          args: ${{ matrix.args }}

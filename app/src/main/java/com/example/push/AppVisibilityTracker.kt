@@ -44,12 +44,15 @@ object AppVisibilityTracker : Application.ActivityLifecycleCallbacks {
     val isAppVisible: Boolean
         get() = startedActivities.get() > 0
 
+    val isAppResumed: Boolean
+        get() = resumedActivities.get() > 0
+
     val isAppActiveAndFocused: Boolean
         get() = resumedActivities.get() > 0 && hasWindowFocus.get()
 
     // Kept for backwards compatibility with existing callers
     val isAppInForeground: Boolean
-        get() = isAppActiveAndFocused
+        get() = isAppResumed
 
     fun onWindowFocusChanged(focused: Boolean) {
         hasWindowFocus.set(focused)

@@ -100,8 +100,8 @@ class AnimePushMessagingService : FirebaseMessagingService() {
             return
         }
 
-        // If the app is active and focused on screen, never send an OS notification — show in-app banner.
-        if (AppVisibilityTracker.isAppActiveAndFocused) {
+        // If the app is open on screen, never send an OS notification — show in-app banner only.
+        if (AppVisibilityTracker.isAppResumed) {
             AppVisibilityTracker.emitForegroundAlert(
                 InAppNotificationBannerData(
                     id = notificationId,

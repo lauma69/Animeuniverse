@@ -1,4 +1,4 @@
-name: Build Tauri v2 Native Apps (Android, Windows, macOS)
+name: Build Tauri v2 Android (APK)
 
 on:
   push:
@@ -35,106 +35,17 @@ jobs:
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
           else
-            TAG="v${VERSION}-tauri-${{ github.run_number }}"
+            TAG="v${VERSION}-android-${{ github.run_number }}"
           fi
-          RELEASE_NAME="Anime Universe ${TAG}"
+          RELEASE_NAME="Anime Universe Android ${TAG}"
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
           echo "release_name=${RELEASE_NAME}" >> "$GITHUB_OUTPUT"
 
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --title "$RELEASE_NAME" \
-              --notes "Native Tauri v2 installers for **ANIME UNIVERSE** loading https://animeuniverse.pages.dev directly (auto-updates on every Cloudflare deployment)."
+              --notes "Native Tauri v2 Android APK for **ANIME UNIVERSE** loading https://animeuniverse.pages.dev directly."
           fi
-
-  build-desktop:
-    needs: prepare-release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            args: ''
-          - platform: macos-latest
-            args: '--target universal-apple-darwin'
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /package.json
-            /package-lock.json
-            /icon-512.png
-            /src-tauri/
-            /public/icon-512.png
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
-
-      - name: Install Tauri CLI dependencies
-        run: npm install
-
-      - name: Ensure Tauri v2 project and icons are initialized
-        shell: bash
-        run: |
-          if [ ! -f "src-tauri/Cargo.toml" ]; then
-            cp src-tauri/tauri.conf.json /tmp/tauri.conf.json.bak || true
-            npx tauri init --ci \
-              --app-name "Anime Universe" \
-              --window-title "ANIME UNIVERSE" \
-              --frontend-dist "https://animeuniverse.pages.dev" \
-              --dev-url "https://animeuniverse.pages.dev" || true
-            if [ -f /tmp/tauri.conf.json.bak ]; then
-              cp /tmp/tauri.conf.json.bak src-tauri/tauri.conf.json
-            fi
-          fi
-          if [ ! -f "src-tauri/icons/icon.png" ] && [ -f "public/icon-512.png" ]; then
-            mkdir -p src-tauri/icons
-            cp public/icon-512.png src-tauri/icons/icon.png
-          fi
-          npx tauri icon src-tauri/icons/icon.png
-          node -e '
-            const fs = require("fs");
-            const p = "src-tauri/tauri.conf.json";
-            const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
-            cfg.bundle = cfg.bundle || {};
-            cfg.bundle.icon = [
-              "icons/32x32.png",
-              "icons/128x128.png",
-              "icons/128x128@2x.png",
-              "icons/icon.icns",
-              "icons/icon.ico",
-              "icons/icon.png"
-            ];
-            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
-          '
-
-      - name: Build and attach desktop installers (.exe / .msi / .dmg)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
-        with:
-          tagName: ${{ needs.prepare-release.outputs.tag_name }}
-          releaseName: ${{ needs.prepare-release.outputs.release_name }}
-          releaseBody: 'Native Tauri v2 installers for **ANIME UNIVERSE** loading https://animeuniverse.pages.dev directly.'
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
 
   build-android:
     needs: prepare-release
@@ -399,7 +310,6 @@ jobs:
                   "    </queries>\n"
               )
               txt = txt.replace("<application", f"{queries_block}    <application", 1)
-          # Ensure MainActivity uses launchMode="singleTask" and handles com.animeuniverse.app://auth-callback
           def patch_main_activity(match):
               act_tag = match.group(0)
               if "android:launchMode=" in act_tag:

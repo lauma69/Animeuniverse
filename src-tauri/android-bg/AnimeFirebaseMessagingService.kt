@@ -106,6 +106,30 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
         val messageId = (data["message_id"] ?: "").trim()
         val parentMessageId = (data["parent_message_id"] ?: "").trim()
 
+        // When the app is open, never post an OS notification — show the in-app banner only.
+        if (MainActivity.isAppInForeground()) {
+            val alertPayload = JSONObject().apply {
+                put("id", notificationId)
+                put("title", title)
+                put("body", body)
+                put("type", type)
+                put("screen", screen)
+                put("targetScreen", targetScreen)
+                put("subtab", subtab)
+                put("topic", topic)
+                put("animeId", animeId.toIntOrNull() ?: JSONObject.NULL)
+                put("animeTitle", animeTitle)
+                put("commentId", commentId)
+                put("threadId", threadId)
+                put("replyId", replyId)
+                put("messageId", messageId)
+                put("parentMessageId", parentMessageId)
+                put("senderName", (data["sender_name"] ?: "").trim())
+            }
+            MainActivity.notifyForegroundAlertToWebView(alertPayload)
+            return
+        }
+
         val launchIntent = (applicationContext.packageManager.getLaunchIntentForPackage(applicationContext.packageName)
             ?: Intent(applicationContext, MainActivity::class.java)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)

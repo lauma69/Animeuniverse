@@ -55,6 +55,19 @@ class MainActivity : TauriActivity() {
 
         fun isAppInForeground(): Boolean = APP_IN_FOREGROUND.get()
 
+        fun notifyForegroundAlertToWebView(payload: JSONObject) {
+            runCatching {
+                val instance = activeInstanceRef?.get() ?: return
+                val jsonLiteral = JSONObject.quote(payload.toString())
+                instance.runOnUiThread {
+                    instance.activeWebView?.evaluateJavascript(
+                        "window.__onAnimeNativeForegroundAlert && window.__onAnimeNativeForegroundAlert(JSON.parse($jsonLiteral));",
+                        null
+                    )
+                }
+            }
+        }
+
         fun notifyActiveWebViewOfRotatedSession() {
             runCatching {
                 activeInstanceRef?.get()?.notifyWebViewNativeSessionIfPresent()
@@ -342,6 +355,9 @@ class MainActivity : TauriActivity() {
             return false
         }
         return runCatching {
+            if (APP_IN_FOREGROUND.get() && type.trim().lowercase() != "system") {
+                return@runCatching false
+            }
             AnimeNotifScheduler.ensureChannels(applicationContext)
             val notifIdInt = NEXT_NOTIF_ID.incrementAndGet()
             val launchIntent = (applicationContext.packageManager.getLaunchIntentForPackage(packageName)
@@ -935,6 +951,11 @@ class AnimeAndroidNotifBridge(private val activity: MainActivity) {
     @JavascriptInterface
     fun consumePendingNotificationClick(): String {
         return activity.consumePendingNotificationClickJson()
+    }
+
+    @JavascriptInterface
+    fun isAppInForeground(): Boolean {
+        return MainActivity.isAppInForeground()
     }
 
     @JavascriptInterface
