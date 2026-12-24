@@ -1534,7 +1534,7 @@ const state = {
     syncing: false
   },
 
-  // Download Center Configuration State (Web-only)
+  // Download Center Configuration State (Web-only — Supabase Storage bucket: "download app")
   downloadsConfig: {
     platforms: {
       android: {
@@ -1546,7 +1546,7 @@ const state = {
         fileSize: '15.9 MB',
         packageType: 'APK Package',
         available: true,
-        downloadUrl: 'https://drive.usercontent.google.com/download?id=1W0QSqzX5JXYS5xRxsPyQ1ou2FObGYfo4&export=download&confirm=t'
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.apk?download=AnimeUniverse.apk`
       },
       windows: {
         id: 'windows',
@@ -1557,7 +1557,7 @@ const state = {
         fileSize: '2.9 MB',
         packageType: 'NSIS Installer',
         available: true,
-        downloadUrl: 'https://drive.usercontent.google.com/download?id=1mHHqGSK8L5YW2meDeKZAw9aBrrcZuH2O&export=download&confirm=t'
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.exe?download=AnimeUniverse.exe`
       },
       macos: {
         id: 'macos',
@@ -1568,18 +1568,18 @@ const state = {
         fileSize: '9.2 MB',
         packageType: 'Universal DMG',
         available: true,
-        downloadUrl: 'https://drive.usercontent.google.com/download?id=1wzIe6AI1WSsohZR1zcFL0f59m1bTRZlt&export=download&confirm=t'
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.dmg?download=AnimeUniverse.dmg`
       },
       linux: {
         id: 'linux',
-        platformName: 'Linux AppImage',
+        platformName: 'Linux DEB',
         appName: 'Anime Universe for Linux',
-        osSupported: 'Ubuntu, Debian, Fedora, Arch & most 64-bit Linux distros',
-        fileName: 'AnimeUniverse.AppImage',
-        fileSize: '85.6 MB',
-        packageType: 'Portable AppImage',
+        osSupported: 'Ubuntu, Debian & compatible 64-bit Linux distros',
+        fileName: 'AnimeUniverse.deb',
+        fileSize: 'DEB · x64',
+        packageType: 'DEB Package',
         available: true,
-        downloadUrl: 'https://drive.usercontent.google.com/download?id=1b5yMSnJow0OGdi2CfWvu3zyUJjO3g8AQ&export=download&confirm=t'
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.deb?download=AnimeUniverse.deb`
       }
     }
   },
@@ -19938,14 +19938,6 @@ function resolveHttpsDownloadUrl(url) {
   const trimmed = url.trim();
   if (!trimmed) return '';
   if (trimmed.includes('<') || trimmed.includes('>') || trimmed.includes('example.com')) return '';
-  // Automatically convert any Google Drive /file/d/<ID>/view share URL into a direct binary stream URL
-  const gdriveMatch =
-    trimmed.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i) ||
-    trimmed.match(/drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/i) ||
-    trimmed.match(/drive\.google\.com\/uc\?.*id=([a-zA-Z0-9_-]+)/i);
-  if (gdriveMatch && gdriveMatch[1]) {
-    return `https://drive.usercontent.google.com/download?id=${gdriveMatch[1]}&export=download&confirm=t`;
-  }
   if (trimmed.startsWith('https://')) return trimmed;
   if (trimmed.startsWith('/')) {
     try {
@@ -19992,22 +19984,71 @@ function mergePlatformConfig(basePlat = {}, overridePlat = {}) {
   return merged;
 }
 
+const SUPABASE_DOWNLOAD_BUCKET = 'download app';
+
+function buildSupabaseDownloadUrl(fileName) {
+  const cleanName = String(fileName || '').trim().replace(/^\/+/, '');
+  if (!cleanName) return '';
+  const encodedPath = cleanName.split('/').map(encodeURIComponent).join('/');
+  const dlParam = encodeURIComponent(cleanName.split('/').pop() || cleanName);
+  return `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent(SUPABASE_DOWNLOAD_BUCKET)}/${encodedPath}?download=${dlParam}`;
+}
+
+function formatDownloadByteSize(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  const mb = num / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(num / 1024))} KB`;
+}
+
 async function loadDownloadsConfig() {
   if (isTauriAppEnvironment()) return;
   try {
-    const resp = await fetch(`/downloads-config.json?_t=${Date.now()}`, { cache: 'no-store' });
+    const base = getVaultBaseUrl();
+    const key = getVaultPublicKey();
+    const resp = await fetch(`${base}/storage/v1/object/list/${encodeURIComponent(SUPABASE_DOWNLOAD_BUCKET)}`, {
+      method: 'POST',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ prefix: '', limit: 100, sortBy: { column: 'updated_at', order: 'desc' } }),
+      cache: 'no-store'
+    });
     if (resp.ok) {
-      const fileCfg = await resp.json();
-      state.downloadsConfig = {
-        ...state.downloadsConfig,
-        ...fileCfg,
-        platforms: {
-          android: mergePlatformConfig(state.downloadsConfig.platforms?.android, fileCfg.platforms?.android),
-          windows: mergePlatformConfig(state.downloadsConfig.platforms?.windows, fileCfg.platforms?.windows),
-          macos: mergePlatformConfig(state.downloadsConfig.platforms?.macos, fileCfg.platforms?.macos),
-          linux: mergePlatformConfig(state.downloadsConfig.platforms?.linux, fileCfg.platforms?.linux)
-        }
-      };
+      const files = await resp.json();
+      if (Array.isArray(files) && files.length > 0) {
+        const nextPlatforms = { ...(state.downloadsConfig?.platforms || {}) };
+        const pickLatest = (exts) =>
+          files.find((f) => {
+            const name = String(f?.name || '').toLowerCase();
+            return f?.id && exts.some((ext) => name.endsWith(ext));
+          });
+        const matches = {
+          android: pickLatest(['.apk']),
+          windows: pickLatest(['.exe', '.msi']),
+          macos: pickLatest(['.dmg']),
+          linux: pickLatest(['.deb']) || pickLatest(['.appimage'])
+        };
+        Object.entries(matches).forEach(([platKey, obj]) => {
+          if (!obj?.name) return;
+          const sizeStr = formatDownloadByteSize(obj?.metadata?.size);
+          const lower = String(obj.name).toLowerCase();
+          nextPlatforms[platKey] = {
+            ...(nextPlatforms[platKey] || {}),
+            fileName: obj.name,
+            downloadUrl: buildSupabaseDownloadUrl(obj.name),
+            available: true,
+            ...(sizeStr ? { fileSize: sizeStr } : {})
+          };
+          if (platKey === 'linux' && typeof DL_V2_PLATFORMS === 'object' && DL_V2_PLATFORMS.linux) {
+            DL_V2_PLATFORMS.linux.format = lower.endsWith('.appimage') ? 'AppImage · x64' : 'DEB · x64';
+          }
+        });
+        state.downloadsConfig = { ...state.downloadsConfig, platforms: nextPlatforms };
+      }
     }
   } catch (_) {}
 
@@ -20141,8 +20182,8 @@ const DL_V2_PLATFORMS = {
   },
   linux: {
     label: 'Linux',
-    format: 'AppImage · x64',
-    defaultSize: '85.6 MB',
+    format: 'DEB · x64',
+    defaultSize: 'x64',
     glow: 'radial-gradient(circle, rgba(251,191,36,0.45), transparent 70%)',
     badge: `
       <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
