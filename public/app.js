@@ -1534,7 +1534,7 @@ const state = {
     syncing: false
   },
 
-  // Download Center Configuration State (Web-only — Supabase Storage bucket: "download app")
+  // Download Center Configuration State (Web-only — Supabase Storage bucket: "Download apps")
   downloadsConfig: {
     platforms: {
       android: {
@@ -1542,44 +1542,44 @@ const state = {
         platformName: 'Android APK',
         appName: 'Anime Universe for Android',
         osSupported: 'Android 8.0 (Oreo) & above • ARM64 / Universal',
-        fileName: 'AnimeUniverse.apk',
-        fileSize: '15.9 MB',
+        fileName: 'Animeunivere.apk',
+        fileSize: '9.0 MB',
         packageType: 'APK Package',
         available: true,
-        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.apk?download=AnimeUniverse.apk`
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('Download apps')}/Animeunivere.apk?download=AnimeUniverse.apk`
       },
       windows: {
         id: 'windows',
         platformName: 'Windows EXE',
         appName: 'Anime Universe for Windows',
         osSupported: 'Windows 10 & Windows 11 (64-bit x64)',
-        fileName: 'AnimeUniverse.exe',
-        fileSize: '2.9 MB',
+        fileName: 'Animeunivere.exe',
+        fileSize: '1.7 MB',
         packageType: 'NSIS Installer',
         available: true,
-        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.exe?download=AnimeUniverse.exe`
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('Download apps')}/Animeunivere.exe?download=AnimeUniverse.exe`
       },
       macos: {
         id: 'macos',
         platformName: 'macOS DMG',
         appName: 'Anime Universe for macOS',
         osSupported: 'macOS 11 Big Sur & newer (Apple Silicon & Intel)',
-        fileName: 'AnimeUniverse.dmg',
-        fileSize: '9.2 MB',
+        fileName: 'Animeunivere.dmg',
+        fileSize: '5.1 MB',
         packageType: 'Universal DMG',
         available: true,
-        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.dmg?download=AnimeUniverse.dmg`
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('Download apps')}/Animeunivere.dmg?download=AnimeUniverse.dmg`
       },
       linux: {
         id: 'linux',
         platformName: 'Linux DEB',
         appName: 'Anime Universe for Linux',
         osSupported: 'Ubuntu, Debian & compatible 64-bit Linux distros',
-        fileName: 'AnimeUniverse.deb',
-        fileSize: 'DEB · x64',
+        fileName: 'Animeunivere.deb',
+        fileSize: '3.1 MB',
         packageType: 'DEB Package',
         available: true,
-        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('download app')}/AnimeUniverse.deb?download=AnimeUniverse.deb`
+        downloadUrl: `${getVaultBaseUrl()}/storage/v1/object/public/${encodeURIComponent('Download apps')}/Animeunivere.deb?download=AnimeUniverse.deb`
       }
     }
   },
@@ -19984,7 +19984,7 @@ function mergePlatformConfig(basePlat = {}, overridePlat = {}) {
   return merged;
 }
 
-const SUPABASE_DOWNLOAD_BUCKET = 'download app';
+const SUPABASE_DOWNLOAD_BUCKET = 'Download apps';
 
 function buildSupabaseDownloadUrl(fileName) {
   const cleanName = String(fileName || '').trim().replace(/^\/+/, '');
@@ -20111,7 +20111,7 @@ const DL_V2_PLATFORMS = {
   android: {
     label: 'Android',
     format: 'APK · ARM64',
-    defaultSize: '15.9 MB',
+    defaultSize: '9.0 MB',
     glow: 'radial-gradient(circle, rgba(61,220,132,0.45), transparent 70%)',
     badge: `
       <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -20134,7 +20134,7 @@ const DL_V2_PLATFORMS = {
   windows: {
     label: 'Windows',
     format: 'EXE · x64',
-    defaultSize: '2.9 MB',
+    defaultSize: '1.7 MB',
     glow: 'radial-gradient(circle, rgba(0,164,239,0.45), transparent 70%)',
     badge: `
       <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -20158,7 +20158,7 @@ const DL_V2_PLATFORMS = {
   macos: {
     label: 'macOS',
     format: 'DMG · Universal',
-    defaultSize: '9.2 MB',
+    defaultSize: '5.1 MB',
     glow: 'radial-gradient(circle, rgba(168,85,247,0.42), transparent 70%)',
     badge: `
       <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -20183,7 +20183,7 @@ const DL_V2_PLATFORMS = {
   linux: {
     label: 'Linux',
     format: 'DEB · x64',
-    defaultSize: 'x64',
+    defaultSize: '3.1 MB',
     glow: 'radial-gradient(circle, rgba(251,191,36,0.45), transparent 70%)',
     badge: `
       <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
