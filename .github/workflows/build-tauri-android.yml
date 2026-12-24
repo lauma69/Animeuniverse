@@ -123,6 +123,16 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Install Tauri CLI dependencies
         run: npm install
 
@@ -366,7 +376,17 @@ jobs:
 
       - name: Build Android APK
         run: |
-          npx tauri android build --apk --target aarch64
+          for attempt in 1 2 3; do
+            echo "Android build attempt ${attempt}/3..."
+            if npx tauri android build --apk --target aarch64; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "Build failed (often transient Maven Central 429). Waiting 30s before retry..."
+              sleep 30
+            fi
+          done
+          exit 1
 
       - name: Sign & package installable Android APK
         run: |
