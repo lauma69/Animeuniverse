@@ -16223,10 +16223,17 @@ function renderHomeScreen() {
     `
   });
 
+  const installBtnHtml = !isTauriAppEnvironment()
+    ? `<a class="library-jump-pill home-install-pill" id="btn-home-install-apps" href="https://drive.google.com/drive/folders/1C39fi-SY0I-3H_3VTTimql0LGEinjvH7" target="_blank" rel="noopener noreferrer" title="Install Anime Universe apps (Android, Windows, macOS, Linux)">${SVG_ICONS.download}<span>Install</span></a>`
+    : '';
+
   const weekStripHtml = `
     <div class="section-header-row">
       <h2 class="serif-heading" style="font-size:28px;">This Week</h2>
-      <button class="library-jump-pill" data-nav="mylist">LIBRARY ›</button>
+      <div class="home-section-actions">
+        ${installBtnHtml}
+        <button class="library-jump-pill" data-nav="mylist">LIBRARY ›</button>
+      </div>
     </div>
     <div class="week-strip" data-hscroll-key="home-week-strip">
       <button class="week-day-pill all-pill ${state.homeAllWeekDays ? 'selected' : ''}" id="btn-home-all-days">
