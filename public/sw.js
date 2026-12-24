@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.29';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.32';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const STATIC_ASSETS = [
   '/',
@@ -94,7 +94,7 @@ self.addEventListener('push', (event) => {
         icon: '/icon-192.png',
         badge: '/icon-192.png',
         tag: notifId ? `au-notif-${notifId}` : 'au-notif',
-        renotify: true,
+        renotify: false,
         data
       });
     })

@@ -855,7 +855,7 @@ export async function fetchDiscordUserById(
 export async function searchSharedGuildMembers(
   botToken: string,
   query: string,
-  limit = 8,
+  limit = 10,
 ): Promise<{
   members: Array<{
     id: string;
@@ -867,15 +867,16 @@ export async function searchSharedGuildMembers(
   guildCount: number;
   note?: string;
 }> {
-  const clean = String(query || "").trim().replace(/^@+/, "").slice(0, 64);
+  const clean = String(query || "").trim().replace(/^@+/, "").replace(/#\d{1,4}$/, "").slice(0, 64);
   if (!clean) return { members: [], guildCount: 0 };
+  const cleanLower = clean.toLowerCase();
 
-  const guildsResp = await discordBotRequest(botToken, "/users/@me/guilds?limit=25");
+  const guildsResp = await discordBotRequest(botToken, "/users/@me/guilds?limit=50");
   if (!guildsResp.ok) {
     return {
       members: [],
       guildCount: 0,
-      note: "Could not read shared servers from Discord.",
+      note: "Could not read shared servers from Discord right now.",
     };
   }
   const guilds = (await guildsResp.json().catch(() => [])) as Array<{ id: string; name?: string }>;
@@ -883,9 +884,14 @@ export async function searchSharedGuildMembers(
     return {
       members: [],
       guildCount: 0,
-      note: "Yuki's Discord bot isn't in any shared servers yet. Paste your Discord User ID directly after inviting her.",
+      note: "Yuki's Discord bot isn't in any shared servers yet. Paste your numeric Discord User ID instead.",
     };
   }
+
+  type GuildMemberRaw = {
+    nick?: string | null;
+    user?: { id?: string; username?: string; global_name?: string; avatar?: string; bot?: boolean };
+  };
 
   const seen = new Set<string>();
   const results: Array<{
@@ -894,44 +900,91 @@ export async function searchSharedGuildMembers(
     display_name: string;
     avatar_url: string | null;
     guild_name: string;
+    score: number;
   }> = [];
 
-  for (const g of guilds.slice(0, 10)) {
-    if (results.length >= limit) break;
-    if (!isValidDiscordSnowflake(String(g.id))) continue;
-    const sr = await discordBotRequest(
-      botToken,
-      `/guilds/${encodeURIComponent(String(g.id))}/members/search?query=${encodeURIComponent(clean)}&limit=${limit}`,
+  const scoreMember = (m: GuildMemberRaw): number => {
+    const u = m?.user;
+    if (!u) return -1;
+    const uname = String(u.username || "").toLowerCase();
+    const gname = String(u.global_name || "").toLowerCase();
+    const nick = String(m.nick || "").toLowerCase();
+    if (uname === cleanLower || gname === cleanLower || nick === cleanLower) return 100;
+    if (uname.startsWith(cleanLower) || gname.startsWith(cleanLower) || nick.startsWith(cleanLower)) return 70;
+    if (uname.includes(cleanLower) || gname.includes(cleanLower) || nick.includes(cleanLower)) return 40;
+    return -1;
+  };
+
+  const pushMatch = (m: GuildMemberRaw, guildName: string, minScore = 1) => {
+    const u = m?.user;
+    if (!u?.id || u.bot || seen.has(u.id)) return;
+    const score = scoreMember(m);
+    if (score < minScore) return;
+    seen.add(u.id);
+    results.push({
+      id: String(u.id),
+      username: String(u.username || ""),
+      display_name: String(m.nick || u.global_name || u.username || ""),
+      avatar_url: u.avatar
+        ? `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=128`
+        : null,
+      guild_name: guildName,
+      score,
+    });
+  };
+
+  const validGuilds = guilds.filter((g) => isValidDiscordSnowflake(String(g.id))).slice(0, 30);
+
+  // Search guilds in parallel batches of 5 (fast + covers far more than 10 servers)
+  for (let i = 0; i < validGuilds.length && results.length < limit * 2; i += 5) {
+    const batch = validGuilds.slice(i, i + 5);
+    await Promise.all(
+      batch.map(async (g) => {
+        const gId = String(g.id);
+        const gName = String(g.name || "Shared Server");
+        try {
+          // 1) Fast Discord prefix search
+          const sr = await discordBotRequest(
+            botToken,
+            `/guilds/${encodeURIComponent(gId)}/members/search?query=${encodeURIComponent(clean)}&limit=${Math.max(limit, 10)}`,
+          );
+          if (sr.ok) {
+            const list = (await sr.json().catch(() => [])) as GuildMemberRaw[];
+            if (Array.isArray(list)) {
+              for (const m of list) pushMatch(m, gName, 0);
+            }
+          }
+
+          // 2) Fallback substring scan when prefix search returns nothing
+          //    (helps users who type part of their display name or middle of username)
+          if (results.length < limit) {
+            const lr = await discordBotRequest(
+              botToken,
+              `/guilds/${encodeURIComponent(gId)}/members?limit=100`,
+            );
+            if (lr.ok) {
+              const all = (await lr.json().catch(() => [])) as GuildMemberRaw[];
+              if (Array.isArray(all)) {
+                for (const m of all) pushMatch(m, gName, 40);
+              }
+            }
+          }
+        } catch {
+          // Skip unavailable guild cleanly
+        }
+      }),
     );
-    if (!sr.ok) continue;
-    const list = (await sr.json().catch(() => [])) as Array<{
-      nick?: string | null;
-      user?: { id?: string; username?: string; global_name?: string; avatar?: string; bot?: boolean };
-    }>;
-    if (!Array.isArray(list)) continue;
-    for (const m of list) {
-      const u = m?.user;
-      if (!u?.id || u.bot || seen.has(u.id)) continue;
-      seen.add(u.id);
-      results.push({
-        id: String(u.id),
-        username: String(u.username || ""),
-        display_name: String(m.nick || u.global_name || u.username || ""),
-        avatar_url: u.avatar
-          ? `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=128`
-          : null,
-        guild_name: String(g.name || "Shared Server"),
-      });
-      if (results.length >= limit) break;
-    }
   }
 
+  results.sort((a, b) => b.score - a.score || a.display_name.localeCompare(b.display_name));
+  const finalMembers = results.slice(0, limit).map(({ score: _score, ...rest }) => rest);
+
   return {
-    members: results,
+    members: finalMembers,
     guildCount: guilds.length,
-    ...(results.length === 0
+    ...(finalMembers.length === 0
       ? {
-          note: "Only members inside servers shared with Yuki's bot can be searched. You can also paste your Discord User ID directly.",
+          note: `Searched ${validGuilds.length} shared server${validGuilds.length === 1 ? "" : "s"}. If you're not listed, paste your numeric Discord User ID directly (Developer Mode → Copy User ID).`,
         }
       : {}),
   };

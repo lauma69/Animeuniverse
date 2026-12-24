@@ -75,7 +75,7 @@ Deno.serve(async (req: Request) => {
           .maybeSingle(),
         admin
           .from("yuki_discord_verification_codes")
-          .select("discord_user_id,discord_username,discord_display_name,expires_at,attempts")
+          .select("discord_user_id,discord_username,discord_display_name,expires_at,attempts,created_at")
           .eq("user_id", user.id)
           .is("used_at", null)
           .gt("expires_at", new Date().toISOString())
@@ -88,6 +88,10 @@ Deno.serve(async (req: Request) => {
           .eq("user_id", user.id)
           .maybeSingle(),
       ]);
+
+      const pendingRetrySec = pendingCode?.created_at
+        ? Math.max(0, Math.ceil((Date.parse(String(pendingCode.created_at)) + 30_000 - Date.now()) / 1000))
+        : 0;
 
       return jsonRes({
         ok: true,
@@ -112,6 +116,7 @@ Deno.serve(async (req: Request) => {
               discord_username: pendingCode.discord_username,
               discord_display_name: pendingCode.discord_display_name,
               expires_at: pendingCode.expires_at,
+              retry_after_seconds: pendingRetrySec,
               attempts_remaining: Math.max(0, MAX_VERIFICATION_ATTEMPTS - Number(pendingCode.attempts || 0)),
             }
           : null,
@@ -146,14 +151,16 @@ Deno.serve(async (req: Request) => {
           503,
         );
       }
+      // Use generous ceiling so typing searches never starve Yuki chat or OTP
       const rl = await admin
-        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 15, p_daily_limit: 200 })
+        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 45, p_daily_limit: 500 })
         .then((r) => r.data, () => null);
       if (rl && rl.allowed === false) {
+        const retrySec = Math.max(5, Number(rl.retry_after_seconds || 15));
         return jsonRes(
-          { ok: false, code: "RATE_LIMITED", error: "Too many searches. Please wait a moment." },
+          { ok: false, code: "RATE_LIMITED", retry_after_seconds: retrySec, error: `Too many searches. Please wait ${retrySec}s.` },
           429,
-          { "Retry-After": String(rl.retry_after_seconds || 30) },
+          { "Retry-After": String(retrySec) },
         );
       }
 
@@ -161,7 +168,7 @@ Deno.serve(async (req: Request) => {
       if (query.length < 2) {
         return jsonRes({ ok: false, error: "Type at least 2 characters to search shared servers." }, 400);
       }
-      const result = await searchSharedGuildMembers(botToken, query, 8);
+      const result = await searchSharedGuildMembers(botToken, query, 10);
       return jsonRes({
         ok: true,
         members: result.members,
@@ -186,15 +193,48 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      // Per-user rate limit (reuse existing Yuki rate limiter)
-      const rl = await admin
-        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 3, p_daily_limit: 12 })
-        .then((r) => r.data, () => null);
-      if (rl && rl.allowed === false) {
+      // Dedicated OTP rate limit backed by yuki_discord_verification_codes ONLY
+      // (never shares check_yuki_rate_limit's global Yuki chat/search bucket, which
+      // previously blocked OTPs for the entire day after just 12 chat messages!)
+      const nowMs = Date.now();
+      const dayAgoIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+      const { data: recentCodes } = await admin
+        .from("yuki_discord_verification_codes")
+        .select("discord_user_id,created_at")
+        .eq("user_id", user.id)
+        .gte("created_at", dayAgoIso)
+        .order("created_at", { ascending: false })
+        .limit(25);
+
+      const recentList = Array.isArray(recentCodes) ? recentCodes : [];
+      const OTP_COOLDOWN_MS = 30_000;
+      const latestSameTarget = recentList.find((r) => r.discord_user_id === discordUserId);
+      if (latestSameTarget?.created_at) {
+        const elapsedMs = nowMs - Date.parse(String(latestSameTarget.created_at));
+        if (Number.isFinite(elapsedMs) && elapsedMs < OTP_COOLDOWN_MS) {
+          const retrySec = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+          return jsonRes(
+            {
+              ok: false,
+              code: "RATE_LIMITED",
+              retry_after_seconds: retrySec,
+              error: `A code was just sent. Please wait ${retrySec}s before requesting a new one.`,
+            },
+            429,
+            { "Retry-After": String(retrySec) },
+          );
+        }
+      }
+      if (recentList.length >= 20) {
         return jsonRes(
-          { ok: false, code: "RATE_LIMITED", error: "Please wait before requesting another verification code." },
+          {
+            ok: false,
+            code: "RATE_LIMITED",
+            retry_after_seconds: 3600,
+            error: "Daily verification code limit reached (20/day). Please try again later.",
+          },
           429,
-          { "Retry-After": String(rl.retry_after_seconds || 60) },
+          { "Retry-After": "3600" },
         );
       }
 
@@ -282,6 +322,7 @@ Deno.serve(async (req: Request) => {
           discord_username: discordUser.username,
           discord_display_name: discordUser.display_name,
           expires_at: expiresAt,
+          retry_after_seconds: 30,
           attempts_remaining: MAX_VERIFICATION_ATTEMPTS,
         },
         message: `Verification code sent to ${discordUser.display_name || discordUser.username} on Discord.`,
@@ -295,14 +336,17 @@ Deno.serve(async (req: Request) => {
         return jsonRes({ ok: false, code: "INVALID_FORMAT", error: "Enter the 6-digit code from your Discord DM." }, 400);
       }
 
+      // Generous ceiling so chatting with Yuki never blocks entering a valid OTP;
+      // brute-force is already strictly capped by MAX_VERIFICATION_ATTEMPTS = 5 per code.
       const rl = await admin
-        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 8, p_daily_limit: 30 })
+        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 30, p_daily_limit: 300 })
         .then((r) => r.data, () => null);
       if (rl && rl.allowed === false) {
+        const retrySec = Math.max(5, Number(rl.retry_after_seconds || 30));
         return jsonRes(
-          { ok: false, code: "RATE_LIMITED", error: "Too many verification attempts. Please wait a minute." },
+          { ok: false, code: "RATE_LIMITED", retry_after_seconds: retrySec, error: `Too many verification attempts. Please wait ${retrySec}s.` },
           429,
-          { "Retry-After": String(rl.retry_after_seconds || 60) },
+          { "Retry-After": String(retrySec) },
         );
       }
 

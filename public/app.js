@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.17';
+} from './yuki-assistant.js?v=2.99.30';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -15260,6 +15260,9 @@ function extractLegacyNotificationId(row) {
   if (meta.legacy_notification_id != null && String(meta.legacy_notification_id).trim()) {
     return String(meta.legacy_notification_id).trim();
   }
+  if (meta.legacy_id != null && String(meta.legacy_id).trim()) {
+    return String(meta.legacy_id).trim();
+  }
   const dedupeKey = String(row.dedupe_key || '').trim();
   if (dedupeKey.startsWith('legacy:')) {
     return dedupeKey.slice('legacy:'.length).trim();
@@ -15392,11 +15395,17 @@ async function fetchAuthoritativeUnreadSnapshot() {
       }
     });
   }
+  const skippedBridgedModernIds = [];
   if (Array.isArray(modernRows)) {
     modernRows.forEach((row) => {
       // Skip bridged mirrors of user_notifications so unread counts are never doubled or stale
       const legacyId = extractLegacyNotificationId(row);
-      if ((legacyId && seenLegacyIds.has(legacyId)) || isLegacyBridgedModernRow(row)) return;
+      if ((legacyId && seenLegacyIds.has(legacyId)) || isLegacyBridgedModernRow(row)) {
+        const modernId = String(row?.id || '').trim();
+        if (modernId) skippedBridgedModernIds.push(modernId);
+        if (legacyId) skippedBridgedModernIds.push(legacyId);
+        return;
+      }
       const id = String(row?.id || '').trim();
       if (!id) return;
       const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
@@ -15433,7 +15442,8 @@ async function fetchAuthoritativeUnreadSnapshot() {
     unreadFeedTagCount: unreadFeedTagIds.size,
     unreadCount: unreadIds.size,
     unreadCountByAnime,
-    rowsById
+    rowsById,
+    skippedBridgedModernIds
   };
 }
 
@@ -15469,6 +15479,9 @@ async function refreshUnreadNotificationCount() {
         NativeNotificationBridge.knownUnreadIds.add(nid);
       });
       NativeNotificationBridge.hasPrimedUnread = true;
+      if (Array.isArray(snap.skippedBridgedModernIds) && snap.skippedBridgedModernIds.length > 0) {
+        NativeNotificationBridge.markSeenInNative(snap.skippedBridgedModernIds);
+      }
       if (isInitialSync && snap.unreadIds.size > 0) {
         NativeNotificationBridge.markSeenInNative(Array.from(snap.unreadIds));
       }
@@ -19795,99 +19808,10 @@ async function loadDownloadsConfig() {
   if (state.tab === 'downloads') renderApp();
 }
 
-async function startPlatformDownload(taskKey, downloadUrl, fileName) {
+async function startPlatformDownload(taskKey, downloadUrl, fileName, btnEl) {
   const resolvedUrl = resolveHttpsDownloadUrl(downloadUrl);
   if (!resolvedUrl) return;
-  if (state.downloadTasks[taskKey]?.active) return;
-
-  state.downloadTasks[taskKey] = {
-    active: true,
-    progress: 12,
-    loadedMB: '0.0',
-    totalMB: null,
-    statusText: 'Preparing download...'
-  };
-  renderApp();
-
-  try {
-    const isSameOrigin = resolvedUrl.startsWith(window.location.origin);
-    if (isSameOrigin) {
-      const response = await fetch(resolvedUrl, { mode: 'same-origin', credentials: 'omit' });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      if (contentType.includes('text/html')) {
-        throw new Error('Package binary not found at endpoint');
-      }
-
-      const contentLength = Number(response.headers.get('content-length') || 0);
-      const totalMB = contentLength > 0 ? (contentLength / (1024 * 1024)).toFixed(1) : null;
-
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        const chunks = [];
-        let receivedLength = 0;
-        let lastRender = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            chunks.push(value);
-            receivedLength += value.length;
-            const loadedMB = (receivedLength / (1024 * 1024)).toFixed(1);
-            const pct = contentLength > 0
-              ? Math.min(99, Math.max(5, Math.round((receivedLength / contentLength) * 100)))
-              : Math.min(92, (state.downloadTasks[taskKey].progress || 10) + 7);
-
-            state.downloadTasks[taskKey] = {
-              active: true,
-              progress: pct,
-              loadedMB,
-              totalMB,
-              statusText: totalMB ? `Downloading package... ${loadedMB} MB / ${totalMB} MB` : `Downloading package... ${loadedMB} MB`
-            };
-
-            const now = Date.now();
-            if (now - lastRender > 120) {
-              lastRender = now;
-              renderApp();
-            }
-          }
-        }
-
-        const blob = new Blob(chunks, { type: response.headers.get('content-type') || 'application/octet-stream' });
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fileName || downloadUrl.split('/').pop() || 'AnimeUniverse-Package';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
-
-        state.downloadTasks[taskKey] = {
-          active: false,
-          progress: 100,
-          loadedMB: totalMB || (receivedLength / (1024 * 1024)).toFixed(1),
-          totalMB,
-          statusText: 'Download complete ✓'
-        };
-        renderApp();
-        return;
-      }
-    }
-  } catch (_) {
-    // Fall through to native browser download
-  }
-
-  state.downloadTasks[taskKey] = {
-    active: true,
-    progress: 70,
-    loadedMB: null,
-    totalMB: null,
-    statusText: 'Starting download...'
-  };
-  renderApp();
+  if (btnEl && btnEl.classList.contains('loading')) return;
 
   const a = document.createElement('a');
   a.href = resolvedUrl;
@@ -19896,16 +19820,153 @@ async function startPlatformDownload(taskKey, downloadUrl, fileName) {
   a.click();
   document.body.removeChild(a);
 
-  await new Promise((r) => setTimeout(r, 320));
-  state.downloadTasks[taskKey] = {
-    active: false,
-    progress: 100,
-    loadedMB: null,
-    totalMB: null,
-    statusText: 'Download started ✓'
-  };
-  renderApp();
+  if (!btnEl) return;
+  if (btnEl.classList.contains('done')) btnEl.classList.remove('done');
+
+  const bar = btnEl.querySelector('.dl-v2-bar');
+  const txt = btnEl.querySelector('span:last-child');
+  const icon = btnEl.querySelector('svg');
+  if (!bar || !txt || !icon) return;
+
+  const origIcon = icon.innerHTML;
+  const origTxt = txt.textContent;
+
+  btnEl.classList.add('loading');
+  let p = 0;
+  txt.textContent = '0%';
+
+  const t = setInterval(() => {
+    p += Math.random() * 20 + 10;
+    if (p >= 100) {
+      p = 100;
+      bar.style.width = '100%';
+      clearInterval(t);
+      setTimeout(() => {
+        btnEl.classList.remove('loading');
+        btnEl.classList.add('done');
+        txt.textContent = 'Done';
+        icon.innerHTML = '<path d="M5 13l4 4L19 7"/>';
+        setTimeout(() => {
+          btnEl.classList.remove('done');
+          bar.style.width = '0%';
+          txt.textContent = origTxt;
+          icon.innerHTML = origIcon;
+        }, 2200);
+      }, 180);
+    } else {
+      bar.style.width = p + '%';
+      txt.textContent = Math.floor(p) + '%';
+    }
+  }, 150);
 }
+
+const DL_V2_PLATFORMS = {
+  android: {
+    label: 'Android',
+    format: 'APK · ARM64',
+    defaultSize: '15.9 MB',
+    glow: 'radial-gradient(circle, rgba(61,220,132,0.45), transparent 70%)',
+    badge: `
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="dlAndGreen" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#A4F28C"/>
+            <stop offset="45%" stop-color="#3DDC84"/>
+            <stop offset="100%" stop-color="#0E9F6E"/>
+          </linearGradient>
+        </defs>
+        <path d="M21 18L16.5 11.5M43 18L47.5 11.5" stroke="#3DDC84" stroke-width="3.6" stroke-linecap="round"/>
+        <path d="M13 32C13 22.6 21.4 15 32 15C42.6 15 51 22.6 51 32H13Z" fill="url(#dlAndGreen)"/>
+        <rect x="13" y="32" width="38" height="5" rx="2.5" fill="#FFFFFF"/>
+        <circle cx="24" cy="26.5" r="3" fill="#FFFFFF"/>
+        <circle cx="40" cy="26.5" r="3" fill="#FFFFFF"/>
+        <path d="M13 39H51V49C51 52.8 47.8 56 44 56H20C16.2 56 13 52.8 13 49V39Z" fill="url(#dlAndGreen)"/>
+        <path d="M32 43.2L33.6 46.9L37.6 47.2L34.6 49.8L35.5 53.6L32 51.5L28.5 53.6L29.4 49.8L26.4 47.2L30.4 46.9L32 43.2Z" fill="#FFFFFF"/>
+      </svg>`
+  },
+  windows: {
+    label: 'Windows',
+    format: 'EXE · x64',
+    defaultSize: '2.9 MB',
+    glow: 'radial-gradient(circle, rgba(0,164,239,0.45), transparent 70%)',
+    badge: `
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="dlWinBlue1" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#69E4FF"/>
+            <stop offset="50%" stop-color="#00A4EF"/>
+            <stop offset="100%" stop-color="#0067C0"/>
+          </linearGradient>
+          <linearGradient id="dlWinBlue2" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#00BCF2"/>
+            <stop offset="100%" stop-color="#005A9E"/>
+          </linearGradient>
+        </defs>
+        <path d="M10 17.5L30.2 14.2V30.4H10V17.5Z" fill="url(#dlWinBlue1)"/>
+        <path d="M33.4 13.7L54 10.2V30.4H33.4V13.7Z" fill="url(#dlWinBlue2)"/>
+        <path d="M10 33.6H30.2V49.8L10 46.5V33.6Z" fill="url(#dlWinBlue2)"/>
+        <path d="M33.4 33.6H54V53.8L33.4 50.3V33.6Z" fill="url(#dlWinBlue1)"/>
+      </svg>`
+  },
+  macos: {
+    label: 'macOS',
+    format: 'DMG · Universal',
+    defaultSize: '9.2 MB',
+    glow: 'radial-gradient(circle, rgba(168,85,247,0.42), transparent 70%)',
+    badge: `
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="dlMacVivid" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#FF5F6D"/>
+            <stop offset="28%" stop-color="#FFC371"/>
+            <stop offset="52%" stop-color="#38BDF8"/>
+            <stop offset="76%" stop-color="#8B5CF6"/>
+            <stop offset="100%" stop-color="#EC4899"/>
+          </linearGradient>
+          <linearGradient id="dlMacLeaf" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#4ADE80"/>
+            <stop offset="100%" stop-color="#16A34A"/>
+          </linearGradient>
+        </defs>
+        <path d="M34.5 17C34.2 11.6 38.4 7.6 44.5 6.8C44 12.4 40.2 16.4 34.5 17Z" fill="url(#dlMacLeaf)"/>
+        <path d="M42.4 22.4C39.6 20.8 36.6 20.2 33 20.6C28.8 21 25.4 22.8 22.4 26.4C16.8 33 17.6 46 24.2 54.2C26.8 57.4 30.8 59.6 34.6 59C37.2 58.6 39.2 57.6 41.8 57.8C44.2 58 46.2 58.8 48.8 58.8C52.6 59 55.8 56.6 58.2 52.6C53.6 50.2 52.4 43.6 56.6 40C54.6 35.6 50.6 33 46.8 33.4C43.8 33.8 41.6 35.2 39.6 36.2C37.8 34.4 37.6 30.4 40.2 27.4C42 25.4 43.6 23.6 42.4 22.4Z" fill="url(#dlMacVivid)"/>
+        <path d="M28 28C25.2 31.6 23.8 37 24.2 43" stroke="rgba(255,255,255,0.55)" stroke-width="2.6" stroke-linecap="round"/>
+      </svg>`
+  },
+  linux: {
+    label: 'Linux',
+    format: 'AppImage · x64',
+    defaultSize: '85.6 MB',
+    glow: 'radial-gradient(circle, rgba(251,191,36,0.45), transparent 70%)',
+    badge: `
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="dlLinBody" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#3B4252"/>
+            <stop offset="55%" stop-color="#1E2430"/>
+            <stop offset="100%" stop-color="#0B0E14"/>
+          </linearGradient>
+          <linearGradient id="dlLinGold" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#FDE047"/>
+            <stop offset="55%" stop-color="#F59E0B"/>
+            <stop offset="100%" stop-color="#D97706"/>
+          </linearGradient>
+          <linearGradient id="dlLinBelly" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#FFFFFF"/>
+            <stop offset="100%" stop-color="#CBD5E1"/>
+          </linearGradient>
+        </defs>
+        <path d="M32 8C26 8 22 13.2 22 19.8C22 22.4 22.8 24.8 23.2 27.2C19.6 31.4 16.8 37.2 16.8 43.4C16.8 47.2 18 50.2 20 52.2C17.8 53.4 16.6 55.4 17.2 57.8C18 60.8 23.8 62 32 62C40.2 62 46 60.8 46.8 57.8C47.4 55.4 46.2 53.4 44 52.2C46 50.2 47.2 47.2 47.2 43.4C47.2 37.2 44.4 31.4 40.8 27.2C41.2 24.8 42 22.4 42 19.8C42 13.2 38 8 32 8Z" fill="url(#dlLinBody)"/>
+        <path d="M32 30C26.8 30 23.8 36.2 23.8 44C23.8 49.8 27.2 53.4 32 53.4C36.8 53.4 40.2 49.8 40.2 44C40.2 36.2 37.2 30 32 30Z" fill="url(#dlLinBelly)"/>
+        <path d="M25.5 24.2L32 29.4L38.5 24.2L32 26.2L25.5 24.2Z" fill="url(#dlLinGold)"/>
+        <ellipse cx="26.8" cy="20.2" rx="3.2" ry="4.2" fill="#FFFFFF"/>
+        <ellipse cx="37.2" cy="20.2" rx="3.2" ry="4.2" fill="#FFFFFF"/>
+        <circle cx="27.5" cy="20.4" r="1.7" fill="#0B0E14"/>
+        <circle cx="37.9" cy="20.4" r="1.7" fill="#0B0E14"/>
+        <path d="M20.5 58.8C23.5 56.8 27.2 57.2 29.5 59.2M43.5 58.8C40.5 56.8 36.8 57.2 34.5 59.2" stroke="url(#dlLinGold)" stroke-width="3.6" stroke-linecap="round"/>
+      </svg>`
+  }
+};
 
 function renderDownloadsScreen() {
   if (isTauriAppEnvironment()) {
@@ -19913,261 +19974,97 @@ function renderDownloadsScreen() {
   }
   const cfg = state.downloadsConfig || {};
   const platforms = cfg.platforms || {};
-  const visitorOs = detectVisitorPlatformKey();
-
-  const topBar = renderObsidianTopBar({
-    title: 'APP',
-    accentTitleTail: 'DOWNLOADS',
-    subtitle: 'OFFICIAL DIRECT INSTALLERS',
-    leftActionHtml: `<button class="app-icon-btn" data-nav="home" title="Back to Home" aria-label="Back to Home" style="margin-right:6px;">${SVG_ICONS.back}</button>`
-  });
-
-  const platformOrder = [
-    {
-      key: 'android',
-      icon: SVG_ICONS.android,
-      category: 'Mobile & Tablet',
-      shortOs: 'Android 8.0+',
-      arch: 'ARM64 / Universal',
-      installSteps: [
-        'Tap Download to save AnimeUniverse.apk directly to your device.',
-        'Open the downloaded file from your browser or notification shade.',
-        'If prompted, allow Install unknown apps for your browser, then tap Install.'
-      ]
-    },
-    {
-      key: 'windows',
-      icon: SVG_ICONS.windows,
-      category: 'Windows PC',
-      shortOs: 'Windows 10 / 11',
-      arch: '64-bit (x64)',
-      installSteps: [
-        'Download AnimeUniverse.exe and double-click to launch the installer.',
-        'If Windows SmartScreen appears, choose More info → Run anyway.',
-        'Follow the quick setup wizard to add Anime Universe to your Start Menu.'
-      ]
-    },
-    {
-      key: 'macos',
-      icon: SVG_ICONS.apple,
-      category: 'Apple Mac',
-      shortOs: 'macOS 11+',
-      arch: 'Apple Silicon & Intel',
-      installSteps: [
-        'Download AnimeUniverse.dmg and double-click to mount the disk image.',
-        'Drag Anime Universe into your Applications folder.',
-        'If Gatekeeper warns on first launch, right-click the app → Open.'
-      ]
-    },
-    {
-      key: 'linux',
-      icon: SVG_ICONS.linux,
-      category: 'Linux Desktop',
-      shortOs: '64-bit Linux',
-      arch: 'Ubuntu / Debian / Fedora / Arch',
-      installSteps: [
-        'Download AnimeUniverse.AppImage to any folder.',
-        'Run chmod +x AnimeUniverse.AppImage (or enable Execute in file Properties).',
-        'Double-click or run ./AnimeUniverse.AppImage to launch — no install needed.'
-      ]
-    }
-  ];
-
-  const availableCount = platformOrder.filter(({ key }) => isPlatformDownloadReady(platforms[key])).length;
-  const heroMeta = visitorOs ? platformOrder.find((x) => x.key === visitorOs) : null;
-  const heroPlat = visitorOs ? platforms[visitorOs] : null;
-  const heroReady = heroPlat && isPlatformDownloadReady(heroPlat);
-  const heroTask = visitorOs ? state.downloadTasks[`main_${visitorOs}`] : null;
-
-  const renderProgressHtml = (task) => {
-    if (!task) return '';
-    return `
-      <div class="download-progress-wrap" role="status" aria-live="polite">
-        <div class="download-progress-head">
-          <span class="download-progress-status">${escapeHtml(task.statusText)}</span>
-          <span class="download-progress-pct tabular-num">${task.progress}%</span>
-        </div>
-        <div class="download-progress-track">
-          <div class="download-progress-bar" style="width:${task.progress}%;"></div>
-        </div>
-      </div>
-    `;
-  };
+  const detectedKey = detectVisitorPlatformKey() || 'windows';
+  const featuredMeta = DL_V2_PLATFORMS[detectedKey] || DL_V2_PLATFORMS.windows;
+  const featuredPlat = platforms[detectedKey] || {};
+  const featuredSize = featuredPlat.fileSize || featuredMeta.defaultSize;
+  const featuredUrl = featuredPlat.downloadUrl || '';
+  const featuredFile = featuredPlat.fileName || '';
+  const otherKeys = ['android', 'windows', 'macos', 'linux'].filter((k) => k !== detectedKey);
 
   return `
-    ${topBar}
+    <div class="dl-v2-screen">
+      <button type="button" class="dl-v2-back" data-nav="home" title="Back" aria-label="Back to Home">${SVG_ICONS.back}</button>
 
-    <div class="dl-page">
-      <section class="downloads-hero-card">
-        <div class="downloads-hero-copy">
-          <div class="downloads-hero-pill">
-            <span class="dl-pill-icon">${SVG_ICONS.checkCircle}</span>
-            <span>${heroReady ? `Detected · ${escapeHtml(heroPlat.appName || heroPlat.platformName)}` : 'Direct Official Releases'}</span>
+      <div class="dl-v2-wrap">
+        <header class="dl-v2-head">
+          <div class="dl-v2-logo-frame">
+            <div class="dl-v2-logo-inner">
+              <img class="dl-v2-logo-img" src="/icon-512.png" alt="Anime Universe" draggable="false" />
+            </div>
           </div>
-          <h2 class="serif-heading downloads-hero-title">
-            Install <em>Anime Universe</em>
-          </h2>
-          <p class="downloads-hero-subtitle">
-            Native apps for mobile and desktop with instant library sync, background episode alerts, and system tray support. One click starts your download directly.
-          </p>
-          <div class="dl-trust-strip">
-            <span class="dl-trust-chip">
-              <span class="dl-trust-icon">${SVG_ICONS.shield}</span>
-              Direct File Download
-            </span>
-            <span class="dl-trust-chip">${availableCount} Platforms Ready</span>
-            <span class="dl-trust-chip">Syncs Your Account</span>
-          </div>
-        </div>
+          <h1 class="dl-v2-app-name">
+            <span class="white">Anime</span><span class="gold">Universe</span>
+          </h1>
+        </header>
 
-        ${
-          heroReady && heroMeta
-            ? `
-              <div class="downloads-hero-cta">
-                <div class="dl-spotlight-head">
-                  <div class="platform-emblem ${heroMeta.key} dl-emblem-sm">${heroMeta.icon}</div>
-                  <div class="dl-spotlight-info">
-                    <div class="dl-spotlight-kicker">Recommended for this device</div>
-                    <div class="dl-spotlight-name">${escapeHtml(heroPlat.appName || heroPlat.platformName)}</div>
-                    <div class="dl-spotlight-spec tabular-num">
-                      ${escapeHtml(heroPlat.fileSize || '—')} · ${escapeHtml(heroPlat.packageType || 'Native')}
-                    </div>
-                  </div>
+        <section class="dl-v2-featured" data-os="${escapeHtml(featuredMeta.label)}">
+          <div class="dl-v2-featured-inner">
+            <div class="dl-v2-glow" style="background:${featuredMeta.glow};"></div>
+
+            <div class="dl-v2-featured-top">
+              <span class="dl-v2-eyebrow">Recommended</span>
+              <span class="dl-v2-detected-pill">This Device</span>
+            </div>
+
+            <div class="dl-v2-badge-wrap">
+              <div class="dl-v2-featured-badge">${featuredMeta.badge}</div>
+              <div>
+                <div class="dl-v2-featured-name">${escapeHtml(featuredMeta.label)}</div>
+                <div class="dl-v2-featured-meta">
+                  <span>${escapeHtml(featuredSize)}</span><i></i><span>${escapeHtml(featuredMeta.format)}</span>
                 </div>
-                <button
-                  class="btn-primary downloads-hero-btn"
-                  data-trigger-download="main_${heroMeta.key}"
-                  data-dl-url="${escapeHtml(heroPlat.downloadUrl)}"
-                  data-dl-filename="${escapeHtml(heroPlat.fileName || '')}"
-                  ${heroTask?.active ? 'disabled' : ''}
-                >
-                  <span class="dl-btn-icon">${SVG_ICONS.download}</span>
-                  <span>${heroTask?.active ? 'STARTING...' : `DOWNLOAD FOR ${escapeHtml(heroMeta.key.toUpperCase())}`}</span>
-                </button>
-                ${heroTask ? renderProgressHtml(heroTask) : `<div class="downloads-hero-meta">${escapeHtml(heroPlat.fileName || '')} · Direct Google Drive mirror</div>`}
               </div>
-            `
-            : ''
-        }
-      </section>
+            </div>
 
-      <section class="dl-apps-section">
-        <div class="dl-section-head">
-          <div>
-            <div class="downloads-section-label">Available Applications</div>
-            <p class="dl-section-sub">Choose your operating system below for a direct one-click download.</p>
+            <button
+              type="button"
+              class="dl-v2-featured-btn"
+              data-trigger-download="main_${escapeHtml(detectedKey)}"
+              data-dl-url="${escapeHtml(featuredUrl)}"
+              data-dl-filename="${escapeHtml(featuredFile)}"
+            >
+              <div class="dl-v2-bar"></div>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+              <span>Download for ${escapeHtml(featuredMeta.label)}</span>
+            </button>
           </div>
-          <span class="dl-count-pill tabular-num">${availableCount} / ${platformOrder.length} Live</span>
+        </section>
+
+        <div class="dl-v2-others-label">
+          <h2>More Platforms</h2>
         </div>
 
-        <div class="dl-table-head" aria-hidden="true">
-          <span>Application</span>
-          <span>Package File</span>
-          <span>Size</span>
-          <span>Format</span>
-          <span style="text-align:right;">Download</span>
-        </div>
-
-        <div class="dl-apps-list">
-          ${platformOrder
-            .map(({ key, icon, category, shortOs, arch, installSteps }) => {
+        <section class="dl-v2-small-grid">
+          ${otherKeys
+            .map((key) => {
+              const meta = DL_V2_PLATFORMS[key];
               const p = platforms[key] || {};
-              const ready = isPlatformDownloadReady(p);
-              const isRecommended = visitorOs === key;
-              const taskKey = `main_${key}`;
-              const task = state.downloadTasks[taskKey];
-              const appTitle = p.appName || `Anime Universe for ${key.toUpperCase()}`;
-
+              const size = p.fileSize || meta.defaultSize;
               return `
-                <article class="dl-app-row ${isRecommended ? 'recommended' : ''}">
-                  <div class="dl-app-main">
-                    <div class="dl-cell-app">
-                      <div class="platform-emblem ${key}">${icon}</div>
-                      <div class="dl-app-identity">
-                        <div class="dl-app-title-row">
-                          <h3 class="dl-app-name">${escapeHtml(appTitle)}</h3>
-                          ${isRecommended ? `<span class="recommended-ribbon">This Device</span>` : ''}
-                        </div>
-                        <div class="dl-app-sub">
-                          <span>${escapeHtml(category)}</span>
-                          <span class="dl-dot">•</span>
-                          <span>${escapeHtml(shortOs)}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="dl-specs-grid">
-                      <div class="dl-spec-cell">
-                        <span class="dl-spec-label">File</span>
-                        <span class="dl-spec-val dl-spec-file" title="${escapeHtml(p.fileName || '')}">${escapeHtml(p.fileName || '—')}</span>
-                      </div>
-                      <div class="dl-spec-cell">
-                        <span class="dl-spec-label">Size</span>
-                        <span class="dl-spec-val tabular-num">${escapeHtml(p.fileSize || '—')}</span>
-                      </div>
-                      <div class="dl-spec-cell">
-                        <span class="dl-spec-label">Format</span>
-                        <span class="dl-spec-val">${escapeHtml(p.packageType || 'Native')}</span>
-                      </div>
-                    </div>
-
-                    <div class="dl-cell-action">
-                      ${
-                        ready
-                          ? `
-                            <button
-                              class="${isRecommended ? 'btn-primary' : 'dl-row-btn'}"
-                              data-trigger-download="${taskKey}"
-                              data-dl-url="${escapeHtml(p.downloadUrl)}"
-                              data-dl-filename="${escapeHtml(p.fileName || '')}"
-                              ${task?.active ? 'disabled' : ''}
-                            >
-                              <span class="dl-btn-icon">${SVG_ICONS.download}</span>
-                              <span>${task?.active ? 'Starting...' : 'Download'}</span>
-                            </button>
-                          `
-                          : `
-                            <div class="btn-coming-soon">
-                              <span class="dl-btn-icon">${SVG_ICONS.clock}</span>
-                              <span>Coming Soon</span>
-                            </div>
-                          `
-                      }
-                    </div>
+                <section class="dl-v2-small-card" data-os="${escapeHtml(meta.label)}">
+                  <div class="dl-v2-small-inner">
+                    <div class="dl-v2-small-badge">${meta.badge}</div>
+                    <div class="dl-v2-small-name">${escapeHtml(meta.label)}</div>
+                    <div class="dl-v2-small-size">${escapeHtml(size)}</div>
+                    <button
+                      type="button"
+                      class="dl-v2-small-btn"
+                      data-trigger-download="main_${escapeHtml(key)}"
+                      data-dl-url="${escapeHtml(p.downloadUrl || '')}"
+                      data-dl-filename="${escapeHtml(p.fileName || '')}"
+                    >
+                      <div class="dl-v2-bar"></div>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+                      <span>Download</span>
+                    </button>
                   </div>
-
-                  ${renderProgressHtml(task)}
-
-                  <details class="dl-steps-details">
-                    <summary class="dl-steps-summary">
-                      <span>Install guide · ${escapeHtml(arch)}</span>
-                      <span class="dl-steps-chevron" aria-hidden="true">▾</span>
-                    </summary>
-                    <ol class="dl-steps-list">
-                      ${installSteps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}
-                    </ol>
-                  </details>
-                </article>
+                </section>
               `;
             })
             .join('')}
-        </div>
-      </section>
-
-      <section class="dl-footer-grid">
-        <div class="dl-info-card">
-          <div class="dl-info-title">Direct Download Notice</div>
-          <p class="dl-info-text">
-            Installers currently download directly via our Google Drive mirror without redirecting to Drive pages. If a mobile browser or OS prompts you to confirm an unknown publisher, open the row's install guide above.
-          </p>
-        </div>
-        <div class="dl-info-card">
-          <div class="dl-info-title">Unified Cloud Sync</div>
-          <p class="dl-info-text">
-            Sign in with the same account on Android, Windows, macOS, Linux, or Web to keep your watchlist, episode progress, ratings, and notifications automatically in sync.
-          </p>
-        </div>
-      </section>
+        </section>
+      </div>
     </div>
   `;
 }
@@ -21624,7 +21521,7 @@ function renderApp() {
       </aside>
 
       <!-- Main Content Stage -->
-      <main class="universe-stage ${state.tab === 'feed' ? 'is-feed-stage' : state.tab === 'taste' ? 'is-taste-stage' : ''}">
+      <main class="universe-stage ${state.tab === 'feed' ? 'is-feed-stage' : state.tab === 'taste' ? 'is-taste-stage' : state.tab === 'downloads' ? 'is-downloads-stage' : ''}">
         ${screenHtml}
       </main>
 
@@ -25793,7 +25690,7 @@ function bindAppEvents() {
       const taskKey = btn.getAttribute('data-trigger-download');
       const dlUrl = btn.getAttribute('data-dl-url');
       const dlFile = btn.getAttribute('data-dl-filename');
-      startPlatformDownload(taskKey, dlUrl, dlFile);
+      startPlatformDownload(taskKey, dlUrl, dlFile, btn);
     };
   });
 
@@ -27775,26 +27672,35 @@ const NativeNotificationBridge = {
     const invoke = this.getTauriInvoke();
     if (invoke) {
       try {
-        await invoke('send_native_notification', { title: cleanTitle, body: cleanBody });
-        return true;
-      } catch (_) {}
-
-      try {
-        const numericId = Math.floor(Math.random() * 899999 + 100000);
-        await invoke('plugin:notification|notify', {
-          options: {
-            id: numericId,
-            title: cleanTitle,
-            body: cleanBody
-          }
+        await invoke('send_native_notification', {
+          title: cleanTitle,
+          body: cleanBody,
+          notifId: String(data?.notificationId || ''),
+          explicitTest: Boolean(data?.explicitTest)
         });
         return true;
       } catch (_) {}
+
+      if (data?.explicitTest) {
+        try {
+          const numericId = Math.floor(Math.random() * 899999 + 100000);
+          await invoke('plugin:notification|notify', {
+            options: {
+              id: numericId,
+              title: cleanTitle,
+              body: cleanBody
+            }
+          });
+          return true;
+        } catch (_) {}
+      }
+      return false;
     }
 
     // 3) Web Service Worker / Browser Notification API (outside Tauri)
     if (!isTauriAppEnvironment() && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       try {
+        const tagKey = data?.notificationId ? `au-notif-${data.notificationId}` : 'au-notif';
         if (navigator.serviceWorker && navigator.serviceWorker.ready) {
           const reg = await navigator.serviceWorker.ready;
           if (reg && typeof reg.showNotification === 'function') {
@@ -27802,14 +27708,14 @@ const NativeNotificationBridge = {
               body: cleanBody,
               icon: '/icon-192.png',
               badge: '/icon-192.png',
-              tag: data.notificationId ? `au-notif-${data.notificationId}` : 'au-notif',
-              renotify: true,
+              tag: tagKey,
+              renotify: Boolean(data?.explicitTest),
               data
             });
             return true;
           }
         }
-        new Notification(cleanTitle, { body: cleanBody, icon: '/icon-192.png' });
+        new Notification(cleanTitle, { body: cleanBody, icon: '/icon-192.png', tag: tagKey });
         return true;
       } catch (_) {}
     }
@@ -27892,10 +27798,30 @@ const NativeNotificationBridge = {
     return false;
   },
 
+  _isRecentContentDuplicate(title, body) {
+    const now = Date.now();
+    if (!this._recentContentAlerts) this._recentContentAlerts = new Map();
+    for (const [k, ts] of this._recentContentAlerts.entries()) {
+      if (now - ts >= 20000) this._recentContentAlerts.delete(k);
+    }
+    const key = `${String(title || '').trim().toLowerCase()}\n${String(body || '').trim().toLowerCase()}`;
+    if (!key.trim()) return false;
+    if (this._recentContentAlerts.has(key)) return true;
+    this._recentContentAlerts.set(key, now);
+    return false;
+  },
+
   async dispatchAlert(payload) {
     if (!this.isCategoryEnabled(payload?.type)) return;
     const nid = String(payload?.id || '').trim();
     if (!payload?.forceShow && nid && this.hasSeenPersistent(nid)) return;
+    if (!payload?.forceShow && !payload?.explicitTest && this._isRecentContentDuplicate(payload?.title, payload?.body)) {
+      if (nid) {
+        this.markSeenPersistent(nid);
+        this.markSeenInNative([nid]);
+      }
+      return;
+    }
     if (nid) {
       this.markSeenPersistent(nid);
     }
@@ -27927,8 +27853,11 @@ const NativeNotificationBridge = {
 
     // 3. App is minimized, unfocused, hidden, or backgrounded:
     //    Send native OS notification (skip in-app banner clutter while unfocused).
+    //    Note: do NOT pre-mark seen in native BEFORE send_native_notification because
+    //    Rust atomically claims + writes `nid` itself; passing `nid` prevents races.
     const delivered = await this.sendOsNotificationBar(payload.title, payload.body, {
       notificationId: nid,
+      explicitTest: Boolean(payload?.explicitTest),
       type: payload.type || 'message',
       targetScreen: payload.targetScreen || '',
       messageId: payload.messageId || null,
@@ -28139,9 +28068,14 @@ const NotificationRealtimeManager = {
 
           if (data.table === 'notifications') {
             if (evType === 'INSERT' && rec && rec.user_id === uid) {
-              // Skip if this row is a bridge mirror of a user_notifications community tag/reply
+              // Skip if this row is a bridge mirror of a user_notifications community tag/reply,
+              // and record both IDs in native storage so the desktop poller never re-notifies it.
               const bridgedLegId = extractLegacyNotificationId(rec);
               if (isLegacyBridgedModernRow(rec) || (bridgedLegId && NativeNotificationBridge.knownUnreadIds.has(bridgedLegId))) {
+                const aliasIds = [String(rec.id || '').trim(), bridgedLegId].filter(Boolean);
+                if (aliasIds.length > 0) {
+                  NativeNotificationBridge.markSeenInNative(aliasIds);
+                }
                 return;
               }
               const normalized = normalizeModernNotificationRow(rec);

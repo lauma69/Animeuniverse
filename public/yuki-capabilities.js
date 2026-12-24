@@ -33,6 +33,7 @@ const YUKI_CAP_ICONS = {
   clock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg>`,
   unlink: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13.5a4.5 4.5 0 0 0 6.4 0l2.6-2.6a4.5 4.5 0 0 0-6.4-6.4L11.5 5.6"/><path d="M14 10.5a4.5 4.5 0 0 0-6.4 0L5 13.1a4.5 4.5 0 0 0 6.4 6.4l1.1-1.1"/></svg>`,
   search: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/></svg>`,
+  refresh: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`,
   cloud: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7.4 18h9.3a3.8 3.8 0 0 0 .6-7.6A5.4 5.4 0 0 0 6.9 9.6 4.2 4.2 0 0 0 7.4 18Z"/></svg>`
 };
 
@@ -330,13 +331,35 @@ export function renderYukiCapabilitiesOverlayHtml(languagePresets = []) {
         <section class="yuki-cap-panel" id="yuki-cap-panel-discord" role="tabpanel">
           <div class="yuki-cap-disc-head">
             <h3>Discord integration</h3>
-            <span class="yuki-cap-status-pill" id="yuki-cap-disc-status">Checking…</span>
+            <div class="yuki-cap-disc-head-right">
+              <span class="yuki-cap-status-pill" id="yuki-cap-disc-status">Checking…</span>
+              <button type="button" class="yuki-cap-refresh-btn" id="yuki-cap-disc-refresh" title="Refresh Discord status" aria-label="Refresh Discord status">
+                ${YUKI_CAP_ICONS.refresh}
+              </button>
+            </div>
           </div>
 
           <div class="yuki-cap-banner" id="yuki-cap-disc-banner" hidden></div>
 
+          <!-- Checking status (prevents "Not connected" flash while verifying) -->
+          <div class="yuki-cap-disc-state" id="yuki-cap-disc-loading">
+            <div class="yuki-cap-card yuki-cap-loading-card">
+              <span class="yuki-cap-spinner" aria-hidden="true"></span>
+              <span>Checking your Discord connection…</span>
+            </div>
+          </div>
+
+          <!-- Resume active OTP shortcut (shown when server already has an unexpired code) -->
+          <div class="yuki-cap-resume-card" id="yuki-cap-resume-card" hidden>
+            <div class="yuki-cap-resume-text">
+              <strong id="yuki-cap-resume-title">Verification code active</strong>
+              <span id="yuki-cap-resume-sub">Already received your 6-digit Discord DM?</span>
+            </div>
+            <button type="button" class="yuki-cap-chip-btn is-accent" id="yuki-cap-resume-btn">Enter code</button>
+          </div>
+
           <!-- Not connected -->
-          <div class="yuki-cap-disc-state is-on" id="yuki-cap-disc-off">
+          <div class="yuki-cap-disc-state" id="yuki-cap-disc-off">
             <div class="yuki-cap-card">
               <div class="yuki-cap-connect-head">
                 <span class="yuki-cap-ico-box" aria-hidden="true">${YUKI_CAP_ICONS.discord}</span>
@@ -409,14 +432,26 @@ export function renderYukiCapabilitiesOverlayHtml(languagePresets = []) {
               <h2 class="yuki-cap-cstep-title">Find your Discord account</h2>
               <p class="yuki-cap-cstep-sub">Search your username in shared servers — or paste your numeric Discord User ID (15–22 digits). Yuki will DM you a 6-digit code.</p>
 
-              <div class="yuki-cap-search-wrap">
-                ${YUKI_CAP_ICONS.search}
-                <input class="yuki-cap-search-input" id="yuki-cap-disc-search" type="text" placeholder="Discord username or User ID" autocomplete="off" spellcheck="false" />
+              <div class="yuki-cap-search-form">
+                <div class="yuki-cap-search-wrap">
+                  ${YUKI_CAP_ICONS.search}
+                  <input class="yuki-cap-search-input" id="yuki-cap-disc-search" type="text" placeholder="Username, display name, or User ID" autocomplete="off" spellcheck="false" />
+                </div>
+                <button type="button" class="yuki-cap-search-go" id="yuki-cap-disc-search-btn">Search</button>
               </div>
 
               <div class="yuki-cap-acc-results" id="yuki-cap-disc-results">
-                <div class="yuki-cap-empty-res">Type at least 2 characters to search shared servers, or enter your numeric Discord User ID.</div>
+                <div class="yuki-cap-empty-res">Type at least 2 characters to search shared servers, or paste your numeric Discord User ID.</div>
               </div>
+
+              <details class="yuki-cap-id-help">
+                <summary>Can’t find your account? How to copy your Discord User ID</summary>
+                <ol>
+                  <li>In Discord, open <b>Settings → Advanced</b> and turn on <b>Developer Mode</b>.</li>
+                  <li>Go to your profile (mobile: tap your avatar bottom-right · desktop: click your avatar bottom-left).</li>
+                  <li>Tap <b>Copy User ID</b> (15–22 digits) and paste it into the box above.</li>
+                </ol>
+              </details>
             </div>
 
             <div class="yuki-cap-cstep" id="yuki-cap-step-otp" hidden>
@@ -589,11 +624,17 @@ export function createYukiCapabilitiesController(root, deps) {
   const limitNote = root.querySelector('#yuki-cap-limit-note');
 
   const discStatus = root.querySelector('#yuki-cap-disc-status');
+  const discRefreshBtn = root.querySelector('#yuki-cap-disc-refresh');
   const discBanner = root.querySelector('#yuki-cap-disc-banner');
+  const discLoading = root.querySelector('#yuki-cap-disc-loading');
   const discOff = root.querySelector('#yuki-cap-disc-off');
   const discOn = root.querySelector('#yuki-cap-disc-on');
   const discConnect = root.querySelector('#yuki-cap-disc-connect');
   const discManage = root.querySelector('#yuki-cap-disc-manage');
+  const resumeCard = root.querySelector('#yuki-cap-resume-card');
+  const resumeTitle = root.querySelector('#yuki-cap-resume-title');
+  const resumeSub = root.querySelector('#yuki-cap-resume-sub');
+  const resumeBtn = root.querySelector('#yuki-cap-resume-btn');
   const discAvatar = root.querySelector('#yuki-cap-disc-avatar');
   const discName = root.querySelector('#yuki-cap-disc-name');
   const discSub = root.querySelector('#yuki-cap-disc-sub');
@@ -615,6 +656,7 @@ export function createYukiCapabilitiesController(root, deps) {
   const stepSearch = root.querySelector('#yuki-cap-step-search');
   const stepOtp = root.querySelector('#yuki-cap-step-otp');
   const discSearch = root.querySelector('#yuki-cap-disc-search');
+  const discSearchBtn = root.querySelector('#yuki-cap-disc-search-btn');
   const discResults = root.querySelector('#yuki-cap-disc-results');
   const selAvatar = root.querySelector('#yuki-cap-sel-avatar');
   const selName = root.querySelector('#yuki-cap-sel-name');
@@ -637,12 +679,52 @@ export function createYukiCapabilitiesController(root, deps) {
   let topicOpen = false;
   let discView = 'root'; // root | connect | manage
   let pendingAccount = null;
+  let pendingVerification = null;
   let searchResults = [];
   let searchTimer = null;
   let searchSeq = 0;
   let statusLoadedFor = '';
+  let statusInFlight = false;
+  let statusLastOkAt = 0;
+  let statusLastError = '';
   let busy = false;
   let bannerTimer = null;
+  let resendTimer = null;
+  let resendUntilMs = 0;
+
+  function updateResendCountdown() {
+    if (!resendBtn) return;
+    const rem = Math.max(0, Math.ceil((resendUntilMs - Date.now()) / 1000));
+    if (rem > 0) {
+      resendBtn.disabled = true;
+      resendBtn.textContent = `Resend in ${rem}s`;
+    } else {
+      if (resendTimer) {
+        clearInterval(resendTimer);
+        resendTimer = null;
+      }
+      resendBtn.disabled = busy;
+      resendBtn.textContent = 'Resend code';
+    }
+  }
+
+  function startResendCooldown(seconds = 30) {
+    const safeSec = Math.max(1, Math.floor(Number(seconds) || 0));
+    resendUntilMs = Date.now() + safeSec * 1000;
+    if (resendTimer) clearInterval(resendTimer);
+    updateResendCountdown();
+    resendTimer = setInterval(updateResendCountdown, 500);
+  }
+
+  function extractDiscordId(raw) {
+    const m = String(raw || '').match(/\b(\d{15,22})\b/);
+    return m ? m[1] : '';
+  }
+
+  function isPendingValid() {
+    if (!pendingVerification?.expires_at) return false;
+    return Date.parse(String(pendingVerification.expires_at)) > Date.now();
+  }
 
   function showBanner(msg, kind = 'error') {
     if (!discBanner) return;
@@ -761,20 +843,44 @@ export function createYukiCapabilitiesController(root, deps) {
     const df = deps.getDiscordFlow();
     const linked = Boolean(df.linked && df.link);
     const signedIn = Boolean(deps.getSession()?.accessToken);
+    const isInitialCheck = signedIn && df.linked === null && statusInFlight;
+    const isUnknownError = signedIn && df.linked === null && !statusInFlight && Boolean(statusLastError);
 
     if (discStatus) {
       discStatus.classList.toggle('is-connected', linked);
+      discStatus.classList.toggle('is-error', isUnknownError);
       discStatus.textContent = !signedIn
         ? 'Sign in required'
-        : df.linked === null
+        : isInitialCheck
         ? 'Checking…'
+        : isUnknownError
+        ? 'Check failed'
         : linked
         ? 'Connected'
-        : 'Not connected';
+        : df.linked === false
+        ? 'Not connected'
+        : 'Checking…';
+    }
+
+    if (discRefreshBtn) {
+      discRefreshBtn.disabled = statusInFlight || !signedIn;
+      discRefreshBtn.classList.toggle('is-spinning', statusInFlight);
+    }
+
+    if (discLoading) discLoading.classList.toggle('is-on', discView === 'root' && isInitialCheck);
+
+    if (resumeCard) {
+      const showResume = !linked && isPendingValid() && (discView === 'root' || (discView === 'connect' && stepSearch && !stepSearch.hidden));
+      resumeCard.hidden = !showResume;
+      if (showResume) {
+        const who = pendingVerification.discord_display_name || pendingVerification.discord_username || 'your Discord';
+        if (resumeTitle) resumeTitle.textContent = `Code active for ${who}`;
+        if (resumeSub) resumeSub.textContent = 'Already got the 6-digit DM? Enter it directly.';
+      }
     }
 
     if (discView === 'root') {
-      discOff.classList.toggle('is-on', !linked);
+      discOff.classList.toggle('is-on', !linked && !isInitialCheck);
       discOn.classList.toggle('is-on', linked);
       discConnect.classList.remove('is-open');
       discManage.classList.remove('is-open');
@@ -790,7 +896,7 @@ export function createYukiCapabilitiesController(root, deps) {
       discManage.classList.add('is-open');
     } else {
       discView = 'root';
-      discOff.classList.toggle('is-on', !linked);
+      discOff.classList.toggle('is-on', !linked && !isInitialCheck);
       discOn.classList.toggle('is-on', linked);
       discConnect.classList.remove('is-open');
       discManage.classList.remove('is-open');
@@ -825,26 +931,58 @@ export function createYukiCapabilitiesController(root, deps) {
     const session = deps.getSession();
     const uid = session?.userId || '';
     if (!session?.accessToken) {
-      showBanner('Sign in to Anime Universe to connect or manage Discord.', 'info');
+      if (isOpen && activeCap === 'discord') {
+        showBanner('Sign in to Anime Universe to connect or manage Discord.', 'info');
+      }
       syncDiscordDom();
       return;
     }
-    if (!force && statusLoadedFor === uid && deps.getDiscordFlow().linked !== null) {
+    if (statusInFlight) return;
+    const isFresh =
+      statusLoadedFor === uid &&
+      deps.getDiscordFlow().linked !== null &&
+      Date.now() - statusLastOkAt < 15_000;
+    if (!force && isFresh) {
       syncDiscordDom();
       return;
     }
+
+    statusInFlight = true;
+    statusLastError = '';
+    if (isOpen && activeCap === 'discord') syncDiscordDom();
+
+    let res;
+    try {
+      res = await deps.callDiscordLink({ action: 'status' });
+    } finally {
+      statusInFlight = false;
+    }
+
+    if (!res?.ok) {
+      statusLastError = res?.error || 'Could not load Discord connection status.';
+      // Never wipe a previously verified connected state on a transient failure
+      if (isOpen && activeCap === 'discord') {
+        showBanner(`${statusLastError} Tap the refresh icon to retry.`, 'error');
+      }
+      syncDiscordDom();
+      return;
+    }
+
     statusLoadedFor = uid;
-    const res = await deps.callDiscordLink({ action: 'status' });
-    if (!res.ok) {
-      showBanner(res.error || 'Could not load Discord connection status.', 'error');
-      syncDiscordDom();
-      return;
-    }
+    statusLastOkAt = Date.now();
+    statusLastError = '';
+
     const df = deps.getDiscordFlow();
     df.statusCheckedForUserId = uid;
     df.botConfigured = res.bot_configured !== false;
     df.linked = Boolean(res.linked);
     df.link = res.link || null;
+    pendingVerification = res.pending_verification || null;
+
+    if (df.linked) {
+      deps.onDiscordLinked?.(df.link);
+      pendingVerification = null;
+    }
 
     const patch = {};
     if (typeof res.finished_reminder_enabled === 'boolean') patch.finished_reminder_enabled = res.finished_reminder_enabled;
@@ -853,10 +991,12 @@ export function createYukiCapabilitiesController(root, deps) {
     if (typeof res.finished_reminder_minute === 'number') patch.finished_reminder_minute = res.finished_reminder_minute;
     if (Object.keys(patch).length) deps.mergeLocalSettings(patch);
 
-    if (!df.botConfigured && !df.linked) {
-      showBanner('Yuki’s Discord bot token is not configured on the server yet.', 'info');
-    } else {
-      showBanner('');
+    if (isOpen && activeCap === 'discord') {
+      if (!df.botConfigured && !df.linked) {
+        showBanner('Yuki’s Discord bot token is not configured on the server yet.', 'info');
+      } else if (discBanner?.classList.contains('is-error') || discBanner?.classList.contains('is-info')) {
+        showBanner('');
+      }
     }
     syncDiscordDom();
   }
@@ -883,7 +1023,10 @@ export function createYukiCapabilitiesController(root, deps) {
       if (ovBody) ovBody.scrollTop = 0;
     }
     if (cap === 'settings') syncSettingsControls();
-    if (cap === 'discord') refreshDiscordStatus(false);
+    if (cap === 'discord') {
+      syncDiscordDom();
+      refreshDiscordStatus(deps.getDiscordFlow().linked === null);
+    }
   }
 
   function closeOverlay() {
@@ -967,10 +1110,33 @@ export function createYukiCapabilitiesController(root, deps) {
       </button>`;
   }
 
+  function openOtpStepFromPending(pv) {
+    if (!pv) return;
+    const finalName = pv.discord_display_name || pv.discord_username || 'Your Discord account';
+    const finalUser = pv.discord_username || '';
+    const fullLabel = finalUser ? `${finalName} (@${finalUser})` : finalName;
+    if (selAvatar) {
+      selAvatar.style.background = capGradientFor(finalUser || finalName);
+      selAvatar.innerHTML = capAvatarInnerHtml(finalName, null);
+    }
+    if (selName) selName.textContent = fullLabel;
+    if (otpTarget) otpTarget.textContent = fullLabel;
+    discView = 'connect';
+    resetOtp();
+    showConnectStep('otp');
+    syncDiscordDom();
+    if (Number(pv.retry_after_seconds) > 0) {
+      startResendCooldown(Number(pv.retry_after_seconds));
+    } else {
+      updateResendCountdown();
+    }
+    setTimeout(() => otpInputs[0]?.focus(), 60);
+  }
+
   async function runMemberSearch(rawQuery) {
     const q = String(rawQuery || '').trim();
-    const directId = q.replace(/[<@!>\s]/g, '');
-    if (/^\d{15,22}$/.test(directId)) {
+    const directId = extractDiscordId(q);
+    if (directId) {
       searchResults = [];
       renderDirectIdRow(directId);
       return;
@@ -983,29 +1149,35 @@ export function createYukiCapabilitiesController(root, deps) {
     }
     const mySeq = ++searchSeq;
     discResults.innerHTML = `<div class="yuki-cap-empty-res">Searching shared servers…</div>`;
-    const res = await deps.callDiscordLink({ action: 'search_member', query: clean });
+    if (discSearchBtn) discSearchBtn.disabled = true;
+    let res;
+    try {
+      res = await deps.callDiscordLink({ action: 'search_member', query: clean });
+    } finally {
+      if (discSearchBtn) discSearchBtn.disabled = false;
+    }
     if (mySeq !== searchSeq) return;
-    if (!res.ok) {
-      discResults.innerHTML = `<div class="yuki-cap-empty-res is-err">${capEscape(res.error || 'Could not search Discord right now.')}</div>`;
+    if (!res?.ok) {
+      discResults.innerHTML = `<div class="yuki-cap-empty-res is-err">${capEscape(res?.error || 'Could not search Discord right now.')}</div>`;
       return;
     }
     const members = Array.isArray(res.members) ? res.members : [];
     searchResults = members;
     if (!members.length) {
       const note = res.note ? ` ${res.note}` : '';
-      discResults.innerHTML = `<div class="yuki-cap-empty-res">No members matched “${capEscape(clean)}”.${capEscape(note)} Try your exact username or paste your numeric Discord User ID.</div>`;
+      discResults.innerHTML = `<div class="yuki-cap-empty-res">No members matched “${capEscape(clean)}”.${capEscape(note)}</div>`;
       return;
     }
     discResults.innerHTML = members
       .map((m, idx) => {
         const display = m.display_name || m.username || 'Discord User';
-        const tag = m.username ? `@${m.username}` : m.id;
+        const tagParts = [m.username ? `@${m.username}` : m.id, m.guild_name || ''].filter(Boolean);
         return `
           <button type="button" class="yuki-cap-acc-row" data-member-idx="${idx}">
             <span class="yuki-cap-acc-mini" style="background:${capGradientFor(m.id || display)}">${capAvatarInnerHtml(display, m.avatar_url)}</span>
             <span class="yuki-cap-acc-row-meta">
               <span class="yuki-cap-acc-row-name">${capEscape(display)}</span>
-              <span class="yuki-cap-acc-row-tag">${capEscape(tag)}</span>
+              <span class="yuki-cap-acc-row-tag">${capEscape(tagParts.join(' · '))}</span>
             </span>
             <span class="yuki-cap-acc-row-go">Select</span>
           </button>`;
@@ -1029,15 +1201,31 @@ export function createYukiCapabilitiesController(root, deps) {
       if (discResults) {
         discResults.querySelectorAll('button').forEach((b) => { b.disabled = false; });
       }
+      updateResendCountdown();
     }
-    if (!res.ok) {
-      const msg = res.code === 'DMS_CLOSED'
+    if (!res?.ok) {
+      if (res?.code === 'RATE_LIMITED') {
+        const waitSec = Number(res.retryAfter || res.data?.retry_after_seconds || 30);
+        if (waitSec > 0 && waitSec <= 120) startResendCooldown(waitSec);
+        showBanner(res.error || `Please wait ${waitSec}s before requesting another code.`, 'info');
+        if (isPendingValid()) {
+          openOtpStepFromPending(pendingVerification);
+        }
+        return;
+      }
+      if (res?.code === 'DISCORD_ALREADY_LINKED') {
+        showBanner(res.error || 'That Discord account is already linked.', 'error');
+        refreshDiscordStatus(true);
+        return;
+      }
+      const msg = res?.code === 'DMS_CLOSED'
         ? 'Your Discord DMs are closed. Enable “Allow direct messages from server members” in Discord privacy settings, then try again.'
-        : res.error || 'Could not send the verification DM.';
+        : res?.error || 'Could not send the verification DM.';
       showBanner(msg, 'error');
       return;
     }
     const pv = res.pending_verification || {};
+    pendingVerification = pv;
     const finalName = pv.discord_display_name || acc.display_name || pv.discord_username || label;
     const finalUser = pv.discord_username || acc.username || '';
     pendingAccount = {
@@ -1055,9 +1243,19 @@ export function createYukiCapabilitiesController(root, deps) {
     if (otpTarget) otpTarget.textContent = fullLabel;
     resetOtp();
     showConnectStep('otp');
+    syncDiscordDom();
+    startResendCooldown(Number(pv.retry_after_seconds || 30));
     setTimeout(() => otpInputs[0]?.focus(), 60);
     showBanner('6-digit code sent to your Discord DMs.', 'ok');
   }
+
+  discRefreshBtn?.addEventListener('click', () => refreshDiscordStatus(true));
+  resumeBtn?.addEventListener('click', () => {
+    if (isPendingValid()) {
+      showBanner('');
+      openOtpStepFromPending(pendingVerification);
+    }
+  });
 
   connectBtn?.addEventListener('click', () => {
     if (!deps.getSession()?.accessToken) {
@@ -1084,7 +1282,18 @@ export function createYukiCapabilitiesController(root, deps) {
 
   discSearch?.addEventListener('input', () => {
     if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => runMemberSearch(discSearch.value), 260);
+    searchTimer = setTimeout(() => runMemberSearch(discSearch.value), 450);
+  });
+  discSearch?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (searchTimer) clearTimeout(searchTimer);
+      runMemberSearch(discSearch.value);
+    }
+  });
+  discSearchBtn?.addEventListener('click', () => {
+    if (searchTimer) clearTimeout(searchTimer);
+    runMemberSearch(discSearch?.value || '');
   });
 
   discResults?.addEventListener('click', (e) => {
@@ -1102,6 +1311,7 @@ export function createYukiCapabilitiesController(root, deps) {
   changeAcc?.addEventListener('click', () => {
     showBanner('');
     showConnectStep('search');
+    syncDiscordDom();
     setTimeout(() => discSearch?.focus(), 60);
   });
 
@@ -1122,6 +1332,10 @@ export function createYukiCapabilitiesController(root, deps) {
       }
       if (e.key === 'ArrowLeft' && idx > 0) otpInputs[idx - 1].focus();
       if (e.key === 'ArrowRight' && idx < otpInputs.length - 1) otpInputs[idx + 1].focus();
+      if (e.key === 'Enter' && otpInputs.every((i) => i.value.length === 1)) {
+        e.preventDefault();
+        verifyBtn?.click();
+      }
     });
     inp.addEventListener('paste', (e) => {
       e.preventDefault();
@@ -1152,14 +1366,20 @@ export function createYukiCapabilitiesController(root, deps) {
       verifyBtn.textContent = 'Verify & Connect';
       updateVerifyBtn();
     }
-    if (!res.ok || !res.link) {
-      showBanner(res.error || 'Verification failed. Double-check the 6-digit code.', 'error');
+    if (!res?.ok || !res.link) {
+      if (res?.code === 'DISCORD_ALREADY_LINKED') {
+        refreshDiscordStatus(true);
+      }
+      showBanner(res?.error || 'Verification failed. Double-check the 6-digit code.', 'error');
       return;
     }
     const df = deps.getDiscordFlow();
     df.linked = true;
     df.link = res.link;
     df.step = 'idle';
+    pendingVerification = null;
+    statusLoadedFor = deps.getSession()?.userId || '';
+    statusLastOkAt = Date.now();
     discView = 'root';
     showConnectStep('search');
     deps.onDiscordLinked?.(res.link);
@@ -1168,12 +1388,16 @@ export function createYukiCapabilitiesController(root, deps) {
   });
 
   resendBtn?.addEventListener('click', async () => {
-    if (!pendingAccount?.id || busy) return;
+    if (busy || Date.now() < resendUntilMs) return;
+    if (!pendingAccount?.id) {
+      showBanner('Select your Discord account again to request a new code.', 'info');
+      showConnectStep('search');
+      syncDiscordDom();
+      return;
+    }
     resendBtn.disabled = true;
     resendBtn.textContent = 'Sending…';
     await requestCodeForAccount(pendingAccount);
-    resendBtn.textContent = 'Resend code';
-    setTimeout(() => { resendBtn.disabled = false; }, 1600);
   });
 
   // ── Connected Manage & Unlink ─────────────────────────────────────────────
@@ -1307,6 +1531,7 @@ export function createYukiCapabilitiesController(root, deps) {
     open: (cap = 'info') => setActiveCap(cap, true),
     close: closeOverlay,
     handleBack,
+    refreshStatus: (force = false) => refreshDiscordStatus(force),
     sync: () => {
       syncSettingsControls();
       if (isOpen && activeCap === 'discord') syncDiscordDom();
@@ -1314,6 +1539,7 @@ export function createYukiCapabilitiesController(root, deps) {
     destroy: () => {
       if (searchTimer) clearTimeout(searchTimer);
       if (bannerTimer) clearTimeout(bannerTimer);
+      if (resendTimer) clearInterval(resendTimer);
     }
   };
 }

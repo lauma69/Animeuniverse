@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -11,9 +11,19 @@ use tauri::plugin::PermissionState;
 use tauri_plugin_notification::NotificationExt;
 
 static NOTIF_SESSION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static NOTIF_SEEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static RECENT_OS_NOTIFS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
 
 fn notif_session_lock() -> &'static Mutex<()> {
     NOTIF_SESSION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn notif_seen_lock() -> &'static Mutex<()> {
+    NOTIF_SEEN_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn recent_os_notifs() -> &'static Mutex<HashMap<String, u64>> {
+    RECENT_OS_NOTIFS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
@@ -501,26 +511,138 @@ fn dispatch_os_notification(app: &AppHandle, notif_id: &str, title: &str, body: 
     }
 }
 
-fn read_seen_ids(app: &AppHandle) -> HashSet<String> {
+fn read_seen_ids_ordered_unlocked(app: &AppHandle) -> Vec<String> {
     let Some(path) = seen_file_path(app) else {
-        return HashSet::new();
+        return Vec::new();
     };
     let Ok(raw) = fs::read_to_string(path) else {
-        return HashSet::new();
+        return Vec::new();
     };
-    serde_json::from_str::<Vec<String>>(&raw)
-        .map(|v| v.into_iter().collect())
-        .unwrap_or_default()
+    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
 }
 
-fn write_seen_ids(app: &AppHandle, ids: &HashSet<String>) {
+fn write_seen_ids_ordered_unlocked(app: &AppHandle, ordered: &[String]) {
     let Some(path) = seen_file_path(app) else {
         return;
     };
-    let trimmed: Vec<String> = ids.iter().take(400).cloned().collect();
-    if let Ok(json) = serde_json::to_string(&trimmed) {
+    let mut deduped: Vec<String> = Vec::with_capacity(ordered.len().min(400));
+    let mut seen_check: HashSet<String> = HashSet::new();
+    // Preserve the most recent 400 IDs instead of dropping random HashSet entries.
+    for id in ordered.iter().rev() {
+        let clean = id.trim();
+        if clean.is_empty() || !seen_check.insert(clean.to_string()) {
+            continue;
+        }
+        deduped.push(clean.to_string());
+        if deduped.len() >= 400 {
+            break;
+        }
+    }
+    deduped.reverse();
+    if let Ok(json) = serde_json::to_string(&deduped) {
         let _ = fs::write(path, json);
     }
+}
+
+fn mark_seen_ids_atomic(app: &AppHandle, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let _guard = notif_seen_lock().lock().ok();
+    let mut ordered = read_seen_ids_ordered_unlocked(app);
+    let mut changed = false;
+    for raw in ids {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !ordered.iter().any(|x| x == clean) {
+            ordered.push(clean.to_string());
+            changed = true;
+        }
+    }
+    if changed {
+        write_seen_ids_ordered_unlocked(app, &ordered);
+    }
+}
+
+fn content_dedupe_key(title: &str, body: &str) -> String {
+    let t = title.trim().to_ascii_lowercase();
+    let b = body.trim().to_ascii_lowercase();
+    format!("{t}\n{b}")
+}
+
+fn try_claim_os_notification(
+    app: &AppHandle,
+    ids: &[String],
+    title: &str,
+    body: &str,
+    skip_content_dedupe: bool,
+) -> bool {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let _guard = notif_seen_lock().lock().ok();
+    let mut ordered = read_seen_ids_ordered_unlocked(app);
+    let clean_ids: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if clean_ids.iter().any(|id| ordered.iter().any(|x| x == id)) {
+        // Ensure any alias ID (e.g. modern bridged ID alongside legacy ID) is also recorded.
+        let mut changed = false;
+        for id in &clean_ids {
+            if !ordered.iter().any(|x| x == id) {
+                ordered.push(id.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            write_seen_ids_ordered_unlocked(app, &ordered);
+        }
+        return false;
+    }
+
+    if !skip_content_dedupe {
+        if let Ok(mut recent) = recent_os_notifs().lock() {
+            recent.retain(|_, ts| now_ms.saturating_sub(*ts) < 20_000);
+            let key = content_dedupe_key(title, body);
+            if recent.contains_key(&key) {
+                let mut changed = false;
+                for id in &clean_ids {
+                    if !ordered.iter().any(|x| x == id) {
+                        ordered.push(id.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    write_seen_ids_ordered_unlocked(app, &ordered);
+                }
+                return false;
+            }
+            recent.insert(key, now_ms);
+        }
+    }
+
+    if !clean_ids.is_empty() {
+        for id in &clean_ids {
+            if !ordered.iter().any(|x| x == id) {
+                ordered.push(id.clone());
+            }
+        }
+        write_seen_ids_ordered_unlocked(app, &ordered);
+    }
+
+    true
+}
+
+fn read_seen_ids(app: &AppHandle) -> HashSet<String> {
+    let _guard = notif_seen_lock().lock().ok();
+    read_seen_ids_ordered_unlocked(app).into_iter().collect()
 }
 
 #[tauri::command]
@@ -589,14 +711,7 @@ fn mark_seen_notification_ids(app: AppHandle, ids: Vec<String>) -> Result<(), St
     if ids.is_empty() {
         return Ok(());
     }
-    let mut seen = read_seen_ids(&app);
-    for id in ids {
-        let clean = id.trim().to_string();
-        if !clean.is_empty() {
-            seen.insert(clean);
-        }
-    }
-    write_seen_ids(&app, &seen);
+    mark_seen_ids_atomic(&app, &ids);
     Ok(())
 }
 
@@ -764,6 +879,8 @@ async fn send_native_notification(
     app: AppHandle,
     title: String,
     body: String,
+    notif_id: Option<String>,
+    explicit_test: Option<bool>,
 ) -> Result<(), String> {
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -778,14 +895,34 @@ async fn send_native_notification(
         if !prefs.master_enabled {
             return Err("Master notifications are disabled in settings".to_string());
         }
-        let notif_id = format!(
-            "au-local-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        dispatch_os_notification(&app_clone, &notif_id, &title, &body)
+        let is_test = explicit_test.unwrap_or(false);
+        let resolved_id = notif_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "au-local-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                )
+            });
+
+        if !is_test {
+            let claim_ids = if resolved_id.starts_with("au-local-") {
+                Vec::new()
+            } else {
+                vec![resolved_id.clone()]
+            };
+            if !try_claim_os_notification(&app_clone, &claim_ids, &title, &body, false) {
+                return Ok(());
+            }
+        }
+
+        dispatch_os_notification(&app_clone, &resolved_id, &title, &body)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -809,6 +946,49 @@ struct UnifiedNotifRow {
     message_preview: Option<String>,
     #[serde(default)]
     sender_user_id: Option<String>,
+    #[serde(default)]
+    legacy_notification_id: Option<serde_json::Value>,
+    #[serde(default)]
+    dedupe_key: Option<String>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+#[cfg(desktop)]
+fn extract_legacy_id_from_row(row: &UnifiedNotifRow) -> Option<String> {
+    if let Some(val) = &row.legacy_notification_id {
+        let s = match val {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Null => String::new(),
+            other => other.to_string().trim_matches('"').trim().to_string(),
+        };
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(meta) = row.metadata.as_ref().and_then(|v| v.as_object()) {
+        for key in ["legacy_notification_id", "legacy_id"] {
+            if let Some(val) = meta.get(key) {
+                let s = match val {
+                    serde_json::Value::String(s) => s.trim().to_string(),
+                    serde_json::Value::Null => String::new(),
+                    other => other.to_string().trim_matches('"').trim().to_string(),
+                };
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    if let Some(dk) = row.dedupe_key.as_deref() {
+        if let Some(rest) = dk.trim().strip_prefix("legacy:") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(desktop)]
@@ -972,6 +1152,10 @@ fn start_desktop_notification_poller(app: AppHandle) {
             }
 
             let primary_url = format!(
+                "{}/rest/v1/notifications?select=id,title,message,type,sender_user_id,legacy_notification_id,dedupe_key,metadata&user_id=eq.{}&is_read=eq.false&order=created_at.desc&limit=10",
+                cfg.supabase_url, cfg.user_id
+            );
+            let primary_minimal_url = format!(
                 "{}/rest/v1/notifications?select=id,title,message,type,sender_user_id&user_id=eq.{}&is_read=eq.false&order=created_at.desc&limit=10",
                 cfg.supabase_url, cfg.user_id
             );
@@ -1010,6 +1194,21 @@ fn start_desktop_notification_poller(app: AppHandle) {
                         rows = parsed;
                         fetched_primary = true;
                     }
+                } else if r.status().as_u16() == 400 {
+                    if let Ok(r2) = client
+                        .get(&primary_minimal_url)
+                        .header("apikey", &cfg.anon_key)
+                        .header("Authorization", format!("Bearer {}", cfg.access_token))
+                        .send()
+                        .await
+                    {
+                        if r2.status().is_success() {
+                            if let Ok(parsed) = r2.json::<Vec<UnifiedNotifRow>>().await {
+                                rows = parsed;
+                                fetched_primary = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1033,8 +1232,8 @@ fn start_desktop_notification_poller(app: AppHandle) {
                 }
             }
 
-            let mut seen = read_seen_ids(&app);
-            let mut changed = false;
+            let seen = read_seen_ids(&app);
+            let mut newly_seen_ids: Vec<String> = Vec::new();
 
             if !primed && seen.is_empty() {
                 let window_inactive = !is_main_window_active_and_focused(&app);
@@ -1044,6 +1243,12 @@ fn start_desktop_notification_poller(app: AppHandle) {
                             serde_json::Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
+                        let legacy_id = extract_legacy_id_from_row(first);
+                        let canonical_id = legacy_id.clone().unwrap_or_else(|| row_id.clone());
+                        let mut claim_ids = vec![row_id.clone()];
+                        if let Some(ref lid) = legacy_id {
+                            claim_ids.push(lid.clone());
+                        }
                         let ntype = first
                             .notif_type
                             .as_deref()
@@ -1063,7 +1268,9 @@ fn start_desktop_notification_poller(app: AppHandle) {
                                 .map(|s| s.trim())
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or("You have a new notification in Anime Universe.");
-                            let _ = dispatch_os_notification(&app, &row_id, title, body);
+                            if try_claim_os_notification(&app, &claim_ids, title, body, false) {
+                                let _ = dispatch_os_notification(&app, &canonical_id, title, body);
+                            }
                         }
                     }
                 }
@@ -1072,8 +1279,10 @@ fn start_desktop_notification_poller(app: AppHandle) {
                         serde_json::Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    seen.insert(row_id);
-                    changed = true;
+                    newly_seen_ids.push(row_id);
+                    if let Some(lid) = extract_legacy_id_from_row(row) {
+                        newly_seen_ids.push(lid);
+                    }
                 }
                 primed = true;
             } else {
@@ -1083,11 +1292,21 @@ fn start_desktop_notification_poller(app: AppHandle) {
                         serde_json::Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    if seen.contains(&row_id) {
+                    let legacy_id = extract_legacy_id_from_row(row);
+                    let canonical_id = legacy_id.clone().unwrap_or_else(|| row_id.clone());
+                    let mut alias_ids = vec![row_id.clone()];
+                    if let Some(ref lid) = legacy_id {
+                        alias_ids.push(lid.clone());
+                    }
+
+                    if alias_ids.iter().any(|id| seen.contains(id)) {
+                        for id in alias_ids {
+                            if !seen.contains(&id) {
+                                newly_seen_ids.push(id);
+                            }
+                        }
                         continue;
                     }
-                    seen.insert(row_id.clone());
-                    changed = true;
 
                     let ntype = row
                         .notif_type
@@ -1096,6 +1315,7 @@ fn start_desktop_notification_poller(app: AppHandle) {
                         .unwrap_or("message");
 
                     if !category_allowed(&prefs, ntype) {
+                        newly_seen_ids.extend(alias_ids);
                         continue;
                     }
 
@@ -1120,15 +1340,16 @@ fn start_desktop_notification_poller(app: AppHandle) {
                         .unwrap_or("You have a new notification in Anime Universe.");
                     if is_main_window_active_and_focused(&app) {
                         // Never fire an OS toast while the app window is visible, unminimized, and focused.
-                        push_foreground_alert_to_webview(&app, &row_id, title, body, ntype);
-                    } else {
-                        let _ = dispatch_os_notification(&app, &row_id, title, body);
+                        mark_seen_ids_atomic(&app, &alias_ids);
+                        push_foreground_alert_to_webview(&app, &canonical_id, title, body, ntype);
+                    } else if try_claim_os_notification(&app, &alias_ids, title, body, false) {
+                        let _ = dispatch_os_notification(&app, &canonical_id, title, body);
                     }
                 }
             }
 
-            if changed {
-                write_seen_ids(&app, &seen);
+            if !newly_seen_ids.is_empty() {
+                mark_seen_ids_atomic(&app, &newly_seen_ids);
             }
         }
     });

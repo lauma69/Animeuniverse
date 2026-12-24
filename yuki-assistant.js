@@ -15,7 +15,7 @@ import {
   renderYukiCapabilitiesDockHtml,
   renderYukiCapabilitiesOverlayHtml,
   createYukiCapabilitiesController
-} from './yuki-capabilities.js?v=2.99.17';
+} from './yuki-capabilities.js?v=2.99.30';
 
 const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
@@ -3649,10 +3649,12 @@ async function callYukiDiscordLink(payload) {
       }
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.ok) {
+        const retryAfter = Number(data?.retry_after_seconds || res.headers?.get?.('Retry-After') || 0);
         return {
           ok: false,
           status: res.status,
           code: data?.code || 'REQUEST_FAILED',
+          retryAfter: Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : 0,
           error: data?.error || 'Could not reach Discord verification right now.',
           data
         };
@@ -3871,6 +3873,21 @@ async function sendYukiDiscordOtp(discordUserId, displayMeta = null) {
   }
 
   if (!res.ok) {
+    if (res.code === 'RATE_LIMITED') {
+      const waitSec = Number(res.retryAfter || res.data?.retry_after_seconds || 30);
+      df.step = df.selected?.id ? 'awaiting_otp' : 'awaiting_username';
+      pushYukiDiscordBotMessage({
+        idPrefix: 'yuki_disc_wait',
+        text: res.error || `A code was just sent. Wait ${waitSec}s before requesting a new one—or paste the 6-digit code from your Discord DM right here.`,
+        emotion: 'thinking',
+        discordFlowChips: [
+          ...(df.selected?.id ? [{ action: 'resend_otp', label: 'Try Resend' }] : []),
+          { action: 'retry_search', label: 'Try Another Username' },
+          { action: 'cancel', label: 'Cancel' }
+        ]
+      });
+      return;
+    }
     df.step = 'awaiting_username';
     const hint =
       res.code === 'DMS_CLOSED'
@@ -4080,9 +4097,9 @@ async function handleYukiDiscordChatInput(clean) {
     }
 
     if (df.step === 'awaiting_username' || df.step === 'picking_account') {
-      const cleanedId = clean.replace(/[<@!>\s]/g, '');
-      if (/^\d{15,22}$/.test(cleanedId)) {
-        await sendYukiDiscordOtp(cleanedId, null);
+      const idMatch = clean.match(/\b(\d{15,22})\b/);
+      if (idMatch) {
+        await sendYukiDiscordOtp(idMatch[1], null);
         return true;
       }
       const query = clean.replace(/^@+/, '').trim();
@@ -6919,9 +6936,15 @@ function renderYukiMessagesHtml() {
                 <button type="button" class="yuki-discord-btn-decline" data-yuki-discord-decline="${escapeHtml(msg.id)}">No thanks</button>
               </div>`;
           } else if (st === 'linked') {
-            discordInviteFooterHtml = `<div class="yuki-discord-status-note is-done">✓ Discord connected!</div>`;
+            discordInviteFooterHtml =
+              yukiStore.discordFlow?.linked === false
+                ? `<div class="yuki-discord-status-note is-muted">Unlinked — say "Link my Discord" to reconnect.</div>`
+                : `<div class="yuki-discord-status-note is-done">✓ Discord connected!</div>`;
           } else if (st === 'accepted') {
-            discordInviteFooterHtml = `<div class="yuki-discord-status-note is-done">✓ Started linking Discord in chat</div>`;
+            discordInviteFooterHtml =
+              yukiStore.discordFlow?.linked === true
+                ? `<div class="yuki-discord-status-note is-done">✓ Discord connected!</div>`
+                : `<div class="yuki-discord-status-note is-muted">Tap Discord on the side dock to finish linking.</div>`;
           } else if (st === 'declined') {
             discordInviteFooterHtml = `<div class="yuki-discord-status-note is-muted">Dismissed — say "Link my Discord" anytime.</div>`;
           }
@@ -7679,6 +7702,9 @@ export function openYukiModal() {
   if (listEl) listEl.dataset.yukiForcePin = '1';
   attachYukiViewportLock(root, input, listEl);
   syncYukiModalDom();
+  if (yukiStore.bridge?.getSession?.()?.accessToken) {
+    yukiCapabilitiesCtrl?.refreshStatus?.(false);
+  }
 
   root.addEventListener('click', (e) => {
     if (e.target === root) {

@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AnimeUniverse — Download</title>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Sora:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+  *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+
+  :root{
+    --black:#050507;
+    --white:#FFFFFF;
+    --gold-1:#FFF8DC;
+    --gold-2:#F2D47B;
+    --gold-3:#D4AF37;
+    --gold-4:#9E771A;
+    --gold-grad:linear-gradient(135deg, #FFF9E3 0%, #F4D87E 28%, #D4AF37 56%, #9E771A 82%, #6E520C 100%);
+    --gold-btn:linear-gradient(135deg, #FFF7D6 0%, #F1D071 35%, #D4AF37 68%, #A27A1C 100%);
+    --ease:cubic-bezier(.22,1,.36,1);
+  }
+
+  html,body{min-height:100%}
+  body{
+    font-family:'Sora',-apple-system,sans-serif;
+    background:
+      radial-gradient(65% 42% at 50% 0%, rgba(212,175,55,0.22), transparent 68%),
+      radial-gradient(45% 36% at 92% 96%, rgba(255,255,255,0.07), transparent 70%),
+      radial-gradient(40% 30% at 8% 88%, rgba(212,175,55,0.10), transparent 70%),
+      var(--black);
+    color:var(--white);
+    display:flex;
+    justify-content:center;
+    align-items:center;
+    padding:36px 18px;
+    min-height:100vh;
+    overflow-x:hidden;
+  }
+
+  .wrap{
+    width:100%;
+    max-width:760px;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:34px;
+  }
+
+  /* =========================================
+     HEADER — APP LOGO + NAME
+     ========================================= */
+  .app-head{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:16px;
+  }
+
+  .app-logo-frame{
+    width:100px;height:100px;
+    border-radius:28px;
+    background:var(--gold-grad);
+    padding:2px;
+    box-shadow:
+      0 20px 44px -12px rgba(212,175,55,0.45),
+      0 0 0 1px rgba(255,255,255,0.12);
+  }
+  .app-logo-inner{
+    width:100%;height:100%;
+    border-radius:26px;
+    background:linear-gradient(160deg, #111117 0%, #050507 100%);
+    display:grid;place-items:center;
+    border:1px solid rgba(255,248,220,0.22);
+  }
+  .app-logo-inner svg{width:52px;height:52px}
+
+  .app-name{
+    font-family:'Cinzel',serif;
+    font-size:clamp(26px, 5vw, 34px);
+    font-weight:800;
+    letter-spacing:0.05em;
+    line-height:1.1;
+    text-shadow:0 6px 24px rgba(0,0,0,0.8);
+  }
+  .app-name .white{color:var(--white);}
+  .app-name .gold{
+    background:var(--gold-grad);
+    -webkit-background-clip:text;
+    background-clip:text;
+    color:transparent;
+  }
+
+  /* =========================================
+     FEATURED CARD (Full Square)
+     ========================================= */
+  .featured-card{
+    position:relative;
+    width:100%;
+    aspect-ratio:1 / 1;
+    border-radius:42px;
+    background:
+      radial-gradient(60% 45% at 50% 0%, rgba(212,175,55,0.20), transparent 68%),
+      linear-gradient(165deg, #15151C 0%, #09090D 55%, #050507 100%);
+    padding:2px;
+    box-shadow:
+      0 36px 76px -24px rgba(0,0,0,0.98),
+      0 0 44px -8px rgba(212,175,55,0.22);
+    overflow:hidden;
+    transition:transform .35s var(--ease), box-shadow .35s var(--ease);
+  }
+
+  .featured-card::before{
+    content:"";
+    position:absolute;inset:0;
+    border-radius:42px;
+    padding:2px;
+    background:linear-gradient(145deg, rgba(255,248,220,0.9), rgba(212,175,55,0.5) 35%, rgba(255,255,255,0.08) 65%, rgba(212,175,55,0.55));
+    -webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite:xor;
+    mask-composite:exclude;
+    pointer-events:none;
+  }
+
+  .featured-card:hover{
+    transform:translateY(-4px);
+    box-shadow:
+      0 42px 88px -24px rgba(0,0,0,1),
+      0 0 52px -6px rgba(212,175,55,0.35);
+  }
+
+  .featured-inner{
+    position:relative;
+    width:100%;height:100%;
+    border-radius:40px;
+    padding:30px 32px;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:space-between;
+    z-index:1;
+  }
+
+  /* Platform-colored ambient glow behind badge */
+  .featured-glow{
+    position:absolute;
+    top:50%;left:50%;
+    width:340px;height:340px;
+    transform:translate(-50%, -56%);
+    border-radius:50%;
+    filter:blur(52px);
+    opacity:0.45;
+    pointer-events:none;
+    z-index:0;
+    transition:background .4s var(--ease);
+  }
+
+  .featured-top{
+    width:100%;
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+    position:relative;z-index:2;
+  }
+  .featured-eyebrow{
+    font-family:'Cinzel',serif;
+    font-size:11px;
+    letter-spacing:0.22em;
+    text-transform:uppercase;
+    color:var(--gold-2);
+  }
+  .detected-pill{
+    display:inline-flex;
+    align-items:center;
+    gap:6px;
+    padding:5px 12px;
+    border-radius:100px;
+    background:rgba(212,175,55,0.14);
+    border:1px solid rgba(242,212,123,0.4);
+    font-size:10px;
+    font-weight:700;
+    letter-spacing:0.08em;
+    text-transform:uppercase;
+    color:var(--gold-2);
+  }
+  .detected-pill::before{
+    content:"";
+    width:6px;height:6px;border-radius:50%;
+    background:var(--gold-2);
+    box-shadow:0 0 8px var(--gold-2);
+    animation:pulse 2s infinite;
+  }
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.35}}
+
+  /* BIG COLORFUL OS BADGE */
+  .featured-badge-wrap{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:18px;
+    position:relative;z-index:2;
+    margin-top:-4px;
+  }
+  .featured-badge{
+    width:190px;height:190px;
+    border-radius:48px;
+    background:linear-gradient(160deg, #FFFFFF 0%, #F4EFE2 100%);
+    border:4px solid #D4AF37;
+    box-shadow:
+      0 26px 52px -14px rgba(0,0,0,0.92),
+      0 0 54px -8px rgba(212,175,55,0.55),
+      inset 0 4px 4px #FFFFFF;
+    display:grid;place-items:center;
+    transition:transform .35s var(--ease);
+    position:relative;
+    overflow:hidden;
+  }
+  .featured-badge::after{
+    content:"";
+    position:absolute;
+    inset:0;
+    background:linear-gradient(135deg, rgba(255,255,255,0.45) 0%, transparent 45%, transparent 70%, rgba(0,0,0,0.06) 100%);
+    pointer-events:none;
+  }
+  .featured-card:hover .featured-badge{
+    transform:scale(1.04) rotate(-1.5deg);
+  }
+  .featured-badge svg{
+    width:128px;height:128px;
+    position:relative;z-index:1;
+    filter:drop-shadow(0 8px 14px rgba(0,0,0,0.18));
+  }
+
+  .featured-name{
+    font-family:'Cinzel',serif;
+    font-size:clamp(30px, 5vw, 42px);
+    font-weight:800;
+    letter-spacing:0.05em;
+    color:var(--white);
+    text-align:center;
+    line-height:1;
+    text-shadow:0 4px 20px rgba(0,0,0,0.6);
+  }
+
+  .featured-meta{
+    display:flex;
+    align-items:center;
+    gap:12px;
+    flex-wrap:wrap;
+    justify-content:center;
+    font-size:13px;
+    color:var(--gold-2);
+    font-weight:600;
+    letter-spacing:0.04em;
+    margin-top:6px;
+  }
+  .featured-meta i{
+    width:4px;height:4px;border-radius:50%;
+    background:var(--gold-3);
+    display:inline-block;
+  }
+
+  .featured-btn{
+    position:relative;
+    width:100%;
+    height:62px;
+    border-radius:100px;
+    border:2px solid rgba(255,250,230,0.9);
+    background:var(--gold-btn);
+    color:#0B0802;
+    font-family:'Sora',sans-serif;
+    font-size:16px;
+    font-weight:700;
+    letter-spacing:0.05em;
+    cursor:pointer;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:10px;
+    overflow:hidden;
+    box-shadow:
+      0 14px 32px -10px rgba(212,175,55,0.65),
+      inset 0 2px 0 rgba(255,255,255,0.88);
+    transition:transform .2s var(--ease), filter .2s var(--ease);
+    z-index:2;
+  }
+  .featured-btn:hover{transform:translateY(-2px); filter:brightness(1.06)}
+  .featured-btn:active{transform:translateY(0)}
+  .featured-btn svg{
+    width:20px;height:20px;
+    stroke:currentColor;fill:none;stroke-width:2.4;
+    stroke-linecap:round;stroke-linejoin:round;
+    position:relative;z-index:1;
+  }
+  .featured-btn span{position:relative;z-index:1}
+
+  .bar{
+    position:absolute;left:0;top:0;bottom:0;width:0%;
+    background:rgba(255,255,255,0.55);
+    transition:width .16s linear;
+  }
+  .featured-btn.loading{cursor:default}
+  .featured-btn.done{
+    background:linear-gradient(135deg, #FFFFFF 0%, #F5DC8C 100%);
+    color:#5A4004;
+    border-color:#FFFFFF;
+  }
+
+  /* =========================================
+     3 SMALLER SQUARE CARDS
+     ========================================= */
+  .others-label{
+    width:100%;
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+    padding:0 6px;
+  }
+  .others-label h2{
+    font-family:'Cinzel',serif;
+    font-size:12px;
+    letter-spacing:0.24em;
+    text-transform:uppercase;
+    color:var(--gold-3);
+    font-weight:700;
+  }
+  .others-label span{
+    font-size:11px;
+    color:rgba(255,255,255,0.35);
+  }
+
+  .small-grid{
+    width:100%;
+    display:grid;
+    grid-template-columns:repeat(3, 1fr);
+    gap:16px;
+  }
+
+  .small-card{
+    position:relative;
+    aspect-ratio:1 / 1;
+    border-radius:28px;
+    background:
+      radial-gradient(80% 55% at 50% 0%, rgba(212,175,55,0.12), transparent 65%),
+      linear-gradient(165deg, #14141B 0%, #09090D 55%, #050507 100%);
+    padding:1.5px;
+    box-shadow:
+      0 20px 44px -18px rgba(0,0,0,0.95),
+      0 6px 18px -8px rgba(212,175,55,0.12);
+    transition:transform .3s var(--ease), box-shadow .3s var(--ease);
+    overflow:hidden;
+  }
+
+  .small-card::before{
+    content:"";
+    position:absolute;inset:0;
+    border-radius:28px;
+    padding:1.5px;
+    background:linear-gradient(145deg, rgba(255,248,220,0.55), rgba(212,175,55,0.25) 35%, rgba(255,255,255,0.06) 65%, rgba(212,175,55,0.35));
+    -webkit-mask:linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite:xor;
+    mask-composite:exclude;
+    pointer-events:none;
+  }
+
+  .small-card:hover{
+    transform:translateY(-4px);
+    box-shadow:
+      0 26px 52px -18px rgba(0,0,0,0.98),
+      0 0 30px -6px rgba(212,175,55,0.32);
+  }
+
+  .small-inner{
+    position:relative;
+    width:100%;height:100%;
+    border-radius:26px;
+    padding:18px 14px 14px;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:space-between;
+    z-index:1;
+  }
+
+  /* BIG COLORFUL SMALL OS BADGE */
+  .small-badge{
+    width:82px;height:82px;
+    border-radius:24px;
+    background:linear-gradient(160deg, #FFFFFF 0%, #F4EFE2 100%);
+    border:2.5px solid #D4AF37;
+    box-shadow:
+      0 12px 24px -8px rgba(0,0,0,0.88),
+      0 0 22px -6px rgba(212,175,55,0.42),
+      inset 0 2px 2px #FFFFFF;
+    display:grid;place-items:center;
+    transition:transform .3s var(--ease);
+    position:relative;
+    overflow:hidden;
+  }
+  .small-badge::after{
+    content:"";
+    position:absolute;inset:0;
+    background:linear-gradient(135deg, rgba(255,255,255,0.4) 0%, transparent 45%, rgba(0,0,0,0.05) 100%);
+    pointer-events:none;
+  }
+  .small-card:hover .small-badge{transform:scale(1.07) rotate(-2deg)}
+  .small-badge svg{
+    width:52px;height:52px;
+    position:relative;z-index:1;
+    filter:drop-shadow(0 4px 8px rgba(0,0,0,0.16));
+  }
+
+  .small-name{
+    font-family:'Cinzel',serif;
+    font-size:16px;
+    font-weight:700;
+    letter-spacing:0.03em;
+    color:var(--white);
+    text-align:center;
+    line-height:1.1;
+    margin-top:6px;
+  }
+
+  .small-size{
+    font-size:11px;
+    font-weight:600;
+    color:var(--gold-2);
+    background:rgba(212,175,55,0.12);
+    border:1px solid rgba(242,212,123,0.28);
+    padding:3px 9px;
+    border-radius:100px;
+    margin-bottom:4px;
+  }
+
+  .small-btn{
+    position:relative;
+    width:100%;
+    height:38px;
+    border-radius:100px;
+    border:1.5px solid rgba(255,250,230,0.82);
+    background:var(--gold-btn);
+    color:#0B0802;
+    font-family:'Sora',sans-serif;
+    font-size:11.5px;
+    font-weight:700;
+    letter-spacing:0.04em;
+    cursor:pointer;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:6px;
+    overflow:hidden;
+    box-shadow:
+      0 8px 18px -6px rgba(212,175,55,0.5),
+      inset 0 2px 0 rgba(255,255,255,0.82);
+    transition:transform .2s var(--ease), filter .2s var(--ease);
+  }
+  .small-btn:hover{transform:translateY(-1.5px); filter:brightness(1.06)}
+  .small-btn:active{transform:translateY(0)}
+  .small-btn svg{
+    width:13px;height:13px;
+    stroke:currentColor;fill:none;stroke-width:2.4;
+    stroke-linecap:round;stroke-linejoin:round;
+    position:relative;z-index:1;
+  }
+  .small-btn span{position:relative;z-index:1}
+  .small-btn.loading{cursor:default}
+  .small-btn.done{
+    background:linear-gradient(135deg, #FFFFFF 0%, #F5DC8C 100%);
+    color:#5A4004;
+    border-color:#FFFFFF;
+  }
+
+  @media(max-width:520px){
+    .wrap{gap:26px}
+    .featured-card, .featured-card::before{border-radius:32px}
+    .featured-inner{padding:20px; border-radius:30px}
+    .featured-badge{width:140px;height:140px;border-radius:36px}
+    .featured-badge svg{width:94px;height:94px}
+    .featured-btn{height:52px;font-size:14px}
+    .featured-btn svg{width:17px;height:17px}
+
+    .small-grid{gap:10px}
+    .small-card, .small-card::before{border-radius:20px}
+    .small-inner{padding:12px 10px 10px; border-radius:18px}
+    .small-badge{width:58px;height:58px;border-radius:16px}
+    .small-badge svg{width:36px;height:36px}
+    .small-name{font-size:13px}
+    .small-size{font-size:10px; padding:2px 7px}
+    .small-btn{height:32px; font-size:10px; gap:4px}
+    .small-btn svg{width:11px; height:11px}
+  }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+
+  <!-- HEADER -->
+  <header class="app-head">
+    <div class="app-logo-frame">
+      <div class="app-logo-inner">
+        <svg viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="mainGold" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#FFF9E3"/>
+              <stop offset="45%" stop-color="#F2D47B"/>
+              <stop offset="100%" stop-color="#C49A28"/>
+            </linearGradient>
+          </defs>
+          <circle cx="32" cy="32" r="22" stroke="url(#mainGold)" stroke-width="2.2" stroke-dasharray="90 28" stroke-linecap="round"/>
+          <path d="M18 38L22 20L32 29L42 20L46 38H18Z" fill="url(#mainGold)"/>
+          <path d="M16 44H48" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round"/>
+          <path d="M32 12L34.6 18.4L41 19.2L36 23.6L37.4 30L32 26.6L26.6 30L28 23.6L23 19.2L29.4 18.4L32 12Z" fill="#FFFFFF"/>
+        </svg>
+      </div>
+    </div>
+
+    <h1 class="app-name">
+      <span class="white">Anime</span><span class="gold">Universe</span>
+    </h1>
+  </header>
+
+  <!-- FEATURED CARD -->
+  <section class="featured-card" id="featuredCard" data-os="Windows">
+    <div class="featured-inner">
+      <div class="featured-glow" id="featuredGlow"></div>
+
+      <div class="featured-top">
+        <span class="featured-eyebrow">Recommended</span>
+        <span class="detected-pill">This Device</span>
+      </div>
+
+      <div class="featured-badge-wrap">
+        <div class="featured-badge" id="featuredBadge"></div>
+        <div>
+          <div class="featured-name" id="featuredName">Windows</div>
+          <div class="featured-meta" id="featuredMeta"></div>
+        </div>
+      </div>
+
+      <button class="featured-btn" onclick="dl(this)">
+        <div class="bar"></div>
+        <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+        <span id="featuredBtnText">Download for Windows</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- OTHER 3 PLATFORMS -->
+  <div class="others-label">
+    <h2>More Platforms</h2>
+    <span>All signed builds</span>
+  </div>
+
+  <section class="small-grid" id="smallGrid"></section>
+
+</div>
+
+<script>
+  /* =========================================
+     BIG COLORFUL PLATFORM LOGOS
+     ========================================= */
+  const platforms = {
+    Android: {
+      size: '38 MB',
+      format: 'APK · ARM64',
+      glow: 'radial-gradient(circle, rgba(61,220,132,0.45), transparent 70%)',
+      badge: `
+        <svg viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="andGreen" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#A4F28C"/>
+              <stop offset="45%" stop-color="#3DDC84"/>
+              <stop offset="100%" stop-color="#0E9F6E"/>
+            </linearGradient>
+          </defs>
+          <!-- Antennae -->
+          <path d="M21 18L16.5 11.5M43 18L47.5 11.5" stroke="#3DDC84" stroke-width="3.6" stroke-linecap="round"/>
+          <!-- Head Dome -->
+          <path d="M13 32C13 22.6 21.4 15 32 15C42.6 15 51 22.6 51 32H13Z" fill="url(#andGreen)"/>
+          <!-- Visor line -->
+          <rect x="13" y="32" width="38" height="5" rx="2.5" fill="#FFFFFF"/>
+          <!-- Eyes -->
+          <circle cx="24" cy="26.5" r="3" fill="#FFFFFF"/>
+          <circle cx="40" cy="26.5" r="3" fill="#FFFFFF"/>
+          <!-- Body -->
+          <path d="M13 39H51V49C51 52.8 47.8 56 44 56H20C16.2 56 13 52.8 13 49V39Z" fill="url(#andGreen)"/>
+          <!-- Inner white star -->
+          <path d="M32 43.2L33.6 46.9L37.6 47.2L34.6 49.8L35.5 53.6L32 51.5L28.5 53.6L29.4 49.8L26.4 47.2L30.4 46.9L32 43.2Z" fill="#FFFFFF"/>
+        </svg>`
+    },
+
+    Windows: {
+      size: '42 MB',
+      format: 'EXE · x64',
+      glow: 'radial-gradient(circle, rgba(0,164,239,0.45), transparent 70%)',
+      badge: `
+        <svg viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="winBlue1" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#69E4FF"/>
+              <stop offset="50%" stop-color="#00A4EF"/>
+              <stop offset="100%" stop-color="#0067C0"/>
+            </linearGradient>
+            <linearGradient id="winBlue2" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#00BCF2"/>
+              <stop offset="100%" stop-color="#005A9E"/>
+            </linearGradient>
+          </defs>
+          <!-- 4 Big Colorful Tilted Panes -->
+          <path d="M10 17.5L30.2 14.2V30.4H10V17.5Z" fill="url(#winBlue1)"/>
+          <path d="M33.4 13.7L54 10.2V30.4H33.4V13.7Z" fill="url(#winBlue2)"/>
+          <path d="M10 33.6H30.2V49.8L10 46.5V33.6Z" fill="url(#winBlue2)"/>
+          <path d="M33.4 33.6H54V53.8L33.4 50.3V33.6Z" fill="url(#winBlue1)"/>
+        </svg>`
+    },
+
+    macOS: {
+      size: '48 MB',
+      format: 'DMG · Universal',
+      glow: 'radial-gradient(circle, rgba(168,85,247,0.42), transparent 70%)',
+      badge: `
+        <svg viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="macVivid" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#FF5F6D"/>
+              <stop offset="28%" stop-color="#FFC371"/>
+              <stop offset="52%" stop-color="#38BDF8"/>
+              <stop offset="76%" stop-color="#8B5CF6"/>
+              <stop offset="100%" stop-color="#EC4899"/>
+            </linearGradient>
+            <linearGradient id="macLeaf" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#4ADE80"/>
+              <stop offset="100%" stop-color="#16A34A"/>
+            </linearGradient>
+          </defs>
+          <!-- Leaf -->
+          <path d="M34.5 17C34.2 11.6 38.4 7.6 44.5 6.8C44 12.4 40.2 16.4 34.5 17Z" fill="url(#macLeaf)"/>
+          <!-- Apple Body with Vivid Gradient -->
+          <path d="M42.4 22.4C39.6 20.8 36.6 20.2 33 20.6C28.8 21 25.4 22.8 22.4 26.4C16.8 33 17.6 46 24.2 54.2C26.8 57.4 30.8 59.6 34.6 59C37.2 58.6 39.2 57.6 41.8 57.8C44.2 58 46.2 58.8 48.8 58.8C52.6 59 55.8 56.6 58.2 52.6C53.6 50.2 52.4 43.6 56.6 40C54.6 35.6 50.6 33 46.8 33.4C43.8 33.8 41.6 35.2 39.6 36.2C37.8 34.4 37.6 30.4 40.2 27.4C42 25.4 43.6 23.6 42.4 22.4Z" fill="url(#macVivid)"/>
+          <!-- Highlight -->
+          <path d="M28 28C25.2 31.6 23.8 37 24.2 43" stroke="rgba(255,255,255,0.55)" stroke-width="2.6" stroke-linecap="round"/>
+        </svg>`
+    },
+
+    Linux: {
+      size: '45 MB',
+      format: 'AppImage · x64',
+      glow: 'radial-gradient(circle, rgba(251,191,36,0.45), transparent 70%)',
+      badge: `
+        <svg viewBox="0 0 64 64" fill="none">
+          <defs>
+            <linearGradient id="linBody" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#3B4252"/>
+              <stop offset="55%" stop-color="#1E2430"/>
+              <stop offset="100%" stop-color="#0B0E14"/>
+            </linearGradient>
+            <linearGradient id="linGold" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#FDE047"/>
+              <stop offset="55%" stop-color="#F59E0B"/>
+              <stop offset="100%" stop-color="#D97706"/>
+            </linearGradient>
+            <linearGradient id="linBelly" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#FFFFFF"/>
+              <stop offset="100%" stop-color="#CBD5E1"/>
+            </linearGradient>
+          </defs>
+          <!-- Body Silhouette -->
+          <path d="M32 8C26 8 22 13.2 22 19.8C22 22.4 22.8 24.8 23.2 27.2C19.6 31.4 16.8 37.2 16.8 43.4C16.8 47.2 18 50.2 20 52.2C17.8 53.4 16.6 55.4 17.2 57.8C18 60.8 23.8 62 32 62C40.2 62 46 60.8 46.8 57.8C47.4 55.4 46.2 53.4 44 52.2C46 50.2 47.2 47.2 47.2 43.4C47.2 37.2 44.4 31.4 40.8 27.2C41.2 24.8 42 22.4 42 19.8C42 13.2 38 8 32 8Z" fill="url(#linBody)"/>
+          <!-- White Belly -->
+          <path d="M32 30C26.8 30 23.8 36.2 23.8 44C23.8 49.8 27.2 53.4 32 53.4C36.8 53.4 40.2 49.8 40.2 44C40.2 36.2 37.2 30 32 30Z" fill="url(#linBelly)"/>
+          <!-- Big Colorful Beak -->
+          <path d="M25.5 24.2L32 29.4L38.5 24.2L32 26.2L25.5 24.2Z" fill="url(#linGold)"/>
+          <!-- Big Expressive Eyes -->
+          <ellipse cx="26.8" cy="20.2" rx="3.2" ry="4.2" fill="#FFFFFF"/>
+          <ellipse cx="37.2" cy="20.2" rx="3.2" ry="4.2" fill="#FFFFFF"/>
+          <circle cx="27.5" cy="20.4" r="1.7" fill="#0B0E14"/>
+          <circle cx="37.9" cy="20.4" r="1.7" fill="#0B0E14"/>
+          <!-- Orange-Gold Feet -->
+          <path d="M20.5 58.8C23.5 56.8 27.2 57.2 29.5 59.2M43.5 58.8C40.5 56.8 36.8 57.2 34.5 59.2" stroke="url(#linGold)" stroke-width="3.6" stroke-linecap="round"/>
+        </svg>`
+    }
+  };
+
+  /* =========================================
+     OS DETECTION
+     ========================================= */
+  const ua = navigator.userAgent;
+  let detected = 'Windows';
+  if (/Android/i.test(ua)) detected = 'Android';
+  else if (/Mac/i.test(ua)) detected = 'macOS';
+  else if (/Linux/i.test(ua)) detected = 'Linux';
+
+  const featuredCard   = document.getElementById('featuredCard');
+  const featuredBadge  = document.getElementById('featuredBadge');
+  const featuredGlow   = document.getElementById('featuredGlow');
+  const featuredName   = document.getElementById('featuredName');
+  const featuredMeta   = document.getElementById('featuredMeta');
+  const featuredBtnTxt = document.getElementById('featuredBtnText');
+  const smallGrid      = document.getElementById('smallGrid');
+
+  function setFeatured(os) {
+    const p = platforms[os];
+    featuredCard.dataset.os = os;
+    featuredBadge.innerHTML = p.badge;
+    featuredGlow.style.background = p.glow;
+    featuredName.textContent = os;
+    featuredMeta.innerHTML = `<span>${p.size}</span><i></i><span>${p.format}</span>`;
+    featuredBtnTxt.textContent = `Download for ${os}`;
+  }
+
+  function buildSmallCard(os) {
+    const p = platforms[os];
+    const el = document.createElement('section');
+    el.className = 'small-card';
+    el.dataset.os = os;
+    el.innerHTML = `
+      <div class="small-inner">
+        <div class="small-badge">${p.badge}</div>
+        <div class="small-name">${os}</div>
+        <div class="small-size">${p.size}</div>
+        <button class="small-btn" onclick="dl(this)">
+          <div class="bar"></div>
+          <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg>
+          <span>Download</span>
+        </button>
+      </div>
+    `;
+    return el;
+  }
+
+  // Set detected OS as featured, others in 3-col grid
+  setFeatured(detected);
+  Object.keys(platforms).forEach(os => {
+    if (os !== detected) smallGrid.appendChild(buildSmallCard(os));
+  });
+
+  /* =========================================
+     DOWNLOAD PROGRESS
+     ========================================= */
+  function dl(btn){
+    if (btn.classList.contains('loading')) return;
+    if (btn.classList.contains('done')) btn.classList.remove('done');
+
+    const bar = btn.querySelector('.bar');
+    const txt = btn.querySelector('span:last-child');
+    const icon = btn.querySelector('svg');
+    const origIcon = icon.innerHTML;
+    const origTxt = txt.textContent;
+
+    btn.classList.add('loading');
+    let p = 0;
+    txt.textContent = '0%';
+
+    const t = setInterval(() => {
+      p += Math.random() * 20 + 10;
+      if (p >= 100) {
+        p = 100;
+        bar.style.width = '100%';
+        clearInterval(t);
+        setTimeout(() => {
+          btn.classList.remove('loading');
+          btn.classList.add('done');
+          txt.textContent = 'Done';
+          icon.innerHTML = '<path d="M5 13l4 4L19 7"/>';
+          setTimeout(() => {
+            btn.classList.remove('done');
+            bar.style.width = '0%';
+            txt.textContent = origTxt;
+            icon.innerHTML = origIcon;
+          }, 2200);
+        }, 180);
+      } else {
+        bar.style.width = p + '%';
+        txt.textContent = Math.floor(p) + '%';
+      }
+    }, 150);
+  }
+</script>
+</body>
+</html>
