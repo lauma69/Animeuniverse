@@ -44,6 +44,8 @@ interface ParsedPushJob {
   metadata: Record<string, unknown>;
   dedupeKey: string | null;
   forceResend: boolean;
+  isLegacyTable?: boolean;
+  legacyNotificationId?: string | null;
 }
 
 interface FirebaseServiceAccount {
@@ -146,6 +148,10 @@ function parsePushRequestPayload(rawBody: unknown): ParsedPushJob | null {
         : mappedType === "mention"
           ? "Someone mentioned you"
           : "Anime Universe";
+    const legacyNotificationId =
+      isLegacyTable && (typeof rec.id === "string" || typeof rec.id === "number")
+        ? String(rec.id).trim() || null
+        : null;
     return {
       source: "webhook",
       notificationId: !isLegacyTable && isValidUuid(rec.id) ? rec.id.trim() : null,
@@ -163,6 +169,8 @@ function parsePushRequestPayload(rawBody: unknown): ParsedPushJob | null {
       metadata: meta,
       dedupeKey: typeof rec.dedupe_key === "string" ? rec.dedupe_key.trim() : null,
       forceResend: false,
+      isLegacyTable,
+      legacyNotificationId,
     };
   }
 
@@ -774,6 +782,21 @@ serve(async (req: Request) => {
     let type = parsedJob.type;
     let metadata = parsedJob.metadata;
 
+    // If invoked by a legacy `user_notifications` webhook, resolve its bridged
+    // `public.notifications` row (`dedupe_key = 'legacy:<id>'`) so both paths
+    // share the same atomic claim lock and Android notification tag.
+    if (!notificationId && parsedJob.isLegacyTable && parsedJob.legacyNotificationId) {
+      const { data: bridgedRow } = await adminClient
+        .from("notifications")
+        .select("id")
+        .eq("dedupe_key", `legacy:${parsedJob.legacyNotificationId}`)
+        .maybeSingle();
+
+      if (bridgedRow?.id && isValidUuid(bridgedRow.id)) {
+        notificationId = bridgedRow.id;
+      }
+    }
+
     if (notificationId) {
       const { data: claimedRows, error: claimErr } = await adminClient.rpc(
         "claim_notification_push_dispatch",
@@ -961,7 +984,11 @@ serve(async (req: Request) => {
       }
     }
 
-    const effectiveNotifId = notificationId ?? `push_${Date.now()}`;
+    const effectiveNotifId =
+      notificationId ??
+      (parsedJob.legacyNotificationId
+        ? `legacy_${parsedJob.legacyNotificationId}`
+        : `push_${Date.now()}`);
     const deliveryResults: DeviceDeliveryResult[] = await Promise.all(
       fcmDevices.map((device) =>
         sendFcmToDevice(fcmCreds!, fcmAccessToken, device, {

@@ -237,7 +237,7 @@ class AnimeNotifWorker(
             return Result.success()
         }
 
-        val primaryEndpoint = "$supabaseUrl/rest/v1/notifications?select=id,title,message,type,metadata,sender_user_id&user_id=eq.$userId&is_read=eq.false&order=created_at.desc&limit=10"
+        val primaryEndpoint = "$supabaseUrl/rest/v1/notifications?select=id,title,message,type,metadata,sender_user_id,push_delivery_status&user_id=eq.$userId&is_read=eq.false&order=created_at.desc&limit=10"
         var (code, body) = httpGet(primaryEndpoint, anonKey, accessToken)
 
         if (code == 401 && refreshToken.isNotBlank()) {
@@ -304,12 +304,27 @@ class AnimeNotifWorker(
         val nm = NotificationManagerCompat.from(applicationContext)
         val smallIconRes = AnimeNotifScheduler.resolveSmallIcon(applicationContext)
 
+        val activeTags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                val sysNm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                sysNm.activeNotifications.mapNotNull { it.tag }.toSet()
+            }.getOrDefault(emptySet())
+        } else {
+            emptySet()
+        }
+
         for (i in rows.length() - 1 downTo 0) {
             val row = rows.optJSONObject(i) ?: continue
             val id = row.optString("id").trim()
             if (id.isBlank() || seen.contains(id)) continue
             seen.add(id)
             changed = true
+
+            // Avoid duplicating notifications already delivered by FCM or already visible in the shade.
+            val pushStatus = row.optString("push_delivery_status").trim().lowercase()
+            if (pushStatus == "sent" || pushStatus == "partial" || activeTags.contains("au_$id")) {
+                continue
+            }
 
             val type = row.optString("type").ifBlank { row.optString("notification_type", "message") }
             val allowed = when (type) {
@@ -357,14 +372,14 @@ class AnimeNotifWorker(
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .setOnlyAlertOnce(false)
+                .setOnlyAlertOnce(true)
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .build()
 
-            runCatching { nm.notify(id.hashCode(), notification) }
+            runCatching { nm.notify("au_$id", 0, notification) }
         }
 
         if (changed) {

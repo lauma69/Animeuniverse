@@ -143,12 +143,13 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .build()
 
         runCatching {
-            NotificationManagerCompat.from(applicationContext).notify(notificationId.hashCode(), notification)
+            NotificationManagerCompat.from(applicationContext).notify("au_$notificationId", 0, notification)
         }
     }
 
