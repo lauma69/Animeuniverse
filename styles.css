@@ -3566,6 +3566,12 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   background: rgba(var(--accent-rgb), 0.12);
 }
 
+.platform-emblem.linux {
+  color: #F6B26B;
+  border-color: rgba(246, 178, 107, 0.35);
+  background: rgba(246, 178, 107, 0.10);
+}
+
 .download-meta-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

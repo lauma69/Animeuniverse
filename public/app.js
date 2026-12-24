@@ -958,6 +958,7 @@ const SVG_ICONS = {
   android: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85a.637.637 0 0 0-.83.22l-1.88 3.24a11.463 11.463 0 0 0-8.94 0L5.65 5.67a.643.643 0 0 0-.87-.2c-.28.18-.37.54-.22.83L6.4 9.48A10.78 10.78 0 0 0 1 18h22a10.78 10.78 0 0 0-5.4-8.52zM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/></svg>`,
   windows: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 3h8.5v8.5H3V3zm9.5 0H21v8.5h-8.5V3zM3 12.5h8.5V21H3v-8.5zm9.5 0H21V21h-8.5v-8.5z"/></svg>`,
   apple: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83zM15.96 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.61.7-.115 1.86-.99 2.97 1.08.08 2.14-.53 2.81-1.34z"/></svg>`,
+  linux: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10zM6 10l4 3-4 3v-6zm5 5h7v1.5h-7V15z"/></svg>`,
   clock: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/></svg>`,
   checkCircle: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>`,
   comment: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm0 14H5.17L4 17.17V4h16v12z"/></svg>`,
@@ -1429,30 +1430,40 @@ const state = {
         platformName: 'Android APK',
         appName: 'Anime Universe for Android',
         osSupported: 'Android 8.0 (Oreo) & above • ARM64 / Universal',
-        fileName: 'AnimeUniverse-Android.apk',
+        fileName: 'AnimeUniverse.apk',
         packageType: 'Android Package (.apk)',
         available: true,
-        downloadUrl: 'https://drive.google.com/file/d/1PgQkk8PTjrJspjx5uOvCx3ZNPrwWyKSx/view?usp=drivesdk'
+        downloadUrl: 'https://drive.usercontent.google.com/download?id=1W0QSqzX5JXYS5xRxsPyQ1ou2FObGYfo4&export=download&confirm=t'
       },
       windows: {
         id: 'windows',
         platformName: 'Windows EXE',
         appName: 'Anime Universe for Windows',
         osSupported: 'Windows 10 & Windows 11 (64-bit x64)',
-        fileName: 'AnimeUniverse-Windows-Installer.exe',
+        fileName: 'AnimeUniverse.exe',
         packageType: 'Windows Installer (.exe)',
         available: true,
-        downloadUrl: 'https://drive.google.com/file/d/1hNlNCL_K6-GjkktUfPNk_qY3Vjxqrckt/view?usp=drivesdk'
+        downloadUrl: 'https://drive.usercontent.google.com/download?id=1mHHqGSK8L5YW2meDeKZAw9aBrrcZuH2O&export=download&confirm=t'
       },
       macos: {
         id: 'macos',
         platformName: 'macOS DMG',
         appName: 'Anime Universe for macOS',
-        osSupported: 'macOS 12 Monterey & newer (Apple Silicon & Intel)',
-        fileName: 'AnimeUniverse-macOS-Installer.dmg',
+        osSupported: 'macOS 11 Big Sur & newer (Apple Silicon & Intel)',
+        fileName: 'AnimeUniverse.dmg',
         packageType: 'macOS Disk Image (.dmg)',
         available: true,
-        downloadUrl: 'https://drive.google.com/file/d/1IHvY4Tru4KpvEg_rcuD7BE6iu4EOai5R/view?usp=drivesdk'
+        downloadUrl: 'https://drive.usercontent.google.com/download?id=1wzIe6AI1WSsohZR1zcFL0f59m1bTRZlt&export=download&confirm=t'
+      },
+      linux: {
+        id: 'linux',
+        platformName: 'Linux AppImage',
+        appName: 'Anime Universe for Linux',
+        osSupported: 'Ubuntu, Debian, Fedora, Arch & most 64-bit Linux distros',
+        fileName: 'AnimeUniverse.AppImage',
+        packageType: 'Universal Linux Package (.AppImage)',
+        available: true,
+        downloadUrl: 'https://drive.usercontent.google.com/download?id=1b5yMSnJow0OGdi2CfWvu3zyUJjO3g8AQ&export=download&confirm=t'
       }
     }
   },
@@ -16214,13 +16225,21 @@ function renderHomeScreen() {
     }
   });
 
+  const visitorPlatKey = !isTauriAppEnvironment() ? detectVisitorPlatformKey() : null;
+  const directPlat = visitorPlatKey ? state.downloadsConfig?.platforms?.[visitorPlatKey] : null;
+  const directDownloadUrl = directPlat ? resolveHttpsDownloadUrl(directPlat.downloadUrl) : '';
+
   const topBar = renderObsidianTopBar({
     title: 'ANIME ',
     accentTitleTail: 'UNIVERSE',
     subtitle: 'WEEKLY SCHEDULE',
     actionsHtml: !isTauriAppEnvironment()
-      ? `
-      <a class="app-icon-btn home-install-icon-btn" id="btn-home-install-apps" href="https://drive.google.com/drive/folders/1C39fi-SY0I-3H_3VTTimql0LGEinjvH7" target="_blank" rel="noopener noreferrer" title="Install Anime Universe (Android, Windows, macOS, Linux)" aria-label="Install Anime Universe">${SVG_ICONS.download}</a>
+      ? directDownloadUrl
+        ? `
+      <a class="app-icon-btn home-install-icon-btn" id="btn-home-install-apps" href="${escapeHtml(directDownloadUrl)}" download="${escapeHtml(directPlat.fileName || '')}" title="Download ${escapeHtml(directPlat.platformName || 'Anime Universe')}" aria-label="Download ${escapeHtml(directPlat.platformName || 'Anime Universe')}">${SVG_ICONS.download}</a>
+    `
+        : `
+      <button class="app-icon-btn home-install-icon-btn" id="btn-home-install-apps" data-nav="downloads" title="Download Anime Universe Apps" aria-label="Download Anime Universe Apps">${SVG_ICONS.download}</button>
     `
       : `
       <button class="app-icon-btn" id="btn-open-quick-search" title="Quick Search">${SVG_ICONS.search}</button>
@@ -19740,6 +19759,7 @@ function detectVisitorPlatformKey() {
   if (ua.includes('android')) return 'android';
   if (ua.includes('win')) return 'windows';
   if (ua.includes('mac') && !ua.includes('iphone') && !ua.includes('ipad')) return 'macos';
+  if (ua.includes('linux')) return 'linux';
   return null;
 }
 
@@ -19766,7 +19786,8 @@ async function loadDownloadsConfig() {
         platforms: {
           android: mergePlatformConfig(state.downloadsConfig.platforms?.android, fileCfg.platforms?.android),
           windows: mergePlatformConfig(state.downloadsConfig.platforms?.windows, fileCfg.platforms?.windows),
-          macos: mergePlatformConfig(state.downloadsConfig.platforms?.macos, fileCfg.platforms?.macos)
+          macos: mergePlatformConfig(state.downloadsConfig.platforms?.macos, fileCfg.platforms?.macos),
+          linux: mergePlatformConfig(state.downloadsConfig.platforms?.linux, fileCfg.platforms?.linux)
         }
       };
     }
@@ -19872,8 +19893,6 @@ async function startPlatformDownload(taskKey, downloadUrl, fileName) {
   const a = document.createElement('a');
   a.href = resolvedUrl;
   a.download = fileName || resolvedUrl.split('/').pop() || 'AnimeUniverse-Package';
-  a.target = '_blank';
-  a.rel = 'noopener noreferrer';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -19906,13 +19925,14 @@ function renderDownloadsScreen() {
   const platformOrder = [
     { key: 'android', icon: SVG_ICONS.android, badgeLabel: 'MOBILE & TABLET' },
     { key: 'windows', icon: SVG_ICONS.windows, badgeLabel: 'WINDOWS PC' },
-    { key: 'macos', icon: SVG_ICONS.apple, badgeLabel: 'APPLE MAC' }
+    { key: 'macos', icon: SVG_ICONS.apple, badgeLabel: 'APPLE MAC' },
+    { key: 'linux', icon: SVG_ICONS.linux, badgeLabel: 'LINUX DESKTOP' }
   ];
 
   return `
     ${topBar}
 
-    <!-- Three Platform Download Cards (Android APK, Windows EXE, macOS DMG) -->
+    <!-- Four Platform Download Cards (Android APK, Windows EXE, macOS DMG, Linux AppImage) -->
     <div class="downloads-cards-grid">
       ${platformOrder
         .map(({ key, icon, badgeLabel }) => {
