@@ -1,55 +1,35 @@
 // ============================================================================
 // ANIME UNIVERSE — MY ANIME TASTE ENGINE, SPIRAL CHART & INFINITE RECS
-// 100% real behavioral taste (Rated, Finished, Watching, Dropped) merging
-// watch history + own reviews, strictly filtered to the 18 official anime
-// genres, with instant signature-memoized calculation & background prefetch.
+// Upgraded intelligent 100-point recommendation engine backed by hidden AniList
+// tags (IDF-weighted, spoiler-filtered), genre/tag combinations, recency,
+// favorites, feedback, Bayesian quality/confidence, sequel gating & diversity.
+// Visible UI & spiral chart remain strictly the 18 official anime genres.
 // ============================================================================
 
-const OFFICIAL_ANIME_GENRES = [
-  'Action',
-  'Adventure',
-  'Comedy',
-  'Drama',
-  'Ecchi',
-  'Fantasy',
-  'Horror',
-  'Mahou Shoujo',
-  'Mecha',
-  'Music',
-  'Mystery',
-  'Psychological',
-  'Romance',
-  'Sci-Fi',
-  'Slice of Life',
-  'Sports',
-  'Supernatural',
-  'Thriller'
-];
+import {
+  TASTE_ENGINE_CONFIG,
+  TASTE_SCORING_WEIGHTS,
+  buildExtendedTasteSignals,
+  buildMediaMetaFields,
+  compactAniListMedia,
+  getCachedAnimeMeta,
+  loadTasteFeedback,
+  normalizeOfficialGenre,
+  normalizeTitleKey,
+  persistMetadataCache,
+  recordTasteFeedback,
+  saveCompactProfileSnapshot,
+  scoreCandidateAgainstProfile,
+  selectDiversePage,
+  shouldExcludeCandidate
+} from './anime-taste-engine.js?v=2.99.20';
 
-const OFFICIAL_GENRE_CANONICAL_MAP = new Map([
-  ['action', 'Action'],
-  ['adventure', 'Adventure'],
-  ['comedy', 'Comedy'],
-  ['drama', 'Drama'],
-  ['ecchi', 'Ecchi'],
-  ['fantasy', 'Fantasy'],
-  ['horror', 'Horror'],
-  ['mahou shoujo', 'Mahou Shoujo'],
-  ['magical girl', 'Mahou Shoujo'],
-  ['mecha', 'Mecha'],
-  ['music', 'Music'],
-  ['mystery', 'Mystery'],
-  ['psychological', 'Psychological'],
-  ['romance', 'Romance'],
-  ['sci-fi', 'Sci-Fi'],
-  ['sci fi', 'Sci-Fi'],
-  ['science fiction', 'Sci-Fi'],
-  ['slice of life', 'Slice of Life'],
-  ['slice-of-life', 'Slice of Life'],
-  ['sports', 'Sports'],
-  ['supernatural', 'Supernatural'],
-  ['thriller', 'Thriller']
-]);
+export {
+  TASTE_ENGINE_CONFIG,
+  TASTE_SCORING_WEIGHTS,
+  loadTasteFeedback,
+  recordTasteFeedback
+};
 
 const CANONICAL_GENRE_COLORS = {
   Fantasy: '#B8A4FF',
@@ -100,6 +80,8 @@ const COUNT_WORDS = [
 
 const GENRE_CACHE_STORAGE_KEY = 'au_taste_genre_cache_v2';
 const vaultGenreCache = new Map();
+const attemptedHydrationIds = new Set();
+const attemptedRecHydrationIds = new Set();
 let genreHydrationInFlight = null;
 
 // Signature-keyed profile memoization so re-renders cost 0ms
@@ -110,6 +92,7 @@ let lastComputedProfile = null;
 const REC_SESSION_TTL_MS = 15 * 60 * 1000;
 const recSessionCache = new Map();
 const recPrefetchInFlight = new Map();
+const recDiversityState = new Map();
 
 function loadVaultGenreCache() {
   if (typeof localStorage === 'undefined') return;
@@ -151,25 +134,6 @@ function escapeTasteHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function normalizeTitleKey(str) {
-  return String(str || '')
-    .toLowerCase()
-    .replace(/['’`":!?,.\-()[\]]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/**
- * Strictly maps raw genre strings to one of the 18 official anime genres.
- * Drops subgenre/theme MediaTags (e.g. "Male Protagonist", "Shounen", "Isekai")
- * so the chart NEVER explodes to 94 tags.
- */
-function normalizeOfficialGenre(raw) {
-  const cleaned = String(raw || '').trim().toLowerCase();
-  if (!cleaned) return '';
-  return OFFICIAL_GENRE_CANONICAL_MAP.get(cleaned) || '';
-}
-
 function extractOfficialGenres(rawGenres, animeId, knownById) {
   let raw = rawGenres;
   const hasRaw =
@@ -177,7 +141,10 @@ function extractOfficialGenres(rawGenres, animeId, knownById) {
     (typeof raw === 'string' && raw.trim().length > 0);
 
   if (!hasRaw && animeId > 0) {
-    if (vaultGenreCache.has(animeId)) {
+    const cachedMeta = getCachedAnimeMeta(animeId);
+    if (cachedMeta?.g?.length) {
+      raw = cachedMeta.g;
+    } else if (vaultGenreCache.has(animeId)) {
       raw = vaultGenreCache.get(animeId);
     } else if (knownById && knownById.has(animeId)) {
       raw = knownById.get(animeId);
@@ -201,7 +168,6 @@ function extractOfficialGenres(rawGenres, animeId, knownById) {
     }
   }
 
-  // If raw only had subgenre tags (0 official genres), fall back to cached official AniList genres
   if (out.length === 0 && animeId > 0 && vaultGenreCache.has(animeId)) {
     for (const g of vaultGenreCache.get(animeId)) {
       const norm = normalizeOfficialGenre(g);
@@ -216,21 +182,30 @@ function extractOfficialGenres(rawGenres, animeId, knownById) {
 }
 
 /**
- * Fetches official AniList genres for any behavioral entries lacking official genres locally.
+ * Batched AniList metadata hydration for library entries missing genres, hidden
+ * tags, vote distributions, or relations. Also hydrates recommendation edges
+ * on a small top-anchor batch when requested.
  */
-export async function hydrateMissingVaultGenres(ids = []) {
-  const missing = [...new Set(ids.map(Number).filter((id) => id > 0 && !vaultGenreCache.has(id)))].slice(0, 50);
+export async function hydrateMissingVaultGenres(ids = [], includeRecs = false) {
+  const missing = [...new Set(ids.map(Number).filter((id) => {
+    if (id <= 0) return false;
+    const meta = getCachedAnimeMeta(id);
+    if (!meta || !meta.mh) return !attemptedHydrationIds.has(id);
+    if (includeRecs && !meta.rh) return !attemptedRecHydrationIds.has(id);
+    return false;
+  }))].slice(0, 50);
+
   if (missing.length === 0) return false;
   if (genreHydrationInFlight) return genreHydrationInFlight;
 
   genreHydrationInFlight = (async () => {
     try {
+      const fields = buildMediaMetaFields(includeRecs);
       const query = `
         query ($ids: [Int]) {
           Page(perPage: 50) {
             media(id_in: $ids, type: ANIME) {
-              id
-              genres
+              ${fields}
             }
           }
         }
@@ -241,21 +216,24 @@ export async function hydrateMissingVaultGenres(ids = []) {
         body: JSON.stringify({ query, variables: { ids: missing } })
       });
       if (!resp.ok) return false;
+      missing.forEach((id) => {
+        attemptedHydrationIds.add(id);
+        if (includeRecs) attemptedRecHydrationIds.add(id);
+      });
       const json = await resp.json();
       const media = json?.data?.Page?.media || [];
       let changed = false;
       for (const m of media) {
-        const id = Number(m?.id || 0);
-        const gs = Array.isArray(m?.genres)
-          ? m.genres.map(normalizeOfficialGenre).filter(Boolean)
-          : [];
-        if (id > 0 && gs.length > 0) {
-          vaultGenreCache.set(id, gs);
-          changed = true;
+        const compact = compactAniListMedia(m);
+        if (!compact) continue;
+        if (compact.g.length > 0) {
+          vaultGenreCache.set(compact.id, compact.g);
         }
+        changed = true;
       }
       if (changed) {
         saveVaultGenreCache();
+        persistMetadataCache();
         lastProfileSignature = '';
         lastComputedProfile = null;
       }
@@ -270,7 +248,7 @@ export async function hydrateMissingVaultGenres(ids = []) {
   return genreHydrationInFlight;
 }
 
-function buildInputSignature(vault, communityReviews, currentUserId) {
+function buildInputSignature(vault, communityReviews, currentUserId, feedback) {
   const vList = Array.isArray(vault) ? vault : [];
   const cList = Array.isArray(communityReviews) ? communityReviews : [];
   const uid = String(currentUserId || '');
@@ -281,9 +259,11 @@ function buildInputSignature(vault, communityReviews, currentUserId) {
     const id = Number(it.animeId || it.id || 0);
     const r = Math.round(Number(it.rating10 ?? it.rating ?? 0) * 10);
     const ep = Number(it.watchedEpisodeCount || 0);
+    const fav = it.isFavorite || it.is_favorite ? 1 : 0;
     const st = String(it.status || '').charCodeAt(0) || 0;
     const gc = Array.isArray(it.genres) ? it.genres.length : 0;
-    vHash = ((vHash * 31) ^ (id * 17 + r * 7 + ep * 3 + st + gc)) | 0;
+    const metaHit = getCachedAnimeMeta(id) ? 1 : 0;
+    vHash = ((vHash * 31) ^ (id * 17 + r * 7 + ep * 3 + fav * 11 + st + gc + metaHit * 29)) | 0;
   }
   let cCount = 0;
   let cHash = 0;
@@ -297,16 +277,18 @@ function buildInputSignature(vault, communityReviews, currentUserId) {
       cHash = ((cHash * 31) ^ (id * 13 + rt * 5)) | 0;
     }
   }
-  return `${vList.length}:${vHash}|${uid}:${cCount}:${cHash}|gc:${vaultGenreCache.size}`;
+  const fbCount =
+    Object.keys(feedback?.liked || {}).length * 3 +
+    Object.keys(feedback?.notInterested || {}).length * 5 +
+    Object.keys(feedback?.alreadyWatched || {}).length * 7;
+  return `v3:${vList.length}:${vHash}|${uid}:${cCount}:${cHash}|gc:${vaultGenreCache.size}|fb:${fbCount}`;
 }
 
 /**
- * Computes ONLY the user's real Anime Taste profile by merging:
- *  - Watchlist entries (Rated, Finished, Watching, Dropped)
- *  - User's own community ratings/reviews (deduplicated by anime ID)
- *
- * Strictly uses the 18 official anime genres and memoizes by input signature
- * so calculation is instantaneous (< 1ms fresh, 0ms cached).
+ * Computes the user's upgraded Anime Taste profile:
+ *  - Visible: strictly the 18 official anime genres for the spiral chart & chips
+ *  - Hidden internally: IDF-weighted AniList MediaTags, tag pairs, genre combos,
+ *    favorite/rating/recency weights, reference anchors, feedback, & confidence
  */
 export function computeAnimeTasteProfile(
   vault,
@@ -314,7 +296,8 @@ export function computeAnimeTasteProfile(
   communityReviews = null,
   currentUserId = null
 ) {
-  const signature = buildInputSignature(vault, communityReviews, currentUserId);
+  const feedback = loadTasteFeedback(currentUserId);
+  const signature = buildInputSignature(vault, communityReviews, currentUserId, feedback);
   if (lastComputedProfile && lastProfileSignature === signature) {
     return lastComputedProfile;
   }
@@ -333,7 +316,6 @@ export function computeAnimeTasteProfile(
     }
   }
 
-  // Merge user's vault + own community reviews into one deduplicated map per anime
   const mergedEntries = new Map();
   let syntheticIdx = 0;
 
@@ -348,9 +330,10 @@ export function computeAnimeTasteProfile(
     const isCompleted = status === 'completed' || Boolean(item.isWatched);
     const isDropped = status === 'dropped';
     const isWatching =
-      status === 'watching' || (!isCompleted && !isDropped && watchedEps > 0);
+      status === 'watching' || status === 'rewatching' || (!isCompleted && !isDropped && watchedEps > 0);
     const isRated = Number.isFinite(rawRating) && rawRating > 0;
     const isOnHold = status === 'on_hold';
+    const isFavorite = Boolean(item.isFavorite || item.is_favorite);
 
     const titles = [item.titleEnglish, item.titleRomaji, item.titleNative, item.title].filter(Boolean);
     const displayTitle = item.titleEnglish || item.titleRomaji || item.title || '';
@@ -363,14 +346,17 @@ export function computeAnimeTasteProfile(
       isWatching,
       isOnHold,
       isRated,
+      isFavorite,
       rawRating: isRated ? rawRating : 0,
+      updatedAt: item.dateCompleted || item.updatedAt || item.dateAdded || null,
+      franchiseId: Number(item.franchiseId || item.franchise_id || 0),
+      parentAnimeId: Number(item.parentAnimeId || item.parent_anime_id || 0),
       titles,
       displayTitle,
       genres
     });
   }
 
-  // Merge user's own community reviews/ratings seamlessly (deduplicated by animeId)
   if (uid && cList.length > 0) {
     for (const rev of cList) {
       if (!rev || String(rev.user_id || rev.userId || '') !== uid) continue;
@@ -391,6 +377,7 @@ export function computeAnimeTasteProfile(
           existing.isRated = true;
           existing.rawRating = revRating;
         }
+        if (!existing.updatedAt && rev.updated_at) existing.updatedAt = rev.updated_at;
         if (existing.genres.length === 0 && revGenres.length > 0) {
           existing.genres = revGenres;
         } else if (revGenres.length > 0) {
@@ -409,12 +396,16 @@ export function computeAnimeTasteProfile(
       } else {
         mergedEntries.set(key, {
           animeId,
-          isCompleted: true, // reviewing/rating an anime indicates watched engagement
+          isCompleted: false,
           isDropped: false,
           isWatching: false,
           isOnHold: false,
           isRated: revRated,
+          isFavorite: false,
           rawRating: revRated ? revRating : 0,
+          updatedAt: rev.updated_at || null,
+          franchiseId: 0,
+          parentAnimeId: 0,
           titles: revTitle ? [revTitle] : [],
           displayTitle: revTitle,
           genres: revGenres
@@ -423,65 +414,9 @@ export function computeAnimeTasteProfile(
     }
   }
 
-  const genreScores = new Map();
-  const excludedIds = new Set();
-  const excludedTitles = new Set();
-  const missingGenreIds = [];
-  let behavioralCount = 0;
+  const ext = buildExtendedTasteSignals(mergedEntries, feedback);
 
-  for (const entry of mergedEntries.values()) {
-    const hasSignal =
-      entry.isCompleted || entry.isWatching || entry.isDropped || entry.isRated;
-
-    if (hasSignal || entry.isOnHold) {
-      if (entry.animeId > 0) excludedIds.add(entry.animeId);
-      for (const t of entry.titles) {
-        const nk = normalizeTitleKey(t);
-        if (nk) excludedTitles.add(nk);
-      }
-    }
-
-    if (!hasSignal) continue;
-    behavioralCount += 1;
-
-    if (entry.genres.length === 0) {
-      if (entry.animeId > 0) missingGenreIds.push(entry.animeId);
-      continue;
-    }
-
-    let delta = 0;
-    if (entry.isRated) {
-      const stars5 = entry.rawRating > 5 ? entry.rawRating / 2.0 : entry.rawRating;
-      delta += ((stars5 - 2.5) / 2.5) * 4.5;
-    }
-    if (entry.isCompleted) {
-      delta += 2.4;
-    } else if (entry.isWatching) {
-      delta += 1.5;
-    } else if (entry.isDropped) {
-      delta -= 2.6;
-    }
-
-    const refStrength =
-      (entry.isRated ? (entry.rawRating > 5 ? entry.rawRating : entry.rawRating * 2) * 2 : 0) +
-      (entry.isCompleted ? 6 : entry.isWatching ? 3 : 0);
-
-    for (const g of entry.genres) {
-      const rec = genreScores.get(g) || {
-        score: 0,
-        bestRefTitle: '',
-        bestRefStrength: -1
-      };
-      rec.score += delta;
-      if (!entry.isDropped && entry.displayTitle && refStrength > rec.bestRefStrength) {
-        rec.bestRefStrength = refStrength;
-        rec.bestRefTitle = entry.displayTitle;
-      }
-      genreScores.set(g, rec);
-    }
-  }
-
-  const positiveEntries = Array.from(genreScores.entries())
+  const positiveEntries = Array.from(ext.genreScoreMap.entries())
     .filter(([, data]) => data.score > 0.05)
     .sort((a, b) => b[1].score - a[1].score);
 
@@ -497,7 +432,7 @@ export function computeAnimeTasteProfile(
         name,
         value: pct,
         color: CANONICAL_GENRE_COLORS[name] || '#D4B98C',
-        bestRefTitle: data.bestRefTitle
+        bestRefTitle: data.bestRefTitle || ''
       };
     });
   }
@@ -508,96 +443,69 @@ export function computeAnimeTasteProfile(
 
   const result = {
     signature,
+    userId: uid,
     genres: computedGenres,
-    totalAnalyzedSeries: behavioralCount,
+    totalAnalyzedSeries: ext.behavioralCount,
     hasRealTaste: computedGenres.length > 0,
-    excludedIds,
-    excludedTitles,
-    missingGenreIds: [...new Set(missingGenreIds)],
+    excludedIds: ext.allLibraryIds,
+    allLibraryIds: ext.allLibraryIds,
+    completedIds: ext.completedIds,
+    watchedFranchiseKeys: ext.watchedFranchiseKeys,
+    excludedTitles: ext.excludedTitles,
+    missingGenreIds: ext.missingMetaIds,
     genreColorMap,
     genreValueMap,
-    genreRefMap
+    genreRefMap,
+    // Internal hidden intelligence (never displayed directly as raw tag pills)
+    topHiddenTags: ext.topHiddenTags,
+    hiddenTagWeightMap: ext.hiddenTagWeightMap,
+    negativeTagMap: ext.negativeTagMap,
+    maxTagWeight: ext.maxTagWeight,
+    topGenreCombos: ext.topGenreCombos,
+    genreComboMap: ext.genreComboMap,
+    tagPairMap: ext.tagPairMap,
+    genreTagMap: ext.genreTagMap,
+    anchors: ext.anchors,
+    anchorRecMap: ext.anchorRecMap,
+    confidence: ext.confidence,
+    ratedCount: ext.ratedCount,
+    favoriteCount: ext.favoriteCount
   };
 
   lastProfileSignature = signature;
   lastComputedProfile = result;
+  saveCompactProfileSnapshot(uid, result);
   return result;
 }
 
 // ============================================================================
-// INFINITE-SCROLL ANILIST RECOMMENDATIONS + BACKGROUND PREFETCH CACHE
+// INFINITE-SCROLL 3-STAGE ANILIST RECOMMENDATIONS + BACKGROUND PREFETCH CACHE
 // ============================================================================
 
-const WHY_PHRASES_PAIR = [
-  'Weaves <em>{g1}</em> and <em>{g2}</em> into the exact rhythm you gravitate toward.',
-  'Pairs <em>{g1}</em> with <em>{g2}</em> — echoing what stood out in {ref}.',
-  'Built around <em>{g1}</em> and <em>{g2}</em>, matching your strongest signals.',
-  'Channels the <em>{g1}</em> pull of {ref} with a rich streak of <em>{g2}</em>.'
-];
-
-const WHY_PHRASES_SINGLE = [
-  'Leans deeply into <em>{g1}</em> — aligned with the craft you liked in {ref}.',
-  'A standout <em>{g1}</em> series tailored to your highest-rated picks.',
-  'Brings fresh <em>{g1}</em> atmosphere without repeating anything you have watched.'
-];
-
-function buildHumanWhyHtml(animeId, matchedGenres, profile) {
-  const g1 = matchedGenres[0] || '';
-  const g2 = matchedGenres[1] || '';
-  const refTitle = (g1 && profile.genreRefMap.get(g1)) || (g2 && profile.genreRefMap.get(g2)) || '';
-  const seed = Math.abs(Number(animeId || 0));
-
-  if (g1 && g2) {
-    const pool = refTitle ? WHY_PHRASES_PAIR : [WHY_PHRASES_PAIR[0], WHY_PHRASES_PAIR[2]];
-    const tpl = pool[seed % pool.length];
-    return tpl
-      .replace('{g1}', escapeTasteHtml(g1))
-      .replace('{g2}', escapeTasteHtml(g2))
-      .replace('{ref}', escapeTasteHtml(refTitle));
+function formatWhyHtmlFromSignal(signal) {
+  if (!signal) return 'A well-rated pick chosen for quality and variety.';
+  switch (signal.type) {
+    case 'discovery':
+      return 'A highly rated discovery outside your usual genres.';
+    case 'combo':
+      return `Matches your preferred <em>${escapeTasteHtml(signal.g1)}</em> + <em>${escapeTasteHtml(signal.g2)}</em> combination.`;
+    case 'similar':
+      return `Similar themes to your highly rated ${escapeTasteHtml(signal.ref)}.`;
+    case 'pair':
+      return `Pairs <em>${escapeTasteHtml(signal.g1)}</em> and <em>${escapeTasteHtml(signal.g2)}</em> to match your taste profile.`;
+    case 'theme':
+      return `Matches your preferred <em>${escapeTasteHtml(signal.g1)}</em> themes.`;
+    case 'single':
+      return `Aligned with your interest in <em>${escapeTasteHtml(signal.g1)}</em>.`;
+    default:
+      return 'A well-rated pick chosen for quality and variety.';
   }
-  if (g1) {
-    const pool = refTitle ? WHY_PHRASES_SINGLE : [WHY_PHRASES_SINGLE[1], WHY_PHRASES_SINGLE[2]];
-    const tpl = pool[seed % pool.length];
-    return tpl
-      .replace('{g1}', escapeTasteHtml(g1))
-      .replace('{ref}', escapeTasteHtml(refTitle));
-  }
-  return 'A critically acclaimed series chosen outside your watch history.';
 }
 
-function scoreMediaAgainstTaste(media, profile) {
-  const id = Number(media?.id || 0);
-  const title =
-    media?.title?.english ||
-    media?.title?.romaji ||
-    media?.title?.native ||
-    'Untitled';
-  const rawGenres = Array.isArray(media?.genres)
-    ? media.genres.map(normalizeOfficialGenre).filter(Boolean)
-    : [];
-
-  let weightedSum = 0;
-  let matchedCount = 0;
-  const matchedOrdered = [];
-
-  for (const g of rawGenres) {
-    const val = profile.genreValueMap.get(g) || 0;
-    if (val > 0) {
-      weightedSum += val;
-      matchedCount += 1;
-      matchedOrdered.push({ name: g, val });
-    }
-  }
-  matchedOrdered.sort((a, b) => b.val - a.val);
-
-  const avgGenreAffinity = matchedCount > 0 ? weightedSum / matchedCount : 46;
-  const scoreBonus = media?.averageScore ? ((media.averageScore - 70) / 30) * 6 : 0;
-  const synergyBonus = matchedCount >= 3 ? 11 : matchedCount === 2 ? 7 : matchedCount === 1 ? 1 : -5;
-  const match = Math.round(
-    Math.min(98, Math.max(60, avgGenreAffinity * 0.9 + synergyBonus + scoreBonus))
-  );
-
-  const tags = [...rawGenres]
+function toRecommendationCard(scored, profile) {
+  const c = scored.compact;
+  const title = c.te || c.tr || c.tn || 'Untitled';
+  const tags = [...scored.genres]
     .sort((a, b) => (profile.genreValueMap.get(b) || 0) - (profile.genreValueMap.get(a) || 0))
     .slice(0, 2)
     .map((name) => ({
@@ -605,45 +513,33 @@ function scoreMediaAgainstTaste(media, profile) {
       color: profile.genreColorMap.get(name) || CANONICAL_GENRE_COLORS[name] || '#D4B98C'
     }));
 
-  const year = media?.seasonYear ? String(media.seasonYear) : '—';
-  const eps = media?.episodes ? `${media.episodes} eps` : 'Series';
-  const coverImage = media?.coverImage?.extraLarge || media?.coverImage?.large || '';
-
   return {
-    anilistId: id,
+    anilistId: c.id,
     title,
-    year,
-    eps,
-    match,
-    coverImage,
+    year: c.y > 0 ? String(c.y) : '—',
+    eps: c.e > 0 ? `${c.e} eps` : 'Series',
+    match: scored.match,
+    coverImage: c.img || '',
     tags,
-    whyHtml: buildHumanWhyHtml(
-      id,
-      matchedOrdered.map((m) => m.name),
-      profile
-    ),
-    _sortKey: match * 100 + matchedCount * 18 + (media?.averageScore || 0) * 0.3
+    whyHtml: formatWhyHtmlFromSignal(scored.whySignal),
+    _sortKey: scored._sortKey,
+    _metrics: scored._metrics,
+    _franchiseKey: scored.franchiseKey
   };
 }
 
-/**
- * Returns cached prefetched recommendations session for this taste signature if fresh.
- */
 export function getCachedTasteRecommendations(profile) {
   if (!profile || !profile.signature) return null;
   const entry = recSessionCache.get(profile.signature);
   if (!entry) return null;
   if (Date.now() - entry.ts > REC_SESSION_TTL_MS) {
     recSessionCache.delete(profile.signature);
+    recDiversityState.delete(profile.signature);
     return null;
   }
   return entry;
 }
 
-/**
- * Silently prefetches page 1 of recommendations while the user is on Profile,
- * so opening "My Anime Taste" renders posters instantaneously with zero wait.
- */
 export function prefetchAnimeTasteRecommendations(profile) {
   if (!profile || !profile.hasRealTaste || !profile.signature) return Promise.resolve(null);
   const existing = getCachedTasteRecommendations(profile);
@@ -690,6 +586,24 @@ export function updateCachedTasteRecommendations(profile, items, nextPage, nextS
   });
 }
 
+function getOrCreateDiversityState(signature) {
+  if (!recDiversityState.has(signature)) {
+    recDiversityState.set(signature, {
+      sessionFranchiseCounts: new Map(),
+      leftoverPool: [],
+      totalCandidatesFetched: 0,
+      anchorsHydrated: false
+    });
+  }
+  return recDiversityState.get(signature);
+}
+
+/**
+ * Upgraded 3-stage AniList recommendation fetcher:
+ *   Stage 1: Strong personal matches (top 4 main genres + top hidden tags + anchor recs)
+ *   Stage 2: Extended taste matches (all positive genres + additional hidden tags)
+ *   Stage 3: Quality-based discovery (high Bayesian quality outside top 2 genres)
+ */
 export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
   if (!profile || !profile.hasRealTaste || profile.genres.length === 0) {
     return { items: [], nextPage: 1, nextStage: 1, hasMore: false, error: null };
@@ -698,13 +612,34 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
   let stage = Number(cursor.stage || 1);
   let page = Number(cursor.page || 1);
   const seenIds = cursor.seenIds instanceof Set ? cursor.seenIds : new Set();
+  const divState = getOrCreateDiversityState(profile.signature);
+
+  // One-time silent anchor hydration to pull real hidden tags & AniList recommendation edges
+  if (!divState.anchorsHydrated && Array.isArray(profile.anchors) && profile.anchors.length > 0) {
+    divState.anchorsHydrated = true;
+    const anchorIds = profile.anchors.slice(0, 6).map((a) => a.id);
+    hydrateMissingVaultGenres(anchorIds, true).catch(() => {});
+  }
 
   const topGenres = profile.genres.slice(0, Math.min(4, profile.genres.length)).map((g) => g.name);
   const allGenres = profile.genres.map((g) => g.name);
-  const excludeSample = Array.from(profile.excludedIds).slice(0, 250);
+  const avoidGenresStage3 = profile.genres.slice(0, Math.min(2, profile.genres.length)).map((g) => g.name);
+  const topTagNames = (profile.topHiddenTags || []).slice(0, 6).map((t) => t.name);
+  const extTagNames = (profile.topHiddenTags || []).slice(0, 14).map((t) => t.name);
+  const excludeSample = Array.from(profile.allLibraryIds || profile.excludedIds || []).slice(0, 250);
 
+  const mediaFields = buildMediaMetaFields(false);
   const query = `
-    query ($page: Int, $perPage: Int, $genres: [String], $excludeIds: [Int], $sort: [MediaSort]) {
+    query (
+      $page: Int,
+      $perPage: Int,
+      $genres: [String],
+      $genreNotIn: [String],
+      $tags: [String],
+      $minScore: Int,
+      $excludeIds: [Int],
+      $sort: [MediaSort]
+    ) {
       Page(page: $page, perPage: $perPage) {
         pageInfo {
           hasNextPage
@@ -713,42 +648,78 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
         media(
           type: ANIME,
           genre_in: $genres,
+          genre_not_in: $genreNotIn,
+          tag_in: $tags,
+          averageScore_greater: $minScore,
           id_not_in: $excludeIds,
           isAdult: false,
           sort: $sort
         ) {
-          id
-          title {
-            english
-            romaji
-            native
-          }
-          coverImage {
-            extraLarge
-            large
-          }
-          averageScore
-          episodes
-          seasonYear
-          genres
+          ${mediaFields}
         }
       }
     }
   `;
 
-  const collected = [];
+  // Start with leftover diverse candidates from previous fetch to minimize API requests
+  const candidatePool = divState.leftoverPool.splice(0, 40);
   let attempts = 0;
   let hasMore = true;
 
-  while (collected.length < 12 && attempts < 2 && hasMore) {
+  // On Stage 1 Page 1, seed any already-hydrated AniList anchor recommendation IDs directly
+  if (stage === 1 && page === 1 && profile.anchorRecMap?.size > 0) {
+    const recIds = Array.from(profile.anchorRecMap.keys())
+      .filter((id) => !seenIds.has(id) && !profile.allLibraryIds?.has(id))
+      .slice(0, 24);
+    for (const rid of recIds) {
+      const cached = getCachedAnimeMeta(rid);
+      if (cached && !shouldExcludeCandidate(cached, profile, seenIds)) {
+        seenIds.add(cached.id);
+        candidatePool.push(scoreCandidateAgainstProfile(cached, profile, 1));
+      }
+    }
+  }
+
+  while (
+    candidatePool.length < TASTE_ENGINE_CONFIG.pageTargetSize * 2 &&
+    attempts < 2 &&
+    hasMore &&
+    divState.totalCandidatesFetched < TASTE_ENGINE_CONFIG.maxCandidatesPerSession
+  ) {
     attempts += 1;
-    const variables = {
-      page,
-      perPage: 28,
-      excludeIds: excludeSample.length > 0 ? excludeSample : undefined,
-      genres: stage === 1 ? topGenres : stage === 2 ? allGenres : undefined,
-      sort: stage === 2 ? ['POPULARITY_DESC', 'SCORE_DESC'] : ['SCORE_DESC', 'POPULARITY_DESC']
-    };
+
+    let variables;
+    if (stage === 1) {
+      variables = {
+        page,
+        perPage: 30,
+        genres: topGenres,
+        tags: topTagNames.length > 0 && page === 1 ? topTagNames : undefined,
+        minScore: 55,
+        excludeIds: excludeSample.length > 0 ? excludeSample : undefined,
+        sort: ['SCORE_DESC', 'POPULARITY_DESC']
+      };
+    } else if (stage === 2) {
+      variables = {
+        page,
+        perPage: 30,
+        genres: allGenres,
+        tags: extTagNames.length > 0 && page <= 2 ? extTagNames : undefined,
+        minScore: 58,
+        excludeIds: excludeSample.length > 0 ? excludeSample : undefined,
+        sort: ['POPULARITY_DESC', 'SCORE_DESC']
+      };
+    } else {
+      // Stage 3: Quality-based discovery outside the user's top 2 genres
+      variables = {
+        page,
+        perPage: 30,
+        genreNotIn: avoidGenresStage3.length > 0 ? avoidGenresStage3 : undefined,
+        minScore: 76,
+        excludeIds: excludeSample.length > 0 ? excludeSample : undefined,
+        sort: ['SCORE_DESC']
+      };
+    }
 
     try {
       const resp = await fetch('https://graphql.anilist.co', {
@@ -758,7 +729,8 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
       });
       if (!resp.ok) {
         return {
-          items: collected,
+          items: selectDiversePage(candidatePool, TASTE_ENGINE_CONFIG.pageTargetSize, divState.sessionFranchiseCounts)
+            .selected.map((s) => toRecommendationCard(s, profile)),
           nextPage: page,
           nextStage: stage,
           hasMore: true,
@@ -769,22 +741,24 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
       const pageData = json?.data?.Page;
       const mediaList = Array.isArray(pageData?.media) ? pageData.media : [];
       const pageHasNext = Boolean(pageData?.pageInfo?.hasNextPage);
+      let cachedAny = false;
 
       for (const m of mediaList) {
-        const id = Number(m?.id || 0);
-        if (!id || seenIds.has(id) || profile.excludedIds.has(id)) continue;
-        const tKeys = [m?.title?.english, m?.title?.romaji, m?.title?.native]
-          .map(normalizeTitleKey)
-          .filter(Boolean);
-        if (tKeys.some((k) => profile.excludedTitles.has(k))) continue;
-        const gs = Array.isArray(m?.genres) ? m.genres : [];
-        if (gs.some((g) => /hentai|erotica/i.test(String(g)))) continue;
-
-        seenIds.add(id);
-        collected.push(scoreMediaAgainstTaste(m, profile));
+        const compact = compactAniListMedia(m);
+        if (!compact) continue;
+        cachedAny = true;
+        divState.totalCandidatesFetched += 1;
+        if (shouldExcludeCandidate(compact, profile, seenIds)) continue;
+        seenIds.add(compact.id);
+        candidatePool.push(scoreCandidateAgainstProfile(compact, profile, stage));
       }
+      if (cachedAny) persistMetadataCache();
 
-      if (pageHasNext && page < 40) {
+      // Advance stage cleanly when thin tag filter returns empty or page ends
+      if (stage === 1 && page === 1 && topTagNames.length > 0 && mediaList.length < 8) {
+        // Retry stage 1 without tight tag filter on next attempt
+        topTagNames.length = 0;
+      } else if (pageHasNext && page < 12) {
         page += 1;
       } else if (stage < 3) {
         stage += 1;
@@ -794,7 +768,8 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
       }
     } catch (_) {
       return {
-        items: collected,
+        items: selectDiversePage(candidatePool, TASTE_ENGINE_CONFIG.pageTargetSize, divState.sessionFranchiseCounts)
+          .selected.map((s) => toRecommendationCard(s, profile)),
         nextPage: page,
         nextStage: stage,
         hasMore: true,
@@ -803,12 +778,22 @@ export async function fetchAnimeTasteRecommendationsPage(profile, cursor = {}) {
     }
   }
 
-  collected.sort((a, b) => b._sortKey - a._sortKey);
+  if (divState.totalCandidatesFetched >= TASTE_ENGINE_CONFIG.maxCandidatesPerSession && candidatePool.length === 0) {
+    hasMore = false;
+  }
+
+  const { selected, leftover } = selectDiversePage(
+    candidatePool,
+    TASTE_ENGINE_CONFIG.pageTargetSize,
+    divState.sessionFranchiseCounts
+  );
+  divState.leftoverPool = leftover.slice(0, 60);
+
   return {
-    items: collected,
+    items: selected.map((s) => toRecommendationCard(s, profile)),
     nextPage: page,
     nextStage: stage,
-    hasMore,
+    hasMore: hasMore || divState.leftoverPool.length > 0,
     error: null
   };
 }

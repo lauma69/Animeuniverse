@@ -15,7 +15,7 @@ import {
   renderAnimeTasteScreenHtml,
   renderTasteRecommendationCardHtml,
   updateCachedTasteRecommendations
-} from './anime-taste.js?v=2.98.5';
+} from './anime-taste.js?v=2.99.20';
 import {
   closeCommunityBotModal,
   isCommunityBotModalOpen

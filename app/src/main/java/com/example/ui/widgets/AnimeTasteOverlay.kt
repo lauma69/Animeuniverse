@@ -226,7 +226,9 @@ data class ComputedAnimeTaste(
     val hasRealTaste: Boolean,
     val excludedIds: Set<Int>,
     val excludedTitles: Set<String>,
-    val signature: String = ""
+    val signature: String = "",
+    val extendedContext: ExtendedTasteContext? = null,
+    val confidence: Double = 0.5
 )
 
 private data class TasteRecPageResult(
@@ -378,9 +380,12 @@ private fun buildTasteInputSignature(
         sb.append(item.id).append(':')
             .append(item.watchStatusEnum.ordinal).append(':')
             .append(if (item.isWatched) '1' else '0').append(':')
+            .append(if (item.isFavorite) '1' else '0').append(':')
             .append(item.watchedEpisodeCount).append(':')
             .append(item.userScore ?: 0).append(':')
-            .append(item.genres.length).append(';')
+            .append(item.genres.length).append(':')
+            .append(item.lastWatchedTime ?: 0L).append(':')
+            .append(if (TasteMetadataCache.get(item.id)?.metaHydrated == true) '1' else '0').append(';')
     }
     sb.append('|')
     for (rev in ownReviews) {
@@ -393,28 +398,15 @@ private fun buildTasteInputSignature(
     return sb.toString()
 }
 
-private class MergedAnimeSignal(
-    val animeId: Int,
-    var isCompleted: Boolean = false,
-    var isWatching: Boolean = false,
-    var isDropped: Boolean = false,
-    var isOnHold: Boolean = false,
-    var hasReviewNote: Boolean = false,
-    var rating5: Double? = null,
-    var displayTitle: String = "",
-    val genres: LinkedHashSet<String> = LinkedHashSet()
-)
-
 /**
- * Computes ONLY the user's real My Anime Taste profile from merged behavioral signals
- * (watchlist entries + the user's own ratings/reviews, deduplicated by anime ID) across
- * strictly the 18 official anime genres:
- *  1. RATED     (0..5★ scale, highest weight)
- *  2. FINISHED  (high positive weight)
- *  3. WATCHING  (medium positive weight)
- *  4. DROPPED   (negative weight)
+ * Computes the user's My Anime Taste profile from merged behavioral signals
+ * (watchlist entries including Favorites, Plan to Watch, Watching, Completed,
+ * On Hold, Dropped + the user's own ratings/reviews, deduplicated by anime ID).
  *
- * Signature-memoized for instant repeat renders. NEVER fabricates fake genres or counts.
+ * Internally builds hidden AniList tag weights (IDF-damped, spoiler-filtered),
+ * genre/tag combinations, anchor similarity vectors, recency weights, and
+ * confidence metrics via AnimeTasteEngine.kt while keeping the visible chart
+ * strictly scoped to the 18 official anime genres.
  */
 fun computeAnimeTaste(
     watchlist: List<AnimeEntity>,
@@ -430,12 +422,11 @@ fun computeAnimeTaste(
     val signature = buildTasteInputSignature(watchlist, ownReviews, currentUserId)
     TasteMemoCache.get(signature)?.let { return it }
 
-    val merged = LinkedHashMap<Int, MergedAnimeSignal>()
-    val excludedIds = HashSet<Int>()
+    val merged = LinkedHashMap<Int, RawTasteSignal>()
     val excludedTitles = HashSet<String>()
     var syntheticKey = -1
 
-    // 1. Ingest watchlist signals
+    // 1. Ingest full watchlist (all statuses excluded from recommendations)
     for (item in watchlist) {
         val ws = item.watchStatusEnum
         val isCompleted = ws == WatchStatus.COMPLETED || item.isWatched
@@ -445,24 +436,26 @@ fun computeAnimeTaste(
         val isRated = rawScore > 0
         val isOnHold = ws == WatchStatus.ON_HOLD
 
-        if (isCompleted || isWatching || isDropped || isOnHold || isRated) {
-            if (item.id > 0) excludedIds.add(item.id)
-            listOf(item.titleEnglish, item.titleRomaji, item.titleNative).forEach { t ->
-                val nk = normalizeTitleKey(t)
-                if (nk.isNotEmpty()) excludedTitles.add(nk)
-            }
+        listOf(item.titleEnglish, item.titleRomaji, item.titleNative).forEach { t ->
+            val nk = normalizeTitleKey(t)
+            if (nk.isNotEmpty()) excludedTitles.add(nk)
         }
 
         val key = if (item.id > 0) item.id else syntheticKey--
-        val entry = merged.getOrPut(key) { MergedAnimeSignal(animeId = item.id) }
+        val entry = merged.getOrPut(key) { RawTasteSignal(animeId = item.id) }
         if (isCompleted) entry.isCompleted = true
         if (isWatching) entry.isWatching = true
         if (isDropped) entry.isDropped = true
         if (isOnHold) entry.isOnHold = true
+        if (item.isFavorite) entry.isFavorite = true
         if (isRated) {
             // userScore is 0..100 (100 = 5.0★)
             val stars5 = (if (rawScore > 5) rawScore / 20.0 else rawScore.toDouble()).coerceIn(0.5, 5.0)
             entry.rating5 = stars5
+        }
+        val ts = item.lastWatchedTime
+        if (ts != null && ts > 0L && (entry.updatedAtMs == null || ts > entry.updatedAtMs!!)) {
+            entry.updatedAtMs = ts
         }
         val title = item.titleEnglish?.takeIf { it.isNotBlank() }
             ?: item.titleRomaji.takeIf { it.isNotBlank() }
@@ -483,12 +476,11 @@ fun computeAnimeTaste(
         val isOnHold = rev.status == WatchStatus.ON_HOLD
         val hasNote = rev.reviewNotes.isNotBlank()
 
-        if (rev.animeId > 0) excludedIds.add(rev.animeId)
         val nk = normalizeTitleKey(rev.animeTitle)
         if (nk.isNotEmpty()) excludedTitles.add(nk)
 
         val key = if (rev.animeId > 0) rev.animeId else syntheticKey--
-        val entry = merged.getOrPut(key) { MergedAnimeSignal(animeId = rev.animeId) }
+        val entry = merged.getOrPut(key) { RawTasteSignal(animeId = rev.animeId) }
         if (isCompleted) entry.isCompleted = true
         if (isWatching) entry.isWatching = true
         if (isDropped) entry.isDropped = true
@@ -504,49 +496,9 @@ fun computeAnimeTaste(
         entry.genres.addAll(parseOfficialGenreList(rev.genres))
     }
 
-    val scoreMap = LinkedHashMap<String, Double>()
-    val bestRefTitleMap = HashMap<String, Pair<Double, String>>()
-    var behavioralCount = 0
+    val ext = buildExtendedTasteContext(merged.values)
 
-    for (entry in merged.values) {
-        val isRated = entry.rating5 != null
-        val hasSignal = entry.isCompleted || entry.isWatching || entry.isDropped || isRated || entry.hasReviewNote
-        if (!hasSignal) continue
-
-        behavioralCount += 1
-        if (entry.genres.isEmpty()) continue
-
-        var delta = 0.0
-        entry.rating5?.let { stars5 ->
-            delta += ((stars5 - 2.5) / 2.5) * 4.5
-        }
-        when {
-            entry.isCompleted -> delta += 2.4
-            entry.isWatching -> delta += 1.5
-            entry.isDropped -> delta -= 2.6
-            entry.hasReviewNote && !isRated -> delta += 1.2
-        }
-
-        val refStrength = (entry.rating5?.times(4.0) ?: 0.0) +
-            when {
-                entry.isCompleted -> 6.0
-                entry.isWatching -> 3.0
-                entry.hasReviewNote -> 2.0
-                else -> 0.0
-            }
-
-        for (g in entry.genres) {
-            scoreMap[g] = (scoreMap[g] ?: 0.0) + delta
-            if (!entry.isDropped && entry.displayTitle.isNotEmpty()) {
-                val existing = bestRefTitleMap[g]
-                if (existing == null || refStrength > existing.first) {
-                    bestRefTitleMap[g] = refStrength to entry.displayTitle
-                }
-            }
-        }
-    }
-
-    val positive = scoreMap.entries
+    val positive = ext.genreNetScores.entries
         .filter { it.value > 0.05 }
         .sortedByDescending { it.value }
 
@@ -575,7 +527,7 @@ fun computeAnimeTaste(
                 name = name,
                 value = pct,
                 color = col,
-                bestRefTitle = bestRefTitleMap[name]?.second.orEmpty()
+                bestRefTitle = ext.genreBestRefTitles[name].orEmpty()
             )
         }
     } else {
@@ -584,11 +536,13 @@ fun computeAnimeTaste(
 
     val result = ComputedAnimeTaste(
         genres = finalGenres,
-        totalAnalyzedSeries = behavioralCount,
+        totalAnalyzedSeries = ext.behavioralCount,
         hasRealTaste = finalGenres.isNotEmpty(),
-        excludedIds = excludedIds,
+        excludedIds = ext.allLibraryIds,
         excludedTitles = excludedTitles,
-        signature = signature
+        signature = signature,
+        extendedContext = ext,
+        confidence = ext.confidence
     )
     TasteMemoCache.put(signature, result)
     return result
@@ -604,20 +558,83 @@ private suspend fun fetchAniListTasteRecommendationsPage(
         return@withContext TasteRecPageResult(emptyList(), 1, 1, hasMore = false, failed = false)
     }
 
-    val colorLookup = taste.genres.associate { it.name to it.color }
-    val valueLookup = taste.genres.associate { it.name to it.value }
-    val refLookup = taste.genres.associate { it.name to it.bestRefTitle }
-    val topGenres = taste.genres.take(min(4, taste.genres.size)).map { it.name }
-    val allGenres = taste.genres.map { it.name }
-    val excludeSample = taste.excludedIds.take(250)
+    val ext = taste.extendedContext
+    var activeTaste = taste
+
+    // Hydrate missing library metadata & top-anchor recommendation edges once per session
+    if (ext != null && startStage == 1 && startPage == 1) {
+        if (ext.missingMetaIds.isNotEmpty()) {
+            hydrateTasteMetadataBatch(ext.missingMetaIds, false, ::normalizeGenreLabel)
+        }
+        if (TasteDiversitySessionStore.shouldHydrateAnchors(taste.signature) && ext.anchors.isNotEmpty()) {
+            val anchorIds = ext.anchors.take(6).map { it.id }
+            val hydrated = hydrateTasteMetadataBatch(anchorIds, true, ::normalizeGenreLabel)
+            if (hydrated) {
+                val mergedRecs = HashMap(ext.anchorRecMap)
+                for (anchor in ext.anchors.take(6)) {
+                    val m = TasteMetadataCache.get(anchor.id) ?: continue
+                    m.recEdges.forEach { edge ->
+                        val sig = mergedRecs.getOrPut(edge.id) { AnchorRecSignal() }
+                        sig.score += (1.0 + kotlin.math.log10(max(1, edge.rating) + 1.0) * 0.45) *
+                            (if (anchor.isFavorite) 1.2 else 1.0)
+                        sig.count += 1
+                        if (anchor.title.isNotEmpty() && sig.refs.size < 2 && anchor.title !in sig.refs) {
+                            sig.refs.add(anchor.title)
+                        }
+                    }
+                }
+                activeTaste = taste.copy(extendedContext = ext.copy(anchorRecMap = mergedRecs))
+            }
+        }
+    }
+
+    val activeExt = activeTaste.extendedContext
+    val topGenres = activeTaste.genres.take(min(4, activeTaste.genres.size)).map { it.name }
+    val allGenres = activeTaste.genres.map { it.name }
+    val avoidGenresStage3 = activeTaste.genres.take(min(2, activeTaste.genres.size)).map { it.name }
+    val topTagNames = activeExt?.topHiddenTags?.take(6)?.map { it.name }?.toMutableList() ?: mutableListOf()
+    val extTagNames = activeExt?.topHiddenTags?.take(14)?.map { it.name }.orEmpty()
+    val excludeSample = (activeExt?.allLibraryIds ?: activeTaste.excludedIds).take(250)
+
+    val mediaFields = buildAniListMediaFields(false)
+    val queryStr = "query(\$page:Int,\$perPage:Int,\$genres:[String],\$genreNotIn:[String],\$tags:[String],\$minScore:Int,\$excludeIds:[Int],\$sort:[MediaSort]){" +
+        "Page(page:\$page,perPage:\$perPage){" +
+        "pageInfo{hasNextPage currentPage}" +
+        "media(type:ANIME,genre_in:\$genres,genre_not_in:\$genreNotIn,tag_in:\$tags,averageScore_greater:\$minScore,id_not_in:\$excludeIds,isAdult:false,sort:\$sort){" +
+        mediaFields +
+        "}}}"
+
+    val leftover = TasteDiversitySessionStore.leftover(activeTaste.signature)
+    val sessionFranCounts = TasteDiversitySessionStore.franchiseCounts(activeTaste.signature)
+    val candidatePool = ArrayList<ScoredTasteCandidate>(40)
+    val takeLeftover = min(40, leftover.size)
+    repeat(takeLeftover) { candidatePool.add(leftover.removeAt(0)) }
+
+    // Seed any already-cached AniList anchor recommendation IDs on Stage 1 Page 1
+    if (startStage == 1 && startPage == 1 && activeExt != null && activeExt.anchorRecMap.isNotEmpty()) {
+        val recIds = activeExt.anchorRecMap.keys
+            .filter { it !in seenIds && it !in activeExt.allLibraryIds }
+            .take(24)
+        for (rid in recIds) {
+            val cached = TasteMetadataCache.get(rid) ?: continue
+            if (!shouldExcludeCandidate(cached, activeTaste, seenIds)) {
+                seenIds.add(cached.id)
+                scoreCandidateAgainstExtendedTaste(cached, activeTaste, 1)?.let { candidatePool.add(it) }
+            }
+        }
+    }
 
     var stage = startStage
     var page = startPage
     var hasMore = true
     var attempts = 0
-    val collected = ArrayList<Pair<Double, TasteRecommendationItem>>()
 
-    while (collected.size < 12 && attempts < 2 && hasMore) {
+    while (
+        candidatePool.size < TasteEngineConfig.PAGE_TARGET_SIZE * 2 &&
+        attempts < 2 &&
+        hasMore &&
+        TasteDiversitySessionStore.totalFetched(activeTaste.signature) < TasteEngineConfig.MAX_CANDIDATES_PER_SESSION
+    ) {
         attempts += 1
         try {
             val url = URL("https://graphql.anilist.co")
@@ -632,33 +649,31 @@ private suspend fun fetchAniListTasteRecommendationsPage(
 
             val vars = JSONObject().apply {
                 put("page", page)
-                put("perPage", 28)
+                put("perPage", 30)
                 if (excludeSample.isNotEmpty()) put("excludeIds", JSONArray(excludeSample))
                 when (stage) {
                     1 -> {
                         put("genres", JSONArray(topGenres))
+                        if (topTagNames.isNotEmpty() && page == 1) put("tags", JSONArray(topTagNames))
+                        put("minScore", 55)
                         put("sort", JSONArray(listOf("SCORE_DESC", "POPULARITY_DESC")))
                     }
                     2 -> {
                         put("genres", JSONArray(allGenres))
+                        if (extTagNames.isNotEmpty() && page <= 2) put("tags", JSONArray(extTagNames))
+                        put("minScore", 58)
                         put("sort", JSONArray(listOf("POPULARITY_DESC", "SCORE_DESC")))
                     }
                     else -> {
-                        put("sort", JSONArray(listOf("SCORE_DESC", "POPULARITY_DESC")))
+                        if (avoidGenresStage3.isNotEmpty()) put("genreNotIn", JSONArray(avoidGenresStage3))
+                        put("minScore", 76)
+                        put("sort", JSONArray(listOf("SCORE_DESC")))
                     }
                 }
             }
 
             val payload = JSONObject().apply {
-                put(
-                    "query",
-                    "query(\$page:Int,\$perPage:Int,\$genres:[String],\$excludeIds:[Int],\$sort:[MediaSort]){" +
-                        "Page(page:\$page,perPage:\$perPage){" +
-                        "pageInfo{hasNextPage currentPage}" +
-                        "media(type:ANIME,genre_in:\$genres,id_not_in:\$excludeIds,isAdult:false,sort:\$sort){" +
-                        "id title{english romaji native} coverImage{extraLarge large} averageScore episodes seasonYear genres" +
-                        "}}}"
-                )
+                put("query", queryStr)
                 put("variables", vars)
             }
 
@@ -666,8 +681,10 @@ private suspend fun fetchAniListTasteRecommendationsPage(
             val code = conn.responseCode
             if (code !in 200..299) {
                 conn.disconnect()
+                val (selected, rem) = selectDiverseTastePage(candidatePool, TasteEngineConfig.PAGE_TARGET_SIZE, sessionFranCounts)
+                leftover.addAll(0, rem.take(60))
                 return@withContext TasteRecPageResult(
-                    items = collected.sortedByDescending { it.first }.map { it.second },
+                    items = selected.map { it.item },
                     nextPage = page,
                     nextStage = stage,
                     hasMore = true,
@@ -681,117 +698,23 @@ private suspend fun fetchAniListTasteRecommendationsPage(
             val pageObj = JSONObject(body).optJSONObject("data")?.optJSONObject("Page")
             val pageHasNext = pageObj?.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) ?: false
             val mediaArr = pageObj?.optJSONArray("media")
+            val mediaLen = mediaArr?.length() ?: 0
 
             if (mediaArr != null) {
-                for (i in 0 until mediaArr.length()) {
+                for (i in 0 until mediaLen) {
                     val m = mediaArr.optJSONObject(i) ?: continue
-                    val id = m.optInt("id", 0)
-                    if (id <= 0 || id in seenIds || id in taste.excludedIds) continue
-
-                    val titleObj = m.optJSONObject("title")
-                    val tEng = titleObj?.optString("english").orEmpty().takeIf { it != "null" }.orEmpty()
-                    val tRom = titleObj?.optString("romaji").orEmpty().takeIf { it != "null" }.orEmpty()
-                    val tNat = titleObj?.optString("native").orEmpty().takeIf { it != "null" }.orEmpty()
-                    val titleKeys = listOf(tEng, tRom, tNat).map { normalizeTitleKey(it) }.filter { it.isNotEmpty() }
-                    if (titleKeys.any { it in taste.excludedTitles }) continue
-
-                    val gArr = m.optJSONArray("genres")
-                    val rawGenres = ArrayList<String>()
-                    var hasAdult = false
-                    if (gArr != null) {
-                        for (gi in 0 until gArr.length()) {
-                            val rawG = gArr.optString(gi)
-                            if (rawG.equals("Hentai", true) || rawG.equals("Erotica", true)) {
-                                hasAdult = true
-                                break
-                            }
-                            val norm = normalizeGenreLabel(rawG)
-                            if (norm.isNotEmpty()) rawGenres.add(norm)
-                        }
-                    }
-                    if (hasAdult) continue
-
-                    seenIds.add(id)
-
-                    var sum = 0.0
-                    var matched = 0
-                    val matchedOrdered = ArrayList<Pair<String, Int>>()
-                    rawGenres.forEach { g ->
-                        val v = valueLookup[g] ?: 0
-                        if (v > 0) {
-                            sum += v
-                            matched += 1
-                            matchedOrdered.add(g to v)
-                        }
-                    }
-                    matchedOrdered.sortByDescending { it.second }
-
-                    val avgScore = m.optInt("averageScore", 0)
-                    val avgAffinity = if (matched > 0) sum / matched else 46.0
-                    val scoreBonus = if (avgScore > 0) ((avgScore - 70.0) / 30.0) * 6.0 else 0.0
-                    val synergy = when {
-                        matched >= 3 -> 11.0
-                        matched == 2 -> 7.0
-                        matched == 1 -> 1.0
-                        else -> -5.0
-                    }
-                    val matchPct = (avgAffinity * 0.9 + synergy + scoreBonus).roundToInt().coerceIn(60, 98)
-
-                    val tags = rawGenres
-                        .sortedByDescending { valueLookup[it] ?: 0 }
-                        .take(2)
-                        .map { name ->
-                            TasteRecommendationTag(
-                                name = name,
-                                color = colorLookup[name] ?: CanonicalGenreColors[name] ?: TasteGold
-                            )
-                        }
-
-                    val coverObj = m.optJSONObject("coverImage")
-                    val coverUrl = coverObj?.optString("extraLarge").orEmpty().takeIf { it.startsWith("http") }
-                        ?: coverObj?.optString("large").orEmpty().takeIf { it.startsWith("http") }
-
-                    val yearInt = m.optInt("seasonYear", 0)
-                    val epsInt = m.optInt("episodes", 0)
-                    val displayTitle = tEng.ifBlank { tRom.ifBlank { tNat.ifBlank { "Untitled" } } }
-
-                    val g1 = matchedOrdered.getOrNull(0)?.first.orEmpty()
-                    val g2 = matchedOrdered.getOrNull(1)?.first.orEmpty()
-                    val ref = refLookup[g1].orEmpty().ifBlank { refLookup[g2].orEmpty() }
-                    val seed = abs(id)
-                    val (wBefore, wEmph, wAfter) = when {
-                        g1.isNotEmpty() && g2.isNotEmpty() -> when (seed % 3) {
-                            0 -> Triple("Pairs ", "$g1 & $g2", if (ref.isNotEmpty()) " — echoing what stood out in $ref." else " in the exact rhythm you lean toward.")
-                            1 -> Triple("Weaves ", "$g1 and $g2", " into a fresh story outside your watch history.")
-                            else -> Triple("Matches your strong pull toward ", "$g1 & $g2", ".")
-                        }
-                        g1.isNotEmpty() -> Triple(
-                            "Leans deeply into ",
-                            g1,
-                            if (ref.isNotEmpty()) " — aligned with what you liked in $ref." else " tailored to your watch history."
-                        )
-                        else -> Triple("A standout pick chosen ", "outside your watch history", ".")
-                    }
-
-                    val sortKey = matchPct * 100.0 + matched * 18.0 + avgScore * 0.3
-                    collected.add(
-                        sortKey to TasteRecommendationItem(
-                            anilistId = id,
-                            title = displayTitle,
-                            year = if (yearInt > 0) yearInt.toString() else "—",
-                            eps = if (epsInt > 0) "$epsInt eps" else "Series",
-                            match = matchPct,
-                            coverImage = coverUrl,
-                            tags = tags,
-                            whyBefore = wBefore,
-                            whyEmphasis = wEmph,
-                            whyAfter = wAfter
-                        )
-                    )
+                    val compact = parseCompactAniListMedia(m, ::normalizeGenreLabel) ?: continue
+                    TasteDiversitySessionStore.addFetched(activeTaste.signature, 1)
+                    if (shouldExcludeCandidate(compact, activeTaste, seenIds)) continue
+                    seenIds.add(compact.id)
+                    scoreCandidateAgainstExtendedTaste(compact, activeTaste, stage)?.let { candidatePool.add(it) }
                 }
             }
 
-            if (pageHasNext && page < 40) {
+            if (stage == 1 && page == 1 && topTagNames.isNotEmpty() && mediaLen < 8) {
+                // Retry Stage 1 without tight tag filter on next attempt
+                topTagNames.clear()
+            } else if (pageHasNext && page < 12) {
                 page += 1
             } else if (stage < 3) {
                 stage += 1
@@ -800,8 +723,10 @@ private suspend fun fetchAniListTasteRecommendationsPage(
                 hasMore = false
             }
         } catch (_: Exception) {
+            val (selected, rem) = selectDiverseTastePage(candidatePool, TasteEngineConfig.PAGE_TARGET_SIZE, sessionFranCounts)
+            leftover.addAll(0, rem.take(60))
             return@withContext TasteRecPageResult(
-                items = collected.sortedByDescending { it.first }.map { it.second },
+                items = selected.map { it.item },
                 nextPage = page,
                 nextStage = stage,
                 hasMore = true,
@@ -810,11 +735,21 @@ private suspend fun fetchAniListTasteRecommendationsPage(
         }
     }
 
+    if (TasteDiversitySessionStore.totalFetched(activeTaste.signature) >= TasteEngineConfig.MAX_CANDIDATES_PER_SESSION &&
+        candidatePool.isEmpty()
+    ) {
+        hasMore = false
+    }
+
+    val (selected, rem) = selectDiverseTastePage(candidatePool, TasteEngineConfig.PAGE_TARGET_SIZE, sessionFranCounts)
+    leftover.clear()
+    leftover.addAll(rem.take(60))
+
     TasteRecPageResult(
-        items = collected.sortedByDescending { it.first }.map { it.second },
+        items = selected.map { it.item },
         nextPage = page,
         nextStage = stage,
-        hasMore = hasMore,
+        hasMore = hasMore || leftover.isNotEmpty(),
         failed = false
     )
 }
