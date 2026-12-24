@@ -767,15 +767,40 @@ html[data-theme="light"] .rail-item.rail-item-yuki stop:last-child {
   border-color: var(--accent-border);
 }
 
-.home-install-icon-btn {
-  text-decoration: none;
-  color: var(--accent-primary);
-  border-color: var(--accent-border);
+.home-install-text-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 15px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
   background: var(--accent-soft, rgba(216, 183, 120, 0.14));
+  color: var(--accent-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform 0.16s ease, filter 0.16s ease, border-color 0.16s ease;
 }
-.home-install-icon-btn:hover {
-  transform: scale(1.06);
+.home-install-text-btn:hover {
+  transform: translateY(-1px);
   filter: brightness(1.08);
+}
+.home-install-text-btn svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+@media (max-width: 400px) {
+  .home-install-text-btn {
+    height: 36px;
+    padding: 0 12px;
+    font-size: 11px;
+  }
 }
 
 .show-count-pill {
@@ -3472,6 +3497,99 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   margin-bottom: 10px;
 }
 
+.downloads-hero-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 24px 22px;
+  margin-bottom: 22px;
+  border-radius: 28px;
+  border: 1px solid var(--accent-border);
+  background:
+    radial-gradient(circle at top right, rgba(var(--accent-rgb), 0.18), transparent 58%),
+    var(--card-bg);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+}
+
+@media (min-width: 760px) {
+  .downloads-hero-card {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 28px 30px;
+  }
+}
+
+.downloads-hero-copy {
+  min-width: 0;
+  max-width: 560px;
+}
+
+.downloads-hero-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb), 0.14);
+  border: 1px solid var(--accent-border);
+  color: var(--highlight);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.3px;
+  text-transform: uppercase;
+  margin-bottom: 10px;
+}
+
+.downloads-hero-title {
+  font-size: 32px;
+  line-height: 1.08;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+}
+
+.downloads-hero-subtitle {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.downloads-hero-cta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 220px;
+  flex-shrink: 0;
+}
+
+.downloads-hero-btn {
+  width: 100%;
+  min-height: 50px;
+}
+
+.downloads-hero-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.downloads-section-label {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  margin: 4px 0 12px 2px;
+}
+
+.download-hint-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  margin: 0;
+}
+
 .downloads-cards-grid {
   display: grid;
   grid-template-columns: 1fr;
@@ -3479,15 +3597,9 @@ body.theme-light .au-rating-option-btn.active .au-rating-option-stars {
   margin-bottom: 26px;
 }
 
-@media (min-width: 680px) {
+@media (min-width: 720px) {
   .downloads-cards-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 1040px) {
-  .downloads-cards-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

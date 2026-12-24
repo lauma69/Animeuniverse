@@ -1431,7 +1431,8 @@ const state = {
         appName: 'Anime Universe for Android',
         osSupported: 'Android 8.0 (Oreo) & above • ARM64 / Universal',
         fileName: 'AnimeUniverse.apk',
-        packageType: 'Android Package (.apk)',
+        fileSize: '15.9 MB',
+        packageType: 'APK Package',
         available: true,
         downloadUrl: 'https://drive.usercontent.google.com/download?id=1W0QSqzX5JXYS5xRxsPyQ1ou2FObGYfo4&export=download&confirm=t'
       },
@@ -1441,7 +1442,8 @@ const state = {
         appName: 'Anime Universe for Windows',
         osSupported: 'Windows 10 & Windows 11 (64-bit x64)',
         fileName: 'AnimeUniverse.exe',
-        packageType: 'Windows Installer (.exe)',
+        fileSize: '2.9 MB',
+        packageType: 'NSIS Installer',
         available: true,
         downloadUrl: 'https://drive.usercontent.google.com/download?id=1mHHqGSK8L5YW2meDeKZAw9aBrrcZuH2O&export=download&confirm=t'
       },
@@ -1451,7 +1453,8 @@ const state = {
         appName: 'Anime Universe for macOS',
         osSupported: 'macOS 11 Big Sur & newer (Apple Silicon & Intel)',
         fileName: 'AnimeUniverse.dmg',
-        packageType: 'macOS Disk Image (.dmg)',
+        fileSize: '9.2 MB',
+        packageType: 'Universal DMG',
         available: true,
         downloadUrl: 'https://drive.usercontent.google.com/download?id=1wzIe6AI1WSsohZR1zcFL0f59m1bTRZlt&export=download&confirm=t'
       },
@@ -1461,7 +1464,8 @@ const state = {
         appName: 'Anime Universe for Linux',
         osSupported: 'Ubuntu, Debian, Fedora, Arch & most 64-bit Linux distros',
         fileName: 'AnimeUniverse.AppImage',
-        packageType: 'Universal Linux Package (.AppImage)',
+        fileSize: '85.6 MB',
+        packageType: 'Portable AppImage',
         available: true,
         downloadUrl: 'https://drive.usercontent.google.com/download?id=1b5yMSnJow0OGdi2CfWvu3zyUJjO3g8AQ&export=download&confirm=t'
       }
@@ -16225,21 +16229,16 @@ function renderHomeScreen() {
     }
   });
 
-  const visitorPlatKey = !isTauriAppEnvironment() ? detectVisitorPlatformKey() : null;
-  const directPlat = visitorPlatKey ? state.downloadsConfig?.platforms?.[visitorPlatKey] : null;
-  const directDownloadUrl = directPlat ? resolveHttpsDownloadUrl(directPlat.downloadUrl) : '';
-
   const topBar = renderObsidianTopBar({
     title: 'ANIME ',
     accentTitleTail: 'UNIVERSE',
     subtitle: 'WEEKLY SCHEDULE',
     actionsHtml: !isTauriAppEnvironment()
-      ? directDownloadUrl
-        ? `
-      <a class="app-icon-btn home-install-icon-btn" id="btn-home-install-apps" href="${escapeHtml(directDownloadUrl)}" download="${escapeHtml(directPlat.fileName || '')}" title="Download ${escapeHtml(directPlat.platformName || 'Anime Universe')}" aria-label="Download ${escapeHtml(directPlat.platformName || 'Anime Universe')}">${SVG_ICONS.download}</a>
-    `
-        : `
-      <button class="app-icon-btn home-install-icon-btn" id="btn-home-install-apps" data-nav="downloads" title="Download Anime Universe Apps" aria-label="Download Anime Universe Apps">${SVG_ICONS.download}</button>
+      ? `
+      <button class="home-install-text-btn" id="btn-home-install-apps" data-nav="downloads" title="Install Anime Universe Apps" aria-label="Install Anime Universe Apps">
+        ${SVG_ICONS.download}
+        <span>Install</span>
+      </button>
     `
       : `
       <button class="app-icon-btn" id="btn-open-quick-search" title="Quick Search">${SVG_ICONS.search}</button>
@@ -19918,24 +19917,83 @@ function renderDownloadsScreen() {
 
   const topBar = renderObsidianTopBar({
     title: 'Downloads',
-    subtitle: 'OFFICIAL NATIVE APPLICATIONS',
+    subtitle: 'OFFICIAL NATIVE APPS',
     leftActionHtml: `<button class="app-icon-btn" data-nav="home" title="Back to Home" style="margin-right:6px;">${SVG_ICONS.back}</button>`
   });
 
   const platformOrder = [
-    { key: 'android', icon: SVG_ICONS.android, badgeLabel: 'MOBILE & TABLET' },
-    { key: 'windows', icon: SVG_ICONS.windows, badgeLabel: 'WINDOWS PC' },
-    { key: 'macos', icon: SVG_ICONS.apple, badgeLabel: 'APPLE MAC' },
-    { key: 'linux', icon: SVG_ICONS.linux, badgeLabel: 'LINUX DESKTOP' }
+    {
+      key: 'android',
+      icon: SVG_ICONS.android,
+      badgeLabel: 'MOBILE & TABLET',
+      installHint: 'Open the downloaded .apk and allow installation from your browser.'
+    },
+    {
+      key: 'windows',
+      icon: SVG_ICONS.windows,
+      badgeLabel: 'WINDOWS PC',
+      installHint: 'Run the installer; if SmartScreen appears, click More info → Run anyway.'
+    },
+    {
+      key: 'macos',
+      icon: SVG_ICONS.apple,
+      badgeLabel: 'APPLE MAC',
+      installHint: 'Open the .dmg and drag Anime Universe into Applications (right-click → Open if prompted).'
+    },
+    {
+      key: 'linux',
+      icon: SVG_ICONS.linux,
+      badgeLabel: 'LINUX DESKTOP',
+      installHint: 'Run chmod +x AnimeUniverse.AppImage and launch it directly — no install needed.'
+    }
   ];
+
+  const heroMeta = visitorOs ? platformOrder.find((x) => x.key === visitorOs) : null;
+  const heroPlat = visitorOs ? platforms[visitorOs] : null;
+  const heroReady = heroPlat && isPlatformDownloadReady(heroPlat);
+  const heroTask = visitorOs ? state.downloadTasks[`main_${visitorOs}`] : null;
 
   return `
     ${topBar}
 
-    <!-- Four Platform Download Cards (Android APK, Windows EXE, macOS DMG, Linux AppImage) -->
+    <section class="downloads-hero-card">
+      <div class="downloads-hero-copy">
+        <div class="downloads-hero-pill">
+          <span style="width:13px;height:13px;display:inline-flex;">${SVG_ICONS.checkCircle}</span>
+          <span>${heroReady ? `Detected: ${escapeHtml(heroPlat.platformName)}` : 'Direct Official Downloads'}</span>
+        </div>
+        <h2 class="serif-heading downloads-hero-title">Install Anime Universe</h2>
+        <p class="downloads-hero-subtitle">
+          Fast native apps with instant cloud sync, background notifications, and system tray support. One click starts the file download directly.
+        </p>
+      </div>
+      ${
+        heroReady
+          ? `
+            <div class="downloads-hero-cta">
+              <button
+                class="btn-primary downloads-hero-btn"
+                data-trigger-download="main_${heroMeta.key}"
+                data-dl-url="${escapeHtml(heroPlat.downloadUrl)}"
+                data-dl-filename="${escapeHtml(heroPlat.fileName || '')}"
+                ${heroTask?.active ? 'disabled' : ''}
+              >
+                <span style="width:18px;height:18px;display:inline-flex;">${SVG_ICONS.download}</span>
+                <span>${heroTask?.active ? 'DOWNLOADING...' : `GET ${escapeHtml((heroPlat.platformName || '').toUpperCase())}`}</span>
+              </button>
+              <div class="downloads-hero-meta">
+                ${escapeHtml(heroPlat.fileName || '')}${heroPlat.fileSize ? ` • ${escapeHtml(heroPlat.fileSize)}` : ''} • Direct download
+              </div>
+            </div>
+          `
+          : ''
+      }
+    </section>
+
+    <div class="downloads-section-label">All Platforms</div>
     <div class="downloads-cards-grid">
       ${platformOrder
-        .map(({ key, icon, badgeLabel }) => {
+        .map(({ key, icon, badgeLabel, installHint }) => {
           const p = platforms[key] || {};
           const ready = isPlatformDownloadReady(p);
           const isRecommended = visitorOs === key;
@@ -19944,35 +20002,43 @@ function renderDownloadsScreen() {
 
           return `
             <div class="download-platform-card ${isRecommended ? 'recommended' : ''}">
-              ${isRecommended ? `<div class="recommended-ribbon">Recommended for Your Device</div>` : ''}
+              ${isRecommended ? `<div class="recommended-ribbon">For Your Device</div>` : ''}
 
               <div style="display:flex;flex-direction:column;gap:14px;">
-                <div style="display:flex;align-items:center;gap:14px;">
+                <div style="display:flex;align-items:center;gap:14px;padding-right:${isRecommended ? '98px' : '0'};">
                   <div class="platform-emblem ${key}">
                     ${icon}
                   </div>
                   <div style="min-width:0;flex:1;">
                     <div class="micro-label" style="color:var(--accent-primary);margin-bottom:3px;">${escapeHtml(badgeLabel)}</div>
-                    <h3 class="serif-heading" style="font-size:25px;line-height:28px;color:var(--text-primary);">
+                    <h3 class="serif-heading" style="font-size:24px;line-height:27px;color:var(--text-primary);">
                       ${escapeHtml(p.platformName || key.toUpperCase())}
                     </h3>
-                    <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px;">
-                      ${escapeHtml(p.appName || 'Anime Universe')}
+                    <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+                      ${escapeHtml(p.osSupported || '')}
                     </div>
                   </div>
                 </div>
 
-                <!-- Supported Operating System -->
-                <div class="download-os-box">
-                  <span class="download-meta-label">Supported Operating System</span>
-                  <span style="font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
-                    ${escapeHtml(p.osSupported || '')}
-                  </span>
+                <div class="download-meta-grid">
+                  <div class="download-meta-item">
+                    <span class="download-meta-label">File</span>
+                    <span class="download-meta-val" title="${escapeHtml(p.fileName || '')}">${escapeHtml(p.fileName || '—')}</span>
+                  </div>
+                  <div class="download-meta-item">
+                    <span class="download-meta-label">Size</span>
+                    <span class="download-meta-val">${escapeHtml(p.fileSize || '—')}</span>
+                  </div>
+                  <div class="download-meta-item">
+                    <span class="download-meta-label">Format</span>
+                    <span class="download-meta-val">${escapeHtml(p.packageType || 'Native')}</span>
+                  </div>
                 </div>
+
+                <p class="download-hint-text">${escapeHtml(installHint)}</p>
               </div>
 
-              <!-- Download Action + Progress Indicator -->
-              <div style="display:flex;flex-direction:column;gap:10px;">
+              <div style="display:flex;flex-direction:column;gap:9px;">
                 ${
                   task
                     ? `
@@ -20000,21 +20066,14 @@ function renderDownloadsScreen() {
                         style="width:100%;"
                         ${task?.active ? 'disabled' : ''}
                       >
-                        <span style="width:18px;height:18px;display:inline-flex;">${SVG_ICONS.download}</span>
-                        <span>${task?.active ? 'DOWNLOADING...' : `DOWNLOAD ${escapeHtml((p.platformName || '').toUpperCase())}`}</span>
+                        <span style="width:17px;height:17px;display:inline-flex;">${SVG_ICONS.download}</span>
+                        <span>${task?.active ? 'STARTING...' : `DOWNLOAD ${escapeHtml((p.platformName || '').toUpperCase())}`}</span>
                       </button>
-                      <div style="display:flex;align-items:center;justify-content:center;gap:6px;font-size:11px;color:var(--text-muted);">
-                        <span style="width:13px;height:13px;display:inline-flex;color:var(--success);">${SVG_ICONS.checkCircle}</span>
-                        <span>${escapeHtml(p.fileName || p.packageType || 'Official Build')}</span>
-                      </div>
                     `
                     : `
                       <div class="btn-coming-soon">
                         <span style="width:17px;height:17px;display:inline-flex;">${SVG_ICONS.clock}</span>
                         <span>COMING SOON</span>
-                      </div>
-                      <div style="text-align:center;font-size:11px;color:var(--text-muted);">
-                        Official ${escapeHtml(p.platformName || '')} package will unlock automatically once published.
                       </div>
                     `
                 }
