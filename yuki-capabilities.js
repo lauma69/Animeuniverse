@@ -1110,14 +1110,29 @@ export function createYukiCapabilitiesController(root, deps) {
       </button>`;
   }
 
+  function formatCapWait(sec) {
+    const s = Math.max(1, Math.ceil(Number(sec) || 0));
+    if (s >= 3600) return `${Math.ceil(s / 3600)}h`;
+    if (s >= 120) return `${Math.ceil(s / 60)}m`;
+    return `${s}s`;
+  }
+
   function openOtpStepFromPending(pv) {
     if (!pv) return;
     const finalName = pv.discord_display_name || pv.discord_username || 'Your Discord account';
     const finalUser = pv.discord_username || '';
     const fullLabel = finalUser ? `${finalName} (@${finalUser})` : finalName;
+    if (pv.discord_user_id) {
+      pendingAccount = {
+        id: String(pv.discord_user_id),
+        display_name: finalName,
+        username: finalUser,
+        avatar_url: pendingAccount?.id === String(pv.discord_user_id) ? pendingAccount.avatar_url || null : null
+      };
+    }
     if (selAvatar) {
       selAvatar.style.background = capGradientFor(finalUser || finalName);
-      selAvatar.innerHTML = capAvatarInnerHtml(finalName, null);
+      selAvatar.innerHTML = capAvatarInnerHtml(finalName, pendingAccount?.avatar_url || null);
     }
     if (selName) selName.textContent = fullLabel;
     if (otpTarget) otpTarget.textContent = fullLabel;
@@ -1125,7 +1140,7 @@ export function createYukiCapabilitiesController(root, deps) {
     resetOtp();
     showConnectStep('otp');
     syncDiscordDom();
-    if (Number(pv.retry_after_seconds) > 0) {
+    if (Number(pv.retry_after_seconds) > 0 && Number(pv.retry_after_seconds) <= 120) {
       startResendCooldown(Number(pv.retry_after_seconds));
     } else {
       updateResendCountdown();
@@ -1206,10 +1221,33 @@ export function createYukiCapabilitiesController(root, deps) {
     if (!res?.ok) {
       if (res?.code === 'RATE_LIMITED') {
         const waitSec = Number(res.retryAfter || res.data?.retry_after_seconds || 30);
+        const pv = res.data?.pending_verification || null;
+        if (pv) {
+          pendingVerification = pv;
+        }
+        if (acc?.id) {
+          pendingAccount = {
+            id: acc.id,
+            display_name: pv?.discord_display_name || acc.display_name || label,
+            username: pv?.discord_username || acc.username || '',
+            avatar_url: acc.avatar_url || null
+          };
+        }
         if (waitSec > 0 && waitSec <= 120) startResendCooldown(waitSec);
-        showBanner(res.error || `Please wait ${waitSec}s before requesting another code.`, 'info');
+        showBanner(
+          res.error || `Please wait ${formatCapWait(waitSec)} before requesting another code.`,
+          'info'
+        );
         if (isPendingValid()) {
           openOtpStepFromPending(pendingVerification);
+        } else if (waitSec > 0 && waitSec <= 120 && acc?.id) {
+          openOtpStepFromPending({
+            discord_user_id: acc.id,
+            discord_display_name: acc.display_name || label,
+            discord_username: acc.username || '',
+            expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+            retry_after_seconds: waitSec
+          });
         }
         return;
       }

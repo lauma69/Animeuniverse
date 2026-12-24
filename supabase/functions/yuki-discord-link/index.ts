@@ -90,7 +90,7 @@ Deno.serve(async (req: Request) => {
       ]);
 
       const pendingRetrySec = pendingCode?.created_at
-        ? Math.max(0, Math.ceil((Date.parse(String(pendingCode.created_at)) + 30_000 - Date.now()) / 1000))
+        ? Math.min(30, Math.max(0, Math.ceil((30_000 - Math.max(0, Date.now() - Date.parse(String(pendingCode.created_at)))) / 1000)))
         : 0;
 
       return jsonRes({
@@ -112,6 +112,7 @@ Deno.serve(async (req: Request) => {
           : null,
         pending_verification: pendingCode
           ? {
+              discord_user_id: pendingCode.discord_user_id,
               discord_id_masked: maskDiscordId(pendingCode.discord_user_id),
               discord_username: pendingCode.discord_username,
               discord_display_name: pendingCode.discord_display_name,
@@ -151,17 +152,35 @@ Deno.serve(async (req: Request) => {
           503,
         );
       }
-      // Use generous ceiling so typing searches never starve Yuki chat or OTP
-      const rl = await admin
-        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 45, p_daily_limit: 500 })
-        .then((r) => r.data, () => null);
-      if (rl && rl.allowed === false) {
-        const retrySec = Math.max(5, Number(rl.retry_after_seconds || 15));
-        return jsonRes(
-          { ok: false, code: "RATE_LIMITED", retry_after_seconds: retrySec, error: `Too many searches. Please wait ${retrySec}s.` },
-          429,
-          { "Retry-After": String(retrySec) },
+      // Isolated Discord member-search bucket (never shares check_yuki_rate_limit with Yuki chat)
+      const nowSearchMs = Date.now();
+      const minKey = `dsearch:${user.id}:${Math.floor(nowSearchMs / 60_000)}`;
+      try {
+        const { data: rlRow } = await admin
+          .from("yuki_rate_limits")
+          .select("request_count")
+          .eq("bucket_key", minKey)
+          .maybeSingle();
+        const curCount = Number(rlRow?.request_count || 0);
+        if (curCount >= 45) {
+          const retrySec = Math.max(5, 60 - Math.floor((nowSearchMs % 60_000) / 1000));
+          return jsonRes(
+            { ok: false, code: "RATE_LIMITED", retry_after_seconds: retrySec, error: `Too many searches. Please wait ${retrySec}s.` },
+            429,
+            { "Retry-After": String(retrySec) },
+          );
+        }
+        await admin.from("yuki_rate_limits").upsert(
+          {
+            bucket_key: minKey,
+            window_start: new Date(Math.floor(nowSearchMs / 60_000) * 60_000).toISOString(),
+            request_count: curCount + 1,
+            updated_at: new Date(nowSearchMs).toISOString(),
+          },
+          { onConflict: "bucket_key" },
         );
+      } catch {
+        // Fail open for member search if throttle table is unavailable
       }
 
       const query = String(body?.query || "").trim();
@@ -194,13 +213,12 @@ Deno.serve(async (req: Request) => {
       }
 
       // Dedicated OTP rate limit backed by yuki_discord_verification_codes ONLY
-      // (never shares check_yuki_rate_limit's global Yuki chat/search bucket, which
-      // previously blocked OTPs for the entire day after just 12 chat messages!)
+      // (never shares check_yuki_rate_limit's global Yuki chat/search bucket).
       const nowMs = Date.now();
       const dayAgoIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
       const { data: recentCodes } = await admin
         .from("yuki_discord_verification_codes")
-        .select("discord_user_id,created_at")
+        .select("discord_user_id,discord_username,discord_display_name,expires_at,attempts,used_at,created_at")
         .eq("user_id", user.id)
         .gte("created_at", dayAgoIso)
         .order("created_at", { ascending: false })
@@ -208,17 +226,36 @@ Deno.serve(async (req: Request) => {
 
       const recentList = Array.isArray(recentCodes) ? recentCodes : [];
       const OTP_COOLDOWN_MS = 30_000;
-      const latestSameTarget = recentList.find((r) => r.discord_user_id === discordUserId);
-      if (latestSameTarget?.created_at) {
-        const elapsedMs = nowMs - Date.parse(String(latestSameTarget.created_at));
-        if (Number.isFinite(elapsedMs) && elapsedMs < OTP_COOLDOWN_MS) {
-          const retrySec = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000));
+      const latestActive = recentList.find(
+        (r) => !r.used_at && Date.parse(String(r.expires_at || "")) > nowMs,
+      );
+      const buildPendingPayload = (row: Record<string, unknown>, retryAfterSec: number) => ({
+        discord_user_id: String(row.discord_user_id || ""),
+        discord_id_masked: maskDiscordId(String(row.discord_user_id || "")),
+        discord_username: String(row.discord_username || ""),
+        discord_display_name: String(row.discord_display_name || ""),
+        expires_at: String(row.expires_at || ""),
+        retry_after_seconds: retryAfterSec,
+        attempts_remaining: Math.max(0, MAX_VERIFICATION_ATTEMPTS - Number(row.attempts || 0)),
+      });
+
+      const latestActiveSameTarget = recentList.find(
+        (r) =>
+          r.discord_user_id === discordUserId &&
+          !r.used_at &&
+          Date.parse(String(r.expires_at || "")) > nowMs,
+      );
+      if (latestActiveSameTarget?.created_at) {
+        const elapsedMs = Math.max(0, nowMs - Date.parse(String(latestActiveSameTarget.created_at)));
+        if (elapsedMs < OTP_COOLDOWN_MS) {
+          const retrySec = Math.min(30, Math.max(1, Math.ceil((OTP_COOLDOWN_MS - elapsedMs) / 1000)));
           return jsonRes(
             {
               ok: false,
               code: "RATE_LIMITED",
               retry_after_seconds: retrySec,
-              error: `A code was just sent. Please wait ${retrySec}s before requesting a new one.`,
+              pending_verification: buildPendingPayload(latestActiveSameTarget, retrySec),
+              error: `A code was just sent. Please wait ${retrySec}s before requesting a new one, or enter the 6-digit code from your Discord DM.`,
             },
             429,
             { "Retry-After": String(retrySec) },
@@ -226,15 +263,20 @@ Deno.serve(async (req: Request) => {
         }
       }
       if (recentList.length >= 20) {
+        const oldestCreatedMs = Date.parse(String(recentList[recentList.length - 1]?.created_at || ""));
+        const retrySec = Number.isFinite(oldestCreatedMs)
+          ? Math.max(60, Math.min(86_400, Math.ceil((oldestCreatedMs + 86_400_000 - nowMs) / 1000)))
+          : 3600;
         return jsonRes(
           {
             ok: false,
             code: "RATE_LIMITED",
-            retry_after_seconds: 3600,
+            retry_after_seconds: retrySec,
+            ...(latestActive ? { pending_verification: buildPendingPayload(latestActive, retrySec) } : {}),
             error: "Daily verification code limit reached (20/day). Please try again later.",
           },
           429,
-          { "Retry-After": "3600" },
+          { "Retry-After": String(retrySec) },
         );
       }
 
@@ -272,19 +314,12 @@ Deno.serve(async (req: Request) => {
       // Opportunistically clean expired codes
       await admin.rpc("cleanup_expired_yuki_discord_codes").then(() => null, () => null);
 
-      // Invalidate any prior unused codes for this user so only the newest code is active
-      await admin
-        .from("yuki_discord_verification_codes")
-        .update({ used_at: new Date().toISOString() })
-        .eq("user_id", user.id)
-        .is("used_at", null);
-
       const code = generateSixDigitCode();
       const salt = generateSaltHex(16);
       const codeHash = await hashVerificationCode(code, salt, pepper);
       const expiresAt = new Date(Date.now() + VERIFICATION_CODE_TTL_MS).toISOString();
 
-      // Send DM first — don't leave a pending code if DMs are completely blocked
+      // Send DM first — never invalidate an existing valid code if DM delivery fails
       const dmRes = await sendDiscordDm(botToken, discordUserId, {
         content: formatYukiVerificationDm(code, discordUser.display_name || discordUser.username),
       });
@@ -298,6 +333,13 @@ Deno.serve(async (req: Request) => {
           422,
         );
       }
+
+      // Invalidate any prior unused codes for this user only AFTER the new DM succeeded
+      await admin
+        .from("yuki_discord_verification_codes")
+        .update({ used_at: new Date().toISOString() })
+        .eq("user_id", user.id)
+        .is("used_at", null);
 
       const { error: insErr } = await admin.from("yuki_discord_verification_codes").insert({
         user_id: user.id,
@@ -318,6 +360,7 @@ Deno.serve(async (req: Request) => {
       return jsonRes({
         ok: true,
         pending_verification: {
+          discord_user_id: discordUser.id,
           discord_id_masked: maskDiscordId(discordUser.id),
           discord_username: discordUser.username,
           discord_display_name: discordUser.display_name,
@@ -336,19 +379,9 @@ Deno.serve(async (req: Request) => {
         return jsonRes({ ok: false, code: "INVALID_FORMAT", error: "Enter the 6-digit code from your Discord DM." }, 400);
       }
 
-      // Generous ceiling so chatting with Yuki never blocks entering a valid OTP;
-      // brute-force is already strictly capped by MAX_VERIFICATION_ATTEMPTS = 5 per code.
-      const rl = await admin
-        .rpc("check_yuki_rate_limit", { p_user_id: user.id, p_minute_limit: 30, p_daily_limit: 300 })
-        .then((r) => r.data, () => null);
-      if (rl && rl.allowed === false) {
-        const retrySec = Math.max(5, Number(rl.retry_after_seconds || 30));
-        return jsonRes(
-          { ok: false, code: "RATE_LIMITED", retry_after_seconds: retrySec, error: `Too many verification attempts. Please wait ${retrySec}s.` },
-          429,
-          { "Retry-After": String(retrySec) },
-        );
-      }
+      // Never block OTP verification on Yuki's global chat rate-limit bucket;
+      // brute-force is strictly capped by MAX_VERIFICATION_ATTEMPTS = 5 per code,
+      // 5-minute expiration, and atomic single-use consumption below.
 
       const { data: challenge } = await admin
         .from("yuki_discord_verification_codes")

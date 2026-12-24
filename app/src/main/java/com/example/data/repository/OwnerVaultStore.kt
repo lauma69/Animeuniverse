@@ -188,7 +188,7 @@ class OwnerVaultStore(context: Context) {
         userScore = if (o.isNull("userScore")) null else o.optInt("userScore"),
         startDate = o.optString("startDate").takeIf { it.isNotBlank() && it != "null" },
         finishDate = o.optString("finishDate").takeIf { it.isNotBlank() && it != "null" },
-        airingDayOfWeek = o.optInt("airingDayOfWeek", 1).coerceIn(1, 7),
+        airingDayOfWeek = o.optInt("airingDayOfWeek", 0).let { if (it in 1..7) it else 0 },
         airingTimeUnix = if (o.isNull("airingTimeUnix")) null else o.optLong("airingTimeUnix"),
         nextEpisodeNumber = if (o.isNull("nextEpisodeNumber")) null else o.optInt("nextEpisodeNumber"),
         genres = o.optString("genres", ""),

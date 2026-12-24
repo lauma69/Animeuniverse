@@ -182,12 +182,27 @@ class AnimeRepository(
                     resolvedTotal,
                     clampedWatched
                 )
+                val resolvedAirTime = item.airingTimeUnix?.takeIf { it > 0L } ?: existing.airingTimeUnix?.takeIf { it > 0L }
+                val resolvedNextEp = if (item.airingTimeUnix != null && item.airingTimeUnix > 0L) {
+                    item.nextEpisodeNumber ?: existing.nextEpisodeNumber
+                } else {
+                    existing.nextEpisodeNumber ?: item.nextEpisodeNumber
+                }
+                val resolvedDow = when {
+                    resolvedAirTime != null -> com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(resolvedAirTime)
+                    item.airingDayOfWeek in 1..7 -> item.airingDayOfWeek
+                    existing.airingDayOfWeek in 1..7 -> existing.airingDayOfWeek
+                    else -> 0
+                }
                 item.copy(
                     franchiseId = item.franchiseId ?: existing.franchiseId,
                     parentAnimeId = item.parentAnimeId ?: existing.parentAnimeId,
                     genres = compactedGenres.ifBlank { existing.genres },
                     studios = compactedStudios.ifBlank { existing.studios },
                     synopsis = compactedSynopsis,
+                    airingDayOfWeek = resolvedDow,
+                    airingTimeUnix = resolvedAirTime,
+                    nextEpisodeNumber = resolvedNextEp,
                     inHome = effectiveInHome,
                     inWatchlist = existing.inWatchlist,
                     isWishlist = if (autoComplete) false else existing.isWishlist,
@@ -511,13 +526,32 @@ class AnimeRepository(
         for (item in cloudItems) {
             val existing = getAnimeByIdSync(item.id)
             val merged = if (existing != null) {
+                val nowSec = System.currentTimeMillis() / 1000L
+                val cloudAir = item.airingTimeUnix?.takeIf { it > 0L }
+                val localAir = existing.airingTimeUnix?.takeIf { it > 0L }
+                val resolvedAir = when {
+                    cloudAir != null && localAir != null && localAir > nowSec && cloudAir <= nowSec -> localAir
+                    cloudAir != null -> cloudAir
+                    else -> localAir
+                }
+                val resolvedEp = when {
+                    resolvedAir != null && resolvedAir == localAir && localAir != cloudAir -> existing.nextEpisodeNumber ?: item.nextEpisodeNumber
+                    cloudAir != null -> item.nextEpisodeNumber ?: existing.nextEpisodeNumber
+                    else -> existing.nextEpisodeNumber ?: item.nextEpisodeNumber
+                }
+                val resolvedDow = when {
+                    resolvedAir != null -> com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(resolvedAir)
+                    item.airingDayOfWeek in 1..7 -> item.airingDayOfWeek
+                    existing.airingDayOfWeek in 1..7 -> existing.airingDayOfWeek
+                    else -> 0
+                }
                 item.copy(
                     inHome = item.inHome,
                     isPinned = existing.isPinned,
                     notificationsEnabled = existing.notificationsEnabled,
-                    airingDayOfWeek = if (item.airingTimeUnix != null) item.airingDayOfWeek else existing.airingDayOfWeek,
-                    airingTimeUnix = item.airingTimeUnix ?: existing.airingTimeUnix,
-                    nextEpisodeNumber = item.nextEpisodeNumber ?: existing.nextEpisodeNumber,
+                    airingDayOfWeek = resolvedDow,
+                    airingTimeUnix = resolvedAir,
+                    nextEpisodeNumber = resolvedEp,
                     userSeason = maxOf(item.userSeason, existing.userSeason)
                 )
             } else {
@@ -566,10 +600,12 @@ class AnimeRepository(
                 val media = sched.media ?: return@forEach
                 val existing = getAnimeByIdSync(media.id)
                 val mapped = AniListMetadataProvider.mapMediaToEntity(media, existing).let { entity ->
-                    val at = sched.airingAt ?: entity.airingTimeUnix
-                    val dow = if (at != null && at > 0) {
+                    val at = sched.airingAt?.takeIf { it > 0L } ?: entity.airingTimeUnix?.takeIf { it > 0L }
+                    val dow = if (at != null && at > 0L) {
                         com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(at)
-                    } else entity.airingDayOfWeek
+                    } else {
+                        entity.airingDayOfWeek.takeIf { it in 1..7 } ?: 0
+                    }
                     entity.copy(
                         airingTimeUnix = at,
                         nextEpisodeNumber = sched.episode ?: entity.nextEpisodeNumber,

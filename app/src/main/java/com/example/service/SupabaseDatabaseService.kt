@@ -1317,9 +1317,11 @@ class SupabaseDatabaseService {
                 .put("format", anime.format ?: JSONObject.NULL)
                 .put("status", anime.status ?: JSONObject.NULL)
                 .put("studios", studiosArr)
-                .put("next_airing_at", anime.airingTimeUnix ?: JSONObject.NULL)
-                .put("next_episode_number", anime.nextEpisodeNumber ?: JSONObject.NULL)
                 .apply {
+                    val verifiedAir = anime.airingTimeUnix?.takeIf { it > 0L }
+                    val verifiedNextEp = anime.nextEpisodeNumber?.takeIf { it > 0 }
+                    if (verifiedAir != null) put("next_airing_at", verifiedAir)
+                    if (verifiedNextEp != null) put("next_episode_number", verifiedNextEp)
                     if (includeFranchise) {
                         if (anime.parentAnimeId != null && anime.parentAnimeId > 0) {
                             put("parent_anime_id", anime.parentAnimeId)
@@ -1429,11 +1431,11 @@ class SupabaseDatabaseService {
         }
     }
 
-    suspend fun fetchHomeTrackingIds(session: AuthSession): Result<Set<Int>?> = withContext(Dispatchers.IO) {
+    suspend fun fetchHomeTrackingSchedule(session: AuthSession): Result<Map<Int, Int?>?> = withContext(Dispatchers.IO) {
         if (!AppConfig.isSupabaseConfigured) return@withContext Result.success(null)
         try {
             val req = requestBuilder(
-                "/rest/v1/home_tracking?user_id=eq.${session.userId}&select=anime_id",
+                "/rest/v1/home_tracking?user_id=eq.${session.userId}&select=anime_id,airing_day_of_week",
                 session.accessToken
             ).get().build()
             client.newCall(req).execute().use { resp ->
@@ -1445,25 +1447,33 @@ class SupabaseDatabaseService {
                     return@withContext Result.failure(Exception(parsePostgrestError(body, "Failed to load Home list")))
                 }
                 val arr = JSONArray(body)
-                val ids = mutableSetOf<Int>()
+                val map = mutableMapOf<Int, Int?>()
                 for (i in 0 until arr.length()) {
-                    val id = arr.getJSONObject(i).optInt("anime_id", 0)
-                    if (id > 0) ids.add(id)
+                    val obj = arr.getJSONObject(i)
+                    val id = obj.optInt("anime_id", 0)
+                    if (id > 0) {
+                        val dow = if (obj.isNull("airing_day_of_week")) null else obj.optInt("airing_day_of_week", 0).takeIf { it in 1..7 }
+                        map[id] = dow
+                    }
                 }
-                Result.success(ids)
+                Result.success(map)
             }
         } catch (_: Exception) {
             Result.success(null)
         }
     }
 
+    suspend fun fetchHomeTrackingIds(session: AuthSession): Result<Set<Int>?> =
+        fetchHomeTrackingSchedule(session).map { it?.keys }
+
     suspend fun addToHome(session: AuthSession, anime: AnimeEntity): Result<Unit> = withContext(Dispatchers.IO) {
         if (!AppConfig.isSupabaseConfigured) return@withContext Result.failure(Exception("Supabase not configured"))
         upsertAnimeCatalog(session, anime).onFailure { return@withContext Result.failure(it) }
         try {
+            val verifiedDow = anime.airingDayOfWeek.takeIf { it in 1..7 }
             val payload = JSONObject()
                 .put("p_anime_id", anime.id)
-                .put("p_airing_day", anime.airingDayOfWeek.coerceIn(1, 7))
+                .put("p_airing_day", verifiedDow ?: JSONObject.NULL)
             val rpcReq = requestBuilder("/rest/v1/rpc/add_to_home", session.accessToken)
                 .post(payload.toString().toRequestBody("application/json".toMediaType()))
                 .build()
@@ -1478,7 +1488,7 @@ class SupabaseDatabaseService {
             val htPayload = JSONObject()
                 .put("user_id", session.userId)
                 .put("anime_id", anime.id)
-                .put("airing_day_of_week", anime.airingDayOfWeek.coerceIn(1, 7))
+                .put("airing_day_of_week", verifiedDow ?: JSONObject.NULL)
             runCatching {
                 val htReq = requestBuilder("/rest/v1/home_tracking?on_conflict=user_id,anime_id", session.accessToken)
                     .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
@@ -1604,11 +1614,12 @@ class SupabaseDatabaseService {
     suspend fun fetchUserWatchlist(session: AuthSession, targetUserId: String = session.userId): Result<List<AnimeEntity>> = withContext(Dispatchers.IO) {
         if (!AppConfig.isSupabaseConfigured) return@withContext Result.failure(Exception("Cloud account service is currently unavailable."))
         try {
-            val homeIds: Set<Int>? = if (targetUserId == session.userId) {
-                fetchHomeTrackingIds(session).getOrNull()
+            val homeScheduleMap: Map<Int, Int?>? = if (targetUserId == session.userId) {
+                fetchHomeTrackingSchedule(session).getOrNull()
             } else {
                 null
             }
+            val homeIds: Set<Int>? = homeScheduleMap?.keys
             val compactSelectBase = "id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,updated_at"
             val animeSelectBase = "anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number"
             fun buildSelect(withPrevEp: Boolean, withFranchise: Boolean): String {
@@ -1680,11 +1691,11 @@ class SupabaseDatabaseService {
                             }
                         }.joinToString(", ")
 
-                        val nextAiringAt = if (a.isNull("next_airing_at")) null else a.optLong("next_airing_at")
-                        val resolvedDayOfWeek = if (nextAiringAt != null && nextAiringAt > 0L) {
+                        val nextAiringAt = if (a.isNull("next_airing_at")) null else a.optLong("next_airing_at").takeIf { it > 0L }
+                        val resolvedDayOfWeek = if (nextAiringAt != null) {
                             com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(nextAiringAt)
                         } else {
-                            ((animeId.coerceAtLeast(1) % 7) + 1)
+                            homeScheduleMap?.get(animeId)?.takeIf { it in 1..7 } ?: 0
                         }
                         val autoRemoveFromHome = com.example.model.ProgressRules.shouldRemoveFromHome(
                             watchStatus = watchStatus,

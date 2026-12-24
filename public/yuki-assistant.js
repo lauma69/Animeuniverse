@@ -15,7 +15,7 @@ import {
   renderYukiCapabilitiesDockHtml,
   renderYukiCapabilitiesOverlayHtml,
   createYukiCapabilitiesController
-} from './yuki-capabilities.js?v=2.99.30';
+} from './yuki-capabilities.js?v=2.99.34';
 
 const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
@@ -1338,6 +1338,7 @@ export const yukiStore = {
     candidates: [],
     selected: null,
     expiresAt: null,
+    retryAfterUntilMs: 0,
     statusCheckedForUserId: '',
     inviteShownThisSession: false,
     checkInFlight: false,
@@ -1492,6 +1493,7 @@ export function resetYukiUserSessionState(nextUserId = null) {
     candidates: [],
     selected: null,
     expiresAt: null,
+    retryAfterUntilMs: 0,
     statusCheckedForUserId: '',
     inviteShownThisSession: false,
     checkInFlight: false,
@@ -3847,9 +3849,38 @@ async function startYukiDiscordLinkFlow() {
     return;
   }
 
+  // Resume an already-active verification code instead of trapping the user in a resend loop
+  const pv = statusRes.pending_verification;
+  if (pv?.expires_at && Date.parse(String(pv.expires_at)) > Date.now()) {
+    const label = pv.discord_display_name || pv.discord_username || 'your Discord';
+    const username = pv.discord_username || '';
+    df.selected = {
+      id: pv.discord_user_id || df.selected?.id || '',
+      display_name: label,
+      username
+    };
+    df.expiresAt = pv.expires_at;
+    const waitSec = Math.max(0, Number(pv.retry_after_seconds || 0));
+    df.retryAfterUntilMs = waitSec > 0 ? Date.now() + waitSec * 1000 : 0;
+    df.step = 'awaiting_otp';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_resume_otp',
+      text: `You already have an active 6-digit verification code for ${label}${username ? ` (@${username})` : ''}! Type the code from your Discord DM right here to finish connecting.`,
+      emotion: 'happy',
+      discordFlowChips: [
+        ...(df.selected.id ? [{ action: 'resend_otp', label: 'Resend Code' }] : []),
+        { action: 'retry_search', label: 'Use Another Account' },
+        { action: 'cancel', label: 'Cancel' }
+      ]
+    });
+    return;
+  }
+
   df.step = 'awaiting_username';
   df.candidates = [];
   df.selected = null;
+  df.expiresAt = null;
+  df.retryAfterUntilMs = 0;
   pushYukiDiscordBotMessage({
     idPrefix: 'yuki_disc_ask_user',
     text: "Alright! What's your Discord username? (Make sure we share a Discord server so I can find you—or paste your numeric Discord User ID.)",
@@ -3858,9 +3889,46 @@ async function startYukiDiscordLinkFlow() {
   });
 }
 
+function formatYukiWaitSeconds(sec) {
+  const s = Math.max(1, Math.ceil(Number(sec) || 0));
+  if (s >= 3600) {
+    const h = Math.ceil(s / 3600);
+    return `${h}h`;
+  }
+  if (s >= 120) {
+    const m = Math.ceil(s / 60);
+    return `${m}m`;
+  }
+  return `${s}s`;
+}
+
 async function sendYukiDiscordOtp(discordUserId, displayMeta = null) {
   const df = yukiStore.discordFlow;
   resolveOpenDiscordCandidateLists();
+
+  // Keep user on OTP input step during an active local cooldown instead of spamming 429s
+  if (
+    discordUserId &&
+    df.selected?.id === discordUserId &&
+    df.expiresAt &&
+    Date.parse(String(df.expiresAt)) > Date.now() &&
+    df.retryAfterUntilMs > Date.now()
+  ) {
+    const remSec = Math.max(1, Math.ceil((df.retryAfterUntilMs - Date.now()) / 1000));
+    df.step = 'awaiting_otp';
+    pushYukiDiscordBotMessage({
+      idPrefix: 'yuki_disc_wait_local',
+      text: `Please wait ${formatYukiWaitSeconds(remSec)} before requesting a new code—or type the 6-digit code from your Discord DM right here to connect now.`,
+      emotion: 'thinking',
+      discordFlowChips: [
+        { action: 'resend_otp', label: 'Resend Code' },
+        { action: 'retry_search', label: 'Try Another Username' },
+        { action: 'cancel', label: 'Cancel' }
+      ]
+    });
+    return;
+  }
+
   yukiStore.isSending = true;
   df.busy = true;
   syncYukiModalDom();
@@ -3875,13 +3943,34 @@ async function sendYukiDiscordOtp(discordUserId, displayMeta = null) {
   if (!res.ok) {
     if (res.code === 'RATE_LIMITED') {
       const waitSec = Number(res.retryAfter || res.data?.retry_after_seconds || 30);
-      df.step = df.selected?.id ? 'awaiting_otp' : 'awaiting_username';
+      const pv = res.data?.pending_verification || null;
+      const resolvedId = pv?.discord_user_id || discordUserId || df.selected?.id || '';
+      const resolvedName = pv?.discord_display_name || displayMeta?.display_name || pv?.discord_username || displayMeta?.username || df.selected?.display_name || 'your Discord';
+      const resolvedUser = pv?.discord_username || displayMeta?.username || df.selected?.username || '';
+      if (resolvedId) {
+        df.selected = { id: resolvedId, display_name: resolvedName, username: resolvedUser };
+      }
+      if (pv?.expires_at) {
+        df.expiresAt = pv.expires_at;
+      } else if (!df.expiresAt && waitSec <= 120) {
+        df.expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      }
+      df.retryAfterUntilMs = waitSec > 0 ? Date.now() + waitSec * 1000 : 0;
+
+      const hasUsablePending = Boolean(
+        (pv?.expires_at && Date.parse(String(pv.expires_at)) > Date.now()) ||
+          (waitSec <= 120 && df.selected?.id)
+      );
+      df.step = hasUsablePending ? 'awaiting_otp' : 'awaiting_username';
+      const waitLabel = formatYukiWaitSeconds(waitSec);
       pushYukiDiscordBotMessage({
         idPrefix: 'yuki_disc_wait',
-        text: res.error || `A code was just sent. Wait ${waitSec}s before requesting a new one—or paste the 6-digit code from your Discord DM right here.`,
+        text: hasUsablePending
+          ? (res.error || `A code was just sent. Please wait ${waitLabel} before requesting a new one—or paste the 6-digit code from your Discord DM right here.`)
+          : `You've hit the verification code limit for now. Please wait ${waitLabel} before trying again (or open the Discord panel on the side dock).`,
         emotion: 'thinking',
         discordFlowChips: [
-          ...(df.selected?.id ? [{ action: 'resend_otp', label: 'Try Resend' }] : []),
+          ...(hasUsablePending && df.selected?.id ? [{ action: 'resend_otp', label: 'Resend Code' }] : []),
           { action: 'retry_search', label: 'Try Another Username' },
           { action: 'cancel', label: 'Cancel' }
         ]
@@ -3908,8 +3997,9 @@ async function sendYukiDiscordOtp(discordUserId, displayMeta = null) {
   const pv = res.pending_verification || {};
   const label = pv.discord_display_name || displayMeta?.display_name || pv.discord_username || displayMeta?.username || 'your Discord';
   const username = pv.discord_username || displayMeta?.username || '';
-  df.selected = { id: discordUserId, display_name: label, username };
+  df.selected = { id: pv.discord_user_id || discordUserId, display_name: label, username };
   df.expiresAt = pv.expires_at || null;
+  df.retryAfterUntilMs = Date.now() + Number(pv.retry_after_seconds || 30) * 1000;
   df.step = 'awaiting_otp';
 
   pushYukiDiscordBotMessage({
@@ -4097,11 +4187,19 @@ async function handleYukiDiscordChatInput(clean) {
     }
 
     if (df.step === 'awaiting_username' || df.step === 'picking_account') {
-      const idMatch = clean.match(/\b(\d{15,22})\b/);
-      if (idMatch) {
-        await sendYukiDiscordOtp(idMatch[1], null);
-        return true;
+      // If user already has an active unexpired OTP and types a 6-digit code, verify it directly!
+      if (/^\d{6}$/.test(clean) && df.expiresAt && Date.parse(String(df.expiresAt)) > Date.now()) {
+        df.step = 'awaiting_otp';
+      } else {
+        const idMatch = clean.match(/\b(\d{15,22})\b/);
+        if (idMatch) {
+          await sendYukiDiscordOtp(idMatch[1], null);
+          return true;
+        }
       }
+    }
+
+    if (df.step === 'awaiting_username' || df.step === 'picking_account') {
       const query = clean.replace(/^@+/, '').trim();
       if (query.length < 2) {
         pushYukiDiscordBotMessage({
@@ -4219,6 +4317,8 @@ async function handleYukiDiscordChatInput(clean) {
       df.link = res.link || null;
       df.selected = null;
       df.candidates = [];
+      df.expiresAt = null;
+      df.retryAfterUntilMs = 0;
       writeDiscordInviteFlags({ linkedKnown: true }, userId);
       resolveOpenDiscordInviteMessages('linked');
 

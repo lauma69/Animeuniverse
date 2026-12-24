@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.30';
+} from './yuki-assistant.js?v=2.99.34';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -994,6 +994,118 @@ function getIstDayOfWeekFromUnix(unixSeconds) {
   if (!Number.isFinite(sec) || sec <= 0) return null;
   const parts = getIstDateParts(sec * 1000);
   return parts ? parts.dow : null;
+}
+
+const AU_WEEK_SECONDS = 7 * 24 * 60 * 60; // 604800s (exact week; IST has no DST)
+
+function isValidWeekday(dow) {
+  const n = Number(dow);
+  return Number.isInteger(n) && n >= 1 && n <= 7;
+}
+
+function toPositiveIntOrNull(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.floor(n);
+}
+
+/**
+ * Single source of truth separating a show's recurring airing weekday (1..7 or null)
+ * from individual episode airing timestamps. Never fabricates a weekday from animeId % 7
+ * and never wipes a verified schedule when API nextAiringEpisode is temporarily null.
+ */
+function resolveVerifiedAiringSchedule({
+  nextAiringAt = null,
+  nextEpisodeNumber = null,
+  existingAiringAt = null,
+  existingNextEp = null,
+  existingDow = null,
+  homeTrackingDow = null,
+  preferApiSchedule = false,
+  nowSec = Math.floor(Date.now() / 1000)
+} = {}) {
+  const apiAir = toPositiveIntOrNull(nextAiringAt);
+  const apiEp = toPositiveIntOrNull(nextEpisodeNumber);
+  const localAir = toPositiveIntOrNull(existingAiringAt);
+  const localEp = toPositiveIntOrNull(existingNextEp);
+  const validHomeDow = isValidWeekday(homeTrackingDow) ? Number(homeTrackingDow) : null;
+  const validLocalDow = isValidWeekday(existingDow) ? Number(existingDow) : null;
+
+  let resolvedAir = null;
+  let resolvedEp = null;
+
+  if (apiAir) {
+    if (preferApiSchedule || !localAir || apiAir >= localAir) {
+      resolvedAir = apiAir;
+      resolvedEp = apiEp || localEp || null;
+    } else if (localAir > nowSec && apiAir <= nowSec) {
+      // Guard against stale cached DB row rolling back a fresher future timestamp
+      resolvedAir = localAir;
+      resolvedEp = localEp || apiEp || null;
+    } else {
+      resolvedAir = apiAir;
+      resolvedEp = apiEp || localEp || null;
+    }
+  } else {
+    resolvedAir = localAir;
+    resolvedEp = localEp || apiEp || null;
+  }
+
+  // Recurring weekday priority:
+  // 1. Derived in IST from a verified airing timestamp (heals any legacy bogus weekday)
+  // 2. Persisted user home_tracking.airing_day_of_week
+  // 3. Previously verified local airingDayOfWeek
+  // 4. null (unscheduled -> Anytime, NEVER (animeId % 7) + 1)
+  const resolvedDow =
+    (resolvedAir ? getIstDayOfWeekFromUnix(resolvedAir) : null) ||
+    validHomeDow ||
+    validLocalDow ||
+    null;
+
+  return {
+    airingTimeUnix: resolvedAir,
+    nextEpisodeNumber: resolvedEp,
+    airingDayOfWeek: resolvedDow
+  };
+}
+
+/**
+ * Projects the next weekly episode slot (+604800s per elapsed week in IST, no DST)
+ * while waiting for AniList to publish nextAiringEpisode after an episode finishes airing.
+ * Mirrors Android AnimeEntity.getEffectiveAiringTime().
+ */
+function getEffectiveNextAiring(item, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!item) return { airingTimeUnix: null, nextEpisodeNumber: null };
+  const baseTime = toPositiveIntOrNull(item.airingTimeUnix);
+  const rawEp = toPositiveIntOrNull(item.nextEpisodeNumber);
+  const total = toPositiveIntOrNull(item.totalEpisodes);
+  if (!baseTime) return { airingTimeUnix: null, nextEpisodeNumber: null };
+
+  const st = String(item.mediaStatus || '').toUpperCase().trim();
+  if (st === 'FINISHED' || st === 'FINISHED_AIRING' || st === 'CANCELLED' || st === 'HIATUS') {
+    return { airingTimeUnix: null, nextEpisodeNumber: null };
+  }
+  const fmt = String(item.format || 'TV').toUpperCase().trim();
+  const isNonWeekly = fmt === 'OVA' || fmt === 'SPECIAL' || fmt === 'MOVIE' || fmt === 'MUSIC';
+  if (baseTime > nowSec) {
+    if (total && rawEp && rawEp > total) return { airingTimeUnix: null, nextEpisodeNumber: null };
+    return { airingTimeUnix: baseTime, nextEpisodeNumber: rawEp };
+  }
+  if (isNonWeekly || (st !== 'RELEASING' && st !== 'CURRENTLY_AIRING' && st !== 'AIRING')) {
+    return { airingTimeUnix: null, nextEpisodeNumber: null };
+  }
+  const diff = nowSec - baseTime;
+  const weeksPassed = 1 + Math.floor(diff / AU_WEEK_SECONDS);
+  if (weeksPassed > 12) return { airingTimeUnix: null, nextEpisodeNumber: null };
+  const projectedEp = rawEp ? rawEp + weeksPassed : null;
+  if (total && projectedEp && projectedEp > total) {
+    return { airingTimeUnix: null, nextEpisodeNumber: null };
+  }
+  return {
+    airingTimeUnix: baseTime + weeksPassed * AU_WEEK_SECONDS,
+    nextEpisodeNumber: projectedEp
+  };
 }
 
 function getCurrentAnimeSeason() {
@@ -4784,7 +4896,15 @@ async function loadCloudData(silent = false) {
     if (!state.session || state.session.userId !== activeUserId) return;
 
     const hasServerHomeTable = Array.isArray(homeRows);
+    const homeDayMap = new Map();
     if (hasServerHomeTable) {
+      homeRows.forEach((h) => {
+        const aid = Number(h.anime_id);
+        const hDow = Number(h.airing_day_of_week);
+        if (aid > 0 && isValidWeekday(hDow)) {
+          homeDayMap.set(aid, hDow);
+        }
+      });
       state.homeTrackingIds = new Set(homeRows.map((h) => Number(h.anime_id)).filter(Boolean));
       state.homeTrackingHydrated = true;
       saveHomeTrackingIds();
@@ -4805,10 +4925,16 @@ async function loadCloudData(silent = false) {
           const existingLocal = userScopedLocal.find((v) => v.animeId === r.anime_id) || {};
           const eng = anime.title_english && anime.title_english !== 'null' ? anime.title_english : existingLocal.titleEnglish || '';
           const rom = anime.title_romaji && anime.title_romaji !== 'null' ? anime.title_romaji : existingLocal.titleRomaji || '';
-          const nextAir = anime.next_airing_at ? Number(anime.next_airing_at) : existingLocal.airingTimeUnix || null;
-          const dow = nextAir && nextAir > 0
-            ? (getIstDayOfWeekFromUnix(nextAir) || existingLocal.airingDayOfWeek || ((r.anime_id % 7) + 1))
-            : existingLocal.airingDayOfWeek || ((r.anime_id % 7) + 1);
+          const schedule = resolveVerifiedAiringSchedule({
+            nextAiringAt: anime.next_airing_at,
+            nextEpisodeNumber: anime.next_episode_number,
+            existingAiringAt: existingLocal.airingTimeUnix,
+            existingNextEp: existingLocal.nextEpisodeNumber,
+            existingDow: existingLocal.airingDayOfWeek,
+            homeTrackingDow: homeDayMap.get(Number(r.anime_id))
+          });
+          const nextAir = schedule.airingTimeUnix;
+          const dow = schedule.airingDayOfWeek;
           const mediaStatus = anime.status || existingLocal.mediaStatus || 'RELEASING';
           const totalEp = r.total_episodes || anime.episodes || existingLocal.totalEpisodes || null;
           const watchedEp = r.episode_progress || 0;
@@ -4853,7 +4979,7 @@ async function loadCloudData(silent = false) {
             countryOfOrigin: existingLocal.countryOfOrigin || 'JP',
             airingDayOfWeek: dow,
             airingTimeUnix: nextAir,
-            nextEpisodeNumber: anime.next_episode_number || existingLocal.nextEpisodeNumber || null,
+            nextEpisodeNumber: schedule.nextEpisodeNumber,
             status: userStatus,
             season: existingLocal.season || 1,
             watchedEpisodes: watchedEp,
@@ -5116,6 +5242,8 @@ async function syncVaultMetadataAndAutoComplete({ force = false } = {}) {
     let anyVaultChanged = false;
     let homeChanged = false;
     const cloudSyncItems = [];
+    const cloudScheduleSyncItems = [];
+    const homeDaySyncUpdates = [];
 
     state.vault = state.vault.map((v) => {
       if (!v || !v.animeId) return v;
@@ -5126,8 +5254,19 @@ async function syncVaultMetadataAndAutoComplete({ force = false } = {}) {
       const nextCountry = m?.countryOfOrigin || v.countryOfOrigin || 'JP';
       const isDonghua = String(nextCountry).toUpperCase() === 'CN';
       const rawEps = m?.episodes && Number(m.episodes) > 0 ? Number(m.episodes) : null;
-      const nextEpNum = m?.nextAiringEpisode?.episode || null;
-      const nextAir = m?.nextAiringEpisode?.airingAt || null;
+      const apiNextEpNum = toPositiveIntOrNull(m?.nextAiringEpisode?.episode);
+      const apiNextAir = toPositiveIntOrNull(m?.nextAiringEpisode?.airingAt);
+      const schedule = resolveVerifiedAiringSchedule({
+        nextAiringAt: apiNextAir,
+        nextEpisodeNumber: apiNextEpNum,
+        existingAiringAt: v.airingTimeUnix,
+        existingNextEp: v.nextEpisodeNumber,
+        existingDow: v.airingDayOfWeek,
+        preferApiSchedule: Boolean(m && apiNextAir)
+      });
+      const nextAir = schedule.airingTimeUnix;
+      const nextEpNum = schedule.nextEpisodeNumber;
+      const nextDow = schedule.airingDayOfWeek;
       const nextTotalEps =
         nextFmt === 'MOVIE'
           ? (rawEps || v.totalEpisodes || 1)
@@ -5142,12 +5281,17 @@ async function syncVaultMetadataAndAutoComplete({ force = false } = {}) {
       }
       const nextInHome = state.homeTrackingIds.has(aid) && !removeFromHome;
 
+      const scheduleChanged =
+        (nextAir || null) !== (v.airingTimeUnix || null) ||
+        (nextEpNum || null) !== (v.nextEpisodeNumber || null) ||
+        (nextDow || null) !== (v.airingDayOfWeek || null);
+
       const metadataChanged =
         nextMediaStatus !== v.mediaStatus ||
         (nextTotalEps || null) !== (v.totalEpisodes || null) ||
         nextStatus !== v.status ||
         nextInHome !== Boolean(v.inHome) ||
-        (m ? (nextAir || null) !== (v.airingTimeUnix || null) || (nextEpNum || null) !== (v.nextEpisodeNumber || null) : false);
+        scheduleChanged;
 
       if (!metadataChanged) return v;
       anyVaultChanged = true;
@@ -5157,19 +5301,28 @@ async function syncVaultMetadataAndAutoComplete({ force = false } = {}) {
         countryOfOrigin: nextCountry,
         mediaStatus: nextMediaStatus,
         totalEpisodes: nextTotalEps,
-        airingTimeUnix: m ? nextAir : v.airingTimeUnix,
-        nextEpisodeNumber: m ? nextEpNum : v.nextEpisodeNumber,
+        airingDayOfWeek: nextDow,
+        airingTimeUnix: nextAir,
+        nextEpisodeNumber: nextEpNum,
         status: nextStatus,
         inHome: nextInHome
       };
       if (nextStatus !== v.status || nextMediaStatus !== v.mediaStatus || (nextTotalEps || null) !== (v.totalEpisodes || null)) {
         cloudSyncItems.push(updated);
+      } else if (apiNextAir && scheduleChanged) {
+        cloudScheduleSyncItems.push(updated);
+      }
+      if (nextInHome && apiNextAir && isValidWeekday(nextDow) && nextDow !== v.airingDayOfWeek) {
+        homeDaySyncUpdates.push({ animeId: aid, dow: nextDow });
       }
       if (state.detailAnime && Number(state.detailAnime.animeId) === aid) {
         state.detailAnime = {
           ...state.detailAnime,
           mediaStatus: nextMediaStatus,
           totalEpisodes: nextTotalEps,
+          airingDayOfWeek: nextDow,
+          airingTimeUnix: nextAir,
+          nextEpisodeNumber: nextEpNum,
           status: nextStatus,
           inHome: nextInHome
         };
@@ -5185,6 +5338,12 @@ async function syncVaultMetadataAndAutoComplete({ force = false } = {}) {
       saveLocalVault();
       if (state.session?.userId && cloudSyncItems.length > 0) {
         persistAutoCompletedVaultItems(cloudSyncItems, state.session.userId).catch(() => {});
+      }
+      if (state.session?.userId && cloudScheduleSyncItems.length > 0) {
+        cloudScheduleSyncItems.forEach((it) => ensureCatalogAnimeSynced(it).catch(() => {}));
+      }
+      if (state.session?.userId && homeDaySyncUpdates.length > 0) {
+        homeDaySyncUpdates.forEach(({ animeId, dow }) => syncHomeTrackingDayCloud(animeId, dow).catch(() => {}));
       }
       const typingInInput =
         document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
@@ -7993,9 +8152,9 @@ let discoverScrollRaf = null;
 let discoverSearchDebounceTimer = null;
 
 function mapDiscoverMediaItem(m) {
-  const airingAt = m.nextAiringEpisode?.airingAt || null;
-  const nextEpNum = m.nextAiringEpisode?.episode || null;
-  const dow = airingAt ? (getIstDayOfWeekFromUnix(airingAt) || ((m.id % 7) + 1)) : ((m.id % 7) + 1);
+  const airingAt = toPositiveIntOrNull(m.nextAiringEpisode?.airingAt);
+  const nextEpNum = toPositiveIntOrNull(m.nextAiringEpisode?.episode);
+  const dow = airingAt ? getIstDayOfWeekFromUnix(airingAt) : null;
   const rawTagNames = Array.isArray(m.tags)
     ? m.tags
         .filter((t) => t && t.name && (Boolean(m.isAdult) || !t.isAdult))
@@ -12509,7 +12668,19 @@ async function openAnimeDetail(animeId) {
       const detailFmt = String(m.format || 'TV').toUpperCase();
       const detailMedStatus = String(m.status || 'RELEASING').toUpperCase();
       const detailRawEps = m.episodes && Number(m.episodes) > 0 ? Number(m.episodes) : null;
-      const detailNextEp = m.nextAiringEpisode?.episode || null;
+      const detailApiAir = toPositiveIntOrNull(m.nextAiringEpisode?.airingAt);
+      const detailApiEp = toPositiveIntOrNull(m.nextAiringEpisode?.episode);
+      const detailSchedule = resolveVerifiedAiringSchedule({
+        nextAiringAt: detailApiAir,
+        nextEpisodeNumber: detailApiEp,
+        existingAiringAt: existing?.airingTimeUnix,
+        existingNextEp: existing?.nextEpisodeNumber,
+        existingDow: existing?.airingDayOfWeek,
+        preferApiSchedule: Boolean(detailApiAir)
+      });
+      const detailNextEp = detailSchedule.nextEpisodeNumber;
+      const detailNextAir = detailSchedule.airingTimeUnix;
+      const detailDow = detailSchedule.airingDayOfWeek;
       const detailTotalEps =
         detailFmt === 'MOVIE'
           ? (detailRawEps || 1)
@@ -12524,8 +12695,9 @@ async function openAnimeDetail(animeId) {
           (existing.mediaStatus !== detailMedStatus ||
             (existing.totalEpisodes || null) !== (detailTotalEps || null) ||
             existing.status !== resolvedDetailStatus ||
-            (existing.airingTimeUnix || null) !== (m.nextAiringEpisode?.airingAt || null) ||
-            (existing.nextEpisodeNumber || null) !== (detailNextEp || null))
+            (existing.airingTimeUnix || null) !== (detailNextAir || null) ||
+            (existing.nextEpisodeNumber || null) !== (detailNextEp || null) ||
+            (existing.airingDayOfWeek || null) !== (detailDow || null))
       );
       state.detailAnime = {
         ...(existing || {}),
@@ -12547,7 +12719,8 @@ async function openAnimeDetail(animeId) {
         genres: normalizeAnimeGenresWithAdult(m.genres || [], Boolean(m.isAdult)),
         isAdult: isHentaiOrAdultAnime(m.genres || [], Boolean(m.isAdult)),
         synopsis: (m.description || '').replace(/<[^>]+>/g, ''),
-        airingTimeUnix: m.nextAiringEpisode?.airingAt || null,
+        airingDayOfWeek: detailDow,
+        airingTimeUnix: detailNextAir,
         nextEpisodeNumber: detailNextEp,
         status: resolvedDetailStatus,
         season: existing?.season || 1,
@@ -12631,7 +12804,9 @@ async function openAnimeDetail(animeId) {
 
 async function ensureCatalogAnimeSynced(item) {
   if (!state.session || !item || !item.animeId) return;
-  const catalogKey = `${item.titleEnglish || item.title}|${item.coverImage}|${item.totalEpisodes || 0}|${item.mediaStatus || ''}|${item.franchiseId || 0}|${item.parentAnimeId || 0}`;
+  const verifiedAir = toPositiveIntOrNull(item.airingTimeUnix);
+  const verifiedNextEp = toPositiveIntOrNull(item.nextEpisodeNumber);
+  const catalogKey = `${item.titleEnglish || item.title}|${item.coverImage}|${item.totalEpisodes || 0}|${item.mediaStatus || ''}|${verifiedAir || 0}|${verifiedNextEp || 0}|${item.franchiseId || 0}|${item.parentAnimeId || 0}`;
   if (syncedCatalogHashes.get(item.animeId) === catalogKey) return;
   const baseBody = {
     anilist_id: Number(item.animeId),
@@ -12646,8 +12821,9 @@ async function ensureCatalogAnimeSynced(item) {
     status: item.mediaStatus || 'RELEASING',
     format: item.format || 'TV',
     genres: normalizeAnimeGenresWithAdult(item.genres || [], Boolean(item.isAdult)).slice(0, 6),
-    next_airing_at: item.airingTimeUnix || null,
-    next_episode_number: item.nextEpisodeNumber || null
+    // Never overwrite a verified cloud schedule with null when local data is temporarily missing
+    ...(verifiedAir ? { next_airing_at: verifiedAir } : {}),
+    ...(verifiedNextEp ? { next_episode_number: verifiedNextEp } : {})
   };
   const payload = supabaseSupportsFranchiseColumns
     ? {
@@ -12712,6 +12888,15 @@ async function saveVaultEntry(item, opts = {}) {
 
   const nowIso = new Date().toISOString();
   const resolvedOwnerId = state.session?.userId || (state.isGuestMode ? state.guestId : null);
+  const preservedSchedule = resolveVerifiedAiringSchedule({
+    nextAiringAt: item.airingTimeUnix,
+    nextEpisodeNumber: item.nextEpisodeNumber,
+    existingAiringAt: existing?.airingTimeUnix,
+    existingNextEp: existing?.nextEpisodeNumber,
+    existingDow: isValidWeekday(existing?.airingDayOfWeek) ? existing.airingDayOfWeek : item.airingDayOfWeek,
+    homeTrackingDow: isValidWeekday(item.airingDayOfWeek) ? item.airingDayOfWeek : existing?.airingDayOfWeek,
+    preferApiSchedule: Boolean(toPositiveIntOrNull(item.airingTimeUnix))
+  });
   const cleanItem = {
     ...(existing || {}),
     ...item,
@@ -12722,6 +12907,9 @@ async function saveVaultEntry(item, opts = {}) {
     previousEpisodeProgress: resolved.previousEpisodeProgress,
     totalEpisodes: totalEp,
     mediaStatus,
+    airingDayOfWeek: preservedSchedule.airingDayOfWeek,
+    airingTimeUnix: preservedSchedule.airingTimeUnix,
+    nextEpisodeNumber: preservedSchedule.nextEpisodeNumber,
     dateAdded: existing?.dateAdded || item?.dateAdded || nowIso,
     dateCompleted: nextStatus === 'completed' ? (existing?.dateCompleted || item?.dateCompleted || nowIso) : (existing?.dateCompleted || null),
     updatedAt: nowIso,
@@ -12791,7 +12979,7 @@ async function syncAddToHomeCloud(animeId, airingDay = null) {
   try {
     await supabaseRequest('/rest/v1/rpc/add_to_home', 'POST', {
       p_anime_id: Number(animeId),
-      p_airing_day: airingDay && airingDay >= 1 && airingDay <= 7 ? Number(airingDay) : null
+      p_airing_day: isValidWeekday(airingDay) ? Number(airingDay) : null
     });
   } catch (_) {
     await supabaseRequest(
@@ -12800,11 +12988,22 @@ async function syncAddToHomeCloud(animeId, airingDay = null) {
       {
         user_id: state.session.userId,
         anime_id: Number(animeId),
-        airing_day_of_week: airingDay && airingDay >= 1 && airingDay <= 7 ? Number(airingDay) : null
+        airing_day_of_week: isValidWeekday(airingDay) ? Number(airingDay) : null
       },
       'resolution=merge-duplicates,return=minimal'
     ).catch(() => {});
   }
+}
+
+async function syncHomeTrackingDayCloud(animeId, airingDay) {
+  if (!state.session || !state.session.userId || !isValidWeekday(airingDay)) return;
+  const uid = encodeURIComponent(state.session.userId);
+  await supabaseRequest(
+    `/rest/v1/home_tracking?user_id=eq.${uid}&anime_id=eq.${Number(animeId)}`,
+    'PATCH',
+    { airing_day_of_week: Number(airingDay) },
+    'return=minimal'
+  ).catch(() => {});
 }
 
 async function syncRemoveFromHomeCloud(animeId) {
@@ -15380,12 +15579,13 @@ async function fetchAuthoritativeUnreadSnapshot() {
       seenLegacyIds.add(id);
       rowsById.set(id, {
         id,
+        isLegacy: true,
         type: row?.notification_type || 'message',
         title: row?.notification_type === 'reply'
           ? 'Anime Universe • New Reply'
           : row?.notification_type === 'mention'
           ? 'Anime Universe • Tagged You'
-          : 'Anime Universe • Community Alert',
+          : 'Anime Universe • New Notification',
         body: row?.preview_text || '',
         animeId: row?.anime_id ? Number(row.anime_id) : null
       });
@@ -15479,17 +15679,19 @@ async function refreshUnreadNotificationCount() {
         NativeNotificationBridge.knownUnreadIds.add(nid);
       });
       NativeNotificationBridge.hasPrimedUnread = true;
-      if (Array.isArray(snap.skippedBridgedModernIds) && snap.skippedBridgedModernIds.length > 0) {
+      if (isInitialSync && Array.isArray(snap.skippedBridgedModernIds) && snap.skippedBridgedModernIds.length > 0) {
         NativeNotificationBridge.markSeenInNative(snap.skippedBridgedModernIds);
       }
       if (isInitialSync && snap.unreadIds.size > 0) {
         NativeNotificationBridge.markSeenInNative(Array.from(snap.unreadIds));
       }
       if (newlyDetectedIds.length > 0) {
-        // Deliver ALL newly detected unread notifications (up to 5 per batch), not just the first one
+        // Alert only modern `notifications` rows (legacy `user_notifications` rows are mirrored
+        // into `notifications` with sender name and message, preventing duplicate "Community Alert" popups).
         const batch = newlyDetectedIds.slice(0, 5).reverse();
         for (const nid of batch) {
           const rowMeta = snap.rowsById ? snap.rowsById.get(nid) : null;
+          if (rowMeta?.isLegacy) continue;
           NativeNotificationBridge.alertNewlyDetectedUnread(nid, summary, rowMeta);
         }
       }
@@ -16140,14 +16342,16 @@ function renderPosterTrackerCard(item, showTrackingStepper = true) {
     : isDonghua
     ? 'DONGHUA'
     : rawFmt.replace(/_/g, ' ');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const projectedNext = getEffectiveNextAiring(effective, nowSec);
   const epBadge = isMovie
     ? (isInUserList && watched >= (total || 1) ? 'MOVIE • ✓' : 'MOVIE')
     : isInUserList
     ? total && total > 0
       ? `EP ${watched}/${total}`
-      : `EP ${Math.max(watched, effective.nextEpisodeNumber ? Math.max(0, effective.nextEpisodeNumber - 1) : 0)}`
+      : `EP ${Math.max(watched, projectedNext.nextEpisodeNumber ? Math.max(0, projectedNext.nextEpisodeNumber - 1) : (effective.nextEpisodeNumber ? Math.max(0, effective.nextEpisodeNumber - 1) : 0))}`
     : formatLabel;
-  const airClock = formatAiringClock(effective.airingTimeUnix) || (effective.seasonYear ? String(effective.seasonYear) : '');
+  const airClock = formatAiringClock(projectedNext.airingTimeUnix || effective.airingTimeUnix) || (effective.seasonYear ? String(effective.seasonYear) : '');
 
   const effSt = String(effective.status || '').trim().toLowerCase();
   const isCompleted = isInUserList && (effSt === 'completed' || ((effSt === 'watching' || effSt === 'rewatching') && shouldAutoComplete(effective.mediaStatus, total, watched)));
@@ -16157,11 +16361,11 @@ function renderPosterTrackerCard(item, showTrackingStepper = true) {
   let subStatusHtml = '';
   if (isCompleted) {
     subStatusHtml = `<div class="poster-sub-pill completed">✓ COMPLETED</div>`;
-  } else if (effective.airingTimeUnix && effective.airingTimeUnix > Math.floor(Date.now() / 1000) && effective.nextEpisodeNumber) {
+  } else if (projectedNext.airingTimeUnix && projectedNext.airingTimeUnix > nowSec && projectedNext.nextEpisodeNumber) {
     subStatusHtml = `
       <div class="poster-sub-pill airing">
-        <span>EP ${effective.nextEpisodeNumber}</span>
-        <span class="tabular-num" style="color:var(--highlight);">${formatCompactCountdown(effective.airingTimeUnix)}</span>
+        <span>EP ${projectedNext.nextEpisodeNumber}</span>
+        <span class="tabular-num" style="color:var(--highlight);">${formatCompactCountdown(projectedNext.airingTimeUnix)}</span>
       </div>
     `;
   } else if (isInUserList) {
@@ -16234,8 +16438,10 @@ function renderHomeScreen() {
   const anytimeShows = [];
 
   activeShows.forEach((v) => {
-    const dow = v.airingDayOfWeek || ((v.animeId % 7) + 1);
-    if (dow >= 1 && dow <= 7) {
+    const dow =
+      (isValidWeekday(v.airingDayOfWeek) ? Number(v.airingDayOfWeek) : null) ||
+      (v.airingTimeUnix ? getIstDayOfWeekFromUnix(v.airingTimeUnix) : null);
+    if (dow && dow >= 1 && dow <= 7) {
       dayBuckets[dow].push(v);
     } else {
       anytimeShows.push(v);
@@ -27814,17 +28020,22 @@ const NativeNotificationBridge = {
   async dispatchAlert(payload) {
     if (!this.isCategoryEnabled(payload?.type)) return;
     const nid = String(payload?.id || '').trim();
-    if (!payload?.forceShow && nid && this.hasSeenPersistent(nid)) return;
+    const aliasIds = Array.from(
+      new Set(
+        [nid, ...(Array.isArray(payload?.aliasIds) ? payload.aliasIds : [])]
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (!payload?.forceShow && aliasIds.some((id) => this.hasSeenPersistent(id))) return;
     if (!payload?.forceShow && !payload?.explicitTest && this._isRecentContentDuplicate(payload?.title, payload?.body)) {
-      if (nid) {
-        this.markSeenPersistent(nid);
-        this.markSeenInNative([nid]);
+      if (aliasIds.length > 0) {
+        aliasIds.forEach((id) => this.markSeenPersistent(id));
+        this.markSeenInNative(aliasIds);
       }
       return;
     }
-    if (nid) {
-      this.markSeenPersistent(nid);
-    }
+    aliasIds.forEach((id) => this.markSeenPersistent(id));
 
     const vis = this.getVisibilityState();
     const viewingChat = vis.isActiveAndFocused && this.isViewingConversation(payload);
@@ -27832,11 +28043,11 @@ const NativeNotificationBridge = {
     // 1. User is actively viewing the exact chat/conversation:
     //    Update silently — NO OS notification and NO in-app banner.
     if (viewingChat && !payload?.forceShow) {
-      if (nid) {
-        this.markSeenInNative([nid]);
-        if (typeof markNotificationRead === 'function') {
-          markNotificationRead(nid).catch(() => {});
-        }
+      if (aliasIds.length > 0) {
+        this.markSeenInNative(aliasIds);
+      }
+      if (nid && typeof markNotificationRead === 'function') {
+        markNotificationRead(nid).catch(() => {});
       }
       return;
     }
@@ -27845,8 +28056,8 @@ const NativeNotificationBridge = {
     //    Show in-app banner ONLY — NEVER send an OS notification.
     if (vis.isActiveAndFocused && !payload?.forceOsNotification) {
       this.showInAppBanner(payload);
-      if (nid) {
-        this.markSeenInNative([nid]);
+      if (aliasIds.length > 0) {
+        this.markSeenInNative(aliasIds);
       }
       return;
     }
@@ -27868,8 +28079,8 @@ const NativeNotificationBridge = {
       threadId: payload.threadId || null,
       replyId: payload.replyId || null
     });
-    if (nid && (delivered || !isTauriAppEnvironment())) {
-      this.markSeenInNative([nid]);
+    if (aliasIds.length > 0 && (delivered || !isTauriAppEnvironment())) {
+      this.markSeenInNative(aliasIds);
     }
   },
 
@@ -28068,50 +28279,53 @@ const NotificationRealtimeManager = {
 
           if (data.table === 'notifications') {
             if (evType === 'INSERT' && rec && rec.user_id === uid) {
-              // Skip if this row is a bridge mirror of a user_notifications community tag/reply,
-              // and record both IDs in native storage so the desktop poller never re-notifies it.
+              // Bridged rows mirror legacy `user_notifications` rows: skip double-counting unread state,
+              // but still dispatch the single rich alert (with sender name + message) using both IDs as aliases
+              // so neither Realtime nor the desktop Rust poller can fire a duplicate.
               const bridgedLegId = extractLegacyNotificationId(rec);
-              if (isLegacyBridgedModernRow(rec) || (bridgedLegId && NativeNotificationBridge.knownUnreadIds.has(bridgedLegId))) {
-                const aliasIds = [String(rec.id || '').trim(), bridgedLegId].filter(Boolean);
-                if (aliasIds.length > 0) {
-                  NativeNotificationBridge.markSeenInNative(aliasIds);
-                }
-                return;
-              }
+              const isBridged =
+                isLegacyBridgedModernRow(rec) ||
+                Boolean(bridgedLegId && NativeNotificationBridge.knownUnreadIds.has(bridgedLegId));
               const normalized = normalizeModernNotificationRow(rec);
-              const outcome = NotificationSyncState.onRealtimeInsert(
-                { id: normalized.id, recipient_user_id: uid, is_read: normalized.is_read },
-                uid
-              );
-              state.notifications.unreadCount = outcome.unreadCount;
-              if (!normalized.is_read && isFeedChatNotificationRow(normalized)) {
-                if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
-                state.notifications.unreadFeedTagIds.add(normalized.id);
-                state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
+              const aliasIds = [String(rec.id || '').trim(), bridgedLegId].filter(Boolean);
+              if (!isBridged) {
+                const outcome = NotificationSyncState.onRealtimeInsert(
+                  { id: normalized.id, recipient_user_id: uid, is_read: normalized.is_read },
+                  uid
+                );
+                state.notifications.unreadCount = outcome.unreadCount;
+                if (!normalized.is_read && isFeedChatNotificationRow(normalized)) {
+                  if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
+                  state.notifications.unreadFeedTagIds.add(normalized.id);
+                  state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
+                }
+                state.notifications.items = deduplicateNotificationItems([normalized, ...state.notifications.items]);
+                state.notifications.totalCount = Math.max(state.notifications.totalCount || 0, state.notifications.items.length);
+                updateCommunityRedDotsInPlace();
+                if (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged')) {
+                  renderApp();
+                  loadUserNotifications(true);
+                } else {
+                  refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+                }
               }
-              state.notifications.items = deduplicateNotificationItems([normalized, ...state.notifications.items]);
-              state.notifications.totalCount = Math.max(state.notifications.totalCount || 0, state.notifications.items.length);
-              updateCommunityRedDotsInPlace();
-              if (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged')) {
-                renderApp();
-                loadUserNotifications(true);
-              } else {
-                refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+              if (!normalized.is_read) {
+                NativeNotificationBridge.dispatchAlert({
+                  id: normalized.id,
+                  aliasIds,
+                  title: normalized.title,
+                  body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
+                  type: normalized.type,
+                  targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' ? 'feed' : ''),
+                  messageId: normalized.message_id || normalized.comment_id || null,
+                  senderName: normalized.sender_username,
+                  senderAvatar: normalized.sender_avatar_key,
+                  animeId: normalized.anime_id,
+                  commentId: normalized.comment_id,
+                  threadId: normalized.thread_id,
+                  replyId: normalized.reply_id
+                });
               }
-              NativeNotificationBridge.dispatchAlert({
-                id: normalized.id,
-                title: normalized.title,
-                body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
-                type: normalized.type,
-                targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' ? 'feed' : ''),
-                messageId: normalized.message_id || normalized.comment_id || null,
-                senderName: normalized.sender_username,
-                senderAvatar: normalized.sender_avatar_key,
-                animeId: normalized.anime_id,
-                commentId: normalized.comment_id,
-                threadId: normalized.thread_id,
-                replyId: normalized.reply_id
-              });
             } else if (evType === 'UPDATE' && rec && rec.user_id === uid) {
               const outcome = NotificationSyncState.onRealtimeUpdate(
                 oldRec ? { ...oldRec, recipient_user_id: uid } : null,
@@ -28176,27 +28390,9 @@ const NotificationRealtimeManager = {
               } else {
                 refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
               }
-              if (rec.sender_user_id && rec.sender_user_id !== uid) {
-                const preview = formatPlainPreviewWithEmojis(rec.preview_text || '').slice(0, 120);
-                const notifTitle =
-                  rec.notification_type === 'reply'
-                    ? 'Anime Universe • New Reply'
-                    : rec.notification_type === 'mention'
-                    ? 'Anime Universe • Tagged You'
-                    : 'Anime Universe • Community Alert';
-                NativeNotificationBridge.dispatchAlert({
-                  id: String(rec.id || `rt_${Date.now()}`),
-                  title: notifTitle,
-                  body: preview || 'You have a new reply or @mention in Community!',
-                  type: rec.notification_type || 'message',
-                  senderName: rec.sender_username || 'Member',
-                  senderAvatar: rec.sender_avatar_key || 'avatar_1',
-                  animeId: rec.anime_id ? Number(rec.anime_id) : null,
-                  commentId: rec.comment_id || null,
-                  threadId: rec.thread_id || null,
-                  replyId: rec.reply_id || null
-                });
-              }
+              // OS/banner alerts are dispatched exclusively from the modern `notifications` table
+              // (which mirrors legacy `user_notifications` rows with sender name and message),
+              // preventing duplicate "Anime Universe • Community Alert" notifications.
             }
           } else if (evType === 'UPDATE') {
             const outcome = NotificationSyncState.onRealtimeUpdate(oldRec, rec, uid);

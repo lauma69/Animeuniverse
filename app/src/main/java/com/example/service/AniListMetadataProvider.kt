@@ -1005,11 +1005,12 @@ class AniListMetadataProvider(
                 format = media.format
             )
 
-            val airingTime = media.nextAiringEpisode?.airingAt ?: existing?.airingTimeUnix
-            val dayOfWeek = if (airingTime != null && airingTime > 0) {
+            val airingTime = media.nextAiringEpisode?.airingAt?.takeIf { it > 0L }
+                ?: existing?.airingTimeUnix?.takeIf { it > 0L }
+            val dayOfWeek = if (airingTime != null && airingTime > 0L) {
                 com.example.model.DailyAnimeFormatters.dayOfWeekFromUnixSeconds(airingTime)
             } else {
-                existing?.airingDayOfWeek ?: 1
+                existing?.airingDayOfWeek?.takeIf { it in 1..7 } ?: 0
             }
 
             return AnimeEntity(

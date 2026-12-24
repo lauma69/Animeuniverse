@@ -1,4 +1,4 @@
-name: Build Tauri v2 Desktop (Windows EXE, macOS DMG, Linux AppImage)
+name: Build Tauri v2 Desktop (Windows EXE, macOS DMG, Linux DEB)
 
 on:
   push:
@@ -44,7 +44,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --title "$RELEASE_NAME" \
-              --notes "Native Tauri v2 desktop installers for **ANIME UNIVERSE** (Windows \`.exe\`, macOS \`.dmg\`, Linux \`.AppImage\`) loading https://animeuniverse.pages.dev directly."
+              --notes "Native Tauri v2 desktop installers for **ANIME UNIVERSE** (Windows \`.exe\`, macOS \`.dmg\`, Linux \`.deb\`) loading https://animeuniverse.pages.dev directly."
           fi
 
   build-desktop:
@@ -58,7 +58,7 @@ jobs:
           - platform: macos-latest
             args: '--target universal-apple-darwin --bundles dmg'
           - platform: ubuntu-latest
-            args: '--bundles appimage'
+            args: '--bundles deb'
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
@@ -133,17 +133,15 @@ jobs:
             fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
           '
 
-      - name: Build and upload single best installer per OS (.exe / .dmg / .AppImage)
+      - name: Build and upload single best installer per OS (.exe / .dmg / .deb)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MACOSX_DEPLOYMENT_TARGET: '11.0'
-          APPIMAGE_EXTRACT_AND_RUN: '1'
-          NO_STRIP: 'true'
         with:
           tagName: ${{ needs.prepare-release.outputs.tag_name }}
           releaseName: ${{ needs.prepare-release.outputs.release_name }}
-          releaseBody: 'Native Tauri v2 desktop installers for **ANIME UNIVERSE** (Windows `.exe`, macOS `.dmg`, Linux `.AppImage`) loading https://animeuniverse.pages.dev directly.'
+          releaseBody: 'Native Tauri v2 desktop installers for **ANIME UNIVERSE** (Windows `.exe`, macOS `.dmg`, Linux `.deb`) loading https://animeuniverse.pages.dev directly.'
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: false
