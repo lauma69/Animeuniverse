@@ -19916,172 +19916,258 @@ function renderDownloadsScreen() {
   const visitorOs = detectVisitorPlatformKey();
 
   const topBar = renderObsidianTopBar({
-    title: 'Downloads',
-    subtitle: 'OFFICIAL NATIVE APPS',
-    leftActionHtml: `<button class="app-icon-btn" data-nav="home" title="Back to Home" style="margin-right:6px;">${SVG_ICONS.back}</button>`
+    title: 'APP',
+    accentTitleTail: 'DOWNLOADS',
+    subtitle: 'OFFICIAL DIRECT INSTALLERS',
+    leftActionHtml: `<button class="app-icon-btn" data-nav="home" title="Back to Home" aria-label="Back to Home" style="margin-right:6px;">${SVG_ICONS.back}</button>`
   });
 
   const platformOrder = [
     {
       key: 'android',
       icon: SVG_ICONS.android,
-      badgeLabel: 'MOBILE & TABLET',
-      installHint: 'Open the downloaded .apk and allow installation from your browser.'
+      category: 'Mobile & Tablet',
+      shortOs: 'Android 8.0+',
+      arch: 'ARM64 / Universal',
+      installSteps: [
+        'Tap Download to save AnimeUniverse.apk directly to your device.',
+        'Open the downloaded file from your browser or notification shade.',
+        'If prompted, allow Install unknown apps for your browser, then tap Install.'
+      ]
     },
     {
       key: 'windows',
       icon: SVG_ICONS.windows,
-      badgeLabel: 'WINDOWS PC',
-      installHint: 'Run the installer; if SmartScreen appears, click More info → Run anyway.'
+      category: 'Windows PC',
+      shortOs: 'Windows 10 / 11',
+      arch: '64-bit (x64)',
+      installSteps: [
+        'Download AnimeUniverse.exe and double-click to launch the installer.',
+        'If Windows SmartScreen appears, choose More info → Run anyway.',
+        'Follow the quick setup wizard to add Anime Universe to your Start Menu.'
+      ]
     },
     {
       key: 'macos',
       icon: SVG_ICONS.apple,
-      badgeLabel: 'APPLE MAC',
-      installHint: 'Open the .dmg and drag Anime Universe into Applications (right-click → Open if prompted).'
+      category: 'Apple Mac',
+      shortOs: 'macOS 11+',
+      arch: 'Apple Silicon & Intel',
+      installSteps: [
+        'Download AnimeUniverse.dmg and double-click to mount the disk image.',
+        'Drag Anime Universe into your Applications folder.',
+        'If Gatekeeper warns on first launch, right-click the app → Open.'
+      ]
     },
     {
       key: 'linux',
       icon: SVG_ICONS.linux,
-      badgeLabel: 'LINUX DESKTOP',
-      installHint: 'Run chmod +x AnimeUniverse.AppImage and launch it directly — no install needed.'
+      category: 'Linux Desktop',
+      shortOs: '64-bit Linux',
+      arch: 'Ubuntu / Debian / Fedora / Arch',
+      installSteps: [
+        'Download AnimeUniverse.AppImage to any folder.',
+        'Run chmod +x AnimeUniverse.AppImage (or enable Execute in file Properties).',
+        'Double-click or run ./AnimeUniverse.AppImage to launch — no install needed.'
+      ]
     }
   ];
 
+  const availableCount = platformOrder.filter(({ key }) => isPlatformDownloadReady(platforms[key])).length;
   const heroMeta = visitorOs ? platformOrder.find((x) => x.key === visitorOs) : null;
   const heroPlat = visitorOs ? platforms[visitorOs] : null;
   const heroReady = heroPlat && isPlatformDownloadReady(heroPlat);
   const heroTask = visitorOs ? state.downloadTasks[`main_${visitorOs}`] : null;
 
+  const renderProgressHtml = (task) => {
+    if (!task) return '';
+    return `
+      <div class="download-progress-wrap" role="status" aria-live="polite">
+        <div class="download-progress-head">
+          <span class="download-progress-status">${escapeHtml(task.statusText)}</span>
+          <span class="download-progress-pct tabular-num">${task.progress}%</span>
+        </div>
+        <div class="download-progress-track">
+          <div class="download-progress-bar" style="width:${task.progress}%;"></div>
+        </div>
+      </div>
+    `;
+  };
+
   return `
     ${topBar}
 
-    <section class="downloads-hero-card">
-      <div class="downloads-hero-copy">
-        <div class="downloads-hero-pill">
-          <span style="width:13px;height:13px;display:inline-flex;">${SVG_ICONS.checkCircle}</span>
-          <span>${heroReady ? `Detected: ${escapeHtml(heroPlat.platformName)}` : 'Direct Official Downloads'}</span>
+    <div class="dl-page">
+      <section class="downloads-hero-card">
+        <div class="downloads-hero-copy">
+          <div class="downloads-hero-pill">
+            <span class="dl-pill-icon">${SVG_ICONS.checkCircle}</span>
+            <span>${heroReady ? `Detected · ${escapeHtml(heroPlat.appName || heroPlat.platformName)}` : 'Direct Official Releases'}</span>
+          </div>
+          <h2 class="serif-heading downloads-hero-title">
+            Install <em>Anime Universe</em>
+          </h2>
+          <p class="downloads-hero-subtitle">
+            Native apps for mobile and desktop with instant library sync, background episode alerts, and system tray support. One click starts your download directly.
+          </p>
+          <div class="dl-trust-strip">
+            <span class="dl-trust-chip">
+              <span class="dl-trust-icon">${SVG_ICONS.shield}</span>
+              Direct File Download
+            </span>
+            <span class="dl-trust-chip">${availableCount} Platforms Ready</span>
+            <span class="dl-trust-chip">Syncs Your Account</span>
+          </div>
         </div>
-        <h2 class="serif-heading downloads-hero-title">Install Anime Universe</h2>
-        <p class="downloads-hero-subtitle">
-          Fast native apps with instant cloud sync, background notifications, and system tray support. One click starts the file download directly.
-        </p>
-      </div>
-      ${
-        heroReady
-          ? `
-            <div class="downloads-hero-cta">
-              <button
-                class="btn-primary downloads-hero-btn"
-                data-trigger-download="main_${heroMeta.key}"
-                data-dl-url="${escapeHtml(heroPlat.downloadUrl)}"
-                data-dl-filename="${escapeHtml(heroPlat.fileName || '')}"
-                ${heroTask?.active ? 'disabled' : ''}
-              >
-                <span style="width:18px;height:18px;display:inline-flex;">${SVG_ICONS.download}</span>
-                <span>${heroTask?.active ? 'DOWNLOADING...' : `GET ${escapeHtml((heroPlat.platformName || '').toUpperCase())}`}</span>
-              </button>
-              <div class="downloads-hero-meta">
-                ${escapeHtml(heroPlat.fileName || '')}${heroPlat.fileSize ? ` • ${escapeHtml(heroPlat.fileSize)}` : ''} • Direct download
-              </div>
-            </div>
-          `
-          : ''
-      }
-    </section>
 
-    <div class="downloads-section-label">All Platforms</div>
-    <div class="downloads-cards-grid">
-      ${platformOrder
-        .map(({ key, icon, badgeLabel, installHint }) => {
-          const p = platforms[key] || {};
-          const ready = isPlatformDownloadReady(p);
-          const isRecommended = visitorOs === key;
-          const taskKey = `main_${key}`;
-          const task = state.downloadTasks[taskKey];
-
-          return `
-            <div class="download-platform-card ${isRecommended ? 'recommended' : ''}">
-              ${isRecommended ? `<div class="recommended-ribbon">For Your Device</div>` : ''}
-
-              <div style="display:flex;flex-direction:column;gap:14px;">
-                <div style="display:flex;align-items:center;gap:14px;padding-right:${isRecommended ? '98px' : '0'};">
-                  <div class="platform-emblem ${key}">
-                    ${icon}
-                  </div>
-                  <div style="min-width:0;flex:1;">
-                    <div class="micro-label" style="color:var(--accent-primary);margin-bottom:3px;">${escapeHtml(badgeLabel)}</div>
-                    <h3 class="serif-heading" style="font-size:24px;line-height:27px;color:var(--text-primary);">
-                      ${escapeHtml(p.platformName || key.toUpperCase())}
-                    </h3>
-                    <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
-                      ${escapeHtml(p.osSupported || '')}
+        ${
+          heroReady && heroMeta
+            ? `
+              <div class="downloads-hero-cta">
+                <div class="dl-spotlight-head">
+                  <div class="platform-emblem ${heroMeta.key} dl-emblem-sm">${heroMeta.icon}</div>
+                  <div class="dl-spotlight-info">
+                    <div class="dl-spotlight-kicker">Recommended for this device</div>
+                    <div class="dl-spotlight-name">${escapeHtml(heroPlat.appName || heroPlat.platformName)}</div>
+                    <div class="dl-spotlight-spec tabular-num">
+                      ${escapeHtml(heroPlat.fileSize || '—')} · ${escapeHtml(heroPlat.packageType || 'Native')}
                     </div>
                   </div>
                 </div>
-
-                <div class="download-meta-grid">
-                  <div class="download-meta-item">
-                    <span class="download-meta-label">File</span>
-                    <span class="download-meta-val" title="${escapeHtml(p.fileName || '')}">${escapeHtml(p.fileName || '—')}</span>
-                  </div>
-                  <div class="download-meta-item">
-                    <span class="download-meta-label">Size</span>
-                    <span class="download-meta-val">${escapeHtml(p.fileSize || '—')}</span>
-                  </div>
-                  <div class="download-meta-item">
-                    <span class="download-meta-label">Format</span>
-                    <span class="download-meta-val">${escapeHtml(p.packageType || 'Native')}</span>
-                  </div>
-                </div>
-
-                <p class="download-hint-text">${escapeHtml(installHint)}</p>
+                <button
+                  class="btn-primary downloads-hero-btn"
+                  data-trigger-download="main_${heroMeta.key}"
+                  data-dl-url="${escapeHtml(heroPlat.downloadUrl)}"
+                  data-dl-filename="${escapeHtml(heroPlat.fileName || '')}"
+                  ${heroTask?.active ? 'disabled' : ''}
+                >
+                  <span class="dl-btn-icon">${SVG_ICONS.download}</span>
+                  <span>${heroTask?.active ? 'STARTING...' : `DOWNLOAD FOR ${escapeHtml(heroMeta.key.toUpperCase())}`}</span>
+                </button>
+                ${heroTask ? renderProgressHtml(heroTask) : `<div class="downloads-hero-meta">${escapeHtml(heroPlat.fileName || '')} · Direct Google Drive mirror</div>`}
               </div>
+            `
+            : ''
+        }
+      </section>
 
-              <div style="display:flex;flex-direction:column;gap:9px;">
-                ${
-                  task
-                    ? `
-                      <div class="download-progress-wrap">
-                        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">
-                          <span style="color:var(--text-primary);font-weight:600;">${escapeHtml(task.statusText)}</span>
-                          <span class="tabular-num" style="color:var(--highlight);font-weight:700;">${task.progress}%</span>
+      <section class="dl-apps-section">
+        <div class="dl-section-head">
+          <div>
+            <div class="downloads-section-label">Available Applications</div>
+            <p class="dl-section-sub">Choose your operating system below for a direct one-click download.</p>
+          </div>
+          <span class="dl-count-pill tabular-num">${availableCount} / ${platformOrder.length} Live</span>
+        </div>
+
+        <div class="dl-table-head" aria-hidden="true">
+          <span>Application</span>
+          <span>Package File</span>
+          <span>Size</span>
+          <span>Format</span>
+          <span style="text-align:right;">Download</span>
+        </div>
+
+        <div class="dl-apps-list">
+          ${platformOrder
+            .map(({ key, icon, category, shortOs, arch, installSteps }) => {
+              const p = platforms[key] || {};
+              const ready = isPlatformDownloadReady(p);
+              const isRecommended = visitorOs === key;
+              const taskKey = `main_${key}`;
+              const task = state.downloadTasks[taskKey];
+              const appTitle = p.appName || `Anime Universe for ${key.toUpperCase()}`;
+
+              return `
+                <article class="dl-app-row ${isRecommended ? 'recommended' : ''}">
+                  <div class="dl-app-main">
+                    <div class="dl-cell-app">
+                      <div class="platform-emblem ${key}">${icon}</div>
+                      <div class="dl-app-identity">
+                        <div class="dl-app-title-row">
+                          <h3 class="dl-app-name">${escapeHtml(appTitle)}</h3>
+                          ${isRecommended ? `<span class="recommended-ribbon">This Device</span>` : ''}
                         </div>
-                        <div class="download-progress-track">
-                          <div class="download-progress-bar" style="width:${task.progress}%;"></div>
+                        <div class="dl-app-sub">
+                          <span>${escapeHtml(category)}</span>
+                          <span class="dl-dot">•</span>
+                          <span>${escapeHtml(shortOs)}</span>
                         </div>
                       </div>
-                    `
-                    : ''
-                }
+                    </div>
 
-                ${
-                  ready
-                    ? `
-                      <button
-                        class="btn-primary"
-                        data-trigger-download="${taskKey}"
-                        data-dl-url="${escapeHtml(p.downloadUrl)}"
-                        data-dl-filename="${escapeHtml(p.fileName || '')}"
-                        style="width:100%;"
-                        ${task?.active ? 'disabled' : ''}
-                      >
-                        <span style="width:17px;height:17px;display:inline-flex;">${SVG_ICONS.download}</span>
-                        <span>${task?.active ? 'STARTING...' : `DOWNLOAD ${escapeHtml((p.platformName || '').toUpperCase())}`}</span>
-                      </button>
-                    `
-                    : `
-                      <div class="btn-coming-soon">
-                        <span style="width:17px;height:17px;display:inline-flex;">${SVG_ICONS.clock}</span>
-                        <span>COMING SOON</span>
+                    <div class="dl-specs-grid">
+                      <div class="dl-spec-cell">
+                        <span class="dl-spec-label">File</span>
+                        <span class="dl-spec-val dl-spec-file" title="${escapeHtml(p.fileName || '')}">${escapeHtml(p.fileName || '—')}</span>
                       </div>
-                    `
-                }
-              </div>
-            </div>
-          `;
-        })
-        .join('')}
+                      <div class="dl-spec-cell">
+                        <span class="dl-spec-label">Size</span>
+                        <span class="dl-spec-val tabular-num">${escapeHtml(p.fileSize || '—')}</span>
+                      </div>
+                      <div class="dl-spec-cell">
+                        <span class="dl-spec-label">Format</span>
+                        <span class="dl-spec-val">${escapeHtml(p.packageType || 'Native')}</span>
+                      </div>
+                    </div>
+
+                    <div class="dl-cell-action">
+                      ${
+                        ready
+                          ? `
+                            <button
+                              class="${isRecommended ? 'btn-primary' : 'dl-row-btn'}"
+                              data-trigger-download="${taskKey}"
+                              data-dl-url="${escapeHtml(p.downloadUrl)}"
+                              data-dl-filename="${escapeHtml(p.fileName || '')}"
+                              ${task?.active ? 'disabled' : ''}
+                            >
+                              <span class="dl-btn-icon">${SVG_ICONS.download}</span>
+                              <span>${task?.active ? 'Starting...' : 'Download'}</span>
+                            </button>
+                          `
+                          : `
+                            <div class="btn-coming-soon">
+                              <span class="dl-btn-icon">${SVG_ICONS.clock}</span>
+                              <span>Coming Soon</span>
+                            </div>
+                          `
+                      }
+                    </div>
+                  </div>
+
+                  ${renderProgressHtml(task)}
+
+                  <details class="dl-steps-details">
+                    <summary class="dl-steps-summary">
+                      <span>Install guide · ${escapeHtml(arch)}</span>
+                      <span class="dl-steps-chevron" aria-hidden="true">▾</span>
+                    </summary>
+                    <ol class="dl-steps-list">
+                      ${installSteps.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}
+                    </ol>
+                  </details>
+                </article>
+              `;
+            })
+            .join('')}
+        </div>
+      </section>
+
+      <section class="dl-footer-grid">
+        <div class="dl-info-card">
+          <div class="dl-info-title">Direct Download Notice</div>
+          <p class="dl-info-text">
+            Installers currently download directly via our Google Drive mirror without redirecting to Drive pages. If a mobile browser or OS prompts you to confirm an unknown publisher, open the row's install guide above.
+          </p>
+        </div>
+        <div class="dl-info-card">
+          <div class="dl-info-title">Unified Cloud Sync</div>
+          <p class="dl-info-text">
+            Sign in with the same account on Android, Windows, macOS, Linux, or Web to keep your watchlist, episode progress, ratings, and notifications automatically in sync.
+          </p>
+        </div>
+      </section>
     </div>
   `;
 }
