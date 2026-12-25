@@ -16539,7 +16539,7 @@ function renderHomeScreen() {
           </section>
         `
         : '';
-    bodyHtml = daySections + anytimeSection;
+    bodyHtml = anytimeSection + daySections;
   } else {
     const dInfo = DAY_LABELS.find((x) => x.dow === state.selectedDay) || DAY_LABELS[0];
     const list = dayBuckets[state.selectedDay] || [];

@@ -164,10 +164,21 @@ fun HomeScreen(
         }
     }
 
-    // Order days starting from Today wrapping Mon..Sun, then Anytime
+    // In "All", show unscheduled / already-aired shows (not listed in any day) at the top, then Today wrapping Mon..Sun
     val dayWiseSections = remember(sortedHomeAnime, todayDow) {
         if (sortedHomeAnime.isEmpty()) emptyList()
         else buildList {
+            val anytimeShows = sortedHomeAnime.filter { it.airingDayOfWeek !in 1..7 }
+            if (anytimeShows.isNotEmpty()) {
+                add(
+                    DayAnimeSection(
+                        key = "day_sec_anytime",
+                        title = "Active Tracking",
+                        isToday = false,
+                        items = anytimeShows
+                    )
+                )
+            }
             val orderedDays = (0 until 7).map { offset -> ((todayDow - 1 + offset) % 7) + 1 }
             orderedDays.forEach { dow ->
                 val showsForDay = sortedHomeAnime.filter { it.airingDayOfWeek == dow }
@@ -182,17 +193,6 @@ fun HomeScreen(
                         )
                     )
                 }
-            }
-            val anytimeShows = sortedHomeAnime.filter { it.airingDayOfWeek !in 1..7 }
-            if (anytimeShows.isNotEmpty()) {
-                add(
-                    DayAnimeSection(
-                        key = "day_sec_anytime",
-                        title = "Active Tracking",
-                        isToday = false,
-                        items = anytimeShows
-                    )
-                )
             }
         }
     }
