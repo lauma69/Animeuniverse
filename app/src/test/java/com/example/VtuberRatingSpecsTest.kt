@@ -86,7 +86,12 @@ class VtuberRatingSpecsTest {
         // Idle matches idle.mp4
         assertEquals("idle.mp4", RatingReactionVideoStore.matchReaction(items, "idle", "idle")?.fileName)
 
-        // Empty manifest returns null so UI gracefully renders animated VTuber fallback
+        // Custom clip names with no keyword match still resolve to a real bucket clip
+        val customItems = listOf(item("clip_alpha.mp4"), item("clip_omega.mp4"))
+        assertEquals("clip_alpha.mp4", RatingReactionVideoStore.matchReaction(customItems, "terrible", "terrible")?.fileName)
+        assertEquals("clip_omega.mp4", RatingReactionVideoStore.matchReaction(customItems, "masterpiece", "masterpiece")?.fileName)
+
+        // Empty manifest returns null
         assertNull(RatingReactionVideoStore.matchReaction(emptyList(), "masterpiece", "masterpiece"))
     }
 

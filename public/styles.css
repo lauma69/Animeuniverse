@@ -14937,7 +14937,7 @@ textarea.yuki-composer-input {
   border: 1px solid rgba(255, 255, 255, 0.09);
   overflow: hidden;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: center;
   transition: border-color 0.4s ease, box-shadow 0.4s ease;
 }
@@ -14981,132 +14981,63 @@ textarea.yuki-composer-input {
   opacity: 1;
 }
 
-.vtuber-avatar-frame.has-reaction-video .vtuber-svg,
-.vtuber-avatar-frame.has-reaction-img .vtuber-svg {
+.vtuber-avatar-frame.has-reaction-video .vtuber-video-placeholder,
+.vtuber-avatar-frame.has-reaction-img .vtuber-video-placeholder {
   opacity: 0;
 }
 
-.vtuber-svg {
+.vtuber-video-placeholder {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
-  overflow: visible;
-  transition: opacity 0.24s ease;
-}
-
-.vtuber-rig {
-  transform-origin: 60px 108px;
-  animation: vtuberBreathe 3.4s ease-in-out infinite;
-}
-
-@keyframes vtuberBreathe {
-  0%, 100% { transform: translateY(0px) rotate(0deg); }
-  50%      { transform: translateY(-2.2px) rotate(0.4deg); }
-}
-
-.vtuber-stage[data-mood="masterpiece"] .vtuber-rig {
-  animation: vtuberEcstatic 0.65s cubic-bezier(0.34, 1.56, 0.64, 1) infinite alternate;
-}
-
-@keyframes vtuberEcstatic {
-  0%   { transform: translateY(0px) scale(1) rotate(-1.5deg); }
-  100% { transform: translateY(-5px) scale(1.03) rotate(1.5deg); }
-}
-
-.vtuber-stage[data-mood="happy"] .vtuber-rig {
-  animation: vtuberHappyBob 1.8s ease-in-out infinite;
-}
-
-@keyframes vtuberHappyBob {
-  0%, 100% { transform: translateY(0px) rotate(0deg); }
-  50%      { transform: translateY(-3px) rotate(1.2deg); }
-}
-
-.vtuber-stage[data-mood="average"] .vtuber-rig {
-  animation: vtuberTilt 4s ease-in-out infinite;
-}
-
-@keyframes vtuberTilt {
-  0%, 100% { transform: rotate(2.5deg) translateY(0px); }
-  50%      { transform: rotate(4deg) translateY(-1.5px); }
-}
-
-.vtuber-stage[data-mood="bored"] .vtuber-rig {
-  animation: vtuberSlump 4.5s ease-in-out infinite;
-}
-
-@keyframes vtuberSlump {
-  0%, 100% { transform: translateY(2.5px) rotate(-1deg); }
-  50%      { transform: translateY(4px) rotate(-2deg); }
-}
-
-.vtuber-stage[data-mood="terrible"] .vtuber-rig {
-  animation: vtuberShiver 0.18s linear infinite;
-}
-
-@keyframes vtuberShiver {
-  0%   { transform: translate(-1.2px, 1px) rotate(-0.8deg); }
-  25%  { transform: translate(1.2px, 0.5px) rotate(0.6deg); }
-  50%  { transform: translate(-0.8px, 1.5px) rotate(-0.4deg); }
-  75%  { transform: translate(1px, 0.8px) rotate(0.8deg); }
-  100% { transform: translate(-1px, 1px) rotate(-0.6deg); }
-}
-
-.vtuber-svg .eye-blink-group {
-  transform-origin: center 54px;
-  animation: vtuberNaturalBlink 4.6s ease-in-out infinite;
-}
-
-@keyframes vtuberNaturalBlink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  95%           { transform: scaleY(0.08); }
-}
-
-.vtuber-svg .fx-halo {
-  transform-origin: 60px 26px;
-  animation: vtuberHaloPulse 1.8s ease-in-out infinite;
-}
-
-@keyframes vtuberHaloPulse {
-  0%, 100% { opacity: 0.7; transform: scale(0.95); }
-  50%      { opacity: 1; transform: scale(1.06); }
-}
-
-.vtuber-svg .fx-sparkle {
-  transform-origin: center;
-  animation: vtuberSparkleTwinkle 1.3s ease-in-out infinite alternate;
-}
-
-@keyframes vtuberSparkleTwinkle {
-  0%   { opacity: 0.35; transform: scale(0.75) rotate(0deg); }
-  100% { opacity: 1; transform: scale(1.15) rotate(18deg); }
-}
-
-.vtuber-svg .fx-float {
-  animation: vtuberFloatUp 2s ease-in-out infinite;
-}
-
-@keyframes vtuberFloatUp {
-  0%, 100% { transform: translateY(0px); opacity: 0.85; }
-  50%      { transform: translateY(-4px); opacity: 1; }
-}
-
-.vtuber-svg .fx-gloom {
-  animation: vtuberGloomSway 1.4s ease-in-out infinite alternate;
-}
-
-@keyframes vtuberGloomSway {
-  0%   { transform: translateY(-1px); opacity: 0.7; }
-  100% { transform: translateY(2px); opacity: 0.98; }
-}
-
-.vtuber-svg .mood-layer {
-  opacity: 0;
-  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px;
+  text-align: center;
+  color: var(--text-muted);
   transition: opacity 0.22s ease;
 }
 
-.vtuber-svg .mood-layer.visible {
-  opacity: 1;
+.vtuber-placeholder-ring {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(var(--accent-rgb), 0.14);
+  border: 1px solid rgba(var(--accent-rgb), 0.36);
+  color: var(--highlight);
+  box-shadow: 0 0 14px rgba(var(--accent-rgb), 0.16);
+}
+
+.vtuber-avatar-frame.is-compact .vtuber-placeholder-ring {
+  width: 30px;
+  height: 30px;
+}
+
+.vtuber-avatar-frame.is-loading .vtuber-placeholder-ring {
+  animation: vtuberRingPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes vtuberRingPulse {
+  0%, 100% { transform: scale(0.94); opacity: 0.7; }
+  50%      { transform: scale(1.06); opacity: 1; }
+}
+
+.vtuber-video-placeholder-status {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.15;
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .vtuber-speech-bubble {

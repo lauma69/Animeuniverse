@@ -52,7 +52,7 @@ import {
   renderVtuberStageHtml,
   spawnVtuberConfetti,
   syncVtuberStageEl
-} from './vtuber-rating.js?v=2.99.43';
+} from './vtuber-rating.js?v=2.99.44';
 
 configureRatingReactionBridge({
   getBaseUrl: () => getVaultBaseUrl(),

@@ -1,7 +1,7 @@
 -- ============================================================================
 -- ANIME UNIVERSE — Migration: 20261227_rating_reaction_bucket_rpc.sql
--- Rating Reaction Video Catalog (Backed by Supabase Storage `rating_reaction`)
---   1. Ensures public read access on `rating_reaction` / `rating-reaction`
+-- Rating Reaction Video Catalog (Backed by Supabase Storage `Rating_reaction` / `rating_reaction`)
+--   1. Ensures public read access on `Rating_reaction` / `rating_reaction` (case-insensitive)
 --   2. Exposes lightweight SECURITY DEFINER RPC `public.get_rating_reactions()`
 --      so Web & Android discover all uploaded mood/tier clips (including subfolders)
 --      in one cacheable metadata call without probing storage filenames.
@@ -12,24 +12,18 @@ DO $$
 BEGIN
     UPDATE storage.buckets
     SET public = TRUE
-    WHERE id IN ('rating_reaction', 'rating-reaction');
+    WHERE lower(id) IN ('rating_reaction', 'rating-reaction');
 EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'Skipping storage.buckets public update (manage public toggle in Supabase Storage UI if needed).';
 END $$;
 
 DO $$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies
-        WHERE schemaname = 'storage'
-          AND tablename = 'objects'
-          AND policyname = 'rating_reaction_public_read'
-    ) THEN
-        CREATE POLICY rating_reaction_public_read
-            ON storage.objects
-            FOR SELECT
-            USING (bucket_id IN ('rating_reaction', 'rating-reaction'));
-    END IF;
+    DROP POLICY IF EXISTS rating_reaction_public_read ON storage.objects;
+    CREATE POLICY rating_reaction_public_read
+        ON storage.objects
+        FOR SELECT
+        USING (lower(bucket_id) IN ('rating_reaction', 'rating-reaction'));
 EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'Skipping storage.objects policy creation (managed by Supabase Storage public bucket policy).';
 END $$;
@@ -51,7 +45,7 @@ BEGIN
     FOR v_obj IN
         SELECT bucket_id, name, updated_at
         FROM storage.objects
-        WHERE bucket_id IN ('rating_reaction', 'rating-reaction')
+        WHERE lower(bucket_id) IN ('rating_reaction', 'rating-reaction')
           AND name IS NOT NULL
           AND name <> ''
           AND right(name, 1) <> '/'

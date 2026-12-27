@@ -49,12 +49,12 @@ data class ResolvedReactionMedia(
  * slider scrubs, modal re-opens, or app restarts.
  */
 object RatingReactionVideoStore {
-    private const val PREFS_NAME = "anime_universe_rating_reactions_v1"
+    private const val PREFS_NAME = "anime_universe_rating_reactions_v2"
     private const val KEY_MANIFEST_JSON = "manifest_json"
     private const val KEY_MANIFEST_AT = "manifest_at"
     private const val MANIFEST_TTL_MS = 24L * 60L * 60L * 1000L // 24h when non-empty
-    private const val EMPTY_TTL_MS = 60L * 60L * 1000L // 1h when bucket is empty
-    private val BUCKET_CANDIDATES = listOf("rating_reaction", "rating-reaction")
+    private const val EMPTY_TTL_MS = 10L * 1000L // 10s in-memory only when empty/pending
+    private val BUCKET_CANDIDATES = listOf("Rating_reaction", "rating_reaction", "Rating_Reaction", "rating-reaction")
     private val SUPPORTED_EXTS = setOf("mp4", "webm", "mov", "m4v", "gif", "webp", "apng")
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
@@ -123,16 +123,22 @@ object RatingReactionVideoStore {
         val raw = prefs.getString(KEY_MANIFEST_JSON, null)
         val loadedAt = prefs.getLong(KEY_MANIFEST_AT, 0L)
         if (raw.isNullOrBlank()) {
-            if (loadedAt > 0L) memoryManifestAt = loadedAt
             return emptyList()
         }
         val parsed = runCatching { parseManifestJson(JSONArray(raw)) }.getOrDefault(emptyList())
-        memoryManifest = parsed
-        memoryManifestAt = loadedAt
+        if (parsed.isNotEmpty()) {
+            memoryManifest = parsed
+            memoryManifestAt = loadedAt
+        }
         return parsed
     }
 
     private fun persistManifest(appCtx: Context, items: List<RatingReactionItem>, ts: Long) {
+        val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (items.isEmpty()) {
+            prefs.edit().remove(KEY_MANIFEST_JSON).remove(KEY_MANIFEST_AT).apply()
+            return
+        }
         val arr = JSONArray()
         items.forEach { it ->
             arr.put(
@@ -144,7 +150,7 @@ object RatingReactionVideoStore {
                     .put("mime_type", it.mimeType)
             )
         }
-        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+        prefs.edit()
             .putString(KEY_MANIFEST_JSON, arr.toString())
             .putLong(KEY_MANIFEST_AT, ts)
             .apply()
@@ -159,7 +165,7 @@ object RatingReactionVideoStore {
             val fileName = obj.optString("file_name").ifBlank { storagePath.substringAfterLast('/') }.trim()
             val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
             if (storagePath.isBlank() || ext !in SUPPORTED_EXTS) continue
-            val bucketName = obj.optString("bucket_name").ifBlank { "rating_reaction" }.trim()
+            val bucketName = obj.optString("bucket_name").ifBlank { "Rating_reaction" }.trim()
             if (!seen.add("$bucketName:$storagePath")) continue
             val id = obj.optString("id").ifBlank {
                 fileName.substringBeforeLast('.').lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_')
@@ -293,6 +299,19 @@ object RatingReactionVideoStore {
         }.getOrNull()
     }
 
+    private val tierPositionOrder = listOf(
+        "terrible",
+        "bad",
+        "boring",
+        "belowavg",
+        "average",
+        "idle",
+        "good",
+        "great",
+        "excellent",
+        "masterpiece"
+    )
+
     internal fun matchReaction(
         items: List<RatingReactionItem>,
         tierKey: String,
@@ -302,16 +321,16 @@ object RatingReactionVideoStore {
         if (usable.isEmpty()) return null
 
         val candidates = when (tierKey) {
-            "masterpiece" -> listOf("masterpiece", "cinema", "peak", "5star", "5_0", "happy", "idle")
-            "excellent" -> listOf("excellent", "happy", "great", "45", "masterpiece", "idle")
-            "great" -> listOf("great", "happy", "excellent", "4star", "good", "idle")
-            "good" -> listOf("good", "happy", "worth", "35", "average", "idle")
-            "average" -> listOf("average", "avg", "neutral", "ok", "3star", "idle")
-            "belowavg" -> listOf("belowavg", "below_avg", "bored", "boring", "average")
-            "boring" -> listOf("boring", "bored", "belowavg", "2star", "sleepy")
-            "bad" -> listOf("bad", "terrible", "shocked", "waste", "sad", "1star")
-            "terrible" -> listOf("terrible", "waste", "shocked", "bad", "0star", "1star")
-            "idle" -> listOf("idle", "unrated", "default", "neutral", "average")
+            "masterpiece" -> listOf("masterpiece", "cinema", "peak", "5star", "5_0", "5", "ecstatic", "excited", "love", "hyped", "sparkles", "happy", "idle")
+            "excellent" -> listOf("excellent", "45", "4_5", "happy", "excited", "joy", "great", "5star", "masterpiece", "idle")
+            "great" -> listOf("great", "4star", "4_0", "4", "happy", "smile", "cheer", "excellent", "good", "idle")
+            "good" -> listOf("good", "35", "3_5", "happy", "smile", "nice", "thumbs", "worth", "average", "idle")
+            "average" -> listOf("average", "avg", "neutral", "ok", "meh", "3star", "3_0", "3", "hmm", "think", "idle")
+            "belowavg" -> listOf("belowavg", "below_avg", "below_average", "25", "2_5", "bored", "boring", "meh", "shrug", "average")
+            "boring" -> listOf("boring", "bored", "sleepy", "yawn", "tired", "2star", "2_0", "2", "sigh", "belowavg")
+            "bad" -> listOf("bad", "15", "1_5", "disappointed", "sad", "cry", "angry", "annoyed", "terrible", "shocked", "waste", "1star", "1")
+            "terrible" -> listOf("terrible", "awful", "worst", "trash", "oof", "despair", "cry", "crying", "shocked", "angry", "mad", "bad", "0star", "1star", "1", "0")
+            "idle" -> listOf("idle", "unrated", "default", "neutral", "wait", "waiting", "intro", "average")
             else -> listOf(tierKey, moodKey, "idle")
         } + listOfNotNull(moodKey.takeIf { it.isNotBlank() })
 
@@ -333,7 +352,14 @@ object RatingReactionVideoStore {
                     compactPath.contains(compactTok)
             }?.let { return it }
         }
-        return null
+
+        // Always pick a real clip from the bucket if clips exist under custom filenames
+        val sorted = usable.sortedBy { it.fileName.lowercase(Locale.US) }
+        val tierIdx = tierPositionOrder.indexOf(tierKey).coerceAtLeast(0)
+        val mappedIdx = ((tierIdx.toFloat() / tierPositionOrder.size.toFloat()) * sorted.size)
+            .toInt()
+            .coerceIn(0, sorted.lastIndex)
+        return sorted[mappedIdx]
     }
 
     private suspend fun getOrDownloadLocalFile(

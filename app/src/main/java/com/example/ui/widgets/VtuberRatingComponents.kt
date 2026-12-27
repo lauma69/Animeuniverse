@@ -6,12 +6,7 @@ import android.media.MediaPlayer
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -32,11 +27,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,7 +43,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -61,17 +57,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -441,8 +434,10 @@ private fun VtuberReactionAvatarBox(
     val context = LocalContext.current
     var resolvedMedia by remember { mutableStateOf<ResolvedReactionMedia?>(null) }
     var videoReady by remember { mutableStateOf(false) }
+    var isFetching by remember { mutableStateOf(true) }
 
     LaunchedEffect(spec.tierKey, spec.mood.key) {
+        isFetching = true
         val media = RatingReactionVideoStore.resolveAndCacheLocalMedia(
             context = context,
             tierKey = spec.tierKey,
@@ -452,6 +447,7 @@ private fun VtuberReactionAvatarBox(
             videoReady = false
         }
         resolvedMedia = media
+        isFetching = false
     }
 
     val frameBorder = when (spec.mood) {
@@ -474,9 +470,9 @@ private fun VtuberReactionAvatarBox(
             .border(1.dp, frameBorder, RoundedCornerShape(16.dp)),
         contentAlignment = Alignment.Center
     ) {
-        // Fallback animated Compose VTuber character always rendered seamlessly beneath
-        VtuberCharacterCanvas(
-            mood = spec.mood,
+        // Pure video placeholder while loading or awaiting bucket media (no code-drawn character)
+        VtuberVideoPlaceholderBox(
+            isLoading = isFetching || resolvedMedia != null,
             modifier = Modifier
                 .fillMaxSize()
                 .alpha(if (videoReady && resolvedMedia != null) 0f else 1f)
@@ -794,319 +790,39 @@ private fun VtuberPrecisionSlider(
 }
 
 @Composable
-fun VtuberCharacterCanvas(
-    mood: VtuberMood,
+fun VtuberVideoPlaceholderBox(
+    isLoading: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val infinite = rememberInfiniteTransition(label = "vtuber_idle")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.283185f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "vtuber_phase"
-    )
-    var isBlinking by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(4100L)
-            isBlinking = true
-            delay(140L)
-            isBlinking = false
-        }
-    }
-
-    val yOffsetFactor = when (mood) {
-        VtuberMood.MASTERPIECE -> -3.5f * kotlin.math.abs(sin(phase * 3.5f))
-        VtuberMood.HAPPY -> -2.2f * sin(phase * 1.8f)
-        VtuberMood.AVERAGE -> -1.2f * sin(phase)
-        VtuberMood.BORED -> 2.5f + 1.1f * sin(phase * 0.8f)
-        VtuberMood.TERRIBLE -> 0.8f * sin(phase * 16f)
-        VtuberMood.IDLE -> -1.8f * sin(phase)
-    }
-    val xJitter = if (mood == VtuberMood.TERRIBLE) 1.2f * cos(phase * 19f) else 0f
-    val rotDeg = when (mood) {
-        VtuberMood.MASTERPIECE -> 1.6f * sin(phase * 3.5f)
-        VtuberMood.HAPPY -> 1.1f * sin(phase * 1.8f)
-        VtuberMood.AVERAGE -> 2.8f + 0.8f * sin(phase)
-        VtuberMood.BORED -> -1.5f - 0.6f * sin(phase * 0.8f)
-        VtuberMood.TERRIBLE -> 0.9f * sin(phase * 14f)
-        VtuberMood.IDLE -> 0.4f * sin(phase)
-    }
-
-    Canvas(modifier = modifier) {
-        val sx = size.width / 120f
-        val sy = size.height / 112f
-
-        fun p(x: Float, y: Float) = Offset(x * sx, y * sy)
-
-        // Background mood FX
-        if (mood == VtuberMood.MASTERPIECE) {
-            val haloAlpha = 0.7f + 0.3f * sin(phase * 2f)
-            drawOval(
-                color = Color(0xFFE3C46B).copy(alpha = haloAlpha),
-                topLeft = p(38f, 18.5f),
-                size = Size(44f * sx, 11f * sy),
-                style = Stroke(width = 2f * sx)
-            )
-            val starOffsets = listOf(16f to 34f, 103f to 29f, 98f to 67.5f, 22f to 71.5f)
-            starOffsets.forEachIndexed { idx, (cx, cy) ->
-                val pulse = 0.55f + 0.45f * sin(phase * 2.5f + idx)
-                val r = 5.2f * pulse
-                val path = Path().apply {
-                    moveTo(cx * sx, (cy - r) * sy)
-                    lineTo((cx + r * 0.3f) * sx, (cy - r * 0.3f) * sy)
-                    lineTo((cx + r) * sx, cy * sy)
-                    lineTo((cx + r * 0.3f) * sx, (cy + r * 0.3f) * sy)
-                    lineTo(cx * sx, (cy + r) * sy)
-                    lineTo((cx - r * 0.3f) * sx, (cy + r * 0.3f) * sy)
-                    lineTo((cx - r) * sx, cy * sy)
-                    lineTo((cx - r * 0.3f) * sx, (cy - r * 0.3f) * sy)
-                    close()
-                }
-                drawPath(path, Color(0xFFF6E3A1).copy(alpha = pulse))
-            }
-        } else if (mood == VtuberMood.TERRIBLE) {
-            val gloomColor = Color(0xFF8B5CF6).copy(alpha = 0.78f)
-            listOf(18f, 26f, 94f, 102f).forEach { gx ->
-                drawLine(
-                    color = gloomColor,
-                    start = p(gx, 14f),
-                    end = p(gx, 42f),
-                    strokeWidth = 2f * sx,
-                    cap = StrokeCap.Round
+    val colors = AppTheme.colors
+    Column(
+        modifier = modifier.padding(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = colors.accentPrimary.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.36f)),
+            modifier = Modifier.size(34.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Reaction video placeholder",
+                    tint = colors.highlight,
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }
-
-        translate(left = xJitter * sx, top = yOffsetFactor * sy) {
-            rotate(degrees = rotDeg, pivot = p(60f, 108f)) {
-                // Hair back silhouette
-                val hairBack = Path().apply {
-                    moveTo(28f * sx, 52f * sy)
-                    cubicTo(24f * sx, 72f * sy, 22f * sx, 92f * sy, 26f * sx, 112f * sy)
-                    lineTo(94f * sx, 112f * sy)
-                    cubicTo(98f * sx, 92f * sy, 96f * sx, 72f * sy, 92f * sx, 52f * sy)
-                    cubicTo(92f * sx, 24f * sy, 78f * sx, 14f * sy, 60f * sx, 14f * sy)
-                    cubicTo(42f * sx, 14f * sy, 28f * sx, 24f * sy, 28f * sx, 52f * sy)
-                    close()
-                }
-                drawPath(
-                    hairBack,
-                    Brush.verticalGradient(listOf(Color(0xFF282E42), Color(0xFF191D2A), Color(0xFF11141E)))
-                )
-
-                // Neck
-                drawRoundRect(
-                    color = Color(0xFFF8DAC8),
-                    topLeft = p(53f, 75f),
-                    size = Size(14f * sx, 14f * sy),
-                    cornerRadius = CornerRadius(4f * sx, 4f * sx)
-                )
-
-                // Hoodie body
-                val hoodie = Path().apply {
-                    moveTo(20f * sx, 112f * sy)
-                    cubicTo(22f * sx, 95f * sy, 36f * sx, 86f * sy, 51f * sx, 84f * sy)
-                    lineTo(69f * sx, 84f * sy)
-                    cubicTo(84f * sx, 86f * sy, 98f * sx, 95f * sy, 100f * sx, 112f * sy)
-                    close()
-                }
-                drawPath(
-                    hoodie,
-                    Brush.verticalGradient(listOf(Color(0xFF212636), Color(0xFF12151F)))
-                )
-                // Gold hoodie strings & collar
-                drawLine(Color(0xFFE3C46B), p(51f, 94f), p(51f, 109f), strokeWidth = 1.6f * sx, cap = StrokeCap.Round)
-                drawLine(Color(0xFFE3C46B), p(69f, 94f), p(69f, 109f), strokeWidth = 1.6f * sx, cap = StrokeCap.Round)
-                drawCircle(Color(0xFFE3C46B), radius = 2f * sx, center = p(51f, 109f))
-                drawCircle(Color(0xFFE3C46B), radius = 2f * sx, center = p(69f, 109f))
-
-                // Face
-                val facePath = Path().apply {
-                    moveTo(36f * sx, 47f * sy)
-                    cubicTo(36f * sx, 33f * sy, 46f * sx, 27f * sy, 60f * sx, 27f * sy)
-                    cubicTo(74f * sx, 27f * sy, 84f * sx, 33f * sy, 84f * sx, 47f * sy)
-                    cubicTo(84f * sx, 63f * sy, 73f * sx, 77f * sy, 60f * sx, 79f * sy)
-                    cubicTo(47f * sx, 77f * sy, 36f * sx, 63f * sy, 36f * sx, 47f * sy)
-                    close()
-                }
-                drawPath(facePath, Color(0xFFFCE2D2))
-
-                if (mood == VtuberMood.TERRIBLE) {
-                    drawPath(
-                        facePath,
-                        Brush.verticalGradient(
-                            colors = listOf(Color(0xBF4C1D95), Color.Transparent),
-                            startY = 27f * sy,
-                            endY = 55f * sy
-                        )
-                    )
-                }
-
-                // Blush
-                if (mood == VtuberMood.MASTERPIECE || mood == VtuberMood.HAPPY || mood == VtuberMood.IDLE || mood == VtuberMood.AVERAGE) {
-                    val blushAlpha = if (mood == VtuberMood.MASTERPIECE || mood == VtuberMood.HAPPY) 0.58f else 0.34f
-                    drawOval(Color(0xFFF472B6).copy(alpha = blushAlpha), p(37.5f, 58f), Size(13f * sx, 6.8f * sy))
-                    drawOval(Color(0xFFF472B6).copy(alpha = blushAlpha), p(69.5f, 58f), Size(13f * sx, 6.8f * sy))
-                }
-
-                // Eyes (both left=47.5, right=72.5)
-                val eyeCenters = listOf(47.5f, 72.5f)
-                eyeCenters.forEach { ex ->
-                    if (isBlinking) {
-                        drawLine(
-                            color = Color(0xFF191D2A),
-                            start = p(ex - 5.5f, 54.5f),
-                            end = p(ex + 5.5f, 54.5f),
-                            strokeWidth = 2.1f * sx,
-                            cap = StrokeCap.Round
-                        )
-                    } else when (mood) {
-                        VtuberMood.BORED -> {
-                            drawOval(Color.White, p(ex - 5.2f, 52.5f), Size(10.4f * sx, 6.5f * sy))
-                            drawCircle(Color(0xFFD9A83E), radius = 3.2f * sx, center = p(ex, 55f))
-                            drawCircle(Color(0xFF2A1D0A), radius = 1.4f * sx, center = p(ex, 55f))
-                            drawLine(Color(0xFF191D2A), p(ex - 5.8f, 52.6f), p(ex + 5.8f, 52.6f), strokeWidth = 2.2f * sx, cap = StrokeCap.Round)
-                        }
-                        VtuberMood.TERRIBLE -> {
-                            drawOval(Color.White, p(ex - 5.6f, 48.5f), Size(11.2f * sx, 12.2f * sy))
-                            drawCircle(Color(0xFF6D5CAE), radius = 3.6f * sx, center = p(ex, 55f))
-                            drawCircle(Color(0xFF1E1B4B), radius = 1.5f * sx, center = p(ex, 55f))
-                            drawCircle(Color.White, radius = 1.7f * sx, center = p(ex - 1.7f, 52.6f))
-                            drawArc(
-                                color = Color(0xFF93C5FD),
-                                startAngle = 15f,
-                                sweepAngle = 150f,
-                                useCenter = false,
-                                topLeft = p(ex - 5.5f, 57f),
-                                size = Size(11f * sx, 6f * sy),
-                                style = Stroke(width = 2.1f * sx, cap = StrokeCap.Round)
-                            )
-                            drawLine(Color(0xFF191D2A), p(ex - 5.8f, 49.5f), p(ex + 5.8f, 49.5f), strokeWidth = 2f * sx, cap = StrokeCap.Round)
-                        }
-                        else -> {
-                            drawOval(Color.White, p(ex - 5.6f, 48f), Size(11.2f * sx, 12.4f * sy))
-                            drawCircle(Color(0xFFD9A83E), radius = 4.6f * sx, center = p(ex, 54.6f))
-                            if (mood == VtuberMood.MASTERPIECE) {
-                                drawCircle(Color(0xFFFFF9DB), radius = 2.4f * sx, center = p(ex, 54.6f))
-                            } else {
-                                drawCircle(Color(0xFF2A1D0A), radius = 2.1f * sx, center = p(ex, 54.8f))
-                            }
-                            drawCircle(Color.White, radius = 1.6f * sx, center = p(ex - 1.7f, 52.4f))
-                            drawLine(Color(0xFF191D2A), p(ex - 6f, 49.2f), p(ex + 6f, 49.2f), strokeWidth = 2.1f * sx, cap = StrokeCap.Round)
-                        }
-                    }
-
-                    // Eyebrows
-                    val browOffsetY = when (mood) {
-                        VtuberMood.MASTERPIECE, VtuberMood.HAPPY -> -2f
-                        VtuberMood.BORED -> 2f
-                        else -> 0f
-                    }
-                    drawLine(
-                        color = Color(0xFF1F2433),
-                        start = p(ex - 5.2f, 44.5f + browOffsetY),
-                        end = p(ex + 5.2f, 44.5f + browOffsetY + if (mood == VtuberMood.TERRIBLE) -2.2f else 0f),
-                        strokeWidth = 1.8f * sx,
-                        cap = StrokeCap.Round
-                    )
-                }
-
-                // Mouth
-                when (mood) {
-                    VtuberMood.MASTERPIECE -> {
-                        val m = Path().apply {
-                            moveTo(52.5f * sx, 65.5f * sy)
-                            quadraticTo(60f * sx, 75f * sy, 67.5f * sx, 65.5f * sy)
-                            close()
-                        }
-                        drawPath(m, Color(0xFFC94A5A))
-                    }
-                    VtuberMood.HAPPY -> {
-                        val m = Path().apply {
-                            moveTo(54f * sx, 66f * sy)
-                            quadraticTo(60f * sx, 72.5f * sy, 66f * sx, 66f * sy)
-                            close()
-                        }
-                        drawPath(m, Color(0xFFD45B6A))
-                    }
-                    VtuberMood.BORED -> {
-                        drawLine(Color(0xFF8C4E48), p(55.5f, 69f), p(64.5f, 69f), strokeWidth = 1.8f * sx, cap = StrokeCap.Round)
-                    }
-                    VtuberMood.TERRIBLE -> {
-                        val m = Path().apply {
-                            moveTo(53.5f * sx, 68.5f * sy)
-                            quadraticTo(56.5f * sx, 65.5f * sy, 60f * sx, 68.5f * sy)
-                            quadraticTo(63.5f * sx, 71.5f * sy, 66.5f * sx, 68.5f * sy)
-                        }
-                        drawPath(m, Color(0xFF7A2D38), style = Stroke(width = 1.9f * sx, cap = StrokeCap.Round))
-                    }
-                    else -> {
-                        val m = Path().apply {
-                            moveTo(55.5f * sx, 67.5f * sy)
-                            quadraticTo(60f * sx, 70.5f * sy, 64.5f * sx, 67.5f * sy)
-                        }
-                        drawPath(m, Color(0xFF8C4E48), style = Stroke(width = 1.8f * sx, cap = StrokeCap.Round))
-                    }
-                }
-
-                // Hair bangs
-                val bangs = Path().apply {
-                    moveTo(29f * sx, 44f * sy)
-                    cubicTo(31f * sx, 24f * sy, 44f * sx, 15f * sy, 60f * sx, 15f * sy)
-                    cubicTo(76f * sx, 15f * sy, 89f * sx, 24f * sy, 91f * sx, 44f * sy)
-                    lineTo(86f * sx, 48f * sy)
-                    cubicTo(83f * sx, 38f * sy, 77f * sx, 33f * sy, 73f * sx, 42f * sy)
-                    cubicTo(68f * sx, 32f * sy, 62f * sx, 34f * sy, 60f * sx, 44f * sy)
-                    cubicTo(56f * sx, 34f * sy, 50f * sx, 32f * sy, 45f * sx, 43f * sy)
-                    cubicTo(42f * sx, 35f * sy, 37f * sx, 37f * sy, 34f * sx, 48f * sy)
-                    close()
-                }
-                drawPath(
-                    bangs,
-                    Brush.verticalGradient(listOf(Color(0xFF282E42), Color(0xFF191D2A), Color(0xFF11141E)))
-                )
-
-                // Hairpins
-                drawLine(Color(0xFFE3C46B), p(76f, 30f), p(84f, 33f), strokeWidth = 2f * sx, cap = StrokeCap.Round)
-                drawLine(Color(0xFFE3C46B), p(74.5f, 34f), p(82.5f, 37f), strokeWidth = 2f * sx, cap = StrokeCap.Round)
-
-                // Headphones
-                val bandPath = Path().apply {
-                    moveTo(27f * sx, 52f * sy)
-                    cubicTo(27f * sx, 24f * sy, 40f * sx, 12f * sy, 60f * sx, 12f * sy)
-                    cubicTo(80f * sx, 12f * sy, 93f * sx, 24f * sy, 93f * sx, 52f * sy)
-                }
-                drawPath(bandPath, Color(0xFF1C202E), style = Stroke(width = 5.5f * sx, cap = StrokeCap.Round))
-                drawPath(bandPath, Color(0xFFE3C46B), style = Stroke(width = 1.6f * sx, cap = StrokeCap.Round))
-
-                listOf(21f, 88f).forEachIndexed { idx, rx ->
-                    drawRoundRect(
-                        color = Color(0xFF181C27),
-                        topLeft = p(rx, 45f),
-                        size = Size(11f * sx, 22f * sy),
-                        cornerRadius = CornerRadius(5.5f * sx, 5.5f * sx)
-                    )
-                    drawRoundRect(
-                        color = Color(0xFFE3C46B),
-                        topLeft = p(rx, 45f),
-                        size = Size(11f * sx, 22f * sy),
-                        cornerRadius = CornerRadius(5.5f * sx, 5.5f * sx),
-                        style = Stroke(width = 1.8f * sx)
-                    )
-                    val cx = if (idx == 0) 26.5f else 93.5f
-                    drawCircle(
-                        color = Color(0xFFE3C46B).copy(alpha = 0.85f),
-                        radius = 3.2f * sx,
-                        center = p(cx, 56f),
-                        style = Stroke(width = 1.2f * sx)
-                    )
-                }
-            }
-        }
+        Text(
+            text = if (isLoading) "Loading clip..." else "Bucket clip",
+            style = MicroUpperLabel.copy(fontSize = 8.5.sp, letterSpacing = 0.5.sp),
+            color = colors.textMuted,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
