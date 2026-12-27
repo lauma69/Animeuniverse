@@ -353,6 +353,7 @@ fun DiscoverScreen(
         )
     }
     var selectedExploreEntry by remember { mutableStateOf<ExploreAnimeEntry?>(null) }
+    var autoPlayExploreTrailer by remember { mutableStateOf(false) }
     var bookmarkedAnimeIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedAnimeIds(context)) }
     var bookmarkedNewsIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedNewsIds(context)) }
     var followedAlertIds by remember { mutableStateOf(ExploreDataService.loadFollowedAlertIds(context)) }
@@ -928,7 +929,10 @@ fun DiscoverScreen(
                             onLoadMore = {
                                 loadExploreSectionPage(ExploreSection.SEASONAL, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             },
-                            onOpenDetail = { selectedExploreEntry = it },
+                            onOpenDetail = { entry, playTrailer ->
+                                selectedExploreEntry = entry
+                                autoPlayExploreTrailer = playTrailer
+                            },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
                             onRetry = {
@@ -957,7 +961,10 @@ fun DiscoverScreen(
                             onLoadMore = {
                                 loadExploreSectionPage(ExploreSection.UPCOMING, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             },
-                            onOpenDetail = { selectedExploreEntry = it },
+                            onOpenDetail = { entry, playTrailer ->
+                                selectedExploreEntry = entry
+                                autoPlayExploreTrailer = playTrailer
+                            },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
                             onRetry = {
@@ -981,7 +988,10 @@ fun DiscoverScreen(
                             onLoadMore = {
                                 loadExploreSectionPage(ExploreSection.SEQUELS, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             },
-                            onOpenDetail = { selectedExploreEntry = it },
+                            onOpenDetail = { entry, playTrailer ->
+                                selectedExploreEntry = entry
+                                autoPlayExploreTrailer = playTrailer
+                            },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
                             onRetry = {
@@ -1010,7 +1020,10 @@ fun DiscoverScreen(
                             onLoadMore = {
                                 loadExploreSectionPage(ExploreSection.MOVIES, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             },
-                            onOpenDetail = { selectedExploreEntry = it },
+                            onOpenDetail = { entry, playTrailer ->
+                                selectedExploreEntry = entry
+                                autoPlayExploreTrailer = playTrailer
+                            },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
                             onRetry = {
@@ -1194,24 +1207,31 @@ fun DiscoverScreen(
             communityReviews = communityReviews,
             isBookmarked = bookmarkedAnimeIds.contains(entry.id),
             isFollowingAlerts = followedAlertIds.contains(entry.id),
+            autoPlayTrailer = autoPlayExploreTrailer,
             onToggleBookmark = { bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, entry.id) },
             onToggleFollowAlert = { followedAlertIds = ExploreDataService.toggleFollowedAlert(context, entry.id) },
             onSelectRelatedAnime = { relId ->
                 scope.launch {
                     val fetched = ExploreDataService.fetchAnimeById(relId)
                     if (fetched != null) {
+                        autoPlayExploreTrailer = false
                         selectedExploreEntry = fetched
                     } else {
+                        autoPlayExploreTrailer = false
                         selectedExploreEntry = null
                         onSelectAnime(relId)
                     }
                 }
             },
             onOpenFullProfile = { id ->
+                autoPlayExploreTrailer = false
                 selectedExploreEntry = null
                 onSelectAnime(id)
             },
-            onDismiss = { selectedExploreEntry = null }
+            onDismiss = {
+                autoPlayExploreTrailer = false
+                selectedExploreEntry = null
+            }
         )
     }
 

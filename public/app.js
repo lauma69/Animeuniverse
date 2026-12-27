@@ -43,7 +43,7 @@ import {
   loadExploreSectionPage,
   renderExploreHeaderHtml,
   renderExploreSectionBodyHtml
-} from './explore-hub.js?v=2.99.46';
+} from './explore-hub.js?v=2.99.47';
 import {
   configureRatingReactionBridge,
   getVtuberMoodConfig,

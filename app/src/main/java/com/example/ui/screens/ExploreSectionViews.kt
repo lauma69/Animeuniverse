@@ -3,6 +3,9 @@ package com.example.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -56,6 +59,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,8 +83,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -115,8 +125,6 @@ import com.example.ui.widgets.AppEmptyState
 import com.example.ui.widgets.AppSearchField
 import com.example.ui.widgets.AppSecondaryButton
 import kotlinx.coroutines.flow.distinctUntilChanged
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 private fun exploreSectionIcon(section: ExploreSection): ImageVector = when (section) {
@@ -135,115 +143,97 @@ fun ExploreMenuTriggerBar(
     counts: Map<ExploreSection, Int>,
     hasMoreMap: Map<ExploreSection, Boolean> = emptyMap(),
     isExpanded: Boolean,
-    lastUpdatedEpochMs: Long,
-    isLoading: Boolean,
+    lastUpdatedEpochMs: Long = 0L,
+    isLoading: Boolean = false,
     onToggleMenu: () -> Unit,
-    onRefresh: () -> Unit,
+    onRefresh: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
     val activeBadge = counts[activeSection] ?: 0
     val activeHasMore = hasMoreMap[activeSection] == true
-    val updatedText = remember(lastUpdatedEpochMs) {
-        if (lastUpdatedEpochMs <= 0L) null
-        else SimpleDateFormat("h:mm a", Locale.US).format(Date(lastUpdatedEpochMs))
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (isExpanded) 180f else 0f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "explore_chevron_rot"
+    )
+    val capsuleBg = if (colors.isDark) {
+        if (isExpanded) Color(0xE0141620) else Color(0xC712141C)
+    } else {
+        colors.backgroundSecondary.copy(alpha = 0.96f)
     }
 
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Surface(
+        shape = CircleShape,
+        color = capsuleBg,
+        border = BorderStroke(
+            1.dp,
+            colors.accentPrimary.copy(alpha = if (isExpanded) 0.58f else 0.36f)
+        ),
+        shadowElevation = if (isExpanded) 10.dp else 4.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 66.dp)
+            .pointerHoverIcon(PointerIcon.Hand)
+            .clip(CircleShape)
+            .clickable(onClick = onToggleMenu)
+            .testTag("explore_menu_trigger")
     ) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = colors.backgroundSecondary.copy(alpha = if (colors.isDark) 0.90f else 0.96f),
-            border = BorderStroke(
-                1.dp,
-                if (isExpanded) colors.accentPrimary.copy(alpha = 0.65f) else colors.borderSubtle
-            ),
-            shadowElevation = if (isExpanded) 6.dp else 2.dp,
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 50.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .clickable(onClick = onToggleMenu)
-                .testTag("explore_menu_trigger")
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = colors.accentPrimary.copy(alpha = if (colors.isDark) 0.14f else 0.12f),
+                border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.35f)),
+                modifier = Modifier.size(44.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = colors.accentPrimary.copy(alpha = if (colors.isDark) 0.16f else 0.13f),
-                    border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.35f)),
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = exploreSectionIcon(activeSection),
-                            contentDescription = activeSection.label,
-                            tint = colors.accentPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = activeSection.label,
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.accentPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = exploreSectionIcon(activeSection),
+                        contentDescription = activeSection.label,
+                        tint = colors.accentPrimary,
+                        modifier = Modifier.size(19.dp)
                     )
-                    if (activeSection != ExploreSection.CATALOG && updatedText != null) {
-                        Text(
-                            text = "Updated $updatedText",
-                            fontSize = 10.sp,
-                            color = colors.textMuted,
-                            maxLines = 1
-                        )
-                    }
                 }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                Text(
+                    text = "EXPLORE",
+                    style = MicroUpperLabel.copy(fontSize = 9.5.sp, letterSpacing = 2.0.sp),
+                    color = colors.textMuted,
+                    maxLines = 1
+                )
+                Text(
+                    text = activeSection.label,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (colors.isDark) colors.highlight else colors.accentPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(end = 4.dp)
+            ) {
                 if (activeBadge > 0) {
                     ExploreCountBadge(count = activeBadge, isActive = true, hasMore = activeHasMore)
                 }
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
                     contentDescription = "Open Explore categories",
-                    tint = colors.textSecondary,
-                    modifier = Modifier.size(20.dp)
+                    tint = if (isExpanded) colors.accentPrimary else colors.textSecondary,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .rotate(chevronRotation)
                 )
-            }
-        }
-
-        if (activeSection != ExploreSection.CATALOG) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = colors.backgroundSecondary.copy(alpha = if (colors.isDark) 0.90f else 0.96f),
-                border = BorderStroke(1.dp, colors.borderSubtle),
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("explore_refresh_button")
-            ) {
-                IconButton(onClick = onRefresh, enabled = !isLoading) {
-                    if (isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = colors.accentPrimary
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Refresh Explore data",
-                            tint = colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
             }
         }
     }
@@ -258,58 +248,167 @@ fun ExploreNavMenuPanel(
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = colors.backgroundSecondary.copy(alpha = if (colors.isDark) 0.96f else 0.99f),
-        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.25f)),
-        shadowElevation = 12.dp,
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("explore_nav_menu_panel")
-    ) {
-        Column(
+    val accent = colors.accentPrimary
+    val mutedLine = colors.textMuted.copy(alpha = 0.28f)
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        // Vertical thread bridge connecting the capsule trigger to the dropdown panel
+        Box(
+            modifier = Modifier
+                .padding(start = 34.dp)
+                .width(2.dp)
+                .height(10.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(accent, accent.copy(alpha = 0.45f))
+                    )
+                )
+        )
+
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = if (colors.isDark) Color(0xF00E1017) else colors.backgroundSecondary.copy(alpha = 0.98f),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.25f)),
+            shadowElevation = 14.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(top = 8.dp)
+                .testTag("explore_nav_menu_panel")
         ) {
-            ExploreSection.entries.forEach { section ->
-                val isSelected = section == activeSection
-                val badgeCount = counts[section] ?: 0
-                val hasMore = hasMoreMap[section] == true
-                val rowBg = if (isSelected) {
-                    colors.accentPrimary.copy(alpha = if (colors.isDark) 0.16f else 0.14f)
-                } else {
-                    Color.Transparent
-                }
-                val contentColor = if (isSelected) colors.accentPrimary else colors.textPrimary
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp)
+                    .drawBehind {
+                        val trunkX = 24.dp.toPx()
+                        val endY = (size.height - 26.dp.toPx()).coerceAtLeast(12f)
+                        drawLine(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    accent.copy(alpha = 0.85f),
+                                    accent.copy(alpha = 0.42f),
+                                    mutedLine
+                                ),
+                                startY = 0f,
+                                endY = endY
+                            ),
+                            start = Offset(trunkX, 0f),
+                            end = Offset(trunkX, endY),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    },
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ExploreSection.entries.forEach { section ->
+                    val isSelected = section == activeSection
+                    val badgeCount = counts[section] ?: 0
+                    val hasMore = hasMoreMap[section] == true
+                    val contentColor = if (isSelected) {
+                        if (colors.isDark) colors.highlight else accent
+                    } else {
+                        colors.textPrimary
+                    }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(rowBg)
-                        .clickable { onSelectSection(section) }
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                        .testTag("explore_menu_item_${section.id}"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Icon(
-                        imageVector = exploreSectionIcon(section),
-                        contentDescription = section.label,
-                        tint = if (isSelected) colors.accentPrimary else colors.textSecondary,
-                        modifier = Modifier.size(21.dp)
-                    )
-                    Text(
-                        text = section.label,
-                        fontSize = 15.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = contentColor,
-                        modifier = Modifier.weight(1f)
-                    )
-                    ExploreCountBadge(count = badgeCount, isActive = isSelected, hasMore = hasMore)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .drawBehind {
+                                val trunkX = 24.dp.toPx()
+                                val dotX = 42.dp.toPx()
+                                val midY = size.height / 2f
+                                val radius = 10.dp.toPx()
+                                val path = Path().apply {
+                                    moveTo(trunkX, (midY - 18.dp.toPx()).coerceAtLeast(0f))
+                                    lineTo(trunkX, (midY - radius).coerceAtLeast(0f))
+                                    quadraticTo(trunkX, midY, trunkX + radius, midY)
+                                    lineTo(dotX - 3.dp.toPx(), midY)
+                                }
+                                drawPath(
+                                    path = path,
+                                    color = if (isSelected) accent else mutedLine,
+                                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                                )
+                                if (isSelected) {
+                                    drawCircle(
+                                        color = accent.copy(alpha = 0.34f),
+                                        radius = 7.dp.toPx(),
+                                        center = Offset(dotX, midY)
+                                    )
+                                }
+                                drawCircle(
+                                    color = if (isSelected) accent else colors.textMuted.copy(alpha = 0.48f),
+                                    radius = if (isSelected) 3.8.dp.toPx() else 3.3.dp.toPx(),
+                                    center = Offset(dotX, midY)
+                                )
+                                if (isSelected) {
+                                    drawCircle(
+                                        color = Color(0xFFFFF6D9),
+                                        radius = 3.8.dp.toPx(),
+                                        center = Offset(dotX, midY),
+                                        style = Stroke(width = 1.dp.toPx())
+                                    )
+                                }
+                            }
+                            .padding(start = 52.dp, end = 2.dp)
+                    ) {
+                        val rowBg = if (isSelected) {
+                            Brush.horizontalGradient(
+                                listOf(accent.copy(alpha = 0.18f), accent.copy(alpha = 0.05f))
+                            )
+                        } else {
+                            Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(rowBg)
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.border(
+                                            1.dp,
+                                            accent.copy(alpha = 0.42f),
+                                            RoundedCornerShape(16.dp)
+                                        )
+                                    } else Modifier
+                                )
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable { onSelectSection(section) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("explore_menu_item_${section.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) accent.copy(alpha = 0.16f) else colors.elevatedSurface.copy(alpha = 0.72f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) accent.copy(alpha = 0.40f) else colors.borderSubtle
+                                ),
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = exploreSectionIcon(section),
+                                        contentDescription = section.label,
+                                        tint = if (isSelected) accent else colors.textSecondary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = section.label,
+                                fontSize = 14.5.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = contentColor,
+                                modifier = Modifier.weight(1f)
+                            )
+                            ExploreCountBadge(count = badgeCount, isActive = isSelected, hasMore = hasMore)
+                        }
+                    }
                 }
             }
         }
@@ -320,26 +419,40 @@ fun ExploreNavMenuPanel(
 private fun ExploreCountBadge(count: Int, isActive: Boolean, hasMore: Boolean = false) {
     val colors = AppTheme.colors
     val bg = if (isActive) {
-        colors.accentPrimary.copy(alpha = if (colors.isDark) 0.24f else 0.20f)
+        colors.accentPrimary.copy(alpha = if (colors.isDark) 0.16f else 0.14f)
     } else {
         colors.elevatedSurface
     }
-    val fg = if (isActive) colors.accentPrimary else colors.textSecondary
+    val borderColor = if (isActive) {
+        colors.accentPrimary.copy(alpha = 0.40f)
+    } else {
+        colors.borderSubtle
+    }
+    val fg = if (isActive) {
+        if (colors.isDark) colors.highlight else colors.accentPrimary
+    } else {
+        colors.textSecondary
+    }
     val label = if (hasMore && count >= 50) "$count+" else count.toString()
-    Box(
+    Surface(
+        shape = CircleShape,
+        color = bg,
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
-            .heightIn(min = 24.dp)
-            .clip(CircleShape)
-            .background(bg)
-            .padding(horizontal = 9.dp, vertical = 3.dp),
-        contentAlignment = Alignment.Center
+            .widthIn(min = 38.dp)
+            .heightIn(min = 26.dp)
     ) {
-        Text(
-            text = label,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = fg
-        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = fg
+            )
+        }
     }
 }
 
@@ -463,6 +576,13 @@ fun ExploreNewsView(
             modifier = Modifier.padding(horizontal = AppSpacing.md),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            ExploreSectionHeader(
+                title = "News",
+                subtitle = "Official Anime News Network & dub dispatches.",
+                meta = "${filtered.size} ARTICLES",
+                isLoading = isLoading,
+                onRefresh = onRetry
+            )
             AppSearchField(
                 value = search,
                 onValueChange = { search = it },
@@ -497,19 +617,13 @@ fun ExploreNewsView(
         } else {
             LazyColumn(
                 contentPadding = PaddingValues(start = AppSpacing.md, end = AppSpacing.md, top = 8.dp, bottom = 112.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                item {
-                    ExploreSectionHeader(
-                        title = "Anime News",
-                        meta = "${filtered.size} ARTICLES • OFFICIAL RSS"
-                    )
-                }
                 items(filtered, key = { it.id }) { article ->
                     val bookmarked = bookmarkedIds.contains(article.id)
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(22.dp),
                         color = colors.cardBackground,
                         border = BorderStroke(
                             1.dp,
@@ -525,13 +639,13 @@ fun ExploreNewsView(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(160.dp)
-                                        .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp))
+                                        .height(152.dp)
+                                        .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
                                 )
                             }
                             Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(9.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -565,10 +679,11 @@ fun ExploreNewsView(
                                 }
                                 Text(
                                     text = article.headline,
-                                    fontSize = 15.sp,
+                                    fontFamily = CormorantSerifFamily,
+                                    fontSize = 21.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = colors.textPrimary,
-                                    lineHeight = 20.sp
+                                    lineHeight = 25.sp
                                 )
                                 if (article.summary.isNotBlank()) {
                                     Text(
@@ -577,7 +692,7 @@ fun ExploreNewsView(
                                         color = colors.textSecondary,
                                         maxLines = 3,
                                         overflow = TextOverflow.Ellipsis,
-                                        lineHeight = 18.sp
+                                        lineHeight = 19.sp
                                     )
                                 }
                                 Row(
@@ -586,7 +701,7 @@ fun ExploreNewsView(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "Source: ${article.sourceName}",
+                                        text = article.sourceName,
                                         fontSize = 11.sp,
                                         color = colors.textMuted,
                                         modifier = Modifier.weight(1f),
@@ -594,22 +709,13 @@ fun ExploreNewsView(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     if (ExploreDataService.isSafeExternalUrl(article.sourceUrl)) {
-                                        OutlinedButton(
+                                        TextButton(
                                             onClick = {
                                                 runCatching { uriHandler.openUri(article.sourceUrl) }
                                             },
-                                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.55f)),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                             modifier = Modifier.heightIn(min = 48.dp)
                                         ) {
-                                            Text("Read More", fontSize = 12.sp, color = colors.accentPrimary)
-                                            Spacer(Modifier.width(4.dp))
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                                contentDescription = "Open original article",
-                                                tint = colors.accentPrimary,
-                                                modifier = Modifier.size(14.dp)
-                                            )
+                                            Text("Read full dispatch ↗", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.accentPrimary)
                                         }
                                     }
                                 }
@@ -637,11 +743,12 @@ fun ExploreSeasonalView(
     onSortChange: (ExploreSortMode) -> Unit,
     onFormatChange: (ExploreFormatFilter) -> Unit,
     onLoadMore: () -> Unit,
-    onOpenDetail: (ExploreAnimeEntry) -> Unit,
+    onOpenDetail: (ExploreAnimeEntry, Boolean) -> Unit,
     onToggleBookmark: (Int) -> Unit,
     onToggleFollowAlert: (Int) -> Unit,
     onRetry: () -> Unit
 ) {
+    val colors = AppTheme.colors
     val seasons = listOf("WINTER" to "Winter", "SPRING" to "Spring", "SUMMER" to "Summer", "FALL" to "Fall")
     val years = listOf(2024, 2025, 2026, 2027)
     val formatOptions = listOf(
@@ -651,10 +758,13 @@ fun ExploreSeasonalView(
         ExploreFormatFilter.MOVIE,
         ExploreFormatFilter.OVA
     )
+    val seasonName = selectedSeason.lowercase(Locale.US).replaceFirstChar { it.uppercase() }
     val totalLabel = if (feedState.pageInfo.total > feedState.items.size) {
-        "${feedState.items.size} OF ${feedState.pageInfo.total} • ANILIST"
+        "${feedState.items.size} / ${feedState.pageInfo.total}"
+    } else if (feedState.pageInfo.hasNextPage) {
+        "${feedState.items.size}+"
     } else {
-        "${feedState.items.size} TITLES • ANILIST"
+        "${feedState.items.size}"
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -662,46 +772,64 @@ fun ExploreSeasonalView(
             modifier = Modifier.padding(horizontal = AppSpacing.md),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            ExploreSectionHeader(
+                title = "Seasonal",
+                subtitle = "$seasonName $selectedYear simulcast lineups & status tracking.",
+                meta = totalLabel,
+                isLoading = feedState.isLoading,
+                onRefresh = onRetry
+            )
             AppSearchField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
                 placeholder = "Search seasonal schedule across AniList...",
                 modifier = Modifier.testTag("explore_seasonal_search")
             )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(seasons) { (code, label) ->
-                    ExploreFilterPill(
-                        label = label,
-                        selected = selectedSeason.equals(code, true),
-                        onClick = { onChangeSeasonYear(code, selectedYear) },
-                        testTagName = "explore_season_${code.lowercase(Locale.US)}"
-                    )
-                }
-                items(years) { year ->
-                    ExploreFilterPill(
-                        label = year.toString(),
-                        selected = selectedYear == year,
-                        onClick = { onChangeSeasonYear(selectedSeason, year) },
-                        testTagName = "explore_year_$year"
-                    )
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = colors.cardBackground,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(years) { year ->
+                            ExploreFilterPill(
+                                label = year.toString(),
+                                selected = selectedYear == year,
+                                onClick = { onChangeSeasonYear(selectedSeason, year) },
+                                testTagName = "explore_year_$year"
+                            )
+                        }
+                        items(seasons) { (code, label) ->
+                            ExploreFilterPill(
+                                label = label,
+                                selected = selectedSeason.equals(code, true),
+                                onClick = { onChangeSeasonYear(code, selectedYear) },
+                                testTagName = "explore_season_${code.lowercase(Locale.US)}"
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(formatOptions) { fmt ->
+                            ExploreFilterPill(
+                                label = fmt.label,
+                                selected = formatFilter == fmt,
+                                onClick = { onFormatChange(fmt) },
+                                testTagName = "explore_format_${fmt.id}"
+                            )
+                        }
+                    }
+                    ExploreSortRow(sortMode = sortMode, onSelect = onSortChange)
                 }
             }
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(formatOptions) { fmt ->
-                    ExploreFilterPill(
-                        label = fmt.label,
-                        selected = formatFilter == fmt,
-                        onClick = { onFormatChange(fmt) },
-                        testTagName = "explore_format_${fmt.id}"
-                    )
-                }
-            }
-            ExploreSortRow(sortMode = sortMode, onSelect = onSortChange)
         }
 
         ExploreAnimeFeed(
-            title = "${selectedSeason.lowercase(Locale.US).replaceFirstChar { it.uppercase() }} $selectedYear Schedule",
-            meta = totalLabel,
             feedState = feedState,
             emptyTitle = "No seasonal entries found",
             emptyDescription = feedState.errorMessage ?: "No anime titles matched this season, year, or filter.",
@@ -733,17 +861,23 @@ fun ExploreAnimeListView(
     onFormatChange: ((ExploreFormatFilter) -> Unit)? = null,
     onMovieFilterChange: ((ExploreMovieFilter) -> Unit)? = null,
     onLoadMore: () -> Unit,
-    onOpenDetail: (ExploreAnimeEntry) -> Unit,
+    onOpenDetail: (ExploreAnimeEntry, Boolean) -> Unit,
     onToggleBookmark: (Int) -> Unit,
     onToggleFollowAlert: (Int) -> Unit,
     onRetry: () -> Unit
 ) {
+    val colors = AppTheme.colors
     val totalLabel = if (feedState.pageInfo.total > feedState.items.size && subtitleTag != "VERIFIED PREQUEL EDGE") {
-        "${feedState.items.size} OF ${feedState.pageInfo.total} • $subtitleTag"
+        "${feedState.items.size} / ${feedState.pageInfo.total}"
     } else if (feedState.pageInfo.hasNextPage) {
-        "${feedState.items.size}+ • $subtitleTag"
+        "${feedState.items.size}+"
     } else {
-        "${feedState.items.size} $subtitleTag"
+        "${feedState.items.size}"
+    }
+    val subtitleDesc = when {
+        movieFilter != null -> "Theatrical anime features — filter by release window or year."
+        subtitleTag == "VERIFIED PREQUEL EDGE" -> "Confirmed continuations & returning seasons from AniList."
+        else -> "Anticipated premieres with trailer previews & release alerts."
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -751,49 +885,68 @@ fun ExploreAnimeListView(
             modifier = Modifier.padding(horizontal = AppSpacing.md),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            ExploreSectionHeader(
+                title = title,
+                subtitle = subtitleDesc,
+                meta = totalLabel,
+                isLoading = feedState.isLoading,
+                onRefresh = onRetry
+            )
             AppSearchField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
                 placeholder = "Search ${title.lowercase(Locale.US)} across AniList...",
                 modifier = Modifier.testTag("explore_list_search")
             )
-            if (movieFilter != null && onMovieFilterChange != null) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(ExploreMovieFilter.entries) { mf ->
-                        ExploreFilterPill(
-                            label = mf.label,
-                            selected = movieFilter == mf,
-                            onClick = { onMovieFilterChange(mf) },
-                            testTagName = "explore_movie_${mf.id}"
-                        )
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = colors.cardBackground,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (movieFilter != null && onMovieFilterChange != null) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(ExploreMovieFilter.entries) { mf ->
+                                ExploreFilterPill(
+                                    label = mf.label,
+                                    selected = movieFilter == mf,
+                                    onClick = { onMovieFilterChange(mf) },
+                                    testTagName = "explore_movie_${mf.id}"
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
                     }
+                    if (formatFilter != null && onFormatChange != null) {
+                        val opts = listOf(
+                            ExploreFormatFilter.ALL,
+                            ExploreFormatFilter.TV,
+                            ExploreFormatFilter.ONA,
+                            ExploreFormatFilter.MOVIE,
+                            ExploreFormatFilter.OVA
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(opts) { fmt ->
+                                ExploreFilterPill(
+                                    label = fmt.label,
+                                    selected = formatFilter == fmt,
+                                    onClick = { onFormatChange(fmt) },
+                                    testTagName = "explore_format_${fmt.id}"
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+                    }
+                    ExploreSortRow(sortMode = sortMode, onSelect = onSortChange)
                 }
             }
-            if (formatFilter != null && onFormatChange != null) {
-                val opts = listOf(
-                    ExploreFormatFilter.ALL,
-                    ExploreFormatFilter.TV,
-                    ExploreFormatFilter.ONA,
-                    ExploreFormatFilter.MOVIE,
-                    ExploreFormatFilter.OVA
-                )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(opts) { fmt ->
-                        ExploreFilterPill(
-                            label = fmt.label,
-                            selected = formatFilter == fmt,
-                            onClick = { onFormatChange(fmt) },
-                            testTagName = "explore_format_${fmt.id}"
-                        )
-                    }
-                }
-            }
-            ExploreSortRow(sortMode = sortMode, onSelect = onSortChange)
         }
 
         ExploreAnimeFeed(
-            title = title,
-            meta = totalLabel,
             feedState = feedState,
             emptyTitle = if (feedState.errorMessage != null) "Feed unavailable" else "Nothing listed yet",
             emptyDescription = feedState.errorMessage ?: emptyDescription,
@@ -827,15 +980,13 @@ private fun ExploreSortRow(
 
 @Composable
 private fun ExploreAnimeFeed(
-    title: String,
-    meta: String,
     feedState: ExploreSectionFeedState,
     emptyTitle: String,
     emptyDescription: String,
     bookmarkedAnimeIds: Set<Int>,
     followedAlertIds: Set<Int>,
     onLoadMore: () -> Unit,
-    onOpenDetail: (ExploreAnimeEntry) -> Unit,
+    onOpenDetail: (ExploreAnimeEntry, Boolean) -> Unit,
     onToggleBookmark: (Int) -> Unit,
     onToggleFollowAlert: (Int) -> Unit,
     onRetry: () -> Unit
@@ -882,130 +1033,179 @@ private fun ExploreAnimeFeed(
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(start = AppSpacing.md, end = AppSpacing.md, top = 8.dp, bottom = 112.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            item {
-                ExploreSectionHeader(title = title, meta = meta)
-            }
             items(entries, key = { it.id }) { entry ->
                 val isBookmarked = bookmarkedAnimeIds.contains(entry.id)
                 val isFollowing = followedAlertIds.contains(entry.id)
                 val (_, statusTone) = animeStatusLabelAndTone(entry.status)
+                val bannerArt = entry.bannerImage?.takeIf { ExploreDataService.isSafeExternalUrl(it) }
+                    ?: entry.coverImage
+                val hasTrailer = ExploreDataService.isValidYouTubeTrailerId(entry.trailerId)
+
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(22.dp),
                     color = colors.cardBackground,
                     border = BorderStroke(1.dp, colors.borderSubtle),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .clickable { onOpenDetail(entry) }
+                        .clip(RoundedCornerShape(22.dp))
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .clickable { onOpenDetail(entry, false) }
                         .testTag("explore_anime_card_${entry.id}")
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.Top
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        // Wide Cinematic Banner Artwork Header
                         Box(
                             modifier = Modifier
-                                .width(86.dp)
-                                .aspectRatio(0.70f)
-                                .clip(RoundedCornerShape(12.dp))
+                                .fillMaxWidth()
+                                .height(156.dp)
+                                .clip(RoundedCornerShape(18.dp))
                                 .background(colors.elevatedSurface)
                         ) {
                             AsyncImage(
-                                model = entry.coverImage,
+                                model = bannerArt,
                                 contentDescription = entry.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
-                            entry.averageScore?.let { score ->
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(5.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.Black.copy(alpha = 0.74f))
-                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "★ ${String.format(Locale.US, "%.1f", score / 10.0)}",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.accentPrimary
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Black.copy(alpha = 0.20f),
+                                                Color.Black.copy(alpha = 0.34f),
+                                                Color.Black.copy(alpha = 0.90f)
+                                            )
+                                        )
                                     )
-                                }
-                            }
-                            if (!entry.trailerId.isNullOrBlank()) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(5.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(colors.accentPrimary.copy(alpha = 0.92f))
-                                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "▶ Trailer",
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.onAccentPrimary
-                                    )
-                                }
-                            }
-                        }
+                            )
 
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text(
-                                text = entry.title,
-                                fontSize = 14.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.textPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = listOfNotNull(
-                                    entry.format.replace('_', ' '),
-                                    entry.studio,
-                                    entry.episodes?.let { "$it ep" } ?: entry.duration?.let { "${it}m" }
-                                ).joinToString(" • "),
-                                fontSize = 11.5.sp,
-                                color = colors.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            // Top overlay: score / status left, frosted Trailer pill right
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                ExploreStatusPill(
-                                    label = entry.releaseDateLabel,
-                                    toneColor = if (entry.releaseDateLabel == "Date TBA") colors.textMuted else colors.accentPrimary
-                                )
-                                if (entry.status.equals("RELEASING", true)) {
-                                    ExploreStatusPill(label = "Airing", toneColor = statusTone)
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    entry.averageScore?.let { score ->
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = Color.Black.copy(alpha = 0.72f),
+                                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.42f))
+                                        ) {
+                                            Text(
+                                                text = "★ ${String.format(Locale.US, "%.1f", score / 10.0)}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFFF7E5AE),
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                    if (entry.isConfirmedSequel) {
+                                        ExploreStatusPill(label = "Sequel", toneColor = colors.success)
+                                    }
+                                    if (entry.status.equals("RELEASING", true)) {
+                                        ExploreStatusPill(label = "Airing", toneColor = statusTone)
+                                    }
                                 }
-                                if (entry.isConfirmedSequel) {
-                                    ExploreStatusPill(label = "Confirmed Sequel", toneColor = colors.success)
+
+                                if (hasTrailer) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.Black.copy(alpha = 0.66f),
+                                        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.50f)),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(CircleShape)
+                                            .pointerHoverIcon(PointerIcon.Hand)
+                                            .clickable { onOpenDetail(entry, true) }
+                                    ) {
+                                        Text(
+                                            text = "▶ Trailer",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFF7E5AE),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
                                 }
                             }
-                            if (entry.confirmedAudioLanguages.isNotEmpty()) {
+
+                            // Bottom-left Editorial Serif Title Overlay
+                            Text(
+                                text = entry.title,
+                                fontFamily = CormorantSerifFamily,
+                                fontSize = 23.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                lineHeight = 25.sp,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 11.dp)
+                            )
+                        }
+
+                        // Compact Metadata & Tactile Actions Footer
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
                                 Text(
-                                    text = "Audio: ${entry.confirmedAudioLanguages.joinToString(", ")}",
-                                    fontSize = 11.sp,
-                                    color = colors.textMuted,
+                                    text = listOfNotNull(
+                                        entry.studio,
+                                        entry.format.replace('_', ' '),
+                                        entry.episodes?.let { "$it ep" } ?: entry.duration?.let { "${it}m" }
+                                    ).joinToString(" • "),
+                                    fontSize = 12.sp,
+                                    color = colors.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    ExploreStatusPill(
+                                        label = entry.releaseDateLabel,
+                                        toneColor = if (entry.releaseDateLabel == "Date TBA") colors.textMuted else colors.accentPrimary
+                                    )
+                                    if (entry.confirmedAudioLanguages.isNotEmpty()) {
+                                        Text(
+                                            text = entry.confirmedAudioLanguages.take(2).joinToString(", "),
+                                            fontSize = 11.sp,
+                                            color = colors.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 IconButton(
                                     onClick = { onToggleBookmark(entry.id) },
@@ -1029,13 +1229,6 @@ private fun ExploreAnimeFeed(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                Text(
-                                    text = entry.streamingLinks.firstOrNull()?.site ?: "Official info",
-                                    fontSize = 10.5.sp,
-                                    color = colors.accentPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
                             }
                         }
                     }
@@ -1162,48 +1355,69 @@ fun ExploreDubExplorerView(
             modifier = Modifier.padding(horizontal = AppSpacing.md),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            ExploreSectionHeader(
+                title = "Dub Explorer",
+                subtitle = "Verified audio tracks & dub releases across Hindi, English & regional languages.",
+                meta = "${matching.size}",
+                isLoading = isLoading,
+                onRefresh = onRetry
+            )
             AppSearchField(
                 value = search,
                 onValueChange = { search = it },
                 placeholder = "Filter dub database by title or language...",
                 modifier = Modifier.testTag("explore_dub_search")
             )
-            Text("DUB LANGUAGE", style = MicroUpperLabel, color = colors.textMuted)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(DubLanguage.entries) { lang ->
-                    ExploreFilterPill(
-                        label = lang.label,
-                        selected = selectedLang == lang,
-                        onClick = { selectedLang = lang },
-                        testTagName = "dub_lang_${lang.id}"
-                    )
-                }
-            }
-            Text("RELEASE STATUS", style = MicroUpperLabel, color = colors.textMuted)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(DubReleaseStatus.entries) { status ->
-                    ExploreFilterPill(
-                        label = status.label,
-                        selected = selectedStatus == status,
-                        accentOverride = if (status == DubReleaseStatus.RUMOURED) colors.warning else null,
-                        onClick = { selectedStatus = status },
-                        testTagName = "dub_status_${status.id}"
-                    )
-                }
-            }
-            Text("YEAR", style = MicroUpperLabel, color = colors.textMuted)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(listOf<Int?>(null, 2026, 2027)) { yr ->
-                    ExploreFilterPill(
-                        label = yr?.toString() ?: "All Years",
-                        selected = selectedYear == yr,
-                        onClick = { selectedYear = yr },
-                        testTagName = "dub_year_${yr ?: "all"}"
-                    )
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = colors.cardBackground,
+                border = BorderStroke(1.dp, colors.borderSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("DUB LANGUAGE", style = MicroUpperLabel, color = colors.textMuted)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(DubLanguage.entries) { lang ->
+                            ExploreFilterPill(
+                                label = lang.label,
+                                selected = selectedLang == lang,
+                                onClick = { selectedLang = lang },
+                                testTagName = "dub_lang_${lang.id}"
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+                    Text("RELEASE STATUS", style = MicroUpperLabel, color = colors.textMuted)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(DubReleaseStatus.entries) { status ->
+                            ExploreFilterPill(
+                                label = status.label,
+                                selected = selectedStatus == status,
+                                accentOverride = if (status == DubReleaseStatus.RUMOURED) colors.warning else null,
+                                onClick = { selectedStatus = status },
+                                testTagName = "dub_status_${status.id}"
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+                    Text("YEAR", style = MicroUpperLabel, color = colors.textMuted)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf<Int?>(null, 2026, 2027)) { yr ->
+                            ExploreFilterPill(
+                                label = yr?.toString() ?: "All Years",
+                                selected = selectedYear == yr,
+                                onClick = { selectedYear = yr },
+                                testTagName = "dub_year_${yr ?: "all"}"
+                            )
+                        }
+                    }
                 }
             }
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
                 color = colors.elevatedSurface.copy(alpha = 0.55f),
                 border = BorderStroke(1.dp, colors.borderSubtle),
                 modifier = Modifier.fillMaxWidth()
@@ -1419,6 +1633,7 @@ fun ExploreAnimeDetailSheet(
     communityReviews: List<CommunityReview> = emptyList(),
     isBookmarked: Boolean,
     isFollowingAlerts: Boolean,
+    autoPlayTrailer: Boolean = false,
     onToggleBookmark: () -> Unit,
     onToggleFollowAlert: () -> Unit,
     onSelectRelatedAnime: (Int) -> Unit = {},
@@ -1633,7 +1848,7 @@ fun ExploreAnimeDetailSheet(
                 }
 
                 // ── 3. Watch Trailer Section (High Priority) ──────────────────
-                ExploreDetailTrailerBlock(entry = entry)
+                ExploreDetailTrailerBlock(entry = entry, autoPlay = autoPlayTrailer)
 
                 // ── 4. Synopsis with Read More / Show Less ────────────────────
                 if (entry.synopsis.isNotBlank()) {
@@ -1938,7 +2153,10 @@ fun ExploreAnimeDetailSheet(
 }
 
 @Composable
-private fun ExploreDetailTrailerBlock(entry: ExploreAnimeEntry) {
+private fun ExploreDetailTrailerBlock(
+    entry: ExploreAnimeEntry,
+    autoPlay: Boolean = false
+) {
     val colors = AppTheme.colors
     val context = LocalContext.current
     val safeVideoId = entry.trailerId?.trim().takeIf { ExploreDataService.isValidYouTubeTrailerId(it) }
@@ -2025,7 +2243,7 @@ private fun ExploreDetailTrailerBlock(entry: ExploreAnimeEntry) {
                 val primaryThumbUrl = entry.trailerThumbnail?.trim()
                     ?.takeIf { ExploreDataService.isSafeExternalUrl(it) }
                     ?: fallbackThumbUrl
-                var isPlaying by rememberSaveable(entry.id, safeVideoId) { mutableStateOf(false) }
+                var isPlaying by rememberSaveable(entry.id, safeVideoId, autoPlay) { mutableStateOf(autoPlay) }
                 var embedFailed by rememberSaveable(entry.id, safeVideoId) { mutableStateOf(false) }
                 var thumbStage by rememberSaveable(entry.id, safeVideoId) { mutableIntStateOf(0) }
 
@@ -2165,25 +2383,80 @@ private fun ExploreDetailInfoBlock(label: String, value: String) {
 }
 
 @Composable
-private fun ExploreSectionHeader(title: String, meta: String) {
+private fun ExploreSectionHeader(
+    title: String,
+    meta: String,
+    subtitle: String? = null,
+    isLoading: Boolean = false,
+    onRefresh: (() -> Unit)? = null
+) {
     val colors = AppTheme.colors
     Row(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Bottom
     ) {
-        Text(
-            text = title,
-            fontFamily = CormorantSerifFamily,
-            fontSize = 23.sp,
-            fontWeight = FontWeight.Medium,
-            color = colors.textPrimary
-        )
-        Text(
-            text = meta,
-            style = MicroUpperLabel.copy(fontSize = 9.5.sp, letterSpacing = 1.2.sp),
-            color = colors.accentPrimary
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontFamily = CormorantSerifFamily,
+                fontSize = 31.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.textPrimary,
+                lineHeight = 32.sp
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 12.5.sp,
+                    color = colors.textSecondary,
+                    lineHeight = 17.sp,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = colors.accentPrimary.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.35f))
+            ) {
+                Text(
+                    text = meta,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (colors.isDark) colors.highlight else colors.accentPrimary,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+            if (onRefresh != null) {
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isLoading,
+                    modifier = Modifier.testTag("explore_refresh_button")
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.accentPrimary
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = "Refresh section",
+                            tint = colors.accentPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

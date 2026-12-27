@@ -1514,138 +1514,194 @@ export function renderExploreStylesOnce() {
   const style = document.createElement('style');
   style.id = 'au-explore-styles';
   style.textContent = `
-    .ex-trigger-wrap { position:relative; margin:8px 0 12px; z-index:25; }
+    .ex-trigger-wrap { position:relative; margin:8px 0 14px; z-index:25; }
     .ex-trigger-row { display:flex; align-items:center; gap:8px; }
     .ex-trigger-btn {
-      flex:1; min-height:62px; display:flex; align-items:center; gap:12px;
+      width:100%; min-height:68px; display:flex; align-items:center; gap:14px;
       padding:10px 14px; border-radius:999px; border:1px solid var(--accent-border);
-      background:var(--glass-surface, var(--bg-secondary));
-      backdrop-filter:blur(20px) saturate(155%); -webkit-backdrop-filter:blur(20px) saturate(155%);
+      background:var(--glass-surface, rgba(18, 20, 28, 0.78));
+      backdrop-filter:blur(20px) saturate(160%); -webkit-backdrop-filter:blur(20px) saturate(160%);
       color:var(--text-primary); cursor:pointer; text-align:left;
-      box-shadow:0 14px 36px -16px rgba(0,0,0,0.65), 0 0 22px -14px var(--accent-glow);
-      transition:border-color 0.2s ease, box-shadow 0.22s ease, transform 0.18s ease;
+      box-shadow:0 18px 44px -18px rgba(0,0,0,0.88), 0 0 24px -14px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.09);
+      transition:border-color 0.24s ease, box-shadow 0.28s ease, background-color 0.24s ease;
     }
     .ex-trigger-btn:hover, .ex-trigger-btn.open {
       border-color:var(--accent-primary);
-      box-shadow:0 18px 42px -14px rgba(0,0,0,0.72), 0 0 26px -10px var(--accent-glow);
+      box-shadow:0 22px 50px -16px rgba(0,0,0,0.94), 0 0 32px -10px var(--accent-glow), inset 0 1px 0 rgba(227,196,107,0.28);
     }
     .ex-trigger-icon {
-      width:40px; height:40px; border-radius:14px; display:grid; place-items:center; flex-shrink:0;
+      width:44px; height:44px; border-radius:16px; display:grid; place-items:center; flex-shrink:0;
       background:var(--accent-soft); border:1px solid var(--accent-border); color:var(--accent-primary);
     }
-    .ex-chevron { transition:transform 0.28s cubic-bezier(0.34,1.28,0.64,1); color:var(--text-secondary); }
+    .ex-chevron { transition:transform 0.34s cubic-bezier(0.34,1.28,0.64,1), color 0.22s ease; color:var(--text-secondary); flex-shrink:0; }
     .ex-trigger-btn.open .ex-chevron { transform:rotate(180deg); color:var(--accent-primary); }
-    .ex-refresh-btn {
-      width:48px; height:48px; display:grid; place-items:center; border-radius:999px;
-      border:1px solid var(--border-subtle); background:var(--glass-surface, var(--bg-secondary));
-      color:var(--text-primary); cursor:pointer; flex-shrink:0;
+    .ex-refresh-pill {
+      min-height:42px; padding:0 13px; display:inline-flex; align-items:center; gap:6px; border-radius:999px;
+      border:1px solid var(--border-subtle); background:var(--card-bg);
+      color:var(--text-secondary); font-size:11.5px; font-weight:600; cursor:pointer; flex-shrink:0;
+      transition:border-color 0.18s ease, color 0.18s ease, background-color 0.18s ease;
     }
-    .ex-refresh-btn:hover { border-color:var(--accent-border); color:var(--accent-primary); }
+    .ex-refresh-pill:hover { border-color:var(--accent-border); color:var(--accent-primary); background:var(--accent-soft); }
+    .ex-refresh-pill:disabled { opacity:0.55; cursor:default; }
 
     .ex-menu-panel {
       position:relative; margin-top:10px;
-      background:var(--glass-surface, var(--bg-secondary));
-      backdrop-filter:blur(22px) saturate(160%); -webkit-backdrop-filter:blur(22px) saturate(160%);
+      background:var(--glass-surface, rgba(14, 16, 23, 0.94));
+      backdrop-filter:blur(22px) saturate(165%); -webkit-backdrop-filter:blur(22px) saturate(165%);
       border:1px solid var(--accent-border);
-      border-radius:26px; padding:10px 10px 10px 8px;
-      box-shadow:0 24px 56px -16px rgba(0,0,0,0.75);
+      border-radius:28px; padding:10px;
+      box-shadow:0 28px 60px -18px rgba(0,0,0,0.95), 0 0 28px -16px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.08);
       display:flex; flex-direction:column; gap:3px;
     }
     .ex-thread-bridge {
       position:absolute; left:34px; top:-11px; width:2px; height:12px;
-      background:linear-gradient(180deg, var(--accent-primary), transparent); pointer-events:none;
+      background:linear-gradient(180deg, var(--accent-primary), rgba(227,196,107,0.45));
+      box-shadow:0 0 10px var(--accent-glow); pointer-events:none;
     }
     .ex-menu-list { position:relative; display:flex; flex-direction:column; gap:4px; }
     .ex-thread-trunk {
-      position:absolute; left:22px; top:8px; bottom:24px; width:2px; border-radius:999px;
+      position:absolute; left:24px; top:0; bottom:24px; width:2px; border-radius:999px;
       background:linear-gradient(180deg, var(--accent-primary) 0%, var(--border-medium) 100%);
-      opacity:0.65; pointer-events:none;
+      box-shadow:0 0 8px var(--accent-glow); opacity:0.75; pointer-events:none;
     }
-    .ex-menu-row { position:relative; padding-left:44px; }
+    .ex-menu-row { position:relative; padding-left:50px; padding-right:2px; }
     .ex-thread-branch {
-      position:absolute; left:22px; top:50%; width:16px; height:16px;
+      position:absolute; left:24px; top:50%; width:18px; height:18px;
       transform:translateY(-100%); border-left:2px solid var(--border-medium);
       border-bottom:2px solid var(--border-medium); border-bottom-left-radius:10px; pointer-events:none;
+      transition:border-color 0.2s ease;
     }
     .ex-thread-dot {
-      position:absolute; left:36px; top:50%; width:7px; height:7px; border-radius:999px;
-      transform:translateY(-50%); background:var(--text-muted); pointer-events:none;
-      transition:transform 0.18s ease, background 0.18s ease;
+      position:absolute; left:40px; top:50%; width:7px; height:7px; border-radius:999px;
+      transform:translateY(-50%); background:var(--text-muted); border:1px solid rgba(255,255,255,0.16); pointer-events:none;
+      transition:transform 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
     }
-    .ex-menu-row.active .ex-thread-branch { border-color:var(--accent-primary); }
+    .ex-menu-row.active .ex-thread-branch,
+    .ex-menu-row:hover .ex-thread-branch { border-color:var(--accent-primary); }
     .ex-menu-row.active .ex-thread-dot,
     .ex-menu-row:hover .ex-thread-dot {
-      background:var(--accent-primary); box-shadow:0 0 10px var(--accent-glow);
+      background:var(--accent-primary); border-color:#FFF6D9; box-shadow:0 0 11px var(--accent-glow);
       transform:translateY(-50%) scale(1.22);
     }
     .ex-menu-item {
-      min-height:48px; width:100%; display:flex; align-items:center; gap:12px;
+      min-height:50px; width:100%; display:flex; align-items:center; gap:12px;
       padding:8px 12px; border-radius:16px; border:1px solid transparent; background:transparent;
-      color:var(--text-primary); font-size:14.5px; font-weight:500; cursor:pointer; text-align:left;
-      transition:background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      color:var(--text-primary); font-size:14.5px; font-weight:600; cursor:pointer; text-align:left;
+      transition:background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
     }
-    .ex-menu-item:hover { background:var(--surface-subtle); border-color:var(--border-subtle); }
+    .ex-menu-item:hover { background:linear-gradient(90deg, var(--accent-soft) 0%, transparent 100%); border-color:var(--accent-border); }
     .ex-menu-item.active {
-      background:var(--accent-soft); color:var(--accent-primary); font-weight:700;
+      background:linear-gradient(90deg, var(--accent-soft-strong) 0%, var(--accent-soft) 100%);
+      color:var(--accent-primary); font-weight:700;
       border-color:var(--accent-border);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,0.08);
     }
     .ex-menu-label { flex:1; }
     .ex-badge {
-      min-width:30px; height:24px; padding:0 8px; border-radius:999px;
+      min-width:40px; height:27px; padding:0 9px; border-radius:999px;
       display:inline-flex; align-items:center; justify-content:center;
-      font-size:11.5px; font-weight:700; font-variant-numeric:tabular-nums;
+      font-size:12px; font-weight:600; font-variant-numeric:tabular-nums;
       background:var(--surface-pill); color:var(--text-secondary); border:1px solid var(--border-subtle);
     }
     .ex-menu-item.active .ex-badge, .ex-trigger-btn .ex-badge {
-      background:var(--accent-soft-strong); color:var(--accent-primary); border-color:var(--accent-border);
+      background:var(--accent-soft); color:var(--accent-primary); border-color:var(--accent-border);
     }
 
+    .ex-section-hero {
+      display:flex; align-items:flex-end; justify-content:space-between; gap:12px;
+      padding:2px 2px 6px; flex-wrap:wrap;
+    }
+    .ex-section-title {
+      margin:0; font-size:34px; font-weight:600; line-height:1.0; color:var(--text-primary);
+    }
+    .ex-section-sub {
+      margin:6px 0 0; font-size:13px; color:var(--text-secondary); line-height:1.4;
+    }
     .ex-filter-panel {
       background:var(--card-bg); border:1px solid var(--border-subtle);
-      border-radius:20px; padding:10px 12px; display:flex; flex-direction:column; gap:6px;
-      margin-bottom:8px;
+      backdrop-filter:blur(18px) saturate(140%); -webkit-backdrop-filter:blur(18px) saturate(140%);
+      border-radius:22px; padding:12px; display:flex; flex-direction:column; gap:8px;
+      margin-bottom:10px; box-shadow:0 14px 36px -18px rgba(0,0,0,0.65);
     }
-    .ex-pill-row { display:flex; gap:6px; overflow-x:auto; padding:2px 0; scrollbar-width:none; }
+    .ex-filter-divider { border-top:1px solid var(--border-subtle); padding-top:8px; }
+    .ex-pill-row { display:flex; gap:6px; overflow-x:auto; padding:1px 0; scrollbar-width:none; }
     .ex-pill-row::-webkit-scrollbar { display:none; }
     .ex-pill {
-      min-height:40px; padding:0 14px; border-radius:999px; border:1px solid var(--border-subtle);
+      min-height:38px; padding:0 14px; border-radius:999px; border:1px solid var(--border-subtle);
       background:var(--surface-pill); color:var(--text-secondary); font-size:12px; font-weight:600;
       cursor:pointer; white-space:nowrap; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; gap:6px;
-      transition:border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+      transition:border-color 0.16s ease, background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
     }
     .ex-pill:hover { border-color:var(--accent-border); color:var(--text-primary); }
     .ex-pill.active {
       background:var(--accent-soft-strong); color:var(--accent-primary);
       border-color:var(--accent-border); font-weight:700;
+      box-shadow:0 0 18px -8px var(--accent-glow);
     }
     .ex-pill.rumour.active {
       background:rgba(245,186,59,0.2); color:#F5BA3B; border-color:#F5BA3B99;
     }
-    .ex-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(305px, 1fr)); gap:13px; padding:8px 0 18px; }
+    .ex-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(310px, 1fr)); gap:14px; padding:8px 0 18px; }
     .ex-card {
       background:var(--card-bg); border:1px solid var(--border-subtle);
-      border-radius:20px; padding:12px; display:flex; gap:12px;
-      cursor:pointer; transition:border-color 0.18s ease, transform 0.2s ease, box-shadow 0.2s ease;
+      backdrop-filter:blur(18px) saturate(140%); -webkit-backdrop-filter:blur(18px) saturate(140%);
+      border-radius:22px; padding:12px; display:flex; flex-direction:column; gap:11px;
+      cursor:pointer; box-shadow:0 14px 36px -18px rgba(0,0,0,0.72);
+      transition:border-color 0.22s ease, transform 0.24s cubic-bezier(0.22,1,0.36,1), box-shadow 0.24s ease;
     }
-    .ex-card:hover { border-color:var(--accent-border); transform:translateY(-2px); box-shadow:0 14px 32px -18px rgba(0,0,0,0.65); }
+    .ex-card:hover { border-color:var(--accent-border); transform:translateY(-2px); box-shadow:0 18px 40px -16px rgba(0,0,0,0.82); }
     .ex-card.rumour { border-color:rgba(245,186,59,0.48); }
-    .ex-poster-wrap { position:relative; width:88px; aspect-ratio:0.68; border-radius:14px; overflow:hidden; background:var(--elevated-surface); flex-shrink:0; }
+    .ex-banner-media {
+      position:relative; width:100%; height:154px; border-radius:18px; overflow:hidden;
+      background:linear-gradient(135deg, #1b1e2e 0%, #0b0d14 100%);
+    }
+    .ex-banner-media.wide { height:166px; }
+    .ex-banner-img {
+      width:100%; height:100%; object-fit:cover; display:block;
+      transition:transform 0.4s cubic-bezier(0.22,1,0.36,1);
+    }
+    .ex-card:hover .ex-banner-img { transform:scale(1.03); }
+    .ex-banner-scrim {
+      position:absolute; inset:0; pointer-events:none;
+      background:linear-gradient(180deg, rgba(6,8,14,0.22) 0%, rgba(6,8,14,0.30) 44%, rgba(6,8,14,0.90) 100%);
+    }
+    .ex-banner-top {
+      position:absolute; top:10px; left:10px; right:10px; z-index:2;
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+    }
+    .ex-banner-trailer-btn {
+      min-height:34px; padding:0 12px; border-radius:999px;
+      background:rgba(8,10,16,0.68); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+      border:1px solid rgba(227,196,107,0.48); color:#F7E5AE;
+      font-size:11.5px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; gap:5px;
+      transition:background 0.18s ease, border-color 0.18s ease;
+    }
+    .ex-banner-trailer-btn:hover { background:rgba(227,196,107,0.24); border-color:#F7E5AE; }
+    .ex-banner-title {
+      position:absolute; left:14px; right:14px; bottom:11px; z-index:2; margin:0;
+      font-size:23px; font-weight:600; line-height:1.15; color:#FFFFFF;
+      text-shadow:0 2px 12px rgba(0,0,0,0.82);
+      display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;
+    }
+    .ex-banner-footer {
+      display:flex; align-items:center; justify-content:space-between; gap:10px; padding:0 2px;
+    }
+    .ex-poster-wrap { position:relative; width:74px; aspect-ratio:0.70; border-radius:14px; overflow:hidden; background:var(--elevated-surface); flex-shrink:0; }
     .ex-poster { width:100%; height:100%; object-fit:cover; display:block; }
     .ex-score-chip {
-      position:absolute; bottom:6px; left:6px; padding:2px 7px; border-radius:999px;
-      font-size:10.5px; font-weight:700; font-variant-numeric:tabular-nums;
-      background:rgba(8,10,16,0.82); color:#F7E5AE; border:1px solid rgba(227,196,107,0.42);
-      backdrop-filter:blur(8px);
-    }
-    .ex-trailer-tag {
-      position:absolute; top:6px; right:6px; padding:2px 6px; border-radius:999px;
-      font-size:9.5px; font-weight:700; background:rgba(8,10,16,0.82); color:#FFFFFF;
-      border:1px solid rgba(255,255,255,0.22);
+      padding:3px 9px; border-radius:999px;
+      font-size:11px; font-weight:700; font-variant-numeric:tabular-nums;
+      background:rgba(8,10,16,0.74); backdrop-filter:blur(8px); color:#F7E5AE;
+      border:1px solid rgba(227,196,107,0.42); display:inline-flex; align-items:center; gap:4px;
     }
     .ex-news-card {
       background:var(--card-bg); border:1px solid var(--border-subtle);
-      border-radius:20px; overflow:hidden; display:flex; flex-direction:column;
+      backdrop-filter:blur(18px) saturate(140%); -webkit-backdrop-filter:blur(18px) saturate(140%);
+      border-radius:22px; overflow:hidden; display:flex; flex-direction:column;
+      box-shadow:0 14px 36px -18px rgba(0,0,0,0.72);
+      transition:border-color 0.22s ease;
     }
+    .ex-news-card:hover { border-color:var(--accent-border); }
     .ex-news-card.rumour { border-color:rgba(245,186,59,0.48); }
 
     .ex-pager-footer {
@@ -1733,10 +1789,6 @@ export function renderExploreHeaderHtml(exState, catalogCount = 0) {
   const activeCount = counts[activeObj.id] || 0;
   const activeMeta = exState.sectionMeta?.[activeObj.id];
   const activeBadgeLabel = activeMeta?.hasNextPage && activeCount >= 50 ? `${activeCount}+` : `${activeCount}`;
-  const updatedStr =
-    exState.activeSection !== 'catalog' && exState.lastUpdatedMs
-      ? `Updated ${new Date(exState.lastUpdatedMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-      : 'Live Discovery Feeds';
 
   const menuHtml = exState.menuOpen
     ? `<nav class="ex-menu-panel" aria-label="Explore Categories" data-testid="explore-nav-menu-panel">
@@ -1752,7 +1804,7 @@ export function renderExploreHeaderHtml(exState, catalogCount = 0) {
               <div class="ex-thread-branch" aria-hidden="true"></div>
               <div class="ex-thread-dot" aria-hidden="true"></div>
               <button type="button" class="ex-menu-item ${active ? 'active' : ''}" data-ex-section="${s.id}" data-testid="explore-menu-item-${s.id}">
-                <span class="ex-trigger-icon" style="width:34px;height:34px;border-radius:11px;">${sectionIconSvg(s.id)}</span>
+                <span class="ex-trigger-icon" style="width:36px;height:36px;border-radius:12px;">${sectionIconSvg(s.id)}</span>
                 <span class="ex-menu-label">${esc(s.label)}</span>
                 <span class="ex-badge">${esc(cLabel)}</span>
               </button>
@@ -1764,25 +1816,17 @@ export function renderExploreHeaderHtml(exState, catalogCount = 0) {
 
   return `
     <div class="ex-trigger-wrap" id="ex-dropdown-wrap">
-      <div class="ex-trigger-row">
-        <button type="button" class="ex-trigger-btn ${exState.menuOpen ? 'open' : ''}" id="btn-explore-menu-toggle" aria-expanded="${Boolean(exState.menuOpen)}">
-          <span class="ex-trigger-icon">${sectionIconSvg(activeObj.id)}</span>
-          <div style="flex:1;min-width:0;">
-            <div style="font-size:10px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-muted);">EXPLORE</div>
-            <div style="font-size:15.5px;font-weight:700;line-height:1.25;color:var(--accent-primary);">${esc(activeObj.label)}</div>
-            <div style="font-size:10.5px;color:var(--text-muted);margin-top:1px;">${esc(updatedStr)}</div>
-          </div>
+      <button type="button" class="ex-trigger-btn ${exState.menuOpen ? 'open' : ''}" id="btn-explore-menu-toggle" aria-expanded="${Boolean(exState.menuOpen)}">
+        <span class="ex-trigger-icon">${sectionIconSvg(activeObj.id)}</span>
+        <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;">
+          <div style="font-size:10px;font-weight:700;letter-spacing:0.2em;text-transform:uppercase;color:var(--text-muted);line-height:1.25;">EXPLORE</div>
+          <div style="font-size:16px;font-weight:700;line-height:1.25;color:var(--accent-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(activeObj.label)}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;padding-right:4px;flex-shrink:0;">
           ${activeCount > 0 ? `<span class="ex-badge">${esc(activeBadgeLabel)}</span>` : ''}
-          <svg class="ex-chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="6 9 12 15 18 9"/></svg>
-        </button>
-        ${
-          exState.activeSection !== 'catalog'
-            ? `<button type="button" class="ex-refresh-btn" id="btn-explore-refresh" title="Refresh Explore Data" ${exState.loading ? 'disabled' : ''}>
-                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
-              </button>`
-            : ''
-        }
-      </div>
+          <svg class="ex-chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+      </button>
       ${menuHtml}
     </div>
   `;
@@ -1796,38 +1840,58 @@ function sortEntries(entries, mode) {
   return arr.sort((a, b) => (a.releaseSortKey || 99999999) - (b.releaseSortKey || 99999999));
 }
 
-function renderAnimeCardHtml(entry, exState) {
+function renderSectionRefreshButtonHtml(exState) {
+  return `
+    <button type="button" class="ex-refresh-pill" id="btn-explore-refresh" title="Refresh live data" ${exState.loading ? 'disabled' : ''}>
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+      <span>${exState.loading ? 'Syncing…' : 'Refresh'}</span>
+    </button>
+  `;
+}
+
+function renderAnimeCardHtml(entry, exState, { wide = false } = {}) {
   const isBm = exState.bookmarkAnimeIds.has(entry.id);
   const isFl = exState.followAlertIds.has(entry.id);
-  const meta = [
-    String(entry.format || 'TV').replace(/_/g, ' '),
+  const artwork = isSafeExternalUrl(entry.bannerImage) ? entry.bannerImage : entry.coverImage;
+  const metaParts = [
     entry.studio,
+    String(entry.format || 'TV').replace(/_/g, ' '),
     entry.episodes ? `${entry.episodes} ep` : entry.duration ? `${entry.duration}m` : null
-  ]
-    .filter(Boolean)
-    .join(' • ');
+  ].filter(Boolean);
+  const meta = metaParts.join(' • ');
   const scoreOutOfTen = entry.averageScore ? (entry.averageScore / 10).toFixed(1) : null;
   const hasTrailer = Boolean(entry.trailer?.id);
 
   return `
     <article class="ex-card" data-ex-open-detail="${entry.id}">
-      <div class="ex-poster-wrap">
-        ${entry.coverImage ? `<img class="ex-poster" src="${esc(entry.coverImage)}" alt="${esc(entry.title)}" loading="lazy" />` : ''}
-        ${scoreOutOfTen ? `<span class="ex-score-chip">★ ${scoreOutOfTen}</span>` : ''}
-        ${hasTrailer ? `<span class="ex-trailer-tag">▶ Trailer</span>` : ''}
-      </div>
-      <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;">
-        <div style="font-size:15px;font-weight:700;color:var(--text-primary);line-height:1.28;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(entry.title)}</div>
-        <div style="font-size:11.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(meta)}</div>
-        <div style="display:flex;flex-wrap:wrap;gap:5px;">
-          ${renderStatusPill(entry.releaseDateLabel || 'Date TBA', entry.releaseDateLabel === 'Date TBA' ? 'muted' : 'gold')}
-          ${entry.isConfirmedSequel ? renderStatusPill('Confirmed Sequel', 'green') : ''}
-          ${entry.status === 'RELEASING' ? renderStatusPill('Airing', 'green') : ''}
+      <div class="ex-banner-media ${wide ? 'wide' : ''}">
+        ${artwork ? `<img class="ex-banner-img" src="${esc(artwork)}" alt="${esc(entry.title)}" loading="lazy" />` : ''}
+        <div class="ex-banner-scrim"></div>
+        <div class="ex-banner-top">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${scoreOutOfTen ? `<span class="ex-score-chip">★ ${scoreOutOfTen}</span>` : ''}
+            ${entry.isConfirmedSequel ? renderStatusPill('Sequel', 'green') : ''}
+            ${entry.status === 'RELEASING' ? renderStatusPill('Airing', 'green') : ''}
+          </div>
+          ${
+            hasTrailer
+              ? `<button type="button" class="ex-banner-trailer-btn" data-ex-play-card-trailer="${entry.id}">▶ Trailer</button>`
+              : ''
+          }
         </div>
-        ${entry.confirmedAudioLanguages?.length ? `<div style="font-size:11px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Audio: ${esc(entry.confirmedAudioLanguages.join(', '))}</div>` : ''}
-        <div style="display:flex;align-items:center;gap:6px;margin-top:auto;padding-top:2px;">
-          <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:36px;padding:0 11px;font-size:11px;">${isBm ? '★ Saved' : '☆ Save'}</button>
-          <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${entry.id}" style="min-height:36px;padding:0 11px;font-size:11px;">${isFl ? '🔔 Alerts On' : '🔕 Notify'}</button>
+        <h4 class="serif-heading ex-banner-title">${esc(entry.title)}</h4>
+      </div>
+      <div class="ex-banner-footer">
+        <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:5px;">
+          ${meta ? `<div style="font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(meta)}</div>` : ''}
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            ${renderStatusPill(entry.releaseDateLabel || 'Date TBA', entry.releaseDateLabel === 'Date TBA' ? 'muted' : 'gold')}
+            ${entry.confirmedAudioLanguages?.length ? `<span style="font-size:11px;color:var(--text-muted);">${esc(entry.confirmedAudioLanguages.slice(0, 2).join(', '))}</span>` : ''}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:36px;padding:0 12px;font-size:11.5px;">${isBm ? 'Saved' : 'Save'}</button>
+          <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${entry.id}" style="min-height:36px;padding:0 12px;font-size:11.5px;">${isFl ? '✓ Notify' : '🔔 Notify'}</button>
         </div>
       </div>
     </article>
@@ -1854,13 +1918,23 @@ function renderNewsBodyHtml(exState) {
   });
 
   return `
+    <div class="ex-section-hero">
+      <div>
+        <h2 class="serif-heading ex-section-title">News</h2>
+        <p class="ex-section-sub">Official Anime News Network &amp; global dub dispatches.</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="ex-badge">${filtered.length}</span>
+        ${renderSectionRefreshButtonHtml(exState)}
+      </div>
+    </div>
     <div class="app-search-bar" style="margin-bottom:8px;">
       <input id="inp-explore-search" placeholder="Search anime news &amp; announcements..." value="${esc(exState.searchQuery)}" />
     </div>
-    <div class="ex-pill-row">
+    <div class="ex-pill-row" style="margin-bottom:6px;">
       ${filters.map((f) => `<button type="button" class="ex-pill ${f === 'Rumoured' ? 'rumour' : ''} ${exState.newsFilter === f ? 'active' : ''}" data-ex-news-filter="${f}">${f}</button>`).join('')}
     </div>
-    ${exState.newsSourceNote ? `<div style="margin-top:8px;padding:10px 12px;border-radius:12px;font-size:12px;background:var(--accent-soft);color:var(--accent-primary);border:1px solid var(--accent-border);">${esc(exState.newsSourceNote)}</div>` : ''}
+    ${exState.newsSourceNote ? `<div style="margin-top:8px;padding:10px 12px;border-radius:14px;font-size:12px;background:var(--accent-soft);color:var(--accent-primary);border:1px solid var(--accent-border);">${esc(exState.newsSourceNote)}</div>` : ''}
     ${
       exState.loading && !exState.news.length
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">Loading live Anime News Network headlines...</div>`
@@ -1872,20 +1946,20 @@ function renderNewsBodyHtml(exState) {
                 const isBm = exState.bookmarkNewsIds.has(String(a.id));
                 const safeLink = isSafeExternalUrl(a.sourceUrl) ? a.sourceUrl : '';
                 return `<article class="ex-news-card ${a.isRumoured ? 'rumour' : ''}">
-                  ${isSafeExternalUrl(a.coverImage) ? `<img src="${esc(a.coverImage)}" alt="${esc(a.headline)}" style="width:100%;height:155px;object-fit:cover;" loading="lazy" />` : ''}
-                  <div style="padding:14px;display:flex;flex-direction:column;gap:8px;flex:1;">
+                  ${isSafeExternalUrl(a.coverImage) ? `<img src="${esc(a.coverImage)}" alt="${esc(a.headline)}" style="width:100%;height:152px;object-fit:cover;" loading="lazy" />` : ''}
+                  <div style="padding:16px;display:flex;flex-direction:column;gap:9px;flex:1;">
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         ${renderStatusPill(a.isRumoured ? 'Rumoured • Unconfirmed' : a.categoryTag || 'News', a.isRumoured ? 'amber' : 'gold')}
                         <span style="font-size:11px;color:var(--text-muted);">${esc(a.publishedAtLabel)}</span>
                       </div>
-                      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-news="${esc(a.id)}" style="min-height:36px;padding:0 11px;font-size:11px;">${isBm ? '★' : '☆'}</button>
+                      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-news="${esc(a.id)}" style="min-height:34px;padding:0 11px;font-size:11px;">${isBm ? '★' : '☆'}</button>
                     </div>
-                    <h3 style="margin:0;font-size:15px;font-weight:600;color:var(--text-primary);line-height:1.35;">${esc(a.headline)}</h3>
-                    ${a.summary ? `<p style="margin:0;font-size:13px;color:var(--text-secondary);line-height:1.45;">${esc(a.summary)}</p>` : ''}
+                    <h3 class="serif-heading" style="margin:0;font-size:22px;font-weight:600;color:var(--text-primary);line-height:1.24;">${esc(a.headline)}</h3>
+                    ${a.summary ? `<p style="margin:0;font-size:13px;color:var(--text-secondary);line-height:1.5;">${esc(a.summary)}</p>` : ''}
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:6px;">
-                      <span style="font-size:11px;color:var(--text-muted);">Source: ${esc(a.sourceName)}</span>
-                      ${safeLink ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" class="ex-pill active" style="display:inline-flex;align-items:center;text-decoration:none;min-height:36px;font-size:11.5px;">Read More ↗</a>` : ''}
+                      <span style="font-size:11px;color:var(--text-muted);">${esc(a.sourceName)}</span>
+                      ${safeLink ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;font-weight:600;color:var(--accent-primary);text-decoration:none;">Read full dispatch ↗</a>` : ''}
                     </div>
                   </div>
                 </article>`;
@@ -1896,7 +1970,7 @@ function renderNewsBodyHtml(exState) {
   `;
 }
 
-function renderListSectionBodyHtml(exState, sectionId, title, entries) {
+function renderListSectionBodyHtml(exState, sectionId, title, entries, subtitleText = '') {
   const meta = exState.sectionMeta?.[sectionId] || createEmptySectionMeta();
   const isLoadingFirst = (meta.loading || exState.loading || (sectionId === 'seasonal' && exState.seasonalLoading)) && !(entries || []).length;
   const q = exState.searchQuery.trim().toLowerCase();
@@ -1904,12 +1978,23 @@ function renderListSectionBodyHtml(exState, sectionId, title, entries) {
   const displayed = sortEntries(baseList, exState.sortMode);
 
   const countBadge = meta.totalCount > displayed.length
-    ? `${displayed.length} OF ${meta.totalCount} TITLES`
+    ? `${displayed.length} / ${meta.totalCount}`
     : meta.hasNextPage
-    ? `${displayed.length}+ TITLES`
-    : `${displayed.length} TITLES`;
+    ? `${displayed.length}+`
+    : `${displayed.length}`;
 
   return `
+    <div class="ex-section-hero">
+      <div style="min-width:0;flex:1;">
+        <h2 class="serif-heading ex-section-title">${esc(title)}</h2>
+        ${subtitleText ? `<p class="ex-section-sub">${esc(subtitleText)}</p>` : ''}
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="ex-badge" title="Loaded titles">${esc(countBadge)}</span>
+        ${renderSectionRefreshButtonHtml(exState)}
+      </div>
+    </div>
+
     <div class="app-search-bar" style="margin-bottom:8px;">
       <input id="inp-explore-search" placeholder="Search ${esc(title.toLowerCase())} across AniList..." value="${esc(exState.searchQuery)}" />
     </div>
@@ -1917,10 +2002,10 @@ function renderListSectionBodyHtml(exState, sectionId, title, entries) {
       ${
         sectionId === 'seasonal'
           ? `<div class="ex-pill-row">
-              ${SEASON_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.season === s.id ? 'active' : ''}" data-ex-season="${s.id}">${s.label}</button>`).join('')}
+              ${SEASON_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.seasonYear === y ? 'active' : ''}" data-ex-season-year="${y}">${y}</button>`).join('')}
             </div>
             <div class="ex-pill-row">
-              ${SEASON_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.seasonYear === y ? 'active' : ''}" data-ex-season-year="${y}">${y}</button>`).join('')}
+              ${SEASON_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.season === s.id ? 'active' : ''}" data-ex-season="${s.id}">${s.label}</button>`).join('')}
             </div>`
           : ''
       }
@@ -1933,32 +2018,27 @@ function renderListSectionBodyHtml(exState, sectionId, title, entries) {
       }
       ${
         sectionId === 'seasonal' || sectionId === 'upcoming'
-          ? `<div class="ex-pill-row">
+          ? `<div class="ex-pill-row ${sectionId === 'seasonal' ? 'ex-filter-divider' : ''}">
               ${FORMAT_FILTER_OPTIONS.map((f) => `<button type="button" class="ex-pill ${exState.formatFilter === f.id ? 'active' : ''}" data-ex-format-filter="${f.id}">${esc(f.label)}</button>`).join('')}
             </div>`
           : ''
       }
-      <div class="ex-pill-row">
+      <div class="ex-pill-row ${sectionId !== 'sequels' ? 'ex-filter-divider' : ''}">
         ${EXPLORE_SORT_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.sortMode === s.id ? 'active' : ''}" data-ex-sort="${s.id}">Sort: ${esc(s.label)}</button>`).join('')}
       </div>
     </div>
 
-    <div class="section-header-row" style="margin-top:8px;">
-      <h2 class="serif-heading" style="font-size:25px;">${esc(title)}</h2>
-      <span class="micro-label" style="color:var(--accent-primary);font-variant-numeric:tabular-nums;">${esc(countBadge)}</span>
-    </div>
-
     ${
       meta.error && !displayed.length
-        ? `<div style="padding:36px 16px;text-align:center;color:var(--text-secondary);">
+        ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">
             <div style="margin-bottom:10px;">${esc(meta.error)}</div>
             <button type="button" class="ex-load-more-btn" id="btn-explore-retry-section" data-ex-retry-section="${sectionId}">Retry</button>
           </div>`
         : isLoadingFirst
         ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">Loading live catalogue from AniList...</div>`
         : !displayed.length
-        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">No matching titles found for these filters.</div>`
-        : `<div class="ex-grid">${displayed.map((item) => renderAnimeCardHtml(item, exState)).join('')}</div>`
+        ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">No matching titles found for these filters.</div>`
+        : `<div class="ex-grid">${displayed.map((item) => renderAnimeCardHtml(item, exState, { wide: sectionId === 'movies' })).join('')}</div>`
     }
 
     <div class="ex-pager-footer" id="ex-load-more-sentinel" data-ex-section-sentinel="${sectionId}">
@@ -1991,11 +2071,11 @@ function renderDubExplorerBodyHtml(exState) {
 
   const renderCard = (d) => {
     const safeUrl = isSafeExternalUrl(d.sourceUrl) ? d.sourceUrl : '';
-    return `<article class="ex-card ${d.isRumoured ? 'rumour' : ''}" ${d.animeId ? `data-ex-open-detail="${d.animeId}"` : ''}>
-      ${d.coverImage ? `<div class="ex-poster-wrap" style="width:74px;"><img class="ex-poster" src="${esc(d.coverImage)}" alt="${esc(d.title)}" loading="lazy" /></div>` : ''}
+    return `<article class="ex-card ${d.isRumoured ? 'rumour' : ''}" style="flex-direction:row;gap:12px;" ${d.animeId ? `data-ex-open-detail="${d.animeId}"` : ''}>
+      ${d.coverImage ? `<div class="ex-poster-wrap"><img class="ex-poster" src="${esc(d.coverImage)}" alt="${esc(d.title)}" loading="lazy" /></div>` : ''}
       <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;">
-        <div style="font-size:14px;font-weight:600;color:var(--text-primary);line-height:1.3;">${esc(d.title)}</div>
-        <div style="font-size:11px;color:var(--text-secondary);">${esc([String(d.format || 'TV').replace(/_/g, ' '), ...(d.genres || []).slice(0, 2)].join(' • '))}</div>
+        <div class="serif-heading" style="font-size:19px;font-weight:600;color:var(--text-primary);line-height:1.2;">${esc(d.title)}</div>
+        <div style="font-size:11.5px;color:var(--text-secondary);">${esc([String(d.format || 'TV').replace(/_/g, ' '), ...(d.genres || []).slice(0, 2)].join(' • '))}</div>
         <div style="display:flex;flex-wrap:wrap;gap:5px;">
           ${renderStatusPill(`${d.languageLabel} Dub/Audio`, 'gold')}
           ${renderStatusPill(d.releaseStatus.replace('_', ' '), statusToneForDub(d.releaseStatus))}
@@ -2010,6 +2090,16 @@ function renderDubExplorerBodyHtml(exState) {
   };
 
   return `
+    <div class="ex-section-hero">
+      <div>
+        <h2 class="serif-heading ex-section-title">Dub Explorer</h2>
+        <p class="ex-section-sub">Verified audio tracks &amp; dub announcements across Hindi, English &amp; regional languages.</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="ex-badge">${verified.length + rumoured.length}</span>
+        ${renderSectionRefreshButtonHtml(exState)}
+      </div>
+    </div>
     <div class="app-search-bar" style="margin-bottom:8px;">
       <input id="inp-explore-dub-search" placeholder="Filter dub database by title or language..." value="${esc(exState.dubSearch)}" />
     </div>
@@ -2020,22 +2110,22 @@ function renderDubExplorerBodyHtml(exState) {
       </div>
       ${
         exState.dubLang === 'other'
-          ? `<div class="micro-label" style="color:var(--text-muted);margin-top:4px;">OTHER MYDUBLIST LANGUAGE</div>
+          ? `<div class="micro-label ex-filter-divider" style="color:var(--text-muted);">OTHER MYDUBLIST LANGUAGE</div>
              <div class="ex-pill-row">
                ${MYDUBLIST_OTHER_LANGS.map((l) => `<button type="button" class="ex-pill ${exState.dubOtherLang === l.id ? 'active' : ''}" data-ex-dub-other="${l.id}">${esc(l.label)}</button>`).join('')}
              </div>`
           : ''
       }
-      <div class="micro-label" style="color:var(--text-muted);margin-top:4px;">RELEASE STATUS</div>
+      <div class="micro-label ex-filter-divider" style="color:var(--text-muted);">RELEASE STATUS</div>
       <div class="ex-pill-row">
         ${DUB_STATUSES.map((s) => `<button type="button" class="ex-pill ${s.id === 'rumoured' ? 'rumour' : ''} ${exState.dubStatus === s.id ? 'active' : ''}" data-ex-dub-status="${s.id}">${esc(s.label)}</button>`).join('')}
       </div>
-      <div class="micro-label" style="color:var(--text-muted);margin-top:4px;">YEAR</div>
+      <div class="micro-label ex-filter-divider" style="color:var(--text-muted);">YEAR</div>
       <div class="ex-pill-row">
         ${DUB_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.dubYear === y.id ? 'active' : ''}" data-ex-dub-year="${y.id}">${esc(y.label)}</button>`).join('')}
       </div>
     </div>
-    <div style="margin:6px 0 4px;padding:8px 11px;border-radius:12px;font-size:11px;color:var(--text-secondary);background:var(--surface-subtle);border:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+    <div style="margin:6px 0 4px;padding:8px 11px;border-radius:14px;font-size:11px;color:var(--text-secondary);background:var(--surface-subtle);border:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
       <span>Dub data © <a href="${MYDUBLIST_HOME}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:none;font-weight:600;">MyDubList</a> (CC BY 4.0)${exState.dubLang === 'hindi' && exState.myDubListCounts.hindi ? ` • ${exState.myDubListCounts.hindi} total Hindi entries` : exState.dubLang === 'english' && exState.myDubListCounts.english ? ` • ${exState.myDubListCounts.english} total English entries` : ''}</span>
       <a href="${MYDUBLIST_ISSUES}" target="_blank" rel="noopener noreferrer" style="color:var(--text-muted);text-decoration:underline;">Report inaccurate dub</a>
     </div>
@@ -2286,16 +2376,16 @@ export function renderExploreSectionBodyHtml(exState, { getCommunityRatingSummar
   if (exState.activeSection === 'news') return renderNewsBodyHtml(exState) + modal;
   if (exState.activeSection === 'seasonal') {
     const sLabel = exState.season.charAt(0) + exState.season.slice(1).toLowerCase();
-    return renderListSectionBodyHtml(exState, 'seasonal', `${sLabel} ${exState.seasonYear} Schedule`, exState.seasonal) + modal;
+    return renderListSectionBodyHtml(exState, 'seasonal', 'Seasonal', exState.seasonal, `${sLabel} ${exState.seasonYear} simulcast lineups & episode tracking.`) + modal;
   }
   if (exState.activeSection === 'upcoming') {
-    return renderListSectionBodyHtml(exState, 'upcoming', 'Upcoming Anime', exState.upcoming) + modal;
+    return renderListSectionBodyHtml(exState, 'upcoming', 'Upcoming', exState.upcoming, 'Anticipated premieres with trailer previews & release alerts.') + modal;
   }
   if (exState.activeSection === 'sequels') {
-    return renderListSectionBodyHtml(exState, 'sequels', 'Confirmed Sequels', exState.sequels) + modal;
+    return renderListSectionBodyHtml(exState, 'sequels', 'Sequels', exState.sequels, 'Confirmed continuations & returning seasons from AniList.') + modal;
   }
   if (exState.activeSection === 'movies') {
-    return renderListSectionBodyHtml(exState, 'movies', 'Anime Movies', exState.movies) + modal;
+    return renderListSectionBodyHtml(exState, 'movies', 'Movies', exState.movies, 'Theatrical anime features — filter by release window or year.') + modal;
   }
   if (exState.activeSection === 'dub_explorer') {
     return renderDubExplorerBodyHtml(exState) + modal;
@@ -2628,11 +2718,16 @@ export function bindExploreSectionEvents(
     };
   });
 
-  const openDetailEntry = async (id) => {
+  const openDetailEntry = async (id, { autoPlayTrailer = false } = {}) => {
     const pool = [...exState.seasonal, ...exState.upcoming, ...exState.sequels, ...exState.movies];
     const localHit = pool.find((item) => item.id === id) || entryDetailCache.get(id) || null;
     exState.detailSynopsisExpanded = false;
-    exState.detailTrailerState = { id: localHit?.trailer?.id || null, playing: false, unavailable: false };
+    const localVid = localHit?.trailer?.id || null;
+    exState.detailTrailerState = {
+      id: localVid,
+      playing: Boolean(autoPlayTrailer && localVid && !exploreTrailerErrorIds.has(localVid)),
+      unavailable: Boolean(localVid && exploreTrailerErrorIds.has(localVid))
+    };
     if (localHit) {
       exState.selectedEntry = localHit;
       onRender();
@@ -2640,13 +2735,26 @@ export function bindExploreSectionEvents(
     }
     const fetched = await fetchExploreEntryById(id);
     if (fetched) {
-      exState.detailTrailerState = { id: fetched.trailer?.id || null, playing: false, unavailable: false };
+      const fetchedVid = fetched.trailer?.id || null;
+      exState.detailTrailerState = {
+        id: fetchedVid,
+        playing: Boolean(autoPlayTrailer && fetchedVid && !exploreTrailerErrorIds.has(fetchedVid)),
+        unavailable: Boolean(fetchedVid && exploreTrailerErrorIds.has(fetchedVid))
+      };
       exState.selectedEntry = fetched;
       onRender();
     } else if (typeof onOpenAnimeDetail === 'function') {
       onOpenAnimeDetail(id);
     }
   };
+
+  document.querySelectorAll('[data-ex-play-card-trailer]').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const id = Number(btn.getAttribute('data-ex-play-card-trailer'));
+      if (id) openDetailEntry(id, { autoPlayTrailer: true });
+    };
+  });
 
   document.querySelectorAll('[data-ex-open-detail]').forEach((card) => {
     card.onclick = () => {
