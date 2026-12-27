@@ -741,8 +741,30 @@ data class AnimeRichDetail(
     val seasons: List<AnimeSeasonEntry> = emptyList(),
     val moviesAndOvas: List<AnimeMovieOvaEntry> = emptyList(),
     val franchiseId: Int = animeId,
-    val rawMainSeasonNodeCount: Int = seasons.size
-)
+    val rawMainSeasonNodeCount: Int = seasons.size,
+    val trailerId: String? = null,
+    val trailerSite: String? = null,
+    val trailerThumbnail: String? = null
+) {
+    val validYouTubeTrailerId: String?
+        get() {
+            val site = trailerSite?.trim()?.lowercase().orEmpty()
+            val id = trailerId?.trim().orEmpty()
+            return if (site == "youtube" && DailyAnimeFormatters.isValidYouTubeId(id)) id else null
+        }
+
+    val resolvedTrailerThumbnailUrl: String?
+        get() {
+            val id = validYouTubeTrailerId ?: return null
+            val raw = trailerThumbnail?.trim().orEmpty()
+            val httpsThumb = when {
+                raw.startsWith("https://", ignoreCase = true) -> raw
+                raw.startsWith("http://", ignoreCase = true) -> "https://" + raw.removePrefix("http://")
+                else -> ""
+            }
+            return httpsThumb.ifBlank { "https://i.ytimg.com/vi/$id/hqdefault.jpg" }
+        }
+}
 
 enum class ThemeModePreference(val label: String) {
     SYSTEM("System"),

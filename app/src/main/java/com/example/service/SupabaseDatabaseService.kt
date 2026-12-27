@@ -95,12 +95,123 @@ class SupabaseDatabaseService {
 
     // Session-level catalog hash cache prevents re-uploading identical metadata on rapid +1 episode clicks
     private val syncedCatalogHashes = ConcurrentHashMap<Int, Int>()
+    private val cachedWatchlistWatermarks = ConcurrentHashMap<String, String>()
+    private val cachedCollectionsWatermarks = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var cachedCommunityFeedWatermark: String? = null
     @Volatile
     private var supportsUserSeasonColumn = true
     @Volatile
     private var supportsPrevEpColumn = true
     @Volatile
     private var supportsFranchiseColumns = true
+
+    fun invalidateCloudWatermarks(userId: String? = null) {
+        if (userId.isNullOrBlank()) {
+            cachedWatchlistWatermarks.clear()
+            cachedCollectionsWatermarks.clear()
+        } else {
+            cachedWatchlistWatermarks.remove(userId)
+            cachedCollectionsWatermarks.remove(userId)
+        }
+    }
+
+    fun invalidateCommunityFeedWatermark() {
+        cachedCommunityFeedWatermark = null
+    }
+
+    private fun buildUserAnimeSig(arr: JSONArray): String {
+        val sb = StringBuilder(arr.length() * 24)
+        for (i in 0 until arr.length()) {
+            val row = arr.optJSONObject(i) ?: continue
+            val aid = row.optInt("anime_id", 0)
+            val updated = row.optString("updated_at", "")
+            if (i > 0) sb.append(',')
+            sb.append(aid).append(':').append(updated)
+        }
+        return sb.toString()
+    }
+
+    private fun buildCollectionsSig(arr: JSONArray): String {
+        val sb = StringBuilder(arr.length() * 28)
+        for (i in 0 until arr.length()) {
+            val row = arr.optJSONObject(i) ?: continue
+            if (i > 0) sb.append(',')
+            sb.append(row.optString("id", "")).append(':').append(row.optString("updated_at", ""))
+        }
+        return sb.toString()
+    }
+
+    private fun buildCommunityNotesSig(arr: JSONArray): String {
+        val sb = StringBuilder(arr.length() * 28)
+        for (i in 0 until arr.length()) {
+            val row = arr.optJSONObject(i) ?: continue
+            if (i > 0) sb.append('|')
+            sb.append(row.optString("id", "")).append(':').append(row.optString("updated_at", ""))
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Ultra-lightweight (~1 KB) watermark probe for background syncs so Android skips
+     * re-downloading full watchlist/anime/profile joins when nothing changed in Supabase.
+     */
+    suspend fun isUserCloudUnchanged(session: AuthSession, targetUserId: String = session.userId): Boolean = withContext(Dispatchers.IO) {
+        if (!AppConfig.isSupabaseConfigured) return@withContext false
+        val expectedWatchlist = cachedWatchlistWatermarks[targetUserId] ?: return@withContext false
+        val expectedCols = cachedCollectionsWatermarks[targetUserId] ?: return@withContext false
+        runCatching {
+            val encodedUid = URLEncoder.encode(targetUserId, "UTF-8")
+            val uaReq = requestBuilder(
+                "/rest/v1/user_anime?user_id=eq.$encodedUid&select=anime_id,updated_at&order=updated_at.desc",
+                session.accessToken
+            ).get().build()
+            val htReq = requestBuilder(
+                "/rest/v1/home_tracking?user_id=eq.$encodedUid&select=anime_id",
+                session.accessToken
+            ).get().build()
+            val colReq = requestBuilder(
+                "/rest/v1/collections?creator_id=eq.$encodedUid&select=id,updated_at&order=updated_at.desc",
+                session.accessToken
+            ).get().build()
+
+            val uaSig = client.newCall(uaReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                buildUserAnimeSig(JSONArray(resp.body?.string().orEmpty()))
+            }
+            val htSig = client.newCall(htReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                val arr = JSONArray(resp.body?.string().orEmpty())
+                val ids = ArrayList<Int>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val aid = arr.optJSONObject(i)?.optInt("anime_id", 0) ?: 0
+                    if (aid > 0) ids.add(aid)
+                }
+                ids.sort()
+                ids.joinToString(",")
+            }
+            val colSig = client.newCall(colReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                buildCollectionsSig(JSONArray(resp.body?.string().orEmpty()))
+            }
+            "$uaSig|$htSig" == expectedWatchlist && colSig == expectedCols
+        }.getOrDefault(false)
+    }
+
+    suspend fun isCommunityFeedUnchanged(session: AuthSession, limit: Int = 120): Boolean = withContext(Dispatchers.IO) {
+        if (!AppConfig.isSupabaseConfigured) return@withContext false
+        val expected = cachedCommunityFeedWatermark ?: return@withContext false
+        runCatching {
+            val req = requestBuilder(
+                "/rest/v1/community_notes?select=id,updated_at&order=updated_at.desc&limit=${limit.coerceIn(10, 200)}",
+                session.accessToken
+            ).get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                buildCommunityNotesSig(JSONArray(resp.body?.string().orEmpty())) == expected
+            }
+        }.getOrDefault(false)
+    }
 
     private fun requestBuilder(path: String, token: String): Request.Builder {
         return Request.Builder()
@@ -1651,6 +1762,10 @@ class SupabaseDatabaseService {
             if (!fetchOk) return@withContext Result.failure(Exception(parsePostgrestError(body, "Failed to fetch watchlist")))
             run {
                 val arr = JSONArray(body)
+                if (targetUserId == session.userId && homeIds != null) {
+                    val htSig = homeIds.sorted().joinToString(",")
+                    cachedWatchlistWatermarks[targetUserId] = "${buildUserAnimeSig(arr)}|$htSig"
+                }
                 val items = buildList {
                     for (i in 0 until arr.length()) {
                         val row = arr.getJSONObject(i)
@@ -1769,13 +1884,14 @@ class SupabaseDatabaseService {
         try {
             val encodedCreator = URLEncoder.encode(creatorUserId, "UTF-8")
             val req = requestBuilder(
-                "/rest/v1/collections?creator_id=eq.$encodedCreator&select=*,collection_anime(anime_id)&order=updated_at.desc",
+                "/rest/v1/collections?creator_id=eq.$encodedCreator&select=id,creator_id,name,description,visibility,updated_at,collection_anime(anime_id)&order=updated_at.desc",
                 session.accessToken
             ).get().build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) return@withContext Result.failure(Exception(parsePostgrestError(body, "Failed to load collections")))
                 val arr = JSONArray(body)
+                cachedCollectionsWatermarks[creatorUserId] = buildCollectionsSig(arr)
                 val list = buildList {
                     for (i in 0 until arr.length()) {
                         val obj = arr.getJSONObject(i)
@@ -1950,11 +2066,17 @@ class SupabaseDatabaseService {
         if (!AppConfig.isSupabaseConfigured) return@withContext Result.failure(Exception("Supabase not configured"))
         try {
             val membersReq = requestBuilder(
-                "/rest/v1/community_members?status=eq.active&select=*",
+                "/rest/v1/community_members?status=eq.active&select=user_id,role,status,joined_at",
                 session.accessToken
             ).get().build()
-            val profilesReq = requestBuilder("/rest/v1/profiles?select=*", session.accessToken).get().build()
-            val privacyReq = requestBuilder("/rest/v1/privacy_settings?select=*", session.accessToken).get().build()
+            val profilesReq = requestBuilder(
+                "/rest/v1/profiles?select=id,username,avatar_key,avatar_frame,avatar_url,bio,role,comment_decoration_id",
+                session.accessToken
+            ).get().build()
+            val privacyReq = requestBuilder(
+                "/rest/v1/privacy_settings?select=user_id,watchlist_visibility,reviews_visibility,collections_visibility,activity_visibility",
+                session.accessToken
+            ).get().build()
 
             val membersArr = client.newCall(membersReq).execute().use { resp ->
                 val b = resp.body?.string().orEmpty()
@@ -2062,6 +2184,9 @@ class SupabaseDatabaseService {
                     JSONArray(body)
                 }
             }
+            if (animeIdFilter == null && offset == 0) {
+                cachedCommunityFeedWatermark = buildCommunityNotesSig(communityNotesArr)
+            }
 
             // Backfill any missing contributor profiles so new users always see every contributor's username and avatar
             val missingUserIds = mutableSetOf<String>()
@@ -2074,7 +2199,7 @@ class SupabaseDatabaseService {
             if (missingUserIds.isNotEmpty()) {
                 runCatching {
                     val profReq = requestBuilder(
-                        "/rest/v1/profiles?id=in.(${missingUserIds.joinToString(",")})&select=*",
+                        "/rest/v1/profiles?id=in.(${missingUserIds.joinToString(",")})&select=id,username,avatar_key,avatar_frame,avatar_url,role,comment_decoration_id",
                         session.accessToken
                     ).get().build()
                     val cmReq = requestBuilder(
@@ -2134,11 +2259,18 @@ class SupabaseDatabaseService {
             // Batch-fetch independent community note likes (no N+1 queries)
             val reviewLikesCount = mutableMapOf<String, Int>()
             val likedByCurrentUser = mutableSetOf<String>()
-            runCatching {
-                val noteLikesReq = requestBuilder(
-                    "/rest/v1/community_note_likes?select=note_id,user_id&limit=1000",
-                    session.accessToken
-                ).get().build()
+            val fetchedNoteIds = buildList {
+                for (i in 0 until communityNotesArr.length()) {
+                    val nid = communityNotesArr.optJSONObject(i)?.optString("id")?.trim().orEmpty()
+                    if (nid.isNotBlank()) add(nid)
+                }
+            }.distinct()
+            if (fetchedNoteIds.isNotEmpty()) {
+                runCatching {
+                    val noteLikesReq = requestBuilder(
+                        "/rest/v1/community_note_likes?note_id=in.(${fetchedNoteIds.joinToString(",")})&select=note_id,user_id",
+                        session.accessToken
+                    ).get().build()
                 client.newCall(noteLikesReq).execute().use { likesResp ->
                     if (likesResp.isSuccessful) {
                         val likesArr = JSONArray(likesResp.body?.string().orEmpty())
@@ -2154,6 +2286,7 @@ class SupabaseDatabaseService {
                             }
                         }
                     }
+                }
                 }
             }
 

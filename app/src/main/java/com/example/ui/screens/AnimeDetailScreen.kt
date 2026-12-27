@@ -91,6 +91,7 @@ import com.example.model.StarRatingUtils
 import com.example.model.VisibilityLevel
 import com.example.model.WatchStatus
 import com.example.ui.components.AnimeDiscussionSection
+import com.example.ui.components.OfficialDetailTrailerSection
 import com.example.ui.components.formatCompactCountdown
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.AppSpacing
@@ -108,12 +109,14 @@ import com.example.ui.widgets.AppPrimaryButton
 import com.example.ui.widgets.AppProgressBar
 import com.example.ui.widgets.AppSecondaryButton
 import com.example.ui.widgets.InlineEpisodeNumberStepper
+import com.example.ui.widgets.InteractiveVtuberRatingCard
 import com.example.ui.widgets.ObsidianAmbientBackground
 import com.example.ui.widgets.RatingBadge
 import com.example.ui.widgets.RemoveFromHomeConfirmDialog
 import com.example.ui.widgets.ResilientPosterImage
 import com.example.ui.widgets.StarRatingRow
 import com.example.ui.widgets.TrackingEditorDialog
+import com.example.ui.widgets.VtuberConfettiBurstOverlay
 import com.example.ui.widgets.WatchStatusPill
 import com.example.ui.widgets.badgeColor
 import com.example.ui.widgets.formatLabel
@@ -400,6 +403,20 @@ fun AnimeDetailScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                // Official Trailer (hidden completely if no valid YouTube trailer exists)
+                val validTrailerId = richDetail?.validYouTubeTrailerId
+                if (validTrailerId != null) {
+                    item(key = "detail_official_trailer_${current.id}") {
+                        OfficialDetailTrailerSection(
+                            animeId = current.id,
+                            animeTitle = resolvedTitle,
+                            trailerId = validTrailerId,
+                            thumbnailUrl = richDetail?.resolvedTrailerThumbnailUrl,
+                            modifier = Modifier.padding(horizontal = AppSpacing.md)
+                        )
                     }
                 }
 
@@ -899,35 +916,92 @@ fun AnimeDetailScreen(
                                 }
                             }
 
-                            val myStars = StarRatingUtils.score100ToStars(current.userScore)
-                            if (myStars > 0f || !current.userNotes.isNullOrBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(20.dp),
-                                    color = colors.elevatedSurface.copy(alpha = 0.45f),
+                            val myInitialStars = remember(current.id, current.userScore) {
+                                StarRatingUtils.score100ToStars(current.userScore)
+                            }
+                            var detailStars by remember(current.id, current.userScore) {
+                                mutableStateOf(myInitialStars)
+                            }
+                            var detailNoteDraft by remember(current.id, current.userNotes) {
+                                mutableStateOf(current.userNotes.orEmpty())
+                            }
+                            var confettiTrigger by remember(current.id) { mutableStateOf(0) }
+
+                            InteractiveVtuberRatingCard(
+                                stars = detailStars,
+                                onStarsChanged = { detailStars = it },
+                                compact = false
+                            )
+
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "WRITTEN REVIEW NOTE",
+                                        style = MicroUpperLabel.copy(fontSize = 9.sp, letterSpacing = 1.6.sp),
+                                        color = colors.accentPrimary
+                                    )
+                                    Text(
+                                        text = "${detailNoteDraft.length} / 500",
+                                        style = TabularNumSmall.copy(fontSize = 10.sp),
+                                        color = if (detailNoteDraft.length > 450) colors.accentPrimary else colors.textMuted
+                                    )
+                                }
+
+                                OutlinedTextField(
+                                    value = detailNoteDraft,
+                                    onValueChange = { detailNoteDraft = it.take(500) },
+                                    placeholder = {
+                                        Text(
+                                            text = "Write your thoughts on this anime...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.textMuted
+                                        )
+                                    },
+                                    minLines = 3,
+                                    maxLines = 6,
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedContainerColor = colors.cardBackground.copy(alpha = 0.85f),
+                                        unfocusedContainerColor = colors.cardBackground.copy(alpha = 0.65f),
+                                        focusedBorderColor = colors.accentPrimary.copy(alpha = 0.65f),
+                                        unfocusedBorderColor = colors.borderSubtle,
+                                        focusedTextColor = colors.textPrimary,
+                                        unfocusedTextColor = colors.textPrimary,
+                                        cursorColor = colors.accentPrimary
+                                    ),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(20.dp))
-                                        .clickable { showTrackingEditor = true }
-                                ) {
-                                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text("YOUR RATING & REVIEW", style = MicroUpperLabel.copy(fontSize = 8.sp, letterSpacing = 1.4.sp), color = colors.accentPrimary)
-                                            if (myStars > 0f) {
-                                                StarRatingRow(stars = myStars, starSize = 14.dp, showNumeric = true)
-                                            }
-                                        }
-                                        if (!current.userNotes.isNullOrBlank()) {
-                                            Text(
-                                                text = "“${current.userNotes}”",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.textPrimary
+                                        .testTag("detail_review_notes_input")
+                                )
+
+                                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    AppPrimaryButton(
+                                        text = "Save Rating & Note",
+                                        onClick = {
+                                            val scoreInt = if (detailStars > 0f) StarRatingUtils.starsToScore100(detailStars) else null
+                                            viewModel.updateTracking(
+                                                animeId = current.id,
+                                                status = current.watchStatusEnum,
+                                                episodeProgress = current.watchedEpisodeCount,
+                                                scoreTenths = scoreInt,
+                                                notes = detailNoteDraft.trim(),
+                                                isFavorite = current.isFavorite,
+                                                seasonNumber = current.effectiveSeasonNumber
                                             )
-                                        }
-                                    }
+                                            confettiTrigger += 1
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("detail_save_rating_button")
+                                    )
+                                    VtuberConfettiBurstOverlay(burstTrigger = confettiTrigger)
                                 }
                             }
 

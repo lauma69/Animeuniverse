@@ -21,7 +21,7 @@ const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
 const YUKI_CHAT_HISTORY_KEY = 'au_yuki_chat_history_v1';
 const YUKI_PROACTIVE_TS_KEY = 'au_yuki_proactive_ts_v1';
-const YUKI_EXPR_TTL_MS = 12 * 60 * 60 * 1000;
+const YUKI_EXPR_TTL_MS = 24 * 60 * 60 * 1000;
 const YUKI_PROACTIVE_COOLDOWN_MS = 3 * 60 * 60 * 1000;
 const YUKI_RETRY_BACKOFF_MS = 450;
 const YUKI_EDGE_TIMEOUT_MS = 34000;
@@ -1621,11 +1621,12 @@ function registerNetworkListeners() {
   });
 }
 
-async function warmYukiExpressionCache(expressions) {
+async function warmYukiExpressionCache(expressions, fullWarm = yukiStore.isOpen) {
   if (!Array.isArray(expressions) || !expressions.length || !isBrowserOnline()) return;
+  const maxCount = fullWarm ? 28 : 2;
   const targets = expressions
     .filter((e) => e?.url && !String(e.url).startsWith('/assets/') && !yukiStore.brokenExprUrls.has(e.url) && !yukiStore.preloadedExprUrls.has(e.url))
-    .slice(0, 28);
+    .slice(0, maxCount);
   if (!targets.length) return;
 
   targets.forEach((t) => yukiStore.preloadedExprUrls.add(t.url));
@@ -1648,7 +1649,7 @@ async function warmYukiExpressionCache(expressions) {
   }
 
   if (typeof Image !== 'undefined') {
-    targets.slice(0, 14).forEach((expr) => {
+    targets.slice(0, fullWarm ? 14 : 2).forEach((expr) => {
       try {
         const img = new Image();
         img.decoding = 'async';
@@ -7688,6 +7689,9 @@ export function openYukiModal() {
   yukiStore.proactiveBanner = null;
   yukiStore.isOpen = true;
   yukiStore.langMenuOpen = false;
+  if (yukiStore.expressions.length) {
+    warmYukiExpressionCache(yukiStore.expressions, true);
+  }
 
   const existing = document.getElementById('yuki-assistant-root');
   if (existing) existing.remove();

@@ -56,6 +56,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -2379,6 +2380,7 @@ internal fun CommunityCommentsDialog(
     var selectedStars by remember(group.animeId) { mutableFloatStateOf(initialMyRatingStars) }
     var noteDraft by remember(group.animeId) { mutableStateOf(initialMyNote) }
     var isEditingReview by remember(group.animeId) { mutableStateOf(false) }
+    var isComposerExpanded by remember(group.animeId) { mutableStateOf(group.reviews.isEmpty()) }
     var activeTab by remember(group.animeId, openLiveChatInitially) {
         mutableStateOf(if (openLiveChatInitially || hasUnseenDiscussion) "discussion" else "notes")
     }
@@ -2601,7 +2603,8 @@ internal fun CommunityCommentsDialog(
                     // All Contributors' Notes & Ratings List (with Reply button + Long-press / Right-click Reply menu)
                     LazyColumn(
                         modifier = Modifier
-                            .heightIn(max = 330.dp)
+                            .weight(1f)
+                            .heightIn(min = 160.dp)
                             .fillMaxWidth()
                             .testTag("community_comments_list"),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -2894,26 +2897,34 @@ internal fun CommunityCommentsDialog(
 
                     HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.65f))
 
-                    // Inline Composer: Add or update your note & rating in the same anime template
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Inline Composer: Collapsible when reviews already exist so reviews remain front-and-center
+                    if (!isComposerExpanded) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { isComposerExpanded = true }
+                                    .padding(vertical = 4.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(
+                                    modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = when {
-                                            isEditingReview -> "EDITING YOUR REVIEW"
-                                            initialMyNote.isNotBlank() || initialMyRatingStars > 0f -> "UPDATE RATING"
-                                            else -> "YOUR RATING"
+                                        text = if (initialMyNote.isNotBlank() || initialMyRatingStars > 0f) {
+                                            "UPDATE RATING & REVIEW"
+                                        } else {
+                                            "YOUR RATING & REVIEW"
                                         },
                                         style = MicroUpperLabel.copy(fontSize = 9.sp, letterSpacing = 1.sp),
-                                        color = colors.accentPrimary
+                                        color = colors.accentPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     if (selectedStars > 0f) {
                                         Text(
@@ -2923,130 +2934,247 @@ internal fun CommunityCommentsDialog(
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = colors.elevatedSurface,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .clickable {
-                                                val base = if (selectedStars > 0f) selectedStars else 0.2f
-                                                selectedStars = StarRatingUtils.roundTenth((base - 0.1f).coerceAtLeast(0.1f))
-                                            }
-                                    ) {
-                                        Text(
-                                            text = "−0.1 ★",
-                                            style = TabularNumSmall.copy(fontSize = 10.sp),
-                                            color = colors.textSecondary,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = colors.elevatedSurface,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .clickable {
-                                                selectedStars = StarRatingUtils.roundTenth((selectedStars + 0.1f).coerceAtMost(5f))
-                                            }
-                                    ) {
-                                        Text(
-                                            text = "+0.1 ★",
-                                            style = TabularNumSmall.copy(fontSize = 10.sp),
-                                            color = colors.accentPrimary,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                        )
-                                    }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = colors.accentPrimary.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.4f)),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(CircleShape)
+                                        .clickable { isComposerExpanded = true }
+                                        .testTag("community_composer_toggle_button")
+                                ) {
+                                    Text(
+                                        text = if (initialMyNote.isNotBlank() || initialMyRatingStars > 0f) {
+                                            "✎ Edit Rating"
+                                        } else {
+                                            "+ Write Review"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = colors.accentPrimary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
                                 }
                             }
-                            Slider(
-                                value = if (selectedStars > 0f) selectedStars.coerceIn(0.1f, 5.0f) else 4.0f,
-                                onValueChange = { raw -> selectedStars = raw.coerceIn(0.1f, 5.0f) },
-                                onValueChangeFinished = { selectedStars = StarRatingUtils.roundTenth(selectedStars) },
-                                valueRange = 0.1f..5.0f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = colors.accentPrimary,
-                                    activeTrackColor = colors.accentPrimary,
-                                    inactiveTrackColor = colors.borderSubtle.copy(alpha = 0.65f)
+
+                            if (!successMessage.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.success.copy(alpha = 0.15f),
+                                    border = BorderStroke(1.dp, colors.success.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("community_comment_success_banner")
+                                ) {
+                                    Text(
+                                        text = "✓ $successMessage",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.success,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
+                            if (!errorMessage.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.error.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("community_comment_error_banner")
+                                ) {
+                                    Text(
+                                        text = errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.error,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 285.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = when {
+                                                isEditingReview -> "EDITING YOUR REVIEW"
+                                                initialMyNote.isNotBlank() || initialMyRatingStars > 0f -> "UPDATE RATING"
+                                                else -> "YOUR RATING"
+                                            },
+                                            style = MicroUpperLabel.copy(fontSize = 9.sp, letterSpacing = 1.sp),
+                                            color = colors.accentPrimary
+                                        )
+                                        if (selectedStars > 0f) {
+                                            Text(
+                                                text = "${StarRatingUtils.formatStars(selectedStars)} ★",
+                                                style = TabularNumSmall.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                                                color = colors.highlight
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = colors.elevatedSurface,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    val base = if (selectedStars > 0f) selectedStars else 0.2f
+                                                    selectedStars = StarRatingUtils.roundTenth((base - 0.1f).coerceAtLeast(0.1f))
+                                                }
+                                        ) {
+                                            Text(
+                                                text = "−0.1 ★",
+                                                style = TabularNumSmall.copy(fontSize = 10.sp),
+                                                color = colors.textSecondary,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = colors.elevatedSurface,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    selectedStars = StarRatingUtils.roundTenth((selectedStars + 0.1f).coerceAtMost(5f))
+                                                }
+                                        ) {
+                                            Text(
+                                                text = "+0.1 ★",
+                                                style = TabularNumSmall.copy(fontSize = 10.sp),
+                                                color = colors.accentPrimary,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = colors.accentPrimary.copy(alpha = 0.12f),
+                                            border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.35f)),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clip(CircleShape)
+                                                .clickable { isComposerExpanded = false }
+                                                .testTag("community_composer_toggle_button")
+                                        ) {
+                                            Text(
+                                                text = "Hide",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = colors.accentPrimary,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Slider(
+                                    value = if (selectedStars > 0f) selectedStars.coerceIn(0.1f, 5.0f) else 4.0f,
+                                    onValueChange = { raw -> selectedStars = raw.coerceIn(0.1f, 5.0f) },
+                                    onValueChangeFinished = { selectedStars = StarRatingUtils.roundTenth(selectedStars) },
+                                    valueRange = 0.1f..5.0f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = colors.accentPrimary,
+                                        activeTrackColor = colors.accentPrimary,
+                                        inactiveTrackColor = colors.borderSubtle.copy(alpha = 0.65f)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .testTag("community_modal_rating_slider")
+                                )
+                            }
+
+                            if (!successMessage.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.success.copy(alpha = 0.15f),
+                                    border = BorderStroke(1.dp, colors.success.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("community_comment_success_banner")
+                                ) {
+                                    Text(
+                                        text = "✓ $successMessage",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.success,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
+                            if (!errorMessage.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.error.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("community_comment_error_banner")
+                                ) {
+                                    Text(
+                                        text = errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.error,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = noteDraft,
+                                onValueChange = { noteDraft = it },
+                                enabled = !isSubmitting,
+                                placeholder = { Text("Share your thoughts on ${group.animeTitle}...", fontSize = 13.sp) },
+                                maxLines = 3,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = colors.accentPrimary,
+                                    unfocusedBorderColor = colors.borderSubtle,
+                                    focusedTextColor = colors.textPrimary,
+                                    unfocusedTextColor = colors.textPrimary
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(44.dp)
-                                    .testTag("community_modal_rating_slider")
+                                    .testTag("community_comment_input")
+                            )
+
+                            AppPrimaryButton(
+                                text = when {
+                                    isSubmitting -> "Saving..."
+                                    isEditingReview -> "Save Edited Review"
+                                    initialMyNote.isNotBlank() || initialMyRatingStars > 0f -> "Update Review in Community"
+                                    else -> "Post Review to Community"
+                                },
+                                enabled = !isSubmitting && (noteDraft.trim().isNotEmpty() || selectedStars > 0f),
+                                onClick = {
+                                    onSubmitComment(selectedStars, noteDraft) {
+                                        isEditingReview = false
+                                        isComposerExpanded = false
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("community_comment_submit_button")
                             )
                         }
-
-                        if (!successMessage.isNullOrBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = colors.success.copy(alpha = 0.15f),
-                                border = BorderStroke(1.dp, colors.success.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("community_comment_success_banner")
-                            ) {
-                                Text(
-                                    text = "✓ $successMessage",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.success,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                )
-                            }
-                        }
-
-                        if (!errorMessage.isNullOrBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = colors.error.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("community_comment_error_banner")
-                            ) {
-                                Text(
-                                    text = errorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.error,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                )
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = noteDraft,
-                            onValueChange = { noteDraft = it },
-                            enabled = !isSubmitting,
-                            placeholder = { Text("Share your thoughts on ${group.animeTitle}...", fontSize = 13.sp) },
-                            maxLines = 3,
-                            shape = RoundedCornerShape(16.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = colors.accentPrimary,
-                                unfocusedBorderColor = colors.borderSubtle,
-                                focusedTextColor = colors.textPrimary,
-                                unfocusedTextColor = colors.textPrimary
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("community_comment_input")
-                        )
-
-                        AppPrimaryButton(
-                            text = when {
-                                isSubmitting -> "Saving..."
-                                isEditingReview -> "Save Edited Review"
-                                initialMyNote.isNotBlank() || initialMyRatingStars > 0f -> "Update Review in Community"
-                                else -> "Post Review to Community"
-                            },
-                            enabled = !isSubmitting && (noteDraft.trim().isNotEmpty() || selectedStars > 0f),
-                            onClick = {
-                                onSubmitComment(selectedStars, noteDraft) {
-                                    isEditingReview = false
-                                }
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("community_comment_submit_button")
-                        )
                     }
                     }
                 }

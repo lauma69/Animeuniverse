@@ -453,6 +453,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var verificationPollJob: Job? = null
     private var notificationPollJob: Job? = null
     @Volatile
+    private var lastSilentCloudSyncAtMs: Long = 0L
+    @Volatile
+    private var lastCommunityBackgroundSyncAtMs: Long = 0L
+    @Volatile
+    private var lastUnreadReconcileAtMs: Long = 0L
+    @Volatile
     private var isAwaitingExternalOAuth = false
     @Volatile
     private var isProcessingAuthCallback = false
@@ -961,8 +967,10 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private fun startAutoCloudSyncLoop() {
         viewModelScope.launch {
             while (isActive) {
-                delay(15_000L)
-                triggerSilentCloudSync()
+                delay(180_000L)
+                if (AppVisibilityTracker.isAppVisible) {
+                    triggerSilentCloudSync()
+                }
             }
         }
     }
@@ -971,6 +979,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         val current = _authSession.value ?: return
         if (_onboardingStage.value != OnboardingStage.NONE || !current.onboardingCompleted) return
         val capturedUserId = current.userId
+        val syncNowMs = System.currentTimeMillis()
+        lastSilentCloudSyncAtMs = syncNowMs
         viewModelScope.launch {
             val activeSession = supabaseAuth.refreshSessionIfNeeded(current).getOrDefault(current)
             if (_authSession.value?.userId != capturedUserId) return@launch
@@ -985,36 +995,55 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            supabaseDb.fetchUserWatchlist(activeSession).onSuccess { cloudItems ->
-                if (_authSession.value?.userId != capturedUserId) return@onSuccess
-                repository.syncCloudWatchlistEntries(
-                    cloudItems = cloudItems,
-                    replaceMissingFromCloud = true,
-                    protectedPendingIds = dirtyPendingSyncIds.toSet()
-                )
-                persistCurrentOwnerVaultSnapshot()
-                syncDisplayedCatalogPersonalFlags()
-            }
-            supabaseDb.fetchCollections(activeSession, creatorUserId = capturedUserId).onSuccess { cols ->
-                if (_authSession.value?.userId == capturedUserId) {
-                    _collections.value = cols
+            val shouldSkipWatchlistAndCols =
+                dirtyPendingSyncIds.isEmpty() &&
+                repository.getTrackedAnimeSnapshot().isNotEmpty() &&
+                supabaseDb.isUserCloudUnchanged(activeSession, capturedUserId)
+            if (!shouldSkipWatchlistAndCols) {
+                supabaseDb.fetchUserWatchlist(activeSession).onSuccess { cloudItems ->
+                    if (_authSession.value?.userId != capturedUserId) return@onSuccess
+                    repository.syncCloudWatchlistEntries(
+                        cloudItems = cloudItems,
+                        replaceMissingFromCloud = true,
+                        protectedPendingIds = dirtyPendingSyncIds.toSet()
+                    )
+                    persistCurrentOwnerVaultSnapshot()
+                    syncDisplayedCatalogPersonalFlags()
+                }
+                supabaseDb.fetchCollections(activeSession, creatorUserId = capturedUserId).onSuccess { cols ->
+                    if (_authSession.value?.userId == capturedUserId) {
+                        _collections.value = cols
+                    }
                 }
             }
-            if (_userProfile.value?.memberStatus == MemberStatus.ACTIVE) {
-                val membersRes = supabaseDb.fetchCommunityMembers(activeSession)
-                membersRes.onSuccess { members ->
-                    if (_authSession.value?.userId != capturedUserId) return@onSuccess
-                    _communityMembers.value = members
-                    supabaseDb.fetchCommunityFeed(activeSession, members).onSuccess { (reviews, activity) ->
-                        if (_authSession.value?.userId == capturedUserId) {
-                            _communityReviews.value = sortReviews(reviews, _reviewSortOption.value)
-                            _communityActivity.value = activity
+            val nowAfterWatchlist = System.currentTimeMillis()
+            if (_userProfile.value?.memberStatus == MemberStatus.ACTIVE &&
+                nowAfterWatchlist - lastCommunityBackgroundSyncAtMs >= 300_000L
+            ) {
+                lastCommunityBackgroundSyncAtMs = nowAfterWatchlist
+                val skipCommunityDownload =
+                    _communityReviews.value.isNotEmpty() &&
+                    supabaseDb.isCommunityFeedUnchanged(activeSession)
+                if (!skipCommunityDownload) {
+                    val membersRes = supabaseDb.fetchCommunityMembers(activeSession)
+                    membersRes.onSuccess { members ->
+                        if (_authSession.value?.userId != capturedUserId) return@onSuccess
+                        _communityMembers.value = members
+                        supabaseDb.fetchCommunityFeed(activeSession, members).onSuccess { (reviews, activity) ->
+                            if (_authSession.value?.userId == capturedUserId) {
+                                _communityReviews.value = sortReviews(reviews, _reviewSortOption.value)
+                                _communityActivity.value = activity
+                            }
                         }
                     }
                 }
             }
             ensureNotificationRealtimeConnected(activeSession)
-            reconcileUnreadNotificationCount(activeSession)
+            if (notificationRealtimeSocket == null ||
+                System.currentTimeMillis() - lastUnreadReconcileAtMs >= 90_000L
+            ) {
+                reconcileUnreadNotificationCount(activeSession)
+            }
         }
     }
 
@@ -1023,13 +1052,18 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             isAwaitingExternalOAuth = false
             _isAuthLoading.value = false
         }
+        val nowMs = System.currentTimeMillis()
         val current = _authSession.value
         if (current != null && AppConfig.isSupabaseConfigured) {
             ensureNotificationRealtimeConnected(current)
-            reconcileUnreadNotificationCount(current)
+            if (notificationRealtimeSocket == null || nowMs - lastUnreadReconcileAtMs >= 30_000L) {
+                reconcileUnreadNotificationCount(current)
+            }
             syncPushDeviceRegistration(current)
         }
-        triggerSilentCloudSync()
+        if (nowMs - lastSilentCloudSyncAtMs >= 90_000L) {
+            triggerSilentCloudSync()
+        }
     }
 
     private fun observeAuthSessionForNotifications() {
@@ -1093,7 +1127,11 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     notificationReconnectJob = viewModelScope.launch {
                         delay(5_000L)
                         val latest = _authSession.value
-                        if (latest != null && latest.userId == capturedUserId && AppConfig.isSupabaseConfigured) {
+                        if (latest != null &&
+                            latest.userId == capturedUserId &&
+                            AppConfig.isSupabaseConfigured &&
+                            AppVisibilityTracker.isAppVisible
+                        ) {
                             val refreshed = supabaseAuth.refreshSessionIfNeeded(latest).getOrDefault(latest)
                             if (refreshed.accessToken != latest.accessToken && _authSession.value?.userId == capturedUserId) {
                                 _authSession.value = refreshed
@@ -1206,6 +1244,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     fun reconcileUnreadNotificationCount(explicitSession: AuthSession? = null) {
         val session = explicitSession ?: _authSession.value ?: return
         if (!AppConfig.isSupabaseConfigured || session.userId.isBlank()) return
+        lastUnreadReconcileAtMs = System.currentTimeMillis()
         val capturedUserId = session.userId
         val startGen = notificationSyncReducer.currentGeneration()
         viewModelScope.launch {
@@ -1331,6 +1370,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         _selectedAnimeId.value = null
         _selectedRichDetail.value = null
         _isLocalPreviewMode.value = true
+        supabaseDb.invalidateCloudWatermarks()
+        supabaseDb.invalidateCommunityFeedWatermark()
         viewModelScope.launch {
             switchToOwnerVault(OwnerVaultStore.guestKey(guestId))
             refreshHome()
@@ -2089,6 +2130,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             }
             repository.clearUserTrackingStateOnly()
             dirtyPendingSyncIds.clear()
+            supabaseDb.invalidateCloudWatermarks()
+            supabaseDb.invalidateCommunityFeedWatermark()
             activeOwnerKey = null
             ownerVaultStore.setLastActiveOwnerKey(null)
             ownerVaultStore.setGuestModeActive(false)
@@ -2643,7 +2686,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectAnimeDetail(animeId: Int) {
         _selectedAnimeId.value = animeId
-        _selectedRichDetail.value = null
+        val cachedPreview = metadataProvider.getCachedSeasonMedia(animeId)
+        _selectedRichDetail.value = cachedPreview?.let { AniListMetadataProvider.mapRichDetail(it) }
         _animeReviews.value = emptyList()
         _ratingFeedbackMessage.value = null
         _discussionComments.value = emptyList()
@@ -3206,6 +3250,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             scheduleOwnerVaultSnapshotPersist()
             val session = _authSession.value ?: return@launch
             dirtyPendingSyncIds.remove(animeId)
+            supabaseDb.invalidateCloudWatermarks(session.userId)
             viewModelScope.launch(Dispatchers.IO) {
                 coroutineScope {
                     val homeJob = async { supabaseDb.removeFromHome(session, animeId) }
@@ -3221,6 +3266,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         scheduleOwnerVaultSnapshotPersist()
         val session = _authSession.value ?: return
         dirtyPendingSyncIds.add(entity.id)
+        supabaseDb.invalidateCloudWatermarks(session.userId)
         viewModelScope.launch(Dispatchers.IO) {
             supabaseDb.upsertUserAnimeEntry(session, entity).onSuccess {
                 dirtyPendingSyncIds.remove(entity.id)
@@ -3232,6 +3278,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         persistCurrentOwnerVaultSnapshot()
         val session = _authSession.value ?: return
         dirtyPendingSyncIds.add(entity.id)
+        supabaseDb.invalidateCloudWatermarks(session.userId)
         // Personal library entries save strictly to public.user_anime and never auto-publish to Community
         supabaseDb.upsertUserAnimeEntry(session, entity).onSuccess {
             dirtyPendingSyncIds.remove(entity.id)
@@ -3442,6 +3489,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         }
         val capturedUserId = session.userId
         viewModelScope.launch {
+            supabaseDb.invalidateCloudWatermarks(capturedUserId)
             supabaseDb.fetchUserWatchlist(session).onSuccess { cloudItems ->
                 if (_authSession.value?.userId != capturedUserId) return@onSuccess
                 repository.syncCloudWatchlistEntries(
@@ -3482,6 +3530,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isCommunityLoading.value = true
             _communityError.value = null
+            supabaseDb.invalidateCommunityFeedWatermark()
             refreshUnseenDiscussionAnime()
             val (capacityRes, membersRes) = coroutineScope {
                 val capacityDeferred = async { supabaseDb.fetchCommunityCapacity(session) }
@@ -4261,11 +4310,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         if (notificationPollJob?.isActive == true) return
         notificationPollJob = viewModelScope.launch {
             while (isActive) {
-                delay(20_000L)
+                delay(60_000L)
                 val session = _authSession.value
-                if (session != null && AppConfig.isSupabaseConfigured) {
+                if (session != null && AppConfig.isSupabaseConfigured && AppVisibilityTracker.isAppVisible) {
                     ensureNotificationRealtimeConnected(session)
-                    reconcileUnreadNotificationCount(session)
+                    val elapsed = System.currentTimeMillis() - lastUnreadReconcileAtMs
+                    if (notificationRealtimeSocket == null || elapsed >= 120_000L) {
+                        reconcileUnreadNotificationCount(session)
+                    }
                 }
             }
         }

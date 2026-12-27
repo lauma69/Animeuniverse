@@ -478,7 +478,7 @@ class SupabaseDiscussionService {
         try {
             val encodedUid = URLEncoder.encode(session.userId, "UTF-8")
             val req = Request.Builder()
-                .url("${AppConfig.supabaseUrl}/rest/v1/user_notifications?select=id,anime_id&recipient_user_id=eq.$encodedUid&is_read=eq.false&limit=1000")
+                .url("${AppConfig.supabaseUrl}/rest/v1/user_notifications?select=id,anime_id&recipient_user_id=eq.$encodedUid&is_read=eq.false&order=created_at.desc&limit=150")
                 .addHeader("apikey", AppConfig.supabaseAnonKey)
                 .addHeader("Authorization", "Bearer ${session.accessToken}")
                 .addHeader("Accept", "application/json")
@@ -782,7 +782,7 @@ class SupabaseDiscussionService {
         return try {
             val idList = cleanIds.joinToString(",") { URLEncoder.encode(it, "UTF-8") }
             val req = Request.Builder()
-                .url("${AppConfig.supabaseUrl}/rest/v1/profiles?id=in.($idList)&select=*")
+                .url("${AppConfig.supabaseUrl}/rest/v1/profiles?id=in.($idList)&select=id,username,avatar_key,avatar_frame,avatar_url,comment_decoration_id")
                 .addHeader("apikey", AppConfig.supabaseAnonKey)
                 .addHeader("Authorization", "Bearer ${session.accessToken}")
                 .get()
@@ -829,7 +829,7 @@ class SupabaseDiscussionService {
         try {
             val encodedId = URLEncoder.encode(userId, "UTF-8")
             val req = Request.Builder()
-                .url("${AppConfig.supabaseUrl}/rest/v1/profiles?id=eq.$encodedId&select=*&limit=1")
+                .url("${AppConfig.supabaseUrl}/rest/v1/profiles?id=eq.$encodedId&select=id,username,avatar_key,avatar_frame,avatar_url,comment_decoration_id&limit=1")
                 .addHeader("apikey", AppConfig.supabaseAnonKey)
                 .addHeader("Authorization", "Bearer ${session.accessToken}")
                 .get()

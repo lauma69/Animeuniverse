@@ -1124,7 +1124,12 @@ fn start_desktop_notification_poller(app: AppHandle) {
         };
         let mut primed = false;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(if primed { 18 } else { 7 })).await;
+            tokio::time::sleep(std::time::Duration::from_secs(if primed { 60 } else { 15 })).await;
+
+            // When the desktop window is active & focused, NotificationRealtimeManager WebSocket handles alerts live.
+            if primed && is_main_window_active_and_focused(&app) {
+                continue;
+            }
 
             let prefs = read_local_prefs(&app);
             let app_perm_check = app.clone();
@@ -1152,11 +1157,11 @@ fn start_desktop_notification_poller(app: AppHandle) {
             }
 
             let primary_url = format!(
-                "{}/rest/v1/notifications?select=id,title,message,type,sender_user_id,legacy_notification_id,dedupe_key,metadata&user_id=eq.{}&is_read=eq.false&order=created_at.desc&limit=10",
+                "{}/rest/v1/notifications?select=id,title,message,type,sender_user_id,legacy_notification_id,dedupe_key,metadata&user_id=eq.{}&is_read=eq.false&order=created_at.desc&limit=5",
                 cfg.supabase_url, cfg.user_id
             );
             let primary_minimal_url = format!(
-                "{}/rest/v1/notifications?select=id,title,message,type,sender_user_id&user_id=eq.{}&is_read=eq.false&order=created_at.desc&limit=10",
+                "{}/rest/v1/notifications?select=id,title,message,type,sender_user_id&user_id=eq.{}&is_read=eq.false&order=created_at.desc&limit=5",
                 cfg.supabase_url, cfg.user_id
             );
 

@@ -1087,9 +1087,9 @@ fun TrackingEditorDialog(
                         )
                     }
                     Text(
-                        text = "${notes.trim().length} chars",
+                        text = "${notes.length} / 500",
                         style = TabularNumSmall.copy(fontSize = 10.sp),
-                        color = colors.textMuted
+                        color = if (notes.length > 450) colors.accentPrimary else colors.textMuted
                     )
                 }
 
@@ -1105,7 +1105,8 @@ fun TrackingEditorDialog(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .clickable {
-                                    notes = if (notes.isBlank()) tag else "${notes.trimEnd()} • $tag"
+                                    val updated = if (notes.isBlank()) tag else "${notes.trimEnd()} • $tag"
+                                    notes = updated.take(500)
                                 }
                         ) {
                             Text(
@@ -1120,7 +1121,7 @@ fun TrackingEditorDialog(
 
                 OutlinedTextField(
                     value = notes,
-                    onValueChange = { notes = it },
+                    onValueChange = { notes = it.take(500) },
                     placeholder = {
                         Text(
                             text = "Share your thoughts on direction, pacing, animation, or standout moments...",

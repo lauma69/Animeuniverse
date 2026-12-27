@@ -104,10 +104,19 @@ export async function onRequestPost(context) {
 
     const upstream = await fetch(targetUrl.toString(), fetchInit);
     const text = await upstream.text();
+    const respHeaders = {
+      ...CORS_HEADERS,
+      'Access-Control-Expose-Headers': 'Content-Range',
+      'Content-Type': 'application/json'
+    };
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) {
+      respHeaders['Content-Range'] = contentRange;
+    }
 
     return new Response(text || '{}', {
       status: upstream.status,
-      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      headers: respHeaders
     });
   } catch (err) {
     return new Response(

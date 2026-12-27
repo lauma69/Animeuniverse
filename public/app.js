@@ -34,7 +34,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.34';
+} from './yuki-assistant.js?v=2.99.42';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -43,6 +43,23 @@ import {
   renderExploreHeaderHtml,
   renderExploreSectionBodyHtml
 } from './explore-hub.js?v=2.99.10';
+import {
+  configureRatingReactionBridge,
+  getVtuberMoodConfig,
+  getVtuberTierLabel,
+  normalizeVtuberStars,
+  RatingReactionVideoManager,
+  renderVtuberStageHtml,
+  spawnVtuberConfetti,
+  syncVtuberStageEl
+} from './vtuber-rating.js?v=2.99.43';
+
+configureRatingReactionBridge({
+  getBaseUrl: () => getVaultBaseUrl(),
+  getPublicKey: () => getVaultPublicKey(),
+  getAccessToken: () => state.session?.accessToken || getVaultPublicKey(),
+  supabaseRequest: (...args) => supabaseRequest(...args)
+});
 
 const exploreState = createInitialExploreState();
 
@@ -1440,6 +1457,7 @@ const state = {
   editingCommunityReviewStars: 0,
   editingCommunityReviewNote: '',
   editingCommunityReviewSaving: false,
+  communityModalComposerExpanded: false,
 
   // Detail Rating & Note Feedback
   detailRatingSaving: false,
@@ -1500,6 +1518,7 @@ const state = {
   detailAnime: null,
   detailRich: null,
   detailLoading: false,
+  detailTrailer: { animeId: 0, playing: false, unavailable: false, thumbStage: 0 },
   quickEditAnime: null,
   contextMenu: null, // { animeId, x, y }
   collectionContextMenu: null, // { id, name, count, x, y }
@@ -2166,6 +2185,8 @@ function clearActiveUserMemoryState() {
   state.homeTrackingHydrated = false;
   state.communityReviews = [];
   state.communityQuickRate = null;
+  if (typeof invalidateCloudSyncWatermark === 'function') invalidateCloudSyncWatermark();
+  if (typeof invalidateCommunityNotesWatermark === 'function') invalidateCommunityNotesWatermark();
   state.profile = {
     userId: null,
     username: 'Member',
@@ -4841,12 +4862,87 @@ function formatAiringClock(airingUnix) {
   }
 }
 
+let lastCloudSyncWatermark = { userId: '', sig: '', syncedAt: 0 };
+
+function invalidateCloudSyncWatermark() {
+  lastCloudSyncWatermark = { userId: '', sig: '', syncedAt: 0 };
+}
+
+function buildUserCloudWatermark(uaRows, homeRows, colRows) {
+  const uaSig = Array.isArray(uaRows)
+    ? uaRows.map((r) => `${Number(r.anime_id)}:${r.updated_at || ''}`).join(',')
+    : 'err';
+  const htSig = Array.isArray(homeRows)
+    ? homeRows
+        .map((h) => Number(h.anime_id))
+        .filter((id) => id > 0)
+        .sort((a, b) => a - b)
+        .join(',')
+    : 'err';
+  const colSig = Array.isArray(colRows)
+    ? colRows.map((c) => `${c.id || ''}:${c.updated_at || ''}`).join(',')
+    : 'err';
+  return `${uaSig}|${htSig}|${colSig}`;
+}
+
+function schedulePostCloudSyncTasks(silent, activeUserId) {
+  const nowMs = Date.now();
+  const commCooldownMs = state.tab === 'community' || state.tab === 'taste' ? 90000 : 600000;
+  const needsCommRefresh = !silent ? true : nowMs - lastCommunityReviewsFetchedAt >= commCooldownMs;
+  const notifWsHealthy =
+    typeof NotificationRealtimeManager !== 'undefined' &&
+    NotificationRealtimeManager.ws &&
+    NotificationRealtimeManager.ws.readyState === 1;
+  const needsUnreadRefresh = !silent || !notifWsHealthy || nowMs - lastUnreadSnapshotFetchedAt >= 120000;
+  const postCloudTasks = [];
+  if (needsCommRefresh) postCloudTasks.push(loadCommunityReviews({ force: !silent }));
+  if (needsUnreadRefresh) postCloudTasks.push(refreshUnreadNotificationCount());
+  if (postCloudTasks.length > 0) {
+    Promise.all(postCloudTasks)
+      .then(() => {
+        if (!state.session || state.session.userId !== activeUserId) return;
+        updateCommunityRedDotsInPlace();
+        if (state.tab === 'community' || state.tab === 'taste') {
+          renderApp();
+        }
+      })
+      .catch(() => {});
+  }
+
+  // Refresh stale airing/episode metadata from AniList so finished anime auto-complete reliably
+  syncVaultMetadataAndAutoComplete().catch(() => {});
+}
+
 // Fetch User Watchlist, Home Tracking, Collections, Profile & Community Reviews (Strictly isolated per user_id)
 async function loadCloudData(silent = false) {
   const activeUserId = state.session?.userId;
   if (!activeUserId) return;
   try {
     const uid = encodeURIComponent(activeUserId);
+
+    // Lightweight watermark pre-check for silent background syncs (~1-2 KB instead of ~150 KB+ anime/profile joins)
+    if (
+      silent &&
+      Array.isArray(state.vault) &&
+      state.vault.length > 0 &&
+      lastCloudSyncWatermark.userId === activeUserId &&
+      lastCloudSyncWatermark.sig
+    ) {
+      const [wmUa, wmHome, wmCols] = await Promise.all([
+        supabaseRequest(`/rest/v1/user_anime?user_id=eq.${uid}&select=anime_id,updated_at&order=updated_at.desc`).catch(() => null),
+        supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id`).catch(() => null),
+        supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,updated_at&order=updated_at.desc`).catch(() => null)
+      ]);
+      if (!state.session || state.session.userId !== activeUserId) return;
+      if (Array.isArray(wmUa) && Array.isArray(wmHome) && Array.isArray(wmCols)) {
+        const currentSig = buildUserCloudWatermark(wmUa, wmHome, wmCols);
+        if (currentSig === lastCloudSyncWatermark.sig) {
+          schedulePostCloudSyncTasks(true, activeUserId);
+          return;
+        }
+      }
+    }
+
     const baseUserCols = 'id,user_id,anime_id,status,episode_progress,total_episodes,personal_rating,review_notes,is_favorite,date_added,date_completed,updated_at';
     const baseAnimeCols = 'anilist_id,title_english,title_romaji,title_native,cover_image,banner_image,genres,release_year,season,episodes,average_score,popularity,format,status,studios,next_airing_at,next_episode_number';
     const buildSelect = (withPrevEp, withFranchise) =>
@@ -4887,13 +4983,21 @@ async function loadCloudData(silent = false) {
     const [normRows, homeRows, colRows, prof, cmRows] = await Promise.all([
       fetchAllUserAnimeRows().catch(() => null),
       supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id,airing_day_of_week`).catch(() => null),
-      supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=*,collection_anime(anime_id)&order=updated_at.desc`).catch(() => null),
-      supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=*`).catch(() => null),
+      supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,creator_id,name,description,visibility,updated_at,collection_anime(anime_id)&order=updated_at.desc`).catch(() => null),
+      supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id,xp,bio,role,is_admin`).catch(() => null),
       supabaseRequest(`/rest/v1/community_members?user_id=eq.${uid}&select=status,role`).catch(() => [])
     ]);
 
     // Guard against session switching while request was in flight
     if (!state.session || state.session.userId !== activeUserId) return;
+
+    if (Array.isArray(normRows) && Array.isArray(homeRows) && Array.isArray(colRows)) {
+      lastCloudSyncWatermark = {
+        userId: activeUserId,
+        sig: buildUserCloudWatermark(normRows, homeRows, colRows),
+        syncedAt: Date.now()
+      };
+    }
 
     const hasServerHomeTable = Array.isArray(homeRows);
     const homeDayMap = new Map();
@@ -5118,19 +5222,8 @@ async function loadCloudData(silent = false) {
       updateCommunityRedDotsInPlace();
     }
 
-    // Hydrate community reviews and unread badges asynchronously without blocking Home/library display
-    Promise.all([loadCommunityReviews(), refreshUnreadNotificationCount()])
-      .then(() => {
-        if (!state.session || state.session.userId !== activeUserId) return;
-        updateCommunityRedDotsInPlace();
-        if (state.tab === 'community' || state.tab === 'taste') {
-          renderApp();
-        }
-      })
-      .catch(() => {});
-
-    // Refresh stale airing/episode metadata from AniList so finished anime auto-complete reliably
-    syncVaultMetadataAndAutoComplete().catch(() => {});
+    // Hydrate community reviews & unread badges asynchronously without redundant background re-fetches
+    schedulePostCloudSyncTasks(silent, activeUserId);
   } catch (_) {}
 }
 
@@ -5458,9 +5551,61 @@ function updateCommunityRedDotsInPlace() {
   });
 }
 
+let lastCommunityReviewsFetchedAt = 0;
+let lastCommunityNotesWatermark = '';
+let lastCommunityLikesRefreshedAt = 0;
+
+function invalidateCommunityNotesWatermark() {
+  lastCommunityNotesWatermark = '';
+}
+
+function buildCommunityNotesWatermark(rows) {
+  if (!Array.isArray(rows)) return '';
+  return rows.map((r) => `${r.id || ''}:${r.updated_at || ''}`).join('|');
+}
+
 // Fetch Community Reviews — Exclusively from explicit public.community_notes (never mixes personal library user_anime)
-async function loadCommunityReviews() {
+async function loadCommunityReviews({ force = false } = {}) {
+  lastCommunityReviewsFetchedAt = Date.now();
   try {
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    // Lightweight watermark gate: skip downloading 150 joined anime/profile rows when nothing in community_notes changed
+    if (!force && Array.isArray(state.communityReviews) && state.communityReviews.length > 0 && lastCommunityNotesWatermark) {
+      const wmRows = await supabaseRequest('/rest/v1/community_notes?select=id,updated_at&order=updated_at.desc&limit=150').catch(() => null);
+      if (Array.isArray(wmRows) && buildCommunityNotesWatermark(wmRows) === lastCommunityNotesWatermark) {
+        const isViewingCommunity = state.tab === 'community' || state.tab === 'detail' || state.tab === 'taste';
+        if (isViewingCommunity && Date.now() - lastCommunityLikesRefreshedAt >= 120000) {
+          const existingNoteIds = state.communityReviews
+            .map((r) => String(r.id || '').trim())
+            .filter((id) => uuidPattern.test(id));
+          if (existingNoteIds.length > 0) {
+            const likeRows = await supabaseRequest(
+              `/rest/v1/community_note_likes?note_id=in.(${existingNoteIds.join(',')})&select=note_id,user_id`
+            ).catch(() => null);
+            if (Array.isArray(likeRows)) {
+              lastCommunityLikesRefreshedAt = Date.now();
+              const likesCountMap = {};
+              const likedByMeSet = new Set();
+              likeRows.forEach((l) => {
+                if (!l.note_id) return;
+                likesCountMap[l.note_id] = (likesCountMap[l.note_id] || 0) + 1;
+                if (state.session && l.user_id === state.session.userId) {
+                  likedByMeSet.add(l.note_id);
+                }
+              });
+              state.communityReviews = state.communityReviews.map((r) => ({
+                ...r,
+                likes_count: likesCountMap[r.id] || 0,
+                liked_by_me: likedByMeSet.has(r.id)
+              }));
+            }
+          }
+        }
+        return;
+      }
+    }
+
     const notesSelect =
       'id,user_id,anime_id,rating,note_text,updated_at,' +
       'anime(anilist_id,title_english,title_romaji,cover_image,episodes,genres)';
@@ -5468,6 +5613,10 @@ async function loadCommunityReviews() {
       supabaseRequest(`/rest/v1/community_notes?select=${notesSelect}&order=updated_at.desc&limit=150`).catch(() => []),
       supabaseRequest('/rest/v1/community_members?select=user_id,status').catch(() => [])
     ]);
+
+    if (Array.isArray(noteRows)) {
+      lastCommunityNotesWatermark = buildCommunityNotesWatermark(noteRows);
+    }
 
     const excludedUsers = new Set();
     if (Array.isArray(memberRows)) {
@@ -5479,7 +5628,6 @@ async function loadCommunityReviews() {
       });
     }
 
-    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const combinedRaw = [];
     if (Array.isArray(noteRows)) {
       noteRows.forEach((n) => {
@@ -5523,6 +5671,7 @@ async function loadCommunityReviews() {
         ? supabaseRequest(`/rest/v1/community_note_likes?note_id=in.(${noteIds.join(',')})&select=note_id,user_id`).catch(() => [])
         : Promise.resolve([])
     ]);
+    lastCommunityLikesRefreshedAt = Date.now();
 
     const profMap = {};
     if (Array.isArray(profRows)) {
@@ -8187,6 +8336,10 @@ function mapDiscoverMediaItem(m) {
       : medStatus === 'RELEASING' && isDonghua && rawEps && nextEpNum && nextEpNum > rawEps
       ? null
       : rawEps;
+  const normalizedTrailer = normalizeAniListTrailer(m.trailer);
+  if (m.id) {
+    cacheAniListMediaTrailer(m.id, m.trailer);
+  }
   return {
     animeId: m.id,
     title: resolvedEnglish,
@@ -8198,6 +8351,7 @@ function mapDiscoverMediaItem(m) {
     popularity: m.popularity || 0,
     coverImage: m.coverImage?.extraLarge || m.coverImage?.large || '',
     bannerImage: m.bannerImage || '',
+    trailer: normalizedTrailer,
     format: fmt,
     mediaStatus: medStatus,
     duration: m.duration || null,
@@ -8723,6 +8877,7 @@ async function fetchDiscoverCatalog(loadMore = false, options = {}) {
     isAdult
     description(asHtml: false)
     nextAiringEpisode { airingAt episode }
+    trailer { id site thumbnail }
   `;
 
   const varDecls = [
@@ -10068,7 +10223,7 @@ let dailyRandomAutoRetryTimerId = null;
 
 async function reconcileDailyRandomInBackgroundWeb(todayIst) {
   const now = Date.now();
-  if (dailyRandomInFlightPromise || now - lastDailyRandomSilentSyncMsWeb < 5000) {
+  if (dailyRandomInFlightPromise || now - lastDailyRandomSilentSyncMsWeb < 10 * 60 * 1000) {
     return;
   }
   lastDailyRandomSilentSyncMsWeb = now;
@@ -12503,29 +12658,186 @@ async function commitWebContinuousEpisodeProgress(seasonEntry, targetContinuousE
   return lastRes;
 }
 
+const DETAIL_TRAILER_META_CACHE_KEY = 'au_detail_trailer_meta_cache_v1';
+const DETAIL_TRAILER_HIT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DETAIL_TRAILER_MISS_TTL_MS = 24 * 60 * 60 * 1000;
+const DETAIL_MEDIA_SESSION_TTL_MS = 10 * 60 * 1000;
+const detailTrailerMetaCache = new Map();
+const detailTrailerEmbedErrorIds = new Set();
+const anilistDetailMediaCache = new Map();
+let detailTrailerCacheHydrated = false;
+
+function normalizeAniListTrailer(rawTrailer) {
+  if (!rawTrailer || typeof rawTrailer !== 'object') return null;
+  const site = String(rawTrailer.site || '').trim().toLowerCase();
+  const id = String(rawTrailer.id || '').trim();
+  if (site !== 'youtube' || !isValidYouTubeVideoId(id)) return null;
+  let thumbnail = String(rawTrailer.thumbnail || '').trim();
+  if (/^http:\/\//i.test(thumbnail)) {
+    thumbnail = `https://${thumbnail.slice(7)}`;
+  }
+  if (!/^https:\/\//i.test(thumbnail)) {
+    thumbnail = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  }
+  const fallbackThumbnail = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  return { id, site: 'youtube', thumbnail, fallbackThumbnail };
+}
+
+function hydrateDetailTrailerMetaCache() {
+  if (detailTrailerCacheHydrated) return;
+  detailTrailerCacheHydrated = true;
+  try {
+    const raw = localStorage.getItem(DETAIL_TRAILER_META_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    const now = Date.now();
+    for (const [k, entry] of Object.entries(parsed)) {
+      const aid = Number(k);
+      if (!aid || !entry || typeof entry !== 'object') continue;
+      const checkedAt = Number(entry.checkedAt || 0);
+      const ttl = entry.trailer ? DETAIL_TRAILER_HIT_TTL_MS : DETAIL_TRAILER_MISS_TTL_MS;
+      if (checkedAt > 0 && now - checkedAt <= ttl) {
+        detailTrailerMetaCache.set(aid, {
+          checkedAt,
+          trailer: entry.trailer ? normalizeAniListTrailer(entry.trailer) : null
+        });
+      }
+    }
+  } catch (_) {}
+}
+
+function persistDetailTrailerMetaCache() {
+  try {
+    const entries = Array.from(detailTrailerMetaCache.entries())
+      .sort((a, b) => (b[1]?.checkedAt || 0) - (a[1]?.checkedAt || 0))
+      .slice(0, 300);
+    const payload = {};
+    for (const [aid, entry] of entries) {
+      payload[aid] = entry;
+    }
+    localStorage.setItem(DETAIL_TRAILER_META_CACHE_KEY, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function cacheAniListMediaTrailer(animeId, rawTrailer) {
+  const aid = Number(animeId || 0);
+  if (!aid) return null;
+  hydrateDetailTrailerMetaCache();
+  const normalized = normalizeAniListTrailer(rawTrailer);
+  detailTrailerMetaCache.set(aid, {
+    checkedAt: Date.now(),
+    trailer: normalized
+  });
+  persistDetailTrailerMetaCache();
+  return normalized;
+}
+
+function getCachedDetailTrailer(animeId) {
+  const aid = Number(animeId || 0);
+  if (!aid) return null;
+  hydrateDetailTrailerMetaCache();
+  if (state.detailAnime && Number(state.detailAnime.animeId) === aid && state.detailAnime.trailer) {
+    const direct = normalizeAniListTrailer(state.detailAnime.trailer);
+    if (direct) return direct;
+  }
+  const cacheHit = detailTrailerMetaCache.get(aid);
+  if (cacheHit) {
+    const ttl = cacheHit.trailer ? DETAIL_TRAILER_HIT_TTL_MS : DETAIL_TRAILER_MISS_TTL_MS;
+    if (Date.now() - cacheHit.checkedAt <= ttl) {
+      return cacheHit.trailer;
+    }
+  }
+  const discMatch = state.discover?.find((d) => Number(d.animeId) === aid);
+  if (discMatch?.trailer) {
+    const norm = normalizeAniListTrailer(discMatch.trailer);
+    if (norm) return norm;
+  }
+  const seasonNode = anilistSeasonNodeCache?.get(aid);
+  if (seasonNode?.trailer) {
+    const norm = normalizeAniListTrailer(seasonNode.trailer);
+    if (norm) return norm;
+  }
+  const tplMeta = TEMPLATE_ANIME_META_CACHE?.get(`id:${aid}`);
+  if (tplMeta?.trailer) {
+    const norm = normalizeAniListTrailer(tplMeta.trailer);
+    if (norm) return norm;
+  }
+  const dailyPick = state.dailyRandom?.data;
+  if (dailyPick && Number(dailyPick.anilistId) === aid && isValidYouTubeVideoId(dailyPick.trailerId)) {
+    return normalizeAniListTrailer({
+      id: dailyPick.trailerId,
+      site: 'youtube',
+      thumbnail: `https://i.ytimg.com/vi/${dailyPick.trailerId}/hqdefault.jpg`
+    });
+  }
+  return null;
+}
+
+function ensureDetailTrailerYouTubeMessageListener() {
+  if (typeof window === 'undefined' || window.__auDetailTrailerMsgBound) return;
+  window.__auDetailTrailerMsgBound = true;
+  window.addEventListener('message', (ev) => {
+    const origin = String(ev?.origin || '').toLowerCase();
+    if (!origin.includes('youtube.com') && !origin.includes('youtube-nocookie.com')) return;
+    let payload = ev.data;
+    if (typeof payload === 'string') {
+      if (!payload.startsWith('{')) return;
+      try {
+        payload = JSON.parse(payload);
+      } catch (_) {
+        return;
+      }
+    }
+    if (!payload || typeof payload !== 'object') return;
+    const isErrorEvent =
+      payload.event === 'onError' ||
+      (payload.event === 'infoDelivery' && payload.info && payload.info.videoData && payload.info.videoData.errorCode);
+    if (!isErrorEvent) return;
+    const code = Number(payload.info?.videoData?.errorCode ?? payload.info ?? 0);
+    if (![2, 5, 100, 101, 150, 152, 153].includes(code)) return;
+    const iframe = document.getElementById('detail-trailer-iframe');
+    const activeTrailerId = iframe?.getAttribute('data-trailer-id') || '';
+    if (activeTrailerId) {
+      detailTrailerEmbedErrorIds.add(activeTrailerId);
+    }
+    if (state.tab === 'detail' && state.detailTrailer?.playing) {
+      state.detailTrailer = {
+        ...state.detailTrailer,
+        playing: false,
+        unavailable: true
+      };
+      renderApp();
+    }
+  });
+}
+
 async function openAnimeDetail(animeId) {
   if (state.tab !== 'detail') {
     state.previousTab = state.tab;
   }
   state.tab = 'detail';
+  ensureDetailTrailerYouTubeMessageListener();
   clearDetailRatingAutoSave();
   detailUserTouchedRating = false;
   detailUserTouchedNote = false;
   const inVault = state.vault.find((v) => Number(v.animeId) === Number(animeId));
   const inDisc = state.discover.find((d) => Number(d.animeId) === Number(animeId));
+  const cachedTrailer = getCachedDetailTrailer(animeId);
   const myCommRev = state.session
     ? state.communityReviews.find((r) => r.user_id === state.session.userId && Number(r.anime_id) === Number(animeId))
     : null;
   const initialRating10 = inVault?.rating10 ?? myCommRev?.rating ?? null;
   const initialReviewNotes = inVault?.reviewNotes || myCommRev?.review_notes || '';
   state.detailAnime = inVault
-    ? { ...inVault, rating10: initialRating10, reviewNotes: initialReviewNotes, inWatchlist: true }
+    ? { ...inVault, trailer: cachedTrailer || inVault.trailer || null, rating10: initialRating10, reviewNotes: initialReviewNotes, inWatchlist: true }
     : inDisc
-    ? { ...inDisc, rating10: initialRating10, reviewNotes: initialReviewNotes, inWatchlist: false }
+    ? { ...inDisc, trailer: cachedTrailer || inDisc.trailer || null, rating10: initialRating10, reviewNotes: initialReviewNotes, inWatchlist: false }
     : {
         animeId,
         title: 'Loading...',
         coverImage: '',
+        trailer: cachedTrailer || null,
         status: 'watching',
         season: 1,
         watchedEpisodes: 0,
@@ -12534,6 +12846,12 @@ async function openAnimeDetail(animeId) {
         reviewNotes: initialReviewNotes,
         inWatchlist: false
       };
+  state.detailTrailer = {
+    animeId: Number(animeId),
+    playing: false,
+    unavailable: Boolean(cachedTrailer && detailTrailerEmbedErrorIds.has(cachedTrailer.id)),
+    thumbStage: 0
+  };
   state.detailRich = null;
   state.detailRootMedia = null;
   state.detailLoading = true;
@@ -12605,6 +12923,7 @@ async function openAnimeDetail(animeId) {
         genres
         isAdult
         description(asHtml: false)
+        trailer { id site thumbnail }
         nextAiringEpisode { airingAt episode }
         studios(isMain: true) { nodes { name } }
         relations {
@@ -12635,27 +12954,39 @@ async function openAnimeDetail(animeId) {
   const myToken = ++detailFetchToken;
 
   try {
-    let json = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const resp = await fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: gql, variables: { id: animeId } })
-      });
-      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
-        const retryAfter = Number(resp.headers.get('Retry-After') || 0);
-        await new Promise((r) => setTimeout(r, retryAfter >= 1 && retryAfter <= 4 ? retryAfter * 1000 : 850 * (attempt + 1)));
-        continue;
+    const cachedMediaEntry = anilistDetailMediaCache.get(Number(animeId));
+    let m =
+      cachedMediaEntry && Date.now() - cachedMediaEntry.timestampMs < DETAIL_MEDIA_SESSION_TTL_MS
+        ? cachedMediaEntry.media
+        : null;
+    if (!m) {
+      let json = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const resp = await fetch('https://graphql.anilist.co', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: gql, variables: { id: animeId } })
+        });
+        if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+          const retryAfter = Number(resp.headers.get('Retry-After') || 0);
+          await new Promise((r) => setTimeout(r, retryAfter >= 1 && retryAfter <= 4 ? retryAfter * 1000 : 850 * (attempt + 1)));
+          continue;
+        }
+        if (resp.ok) {
+          json = await resp.json();
+        }
+        break;
       }
-      if (resp.ok) {
-        json = await resp.json();
+      if (myToken !== detailFetchToken) return;
+      m = json?.data?.Media || null;
+      if (m) {
+        if (anilistDetailMediaCache.size > 80) anilistDetailMediaCache.clear();
+        anilistDetailMediaCache.set(Number(animeId), { timestampMs: Date.now(), media: m });
       }
-      break;
     }
-    if (myToken !== detailFetchToken) return;
-    const m = json?.data?.Media;
     if (m) {
       state.detailRootMedia = m;
+      const resolvedTrailer = cacheAniListMediaTrailer(m.id, m.trailer);
       const existing = state.vault.find((v) => v.animeId === animeId);
       const detailCountry = m.countryOfOrigin || 'JP';
       const detailIsDonghua = String(detailCountry).toUpperCase() === 'CN';
@@ -12709,6 +13040,7 @@ async function openAnimeDetail(animeId) {
         synonyms: detailSynonyms,
         coverImage: m.coverImage?.extraLarge || m.coverImage?.large || '',
         bannerImage: m.bannerImage || '',
+        trailer: resolvedTrailer,
         format: detailFmt,
         mediaStatus: detailMedStatus,
         duration: m.duration || null,
@@ -12735,6 +13067,13 @@ async function openAnimeDetail(animeId) {
         isFavorite: Boolean(existing?.isFavorite),
         inWatchlist: Boolean(existing)
       };
+      if (resolvedTrailer && detailTrailerEmbedErrorIds.has(resolvedTrailer.id)) {
+        state.detailTrailer = {
+          ...state.detailTrailer,
+          animeId: Number(m.id),
+          unavailable: true
+        };
+      }
       if (!detailUserTouchedNote && !state.detailNoteDraft && state.detailAnime.reviewNotes) {
         state.detailNoteDraft = state.detailAnime.reviewNotes;
       }
@@ -12969,6 +13308,7 @@ async function saveVaultEntry(item, opts = {}) {
       cloudOps.push(syncRemoveFromHomeCloud(animeId));
     }
     await Promise.all(cloudOps);
+    invalidateCloudSyncWatermark();
   } catch (err) {
     if (opts.throwOnError) throw err;
   }
@@ -12976,6 +13316,7 @@ async function saveVaultEntry(item, opts = {}) {
 
 async function syncAddToHomeCloud(animeId, airingDay = null) {
   if (!state.session || !state.session.userId) return;
+  invalidateCloudSyncWatermark();
   try {
     await supabaseRequest('/rest/v1/rpc/add_to_home', 'POST', {
       p_anime_id: Number(animeId),
@@ -12997,6 +13338,7 @@ async function syncAddToHomeCloud(animeId, airingDay = null) {
 
 async function syncHomeTrackingDayCloud(animeId, airingDay) {
   if (!state.session || !state.session.userId || !isValidWeekday(airingDay)) return;
+  invalidateCloudSyncWatermark();
   const uid = encodeURIComponent(state.session.userId);
   await supabaseRequest(
     `/rest/v1/home_tracking?user_id=eq.${uid}&anime_id=eq.${Number(animeId)}`,
@@ -13008,6 +13350,7 @@ async function syncHomeTrackingDayCloud(animeId, airingDay) {
 
 async function syncRemoveFromHomeCloud(animeId) {
   if (!state.session || !state.session.userId) return;
+  invalidateCloudSyncWatermark();
   try {
     await supabaseRequest('/rest/v1/rpc/remove_from_home', 'POST', {
       p_anime_id: Number(animeId)
@@ -13165,7 +13508,8 @@ async function submitCommunityCommentNote(animeId, rating10Val, noteText, animeM
         isAdult: isHentaiOrAdultAnime(metaGenres, Boolean(meta.isAdult || meta.is_adult))
       });
       await syncCommunityNoteCloud(aid, resolvedRating, resolvedNote);
-      await loadCommunityReviews();
+      invalidateCommunityNotesWatermark();
+      await loadCommunityReviews({ force: true });
     } catch (err) {
       if (opts.throwOnError) throw err;
     }
@@ -13310,7 +13654,7 @@ async function searchMentionableUsers(query, limit = 10) {
 
 const EMOJI_META_STORAGE_KEY = 'livtrak_community_emojis_meta_v1';
 const EMOJI_USAGE_LOCAL_KEY = 'livtrak_emoji_local_usage_v1';
-const EMOJI_META_TTL_MS = 15 * 60 * 1000;
+const EMOJI_META_TTL_MS = 12 * 60 * 60 * 1000;
 const EMOJI_IMAGE_CACHE_NAME = 'livtrak-emoji-cache-v1';
 const EMOJI_TOKEN_REGEX = /\[emoji:([a-zA-Z0-9_-]{1,64})\]/g;
 const EMOJI_BUCKET_CANDIDATES = ['community_emojis', 'community-emojis'];
@@ -13451,9 +13795,10 @@ const EmojiCacheManager = {
 
   async ensureMetadata(force = false) {
     this.hydrateFromLocalStorage();
+    const inChatContext = Boolean(state.discussion.emojiTrayOpen || state.communityCommentsAnimeId !== null || state.tab === 'feed');
     const isFresh = this.items.length > 0 && Date.now() - this.fetchedAt < EMOJI_META_TTL_MS;
     if (!force && isFresh) {
-      this.preloadTopEmojis();
+      if (inChatContext) this.preloadTopEmojis();
       return this.items;
     }
     if (this.metaPromise) return this.metaPromise;
@@ -13474,7 +13819,9 @@ const EmojiCacheManager = {
         if (fetched.length > 0) {
           const prevCount = this.items.length;
           this.applyItems(fetched, true);
-          this.preloadTopEmojis();
+          if (inChatContext || state.discussion.emojiTrayOpen || state.communityCommentsAnimeId !== null || state.tab === 'feed') {
+            this.preloadTopEmojis();
+          }
           if (prevCount === 0 && (state.discussion.emojiTrayOpen || state.communityCommentsAnimeId !== null || state.tab === 'detail' || state.tab === 'feed')) {
             hydrateVisibleEmojiNodes();
           }
@@ -14933,6 +15280,7 @@ function openCommunityHubForAnime(animeId, options = {}) {
   state.editingCommunityReviewStars = existingStars;
   state.editingCommunityReviewNote = existingNote;
   state.editingCommunityReviewSaving = false;
+  state.communityModalComposerExpanded = (grp?.reviews || []).length === 0;
 
   if (jumpTarget) {
     state.pendingNotificationJump = {
@@ -15547,9 +15895,9 @@ async function fetchAuthoritativeUnreadSnapshot() {
   }
   const fetchModernUnread = async () => {
     const queries = [
-      `/rest/v1/notifications?select=id,legacy_notification_id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
-      `/rest/v1/notifications?select=id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
-      `/rest/v1/notifications?select=id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`
+      `/rest/v1/notifications?select=id,legacy_notification_id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
+      `/rest/v1/notifications?select=id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
+      `/rest/v1/notifications?select=id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`
     ];
     for (const q of queries) {
       try {
@@ -15561,7 +15909,7 @@ async function fetchAuthoritativeUnreadSnapshot() {
   };
   const [legacyRows, modernRows] = await Promise.all([
     supabaseRequest(
-      `/rest/v1/user_notifications?select=id,anime_id,notification_type,preview_text&recipient_user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=1000`,
+      `/rest/v1/user_notifications?select=id,anime_id,notification_type,preview_text&recipient_user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
       'GET'
     ).catch(() => []),
     fetchModernUnread()
@@ -15647,6 +15995,8 @@ async function fetchAuthoritativeUnreadSnapshot() {
   };
 }
 
+let lastUnreadSnapshotFetchedAt = 0;
+
 async function refreshUnreadNotificationCount() {
   const uid = state.session?.userId;
   if (!uid) {
@@ -15656,6 +16006,7 @@ async function refreshUnreadNotificationCount() {
     clearFeedTagUnreadState();
     return;
   }
+  lastUnreadSnapshotFetchedAt = Date.now();
   const startGen = NotificationSyncState.currentGeneration();
   try {
     const [snap, summary] = await Promise.all([
@@ -16189,6 +16540,7 @@ async function removeFromVault(animeId) {
   renderApp();
   if (!state.session) return;
   try {
+    invalidateCloudSyncWatermark();
     const uid = encodeURIComponent(state.session.userId);
     await Promise.all([
       supabaseRequest(`/rest/v1/user_anime?user_id=eq.${uid}&anime_id=eq.${aid}`, 'DELETE').catch(() => {}),
@@ -17819,41 +18171,47 @@ function renderCommunityScreen() {
                     ${
                       state.session && state.communityQuickRate && Number(state.communityQuickRate.animeId) === Number(grp.anime_id)
                         ? (() => {
-                            const qrStars = normalizeStarRating(state.communityQuickRate.stars) || 4.0;
-                            const qrSent = qrStars > 0 ? sentimentFromRating10(qrStars) : null;
+                            const qrStars = normalizeStarRating(state.communityQuickRate.stars) || 0;
+                            const qrTierLabel = qrStars > 0 ? getVtuberTierLabel(qrStars) : '';
+                            const qrMood = getVtuberMoodConfig(qrStars > 0 ? qrStars : null);
                             return `
-                              <div class="community-quick-rate-drawer" onclick="event.stopPropagation()">
-                                <div class="community-qr-header">
-                                  <div class="community-qr-header-left">
-                                    <span class="micro-label" style="color:var(--accent-primary);white-space:nowrap;">DIRECT RATING</span>
-                                    <span id="comm-qr-val-label" class="tabular-num community-qr-val">${qrStars > 0 ? `${qrStars.toFixed(1)} ★` : '4.0 ★'}</span>
+                              <div class="community-quick-rate-drawer vtuber-rating-panel is-compact ${
+                                qrMood.key === 'masterpiece' ? 'mood-masterpiece' : qrMood.key === 'terrible' ? 'mood-terrible' : ''
+                              }" onclick="event.stopPropagation()">
+                                <div class="vtuber-header-row">
+                                  <div style="min-width:0;">
+                                    <div class="micro-label" style="color:var(--accent-primary);white-space:nowrap;">DIRECT RATING</div>
+                                    <div class="vtuber-score-row">
+                                      <span id="comm-qr-val-label" class="vtuber-score-display is-compact${qrStars > 0 ? ' is-rated' : ''}">${
+                                        qrStars > 0 ? `${qrStars.toFixed(1)} ★` : 'Unrated'
+                                      }</span>
+                                      <span id="comm-qr-sentiment-slot" class="vtuber-tier-badge${qrTierLabel ? '' : ' is-hidden'}">${
+                                        escapeHtml(qrTierLabel)
+                                      }</span>
+                                    </div>
                                   </div>
-                                  <div id="comm-qr-sentiment-slot" class="community-qr-sent-slot">${
-                                    qrSent
-                                      ? `<span class="sentiment-pill soft ${qrSent.key}" style="font-size:9px;padding:2px 8px;white-space:nowrap;">${qrSent.label}</span>`
-                                      : ''
-                                  }</div>
+                                  <div class="vtuber-nudge-group">
+                                    <button type="button" class="vtuber-nudge-btn" id="btn-comm-qr-minus" aria-label="Decrease rating by 0.1">−0.1 ★</button>
+                                    <button type="button" class="vtuber-nudge-btn" id="btn-comm-qr-plus" aria-label="Increase rating by 0.1">+0.1 ★</button>
+                                  </div>
                                 </div>
+                                ${renderVtuberStageHtml({
+                                  stageId: 'comm-qr-vtuber-stage',
+                                  quoteId: 'comm-qr-vtuber-quote',
+                                  stars: qrStars > 0 ? qrStars : null,
+                                  compact: true
+                                })}
                                 <div style="padding:2px 0;">
                                   ${renderSmoothRatingSliderHtml({
                                     id: 'comm-qr-slider',
-                                    value: qrStars > 0 ? qrStars : 4.0,
+                                    value: qrStars > 0 ? qrStars : 0.1,
                                     large: true,
                                     showScale: true,
                                     ariaLabel: 'Community direct rating slider'
                                   })}
                                 </div>
-                                ${renderRatingScaleSelectorHtml({
-                                  idPrefix: 'comm-qr-rating',
-                                  selectedStars: qrStars > 0 ? qrStars : null,
-                                  compact: true,
-                                  disabled: state.communityQuickRate.saving
-                                })}
                                 <div class="community-qr-footer">
-                                  <div style="display:flex;gap:6px;flex-shrink:0;">
-                                    <button type="button" class="capsule-pill" id="btn-comm-qr-minus" style="height:30px;padding:0 10px;font-size:11.5px;">−0.1 ★</button>
-                                    <button type="button" class="capsule-pill" id="btn-comm-qr-plus" style="height:30px;padding:0 10px;font-size:11.5px;">+0.1 ★</button>
-                                  </div>
+                                  <span style="font-size:11px;color:var(--text-muted);font-weight:600;">Slide or nudge ±0.1★</span>
                                   <div style="display:flex;gap:8px;flex-shrink:0;">
                                     <button type="button" class="btn-secondary" id="btn-comm-qr-close" style="height:34px;padding:0 13px;font-size:12px;">Cancel</button>
                                     <button type="button" class="btn-primary" id="btn-comm-qr-save" style="height:34px;padding:0 15px;font-size:12px;" ${
@@ -18742,6 +19100,8 @@ function renderAnimeDetailScreen() {
         </div>
       </div>
 
+      ${renderDetailTrailerSection(a)}
+
       <div class="app-card" style="border-radius:24px;margin-bottom:16px;display:flex;flex-direction:column;gap:14px;">
         ${
           showSeasonsSelector
@@ -18864,74 +19224,75 @@ function renderAnimeDetailScreen() {
         }
       </div>
 
-      <div class="app-card" style="border-radius:24px;margin-bottom:16px;display:flex;flex-direction:column;gap:14px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-          <div>
-            <div class="micro-label" style="color:var(--accent-primary);">YOUR STAR RATING</div>
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <div id="detail-star-heading" class="serif-heading" style="font-size:28px;color:${stars > 0 ? 'var(--highlight)' : 'var(--text-muted)'};">
-                ${stars > 0 ? `${stars.toFixed(1)} ★` : 'Unrated'}
+      ${(() => {
+        const vtMood = getVtuberMoodConfig(stars > 0 ? stars : null);
+        const vtTierLabel = stars > 0 ? getVtuberTierLabel(stars) : '';
+        const detailNoteVal = String(
+          state.detailNoteDraft !== undefined && state.detailNoteDraft !== null ? state.detailNoteDraft : (a.reviewNotes || '')
+        );
+        const detailNoteLen = detailNoteVal.length;
+        return `
+          <div id="detail-vtuber-panel" class="app-card vtuber-rating-panel${
+            vtMood.key === 'masterpiece' ? ' mood-masterpiece' : vtMood.key === 'terrible' ? ' mood-terrible' : ''
+          }" style="margin-bottom:16px;">
+            <div class="vtuber-header-row">
+              <div style="min-width:0;">
+                <div class="micro-label" style="color:var(--accent-primary);">YOUR STAR RATING</div>
+                <div class="vtuber-score-row">
+                  <div id="detail-star-heading" class="vtuber-score-display${stars > 0 ? ' is-rated' : ''}">
+                    ${stars > 0 ? `${stars.toFixed(1)} ★` : 'Unrated'}
+                  </div>
+                  <span id="detail-star-tier-badge" class="vtuber-tier-badge${vtTierLabel ? '' : ' is-hidden'}">${escapeHtml(vtTierLabel)}</span>
+                </div>
               </div>
-              <div id="detail-star-tier-badge" style="display:flex;align-items:center;">
-                ${
-                  sentiment
-                    ? `<span class="sentiment-pill soft ${sentiment.key}" style="font-size:10px;padding:5px 12px;">${sentiment.label}</span>`
-                    : ''
-                }
+              <div class="vtuber-nudge-group">
+                <button type="button" class="vtuber-nudge-btn" id="btn-star-minus" aria-label="Decrease rating by 0.1">−0.1 ★</button>
+                <button type="button" class="vtuber-nudge-btn" id="btn-star-plus" aria-label="Increase rating by 0.1">+0.1 ★</button>
               </div>
             </div>
-          </div>
-          <div style="display:flex;gap:6px;">
-            <button type="button" class="capsule-pill" id="btn-star-minus">−0.1 ★</button>
-            <button type="button" class="capsule-pill" id="btn-star-plus">+0.1 ★</button>
-          </div>
-        </div>
 
-        <div style="display:flex;flex-direction:column;gap:10px;background:var(--elevated-surface);border-radius:20px;padding:12px 14px;">
-          <div id="detail-stars-row" style="display:flex;justify-content:space-evenly;">
-            ${[1, 2, 3, 4, 5]
-              .map(
-                (idx) => `
-                <button type="button" data-star-val="${idx}" style="background:none;border:none;font-size:32px;cursor:pointer;color:${
-                  stars >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)'
-                };">★</button>`
-              )
-              .join('')}
+            ${renderVtuberStageHtml({
+              stageId: 'detail-vtuber-stage',
+              quoteId: 'detail-vtuber-quote',
+              stars: stars > 0 ? stars : null,
+              compact: false
+            })}
+
+            <div style="padding:2px 2px;">
+              ${renderSmoothRatingSliderHtml({
+                id: 'detail-star-slider',
+                value: stars > 0 ? stars : 0.1,
+                large: true,
+                showScale: true,
+                ariaLabel: 'Anime star rating slider'
+              })}
+            </div>
+
+            <div>
+              <label for="inp-detail-notes" class="micro-label" style="color:var(--accent-primary);display:block;margin-bottom:8px;">WRITTEN REVIEW NOTE</label>
+              <div class="vtuber-note-wrap">
+                <textarea id="inp-detail-notes" class="vtuber-review-textarea" maxlength="500" placeholder="Write your thoughts on this anime...">${escapeHtml(detailNoteVal)}</textarea>
+                <span id="detail-note-char-counter" class="vtuber-char-counter${detailNoteLen > 450 ? ' near-limit' : ''}">${detailNoteLen} / 500</span>
+              </div>
+            </div>
+
+            <button type="button" class="vtuber-save-btn" id="btn-detail-save-note" ${state.detailRatingSaving ? 'disabled' : ''}>
+              <span id="btn-detail-save-note-text">${state.detailRatingSaving ? 'SAVING...' : 'SAVE RATING & NOTE'}</span>
+            </button>
+
+            ${
+              state.detailRatingFeedback
+                ? `<div class="feedback-banner success" id="detail-rating-feedback">✓ ${escapeHtml(state.detailRatingFeedback)}</div>`
+                : ''
+            }
+            ${
+              state.detailRatingError
+                ? `<div class="feedback-banner error" id="detail-rating-error">! ${escapeHtml(state.detailRatingError)}</div>`
+                : ''
+            }
           </div>
-          ${renderSmoothRatingSliderHtml({
-            id: 'detail-star-slider',
-            value: stars > 0 ? stars : 0.1,
-            large: true,
-            showScale: true,
-            ariaLabel: 'Anime star rating slider'
-          })}
-        </div>
-
-        ${renderRatingScaleSelectorHtml({
-          idPrefix: 'detail-rating',
-          selectedStars: stars > 0 ? stars : null,
-          compact: false,
-          disabled: state.detailRatingSaving
-        })}
-
-        <div class="micro-label" style="color:var(--accent-primary);margin-top:4px;">WRITTEN REVIEW NOTE</div>
-        <textarea id="inp-detail-notes" class="auth-input" style="height:96px;padding:12px;resize:vertical;" placeholder="Write your thoughts on this anime...">${escapeHtml(
-          state.detailNoteDraft !== undefined && state.detailNoteDraft !== null ? state.detailNoteDraft : (a.reviewNotes || '')
-        )}</textarea>
-        <button class="btn-primary" id="btn-detail-save-note" ${state.detailRatingSaving ? 'disabled' : ''}>
-          ${state.detailRatingSaving ? 'SAVING...' : 'SAVE RATING & NOTE'}
-        </button>
-        ${
-          state.detailRatingFeedback
-            ? `<div class="feedback-banner success" id="detail-rating-feedback">✓ ${escapeHtml(state.detailRatingFeedback)}</div>`
-            : ''
-        }
-        ${
-          state.detailRatingError
-            ? `<div class="feedback-banner error" id="detail-rating-error">! ${escapeHtml(state.detailRatingError)}</div>`
-            : ''
-        }
-      </div>
+        `;
+      })()}
 
       <div class="app-card" style="border-radius:24px;margin-bottom:16px;display:flex;flex-direction:column;gap:12px;">
         <div class="micro-label" style="color:var(--accent-primary);">SYNOPSIS</div>
@@ -18968,6 +19329,96 @@ function renderAnimeDetailScreen() {
 
       ${renderAnimeDiscussionSection(a)}
     </div>
+  `;
+}
+
+function renderDetailTrailerSection(anime) {
+  if (!anime || !anime.animeId) return '';
+  const trailer = normalizeAniListTrailer(anime.trailer) || getCachedDetailTrailer(anime.animeId);
+  if (!trailer || !isValidYouTubeVideoId(trailer.id)) return '';
+
+  const tState =
+    state.detailTrailer && Number(state.detailTrailer.animeId) === Number(anime.animeId)
+      ? state.detailTrailer
+      : { animeId: Number(anime.animeId), playing: false, unavailable: false, thumbStage: 0 };
+
+  const isUnavailable = Boolean(tState.unavailable || detailTrailerEmbedErrorIds.has(trailer.id));
+  const isPlaying = Boolean(tState.playing) && !isUnavailable;
+  const watchUrl = `https://www.youtube.com/watch?v=${trailer.id}`;
+  const originParam =
+    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '')
+      ? `&origin=${encodeURIComponent(window.location.origin)}`
+      : '';
+  const embedUrl = `https://www.youtube.com/embed/${trailer.id}?autoplay=1&playsinline=1&rel=0&modestbranding=1&fs=1&enablejsapi=1${originParam}`;
+
+  const stage = Number(tState.thumbStage || 0);
+  const thumbSrc =
+    stage === 0
+      ? trailer.thumbnail || trailer.fallbackThumbnail
+      : stage === 1 && trailer.fallbackThumbnail !== trailer.thumbnail
+      ? trailer.fallbackThumbnail
+      : '';
+
+  const title = resolveTitle(anime);
+
+  return `
+    <section class="app-card detail-trailer-card" aria-label="Official Trailer">
+      <div class="detail-trailer-head">
+        <h2 class="detail-trailer-heading">Official Trailer</h2>
+      </div>
+      ${
+        isUnavailable
+          ? `
+            <div class="detail-trailer-fallback" role="status">
+              <div class="detail-trailer-fallback-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+              </div>
+              <div class="detail-trailer-fallback-msg">
+                This trailer is unavailable or embedding is disabled.
+              </div>
+              <a class="detail-trailer-fallback-link" href="${escapeHtml(watchUrl)}" target="_blank" rel="noopener noreferrer">
+                Watch on YouTube ↗
+              </a>
+            </div>
+          `
+          : isPlaying
+          ? `
+            <div class="detail-trailer-player-wrap" id="detail-trailer-player-wrap">
+              <iframe
+                id="detail-trailer-iframe"
+                class="detail-trailer-iframe"
+                data-trailer-id="${escapeHtml(trailer.id)}"
+                src="${escapeHtml(embedUrl)}"
+                title="${escapeHtml(title)} — Official Trailer"
+                frameborder="0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                referrerpolicy="strict-origin-when-cross-origin"
+                allowfullscreen
+              ></iframe>
+            </div>
+          `
+          : `
+            <button
+              type="button"
+              class="detail-trailer-poster-btn"
+              id="btn-detail-play-trailer"
+              data-fallback-thumb="${escapeHtml(trailer.fallbackThumbnail)}"
+              aria-label="Play Official Trailer for ${escapeHtml(title)}"
+            >
+              ${
+                thumbSrc
+                  ? `<img class="detail-trailer-thumb" id="img-detail-trailer-thumb" src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(title)} Official Trailer thumbnail" loading="lazy" />`
+                  : `<div class="detail-trailer-thumb-fallback" aria-hidden="true"></div>`
+              }
+              <span class="detail-trailer-overlay">
+                <span class="detail-trailer-play-btn" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+                </span>
+              </span>
+            </button>
+          `
+      }
+    </section>
   `;
 }
 
@@ -20633,50 +21084,55 @@ function renderModals() {
             <button class="stepper-circle-btn plus" id="qe-inc" style="width:40px;height:40px;">+</button>
           </div>
 
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <div id="qe-star-label" class="micro-label" style="color:var(--accent-primary);">STAR RATING (${stars > 0 ? `${stars.toFixed(1)} ★` : 'UNRATED'})</div>
-              <div id="qe-star-tier-badge">${
-                stars > 0 && sentimentFromRating10(stars)
-                  ? `<span class="sentiment-pill soft ${sentimentFromRating10(stars).key}" style="font-size:9px;padding:3px 9px;">${sentimentFromRating10(stars).label}</span>`
-                  : ''
-              }</div>
-            </div>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="capsule-pill" id="qe-star-minus" style="height:28px;padding:0 10px;font-size:11.5px;">−0.1 ★</button>
-              <button type="button" class="capsule-pill" id="qe-star-plus" style="height:28px;padding:0 10px;font-size:11.5px;">+0.1 ★</button>
-            </div>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:8px;background:var(--elevated-surface);border-radius:18px;padding:10px 12px;">
-            <div id="qe-stars-row" style="display:flex;justify-content:space-evenly;">
-              ${[1, 2, 3, 4, 5]
-                .map(
-                  (idx) => `
-                  <button type="button" data-qe-star="${idx}" style="background:none;border:none;font-size:28px;cursor:pointer;color:${
-                    stars >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)'
-                  };">★</button>`
-                )
-                .join('')}
-            </div>
-            ${renderSmoothRatingSliderHtml({
-              id: 'qe-star-slider',
-              value: stars > 0 ? stars : 0.1,
-              large: true,
-              showScale: true,
-              ariaLabel: 'Quick edit rating slider'
-            })}
-          </div>
-          ${renderRatingScaleSelectorHtml({
-            idPrefix: 'qe-rating',
-            selectedStars: stars > 0 ? stars : null,
-            compact: true
-          })}
-
-          <textarea id="qe-notes" class="auth-input" style="height:78px;padding:10px;" placeholder="Add a review note...">${escapeHtml(a.reviewNotes || '')}</textarea>
+          ${(() => {
+            const qeTierLabel = stars > 0 ? getVtuberTierLabel(stars) : '';
+            const qeMood = getVtuberMoodConfig(stars > 0 ? stars : null);
+            const qeNoteVal = String(a.reviewNotes || '');
+            return `
+              <div class="vtuber-rating-panel is-compact ${
+                qeMood.key === 'masterpiece' ? 'mood-masterpiece' : qeMood.key === 'terrible' ? 'mood-terrible' : ''
+              }">
+                <div class="vtuber-header-row">
+                  <div style="min-width:0;">
+                    <div id="qe-star-label" class="micro-label" style="color:var(--accent-primary);">YOUR STAR RATING</div>
+                    <div class="vtuber-score-row">
+                      <span id="qe-score-display" class="vtuber-score-display is-compact${stars > 0 ? ' is-rated' : ''}">${
+                        stars > 0 ? `${stars.toFixed(1)} ★` : 'Unrated'
+                      }</span>
+                      <span id="qe-star-tier-badge" class="vtuber-tier-badge${qeTierLabel ? '' : ' is-hidden'}">${escapeHtml(qeTierLabel)}</span>
+                    </div>
+                  </div>
+                  <div class="vtuber-nudge-group">
+                    <button type="button" class="vtuber-nudge-btn" id="qe-star-minus" aria-label="Decrease rating by 0.1">−0.1 ★</button>
+                    <button type="button" class="vtuber-nudge-btn" id="qe-star-plus" aria-label="Increase rating by 0.1">+0.1 ★</button>
+                  </div>
+                </div>
+                ${renderVtuberStageHtml({
+                  stageId: 'qe-vtuber-stage',
+                  quoteId: 'qe-vtuber-quote',
+                  stars: stars > 0 ? stars : null,
+                  compact: true
+                })}
+                <div>
+                  ${renderSmoothRatingSliderHtml({
+                    id: 'qe-star-slider',
+                    value: stars > 0 ? stars : 0.1,
+                    large: true,
+                    showScale: true,
+                    ariaLabel: 'Quick edit rating slider'
+                  })}
+                </div>
+              </div>
+              <div class="vtuber-note-wrap">
+                <textarea id="qe-notes" class="vtuber-review-textarea" maxlength="500" style="min-height:76px;" placeholder="Write your thoughts on this anime...">${escapeHtml(qeNoteVal)}</textarea>
+                <span id="qe-note-char-counter" class="vtuber-char-counter${qeNoteVal.length > 450 ? ' near-limit' : ''}">${qeNoteVal.length} / 500</span>
+              </div>
+            `;
+          })()}
 
           <div style="display:flex;gap:10px;">
             <button class="btn-secondary" id="btn-close-modal" style="flex:1;">Cancel</button>
-            <button class="btn-primary" id="qe-save" style="flex:1;">SAVE</button>
+            <button class="vtuber-save-btn" id="qe-save" style="flex:1;min-height:44px;padding:10px 14px;">SAVE</button>
           </div>
         </div>
       </div>
@@ -21123,7 +21579,7 @@ function renderModals() {
               </button>
             </div>
 
-            <div class="hub-tab-panel">
+            <div class="hub-tab-panel ${modalTab === 'notes' ? 'is-notes-tab' : ''}">
               ${
                 modalTab === 'discussion'
                   ? renderAnimeDiscussionSection(modalAnime, { inModal: true })
@@ -21223,54 +21679,60 @@ function renderModals() {
                                     </div>
                                     ${
                                       isEditingMyRev
-                                        ? (() => {
-                                            const editSent = editStars > 0 ? sentimentFromRating10(editStars) : null;
+                                          ? (() => {
+                                            const editTierLabel = editStars > 0 ? getVtuberTierLabel(editStars) : '';
+                                            const editMood = getVtuberMoodConfig(editStars > 0 ? editStars : null);
+                                            const editNoteStr = String(state.editingCommunityReviewNote || '');
                                             return `
-                                              <div class="community-review-edit-box">
-                                                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                                                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                              <div class="community-review-edit-box vtuber-rating-panel is-compact ${
+                                                editMood.key === 'masterpiece' ? 'mood-masterpiece' : editMood.key === 'terrible' ? 'mood-terrible' : ''
+                                              }">
+                                                <div class="vtuber-header-row">
+                                                  <div style="min-width:0;">
                                                     <span class="micro-label" style="color:var(--accent-primary);">EDIT YOUR REVIEW</span>
-                                                    <span id="comm-edit-rev-star-label" class="tabular-num" style="font-size:13px;font-weight:800;color:var(--highlight);">${
-                                                      editStars > 0 ? `${editStars.toFixed(1)} ★` : 'Unrated'
-                                                    }</span>
-                                                    <span id="comm-edit-rev-tier-slot">${
-                                                      editSent
-                                                        ? `<span class="sentiment-pill soft ${editSent.key}" style="font-size:9px;padding:2px 8px;">${editSent.label}</span>`
-                                                        : ''
-                                                    }</span>
+                                                    <div class="vtuber-score-row">
+                                                      <span id="comm-edit-rev-star-label" class="vtuber-score-display is-compact${editStars > 0 ? ' is-rated' : ''}">${
+                                                        editStars > 0 ? `${editStars.toFixed(1)} ★` : 'Unrated'
+                                                      }</span>
+                                                      <span id="comm-edit-rev-tier-slot" class="vtuber-tier-badge${editTierLabel ? '' : ' is-hidden'}">${escapeHtml(editTierLabel)}</span>
+                                                    </div>
                                                   </div>
-                                                  <div style="display:inline-flex;align-items:center;gap:5px;">
-                                                    <button type="button" class="capsule-pill" id="btn-comm-edit-rev-minus" style="height:26px;padding:0 9px;font-size:11px;">−0.1 ★</button>
-                                                    <button type="button" class="capsule-pill" id="btn-comm-edit-rev-plus" style="height:26px;padding:0 9px;font-size:11px;">+0.1 ★</button>
+                                                  <div class="vtuber-nudge-group">
+                                                    <button type="button" class="vtuber-nudge-btn" id="btn-comm-edit-rev-minus">−0.1 ★</button>
+                                                    <button type="button" class="vtuber-nudge-btn" id="btn-comm-edit-rev-plus">+0.1 ★</button>
                                                   </div>
                                                 </div>
+                                                ${renderVtuberStageHtml({
+                                                  stageId: 'comm-edit-rev-vtuber-stage',
+                                                  quoteId: 'comm-edit-rev-vtuber-quote',
+                                                  stars: editStars > 0 ? editStars : null,
+                                                  compact: true
+                                                })}
                                                 <div style="padding:2px 0;">
                                                   ${renderSmoothRatingSliderHtml({
                                                     id: 'comm-edit-rev-slider',
-                                                    value: editStars > 0 ? editStars : 4.0,
+                                                    value: editStars > 0 ? editStars : 0.1,
                                                     large: false,
                                                     showScale: true,
                                                     ariaLabel: 'Edit review star rating slider'
                                                   })}
                                                 </div>
-                                                ${renderRatingScaleSelectorHtml({
-                                                  idPrefix: 'comm-edit-rev-rating',
-                                                  selectedStars: editStars > 0 ? editStars : null,
-                                                  compact: true,
-                                                  disabled: state.editingCommunityReviewSaving
-                                                })}
-                                                <textarea
-                                                  id="inp-comm-edit-rev-note"
-                                                  class="auth-input"
-                                                  style="height:82px;padding:10px;resize:vertical;width:100%;"
-                                                  placeholder="Edit your review note..."
-                                                  ${state.editingCommunityReviewSaving ? 'disabled' : ''}
-                                                >${escapeHtml(state.editingCommunityReviewNote || '')}</textarea>
+                                                <div class="vtuber-note-wrap">
+                                                  <textarea
+                                                    id="inp-comm-edit-rev-note"
+                                                    class="vtuber-review-textarea"
+                                                    maxlength="500"
+                                                    style="min-height:80px;"
+                                                    placeholder="Edit your review note..."
+                                                    ${state.editingCommunityReviewSaving ? 'disabled' : ''}
+                                                  >${escapeHtml(editNoteStr)}</textarea>
+                                                  <span id="comm-edit-rev-char-counter" class="vtuber-char-counter${editNoteStr.length > 450 ? ' near-limit' : ''}">${editNoteStr.length} / 500</span>
+                                                </div>
                                                 <div style="display:flex;justify-content:flex-end;gap:8px;">
-                                                  <button type="button" class="btn-secondary" id="btn-comm-edit-rev-cancel" style="height:34px;padding:0 13px;font-size:12px;" ${
+                                                  <button type="button" class="btn-secondary" id="btn-comm-edit-rev-cancel" style="height:36px;padding:0 13px;font-size:12px;" ${
                                                     state.editingCommunityReviewSaving ? 'disabled' : ''
                                                   }>Cancel</button>
-                                                  <button type="button" class="btn-primary" id="btn-comm-edit-rev-save" style="height:34px;padding:0 16px;font-size:12px;" ${
+                                                  <button type="button" class="vtuber-save-btn" id="btn-comm-edit-rev-save" style="width:auto;min-height:36px;padding:0 18px;font-size:12px;" ${
                                                     state.editingCommunityReviewSaving ? 'disabled' : ''
                                                   }>${state.editingCommunityReviewSaving ? 'SAVING...' : 'SAVE REVIEW'}</button>
                                                 </div>
@@ -21297,51 +21759,90 @@ function renderModals() {
                             const myExistingRev = grp.reviews.find((r) => r.user_id === state.session.userId);
                             const hasMyRev = Boolean(myExistingRev);
                             const draftSent = draftStars > 0 ? sentimentFromRating10(draftStars) : null;
-                            return `<div class="hub-reviews-composer">
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-height:28px;">
-                              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+                            const isComposerExpanded = Boolean(state.communityModalComposerExpanded);
+                            if (!isComposerExpanded) {
+                              return `<div class="hub-reviews-composer is-collapsed">
+                              <div class="hub-reviews-composer-summary" id="btn-comm-modal-composer-toggle" role="button" tabindex="0" aria-expanded="false">
+                                <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
+                                  <span class="micro-label" style="color:var(--accent-primary);white-space:nowrap;">${
+                                    hasMyRev ? 'UPDATE YOUR RATING &amp; REVIEW' : 'YOUR RATING &amp; REVIEW'
+                                  }</span>
+                                  ${
+                                    draftStars > 0
+                                      ? `<span class="tabular-num" style="font-size:13px;font-weight:800;color:var(--highlight);white-space:nowrap;">${draftStars.toFixed(1)} ★</span>`
+                                      : ''
+                                  }
+                                  ${
+                                    draftSent
+                                      ? `<span class="sentiment-pill soft ${draftSent.key}" style="font-size:9px;padding:2px 7px;">${draftSent.label}</span>`
+                                      : ''
+                                  }
+                                </div>
+                                <span class="capsule-pill hub-composer-toggle-pill">${
+                                  hasMyRev ? '✎ Edit Rating ▴' : '+ Write Review ▴'
+                                }</span>
+                              </div>
+                              ${
+                                state.communityNoteFeedback
+                                  ? `<div class="feedback-banner success" style="margin-top:2px;">✓ ${escapeHtml(state.communityNoteFeedback)}</div>`
+                                  : ''
+                              }
+                              ${
+                                state.communityNoteError
+                                  ? `<div class="feedback-banner error" style="margin-top:2px;">! ${escapeHtml(state.communityNoteError)}</div>`
+                                  : ''
+                              }
+                            </div>`;
+                            }
+                            const draftTierLabel = draftStars > 0 ? getVtuberTierLabel(draftStars) : '';
+                            const draftMood = getVtuberMoodConfig(draftStars > 0 ? draftStars : null);
+                            return `<div class="hub-reviews-composer vtuber-rating-panel is-compact ${
+                              draftMood.key === 'masterpiece' ? 'mood-masterpiece' : draftMood.key === 'terrible' ? 'mood-terrible' : ''
+                            }">
+                            <div class="vtuber-header-row">
+                              <div style="min-width:0;">
                                 <span class="micro-label" style="color:var(--accent-primary);white-space:nowrap;">${
                                   hasMyRev ? 'UPDATE YOUR RATING &amp; REVIEW' : 'YOUR RATING &amp; REVIEW'
                                 }</span>
-                                <span id="comm-modal-star-label" class="tabular-num" style="font-size:13.5px;font-weight:800;color:var(--highlight);min-width:44px;white-space:nowrap;">${
-                                  draftStars > 0 ? `${draftStars.toFixed(1)} ★` : ''
-                                }</span>
-                                <span id="comm-modal-tier-slot" style="display:inline-flex;align-items:center;">${
-                                  draftSent
-                                    ? `<span class="sentiment-pill soft ${draftSent.key}" style="font-size:9px;padding:2px 8px;">${draftSent.label}</span>`
-                                    : ''
-                                }</span>
+                                <div class="vtuber-score-row">
+                                  <span id="comm-modal-star-label" class="vtuber-score-display is-compact${draftStars > 0 ? ' is-rated' : ''}">${
+                                    draftStars > 0 ? `${draftStars.toFixed(1)} ★` : 'Unrated'
+                                  }</span>
+                                  <span id="comm-modal-tier-slot" class="vtuber-tier-badge${draftTierLabel ? '' : ' is-hidden'}">${escapeHtml(draftTierLabel)}</span>
+                                </div>
                               </div>
-                              <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
-                                <button type="button" class="capsule-pill" id="btn-comm-modal-star-minus" style="height:26px;padding:0 9px;font-size:11px;">−0.1 ★</button>
-                                <button type="button" class="capsule-pill" id="btn-comm-modal-star-plus" style="height:26px;padding:0 9px;font-size:11px;">+0.1 ★</button>
+                              <div class="vtuber-nudge-group">
+                                <button type="button" class="vtuber-nudge-btn" id="btn-comm-modal-star-minus">−0.1 ★</button>
+                                <button type="button" class="vtuber-nudge-btn" id="btn-comm-modal-star-plus">+0.1 ★</button>
+                                <button type="button" class="capsule-pill hub-composer-toggle-pill" id="btn-comm-modal-composer-toggle" aria-expanded="true" style="height:30px;padding:0 10px;">▾ Hide</button>
                               </div>
                             </div>
+                            ${renderVtuberStageHtml({
+                              stageId: 'comm-modal-vtuber-stage',
+                              quoteId: 'comm-modal-vtuber-quote',
+                              stars: draftStars > 0 ? draftStars : null,
+                              compact: true
+                            })}
                             <div style="padding:2px 0;">
                               ${renderSmoothRatingSliderHtml({
                                 id: 'comm-modal-star-slider',
-                                value: draftStars > 0 ? draftStars : 4.0,
+                                value: draftStars > 0 ? draftStars : 0.1,
                                 large: true,
                                 showScale: true,
                                 ariaLabel: 'Community review rating slider'
                               })}
                             </div>
-                            ${renderRatingScaleSelectorHtml({
-                              idPrefix: 'comm-modal-rating',
-                              selectedStars: draftStars > 0 ? draftStars : null,
-                              compact: true,
-                              disabled: state.communityNoteSaving
-                            })}
                             <div style="display:flex;gap:8px;align-items:center;">
                               <input
                                 id="inp-comm-modal-note"
                                 class="auth-input"
-                                style="height:42px;flex:1;"
+                                maxlength="500"
+                                style="height:44px;flex:1;"
                                 placeholder="${hasMyRev ? 'Edit your review for this anime...' : 'Write your review for this anime...'}"
                                 value="${escapeHtml(state.communityCommentDraftNote || '')}"
                                 ${state.communityNoteSaving ? 'disabled' : ''}
                               />
-                              <button type="button" class="btn-primary" id="btn-comm-modal-submit" style="height:42px;padding:0 16px;" ${
+                              <button type="button" class="vtuber-save-btn" id="btn-comm-modal-submit" style="width:auto;min-height:44px;padding:0 18px;" ${
                                 state.communityNoteSaving ? 'disabled' : ''
                               }>${state.communityNoteSaving ? 'SAVING...' : hasMyRev ? 'UPDATE' : 'POST'}</button>
                             </div>
@@ -23979,16 +24480,21 @@ function bindAppEvents() {
     const norm = normalizeStarRating(nextStars);
     if (!norm) return;
     state.communityQuickRate.stars = norm;
-    updateRatingScaleGroupSelection('comm-qr-rating', norm);
     const valEl = document.getElementById('comm-qr-val-label');
-    if (valEl) valEl.textContent = `${norm.toFixed(1)} ★`;
+    if (valEl) {
+      valEl.textContent = `${norm.toFixed(1)} ★`;
+      valEl.classList.add('is-rated');
+      valEl.classList.remove('score-pop');
+      void valEl.offsetWidth;
+      valEl.classList.add('score-pop');
+    }
     const sentSlot = document.getElementById('comm-qr-sentiment-slot');
     if (sentSlot) {
-      const sent = sentimentFromRating10(norm);
-      sentSlot.innerHTML = sent
-        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;white-space:nowrap;">${sent.label}</span>`
-        : '';
+      const label = getVtuberTierLabel(norm);
+      sentSlot.textContent = label;
+      sentSlot.classList.toggle('is-hidden', !label);
     }
+    syncVtuberStageEl(document.getElementById('comm-qr-vtuber-stage'), norm);
     const saveBtn = document.getElementById('btn-comm-qr-save');
     if (saveBtn && !state.communityQuickRate.saving) saveBtn.disabled = norm <= 0;
   };
@@ -24197,6 +24703,24 @@ function bindAppEvents() {
     };
   }
 
+  const btnCommModalComposerToggle = document.getElementById('btn-comm-modal-composer-toggle');
+  if (btnCommModalComposerToggle) {
+    const toggleComposer = (e) => {
+      if (e) e.stopPropagation();
+      const inp = document.getElementById('inp-comm-modal-note');
+      if (inp) state.communityCommentDraftNote = inp.value;
+      state.communityModalComposerExpanded = !state.communityModalComposerExpanded;
+      renderApp();
+    };
+    btnCommModalComposerToggle.onclick = toggleComposer;
+    btnCommModalComposerToggle.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleComposer(e);
+      }
+    };
+  }
+
   const commModalStarSlider = document.getElementById('comm-modal-star-slider');
   const updateCommModalStarsInPlace = (nextStars) => {
     const norm = normalizeStarRating(nextStars);
@@ -24204,16 +24728,21 @@ function bindAppEvents() {
     const inp = document.getElementById('inp-comm-modal-note');
     if (inp) state.communityCommentDraftNote = inp.value;
     state.communityCommentDraftStars = norm;
-    updateRatingScaleGroupSelection('comm-modal-rating', norm);
     const lbl = document.getElementById('comm-modal-star-label');
-    if (lbl) lbl.textContent = `${norm.toFixed(1)} ★`;
+    if (lbl) {
+      lbl.textContent = `${norm.toFixed(1)} ★`;
+      lbl.classList.add('is-rated');
+      lbl.classList.remove('score-pop');
+      void lbl.offsetWidth;
+      lbl.classList.add('score-pop');
+    }
     const tierSlot = document.getElementById('comm-modal-tier-slot');
     if (tierSlot) {
-      const sent = sentimentFromRating10(norm);
-      tierSlot.innerHTML = sent
-        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;">${sent.label}</span>`
-        : '';
+      const label = getVtuberTierLabel(norm);
+      tierSlot.textContent = label;
+      tierSlot.classList.toggle('is-hidden', !label);
     }
+    syncVtuberStageEl(document.getElementById('comm-modal-vtuber-stage'), norm);
   };
   const btnCommModalStarMinus = document.getElementById('btn-comm-modal-star-minus');
   if (btnCommModalStarMinus) {
@@ -24297,16 +24826,21 @@ function bindAppEvents() {
     const ta = document.getElementById('inp-comm-edit-rev-note');
     if (ta) state.editingCommunityReviewNote = ta.value;
     state.editingCommunityReviewStars = norm;
-    updateRatingScaleGroupSelection('comm-edit-rev-rating', norm);
     const lbl = document.getElementById('comm-edit-rev-star-label');
-    if (lbl) lbl.textContent = `${norm.toFixed(1)} ★`;
+    if (lbl) {
+      lbl.textContent = `${norm.toFixed(1)} ★`;
+      lbl.classList.add('is-rated');
+      lbl.classList.remove('score-pop');
+      void lbl.offsetWidth;
+      lbl.classList.add('score-pop');
+    }
     const tierSlot = document.getElementById('comm-edit-rev-tier-slot');
     if (tierSlot) {
-      const sent = sentimentFromRating10(norm);
-      tierSlot.innerHTML = sent
-        ? `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:2px 8px;">${sent.label}</span>`
-        : '';
+      const label = getVtuberTierLabel(norm);
+      tierSlot.textContent = label;
+      tierSlot.classList.toggle('is-hidden', !label);
     }
+    syncVtuberStageEl(document.getElementById('comm-edit-rev-vtuber-stage'), norm);
   };
   const btnCommEditRevMinus = document.getElementById('btn-comm-edit-rev-minus');
   if (btnCommEditRevMinus) {
@@ -24334,18 +24868,16 @@ function bindAppEvents() {
       onLive: (nextStars) => updateCommEditRevStarsInPlace(nextStars)
     });
   }
-  bindRatingScaleSelector(
-    'comm-edit-rev-rating',
-    (pickedStars) => {
-      updateCommEditRevStarsInPlace(pickedStars);
-      animateSmoothSliderToStars(commEditRevSlider, pickedStars);
-    },
-    { stopProp: true }
-  );
   const inpCommEditRevNote = document.getElementById('inp-comm-edit-rev-note');
   if (inpCommEditRevNote) {
     inpCommEditRevNote.oninput = (e) => {
       state.editingCommunityReviewNote = e.target.value;
+      const counter = document.getElementById('comm-edit-rev-char-counter');
+      if (counter) {
+        const len = e.target.value.length;
+        counter.textContent = `${len} / 500`;
+        counter.classList.toggle('near-limit', len > 450);
+      }
     };
   }
   const btnCommEditRevCancel = document.getElementById('btn-comm-edit-rev-cancel');
@@ -24445,6 +24977,7 @@ function bindAppEvents() {
           : noteText
           ? 'Review posted successfully'
           : `Rated ${stars.toFixed(1)} ★`;
+        state.communityModalComposerExpanded = false;
         showToast(state.communityNoteFeedback);
       } catch (err) {
         state.communityNoteError = err?.message || 'Failed to post. Please try again.';
@@ -25221,6 +25754,55 @@ function bindAppEvents() {
       navigate(-1);
     };
   }
+  const btnDetailPlayTrailer = document.getElementById('btn-detail-play-trailer');
+  if (btnDetailPlayTrailer && state.detailAnime) {
+    btnDetailPlayTrailer.onclick = () => {
+      state.detailTrailer = {
+        ...(state.detailTrailer || {}),
+        animeId: Number(state.detailAnime.animeId),
+        playing: true,
+        unavailable: false
+      };
+      renderApp();
+    };
+  }
+  const imgDetailTrailerThumb = document.getElementById('img-detail-trailer-thumb');
+  if (imgDetailTrailerThumb && state.detailAnime) {
+    const handleThumbFailure = () => {
+      const stage = Number(state.detailTrailer?.thumbStage || 0);
+      const fb = btnDetailPlayTrailer?.getAttribute('data-fallback-thumb') || '';
+      if (stage === 0 && fb && imgDetailTrailerThumb.getAttribute('src') !== fb) {
+        state.detailTrailer = {
+          ...(state.detailTrailer || {}),
+          animeId: Number(state.detailAnime.animeId),
+          thumbStage: 1
+        };
+        imgDetailTrailerThumb.setAttribute('src', fb);
+      } else {
+        state.detailTrailer = {
+          ...(state.detailTrailer || {}),
+          animeId: Number(state.detailAnime.animeId),
+          thumbStage: 2
+        };
+        renderApp();
+      }
+    };
+    imgDetailTrailerThumb.onerror = handleThumbFailure;
+    if (imgDetailTrailerThumb.complete && imgDetailTrailerThumb.naturalWidth === 0) {
+      handleThumbFailure();
+    }
+  }
+  const detailTrailerIframe = document.getElementById('detail-trailer-iframe');
+  if (detailTrailerIframe) {
+    detailTrailerIframe.onload = () => {
+      try {
+        const win = detailTrailerIframe.contentWindow;
+        if (!win) return;
+        win.postMessage(JSON.stringify({ event: 'listening', id: 'detail-trailer-iframe', channel: 'widget' }), '*');
+        win.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onError'] }), '*');
+      } catch (_) {}
+    };
+  }
   const btnDetailSeasonOverrideToggle = document.getElementById('btn-detail-season-override-toggle');
   if (btnDetailSeasonOverrideToggle) {
     btnDetailSeasonOverrideToggle.onclick = async (e) => {
@@ -25395,32 +25977,22 @@ function bindAppEvents() {
     detailUserTouchedRating = true;
     const r10 = starsToRating10(norm);
     state.detailAnime = { ...state.detailAnime, rating10: r10 };
-    updateRatingScaleGroupSelection('detail-rating', norm);
     const headingEl = document.getElementById('detail-star-heading');
     if (headingEl) {
       headingEl.textContent = `${norm.toFixed(1)} ★`;
-      headingEl.style.color = 'var(--highlight)';
+      headingEl.classList.add('is-rated');
+      headingEl.classList.remove('score-pop');
+      void headingEl.offsetWidth;
+      headingEl.classList.add('score-pop');
     }
-    document.querySelectorAll('#detail-stars-row [data-star-val]').forEach((b) => {
-      const idx = Number(b.getAttribute('data-star-val'));
-      b.style.color = norm >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)';
-    });
     const tierBadgeEl = document.getElementById('detail-star-tier-badge');
-    const sent = sentimentFromRating10(r10);
-    if (tierBadgeEl && sent) {
-      tierBadgeEl.innerHTML = `<span class="sentiment-pill soft ${sent.key}" style="font-size:10px;padding:5px 12px;">${sent.label}</span>`;
+    if (tierBadgeEl) {
+      const label = getVtuberTierLabel(norm);
+      tierBadgeEl.textContent = label;
+      tierBadgeEl.classList.toggle('is-hidden', !label);
     }
+    syncVtuberStageEl(document.getElementById('detail-vtuber-stage'), norm);
   };
-  document.querySelectorAll('#detail-stars-row [data-star-val]').forEach((btn) => {
-    btn.onclick = () => {
-      if (!state.detailAnime) return;
-      const clicked = Number(btn.getAttribute('data-star-val'));
-      const currentStars = rating10ToStars(state.detailAnime.rating10) || 0;
-      const nextStars = currentStars === clicked ? roundStarsTenth(Math.max(0.1, clicked - 0.1)) : clicked;
-      updateDetailStarsInPlace(nextStars);
-      animateSmoothSliderToStars(detailStarSlider, nextStars);
-    };
-  });
   const btnStarMinus = document.getElementById('btn-star-minus');
   if (btnStarMinus && state.detailAnime) {
     btnStarMinus.onclick = () => {
@@ -25446,11 +26018,6 @@ function bindAppEvents() {
       onCommit: (nextStars) => updateDetailStarsInPlace(nextStars)
     });
   }
-  bindRatingScaleSelector('detail-rating', (pickedStars) => {
-    clearDetailRatingAutoSave();
-    updateDetailStarsInPlace(pickedStars);
-    animateSmoothSliderToStars(detailStarSlider, pickedStars);
-  });
   const inpDetailNotes = document.getElementById('inp-detail-notes');
   if (inpDetailNotes) {
     inpDetailNotes.onfocus = () => {
@@ -25460,6 +26027,12 @@ function bindAppEvents() {
       clearDetailRatingAutoSave();
       detailUserTouchedNote = true;
       state.detailNoteDraft = e.target.value;
+      const counter = document.getElementById('detail-note-char-counter');
+      if (counter) {
+        const len = e.target.value.length;
+        counter.textContent = `${len} / 500`;
+        counter.classList.toggle('near-limit', len > 450);
+      }
     };
   }
   const btnSaveNote = document.getElementById('btn-detail-save-note');
@@ -25469,6 +26042,10 @@ function bindAppEvents() {
       const notes = (document.getElementById('inp-detail-notes')?.value ?? state.detailNoteDraft ?? '').trim();
       detailUserTouchedNote = true;
       state.detailNoteDraft = notes;
+      btnSaveNote.classList.remove('shimmer');
+      void btnSaveNote.offsetWidth;
+      btnSaveNote.classList.add('shimmer');
+      spawnVtuberConfetti(btnSaveNote);
       await saveDetailRatingOrNote(state.detailAnime.rating10, notes, 'note', { silent: false });
     };
   }
@@ -26323,28 +26900,33 @@ function bindAppEvents() {
       const norm = normalizeStarRating(nextStars);
       if (!norm) return;
       state.quickEditAnime.rating10 = starsToRating10(norm);
-      updateRatingScaleGroupSelection('qe-rating', norm);
-      const lbl = document.getElementById('qe-star-label');
-      if (lbl) lbl.textContent = `STAR RATING (${norm.toFixed(1)} ★)`;
-      document.querySelectorAll('#qe-stars-row [data-qe-star]').forEach((b) => {
-        const idx = Number(b.getAttribute('data-qe-star'));
-        b.style.color = norm >= idx - 0.5 ? 'var(--accent-primary)' : 'var(--text-muted)';
-      });
-      const tierBadge = document.getElementById('qe-star-tier-badge');
-      const sent = sentimentFromRating10(norm);
-      if (tierBadge && sent) {
-        tierBadge.innerHTML = `<span class="sentiment-pill soft ${sent.key}" style="font-size:9px;padding:3px 9px;">${sent.label}</span>`;
+      const disp = document.getElementById('qe-score-display');
+      if (disp) {
+        disp.textContent = `${norm.toFixed(1)} ★`;
+        disp.classList.add('is-rated');
+        disp.classList.remove('score-pop');
+        void disp.offsetWidth;
+        disp.classList.add('score-pop');
       }
+      const tierBadge = document.getElementById('qe-star-tier-badge');
+      if (tierBadge) {
+        const label = getVtuberTierLabel(norm);
+        tierBadge.textContent = label;
+        tierBadge.classList.toggle('is-hidden', !label);
+      }
+      syncVtuberStageEl(document.getElementById('qe-vtuber-stage'), norm);
     };
-    document.querySelectorAll('[data-qe-star]').forEach((btn) => {
-      btn.onclick = () => {
-        const clicked = Number(btn.getAttribute('data-qe-star'));
-        const cur = rating10ToStars(state.quickEditAnime.rating10) || 0;
-        const next = cur === clicked ? roundStarsTenth(Math.max(0.1, clicked - 0.1)) : clicked;
-        updateQeStarsInPlace(next);
-        animateSmoothSliderToStars(qeStarSlider, next);
+    const qeNotesInput = document.getElementById('qe-notes');
+    if (qeNotesInput) {
+      qeNotesInput.oninput = (e) => {
+        const counter = document.getElementById('qe-note-char-counter');
+        if (counter) {
+          const len = e.target.value.length;
+          counter.textContent = `${len} / 500`;
+          counter.classList.toggle('near-limit', len > 450);
+        }
       };
-    });
+    }
     const qeStarMinus = document.getElementById('qe-star-minus');
     if (qeStarMinus) {
       qeStarMinus.onclick = () => {
@@ -26368,10 +26950,6 @@ function bindAppEvents() {
         onLive: (nextStars) => updateQeStarsInPlace(nextStars)
       });
     }
-    bindRatingScaleSelector('qe-rating', (pickedStars) => {
-      updateQeStarsInPlace(pickedStars);
-      animateSmoothSliderToStars(qeStarSlider, pickedStars);
-    });
     const qeSave = document.getElementById('qe-save');
     if (qeSave) {
       qeSave.onclick = async () => {
@@ -26385,6 +26963,7 @@ function bindAppEvents() {
         const notes = document.getElementById('qe-notes')?.value || '';
         state.quickEditAnime.watchedEpisodes = check.value;
         state.quickEditAnime.reviewNotes = notes.trim();
+        spawnVtuberConfetti(qeSave);
         const toSave = { ...state.quickEditAnime };
         state.quickEditAnime = null;
         const syncPromise = saveVaultEntry(toSave, { addToHome: false });
@@ -26393,6 +26972,12 @@ function bindAppEvents() {
       };
     }
   }
+
+  document.querySelectorAll('.vtuber-stage[data-tier]').forEach((stageEl) => {
+    const tierKey = stageEl.getAttribute('data-tier') || 'idle';
+    const moodKey = stageEl.getAttribute('data-mood') || 'idle';
+    RatingReactionVideoManager.attachStageMedia(stageEl, tierKey, moodKey);
+  });
 }
 
 window.addEventListener('keydown', (e) => {
@@ -26665,7 +27250,8 @@ async function handleYukiActionResult({ clientActions = [], executedActions = []
 
   if (scopes.has('reviews')) {
     try {
-      await loadCommunityReviews();
+      invalidateCommunityNotesWatermark();
+      await loadCommunityReviews({ force: true });
     } catch (_) {}
   }
 
@@ -26789,14 +27375,14 @@ const runPostPaintStartupFetches = async () => {
         NotificationRealtimeManager.ensureConnected();
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
         getUnifiedFeedInstance().syncAuthSession();
-        ensureYukiInitialized(true);
+        ensureYukiInitialized(false);
       })
       .catch(() => {
         if (state.session) {
           loadCloudData(false).finally(() => {
             if (pendingAnimeDeepLinkId > 0) openAnimeDetail(pendingAnimeDeepLinkId);
           });
-          ensureYukiInitialized(true);
+          ensureYukiInitialized(false);
         }
       });
   } else {
@@ -28497,12 +29083,13 @@ const NotificationRealtimeManager = {
   }
 };
 
-// Reconcile notifications immediately on return to app / reconnect (unthrottled)
+// Reconcile notifications immediately on return to app / reconnect (throttled & socket-preserving)
 let lastNotifReconcileAt = 0;
 function reconcileNotificationsOnReturn(force = false) {
   if (!state.session) return;
   const now = Date.now();
-  if (!force && now - lastNotifReconcileAt < 2500) return;
+  const minCooldown = force ? 12000 : 30000;
+  if (now - lastNotifReconcileAt < minCooldown) return;
   lastNotifReconcileAt = now;
   adoptFresherNativeSession()
     .then(() => refreshSessionTokenIfNeeded(false))
@@ -28511,43 +29098,56 @@ function reconcileNotificationsOnReturn(force = false) {
       NativeNotificationBridge.syncAuthToTauri(state.session);
       NativeNotificationBridge.syncLocalPrefsToNative();
       NativeNotificationBridge.consumePendingNotificationClick();
-      if (force) {
+      const wsHealthy =
+        NotificationRealtimeManager.ws &&
+        NotificationRealtimeManager.ws.readyState === 1 &&
+        (!NotificationRealtimeManager.lastActivityAt || Date.now() - NotificationRealtimeManager.lastActivityAt <= 60000);
+      if (force || !wsHealthy) {
         NotificationRealtimeManager.forceReconnect();
       } else {
         NotificationRealtimeManager.ensureConnected();
       }
-      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+      if (!wsHealthy || Date.now() - lastUnreadSnapshotFetchedAt >= 45000) {
+        refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+      }
     })
     .catch(() => {});
 }
 
-// Gentle background sync every 30s + fast notification unread reconcile every 15s
+// Gentle egress-friendly background sync: 5-minute full sync + WebSocket-first unread safety reconcile
 let lastSilentSyncAt = 0;
 function triggerThrottledSilentSync() {
   const now = Date.now();
   if (!state.session || document.hidden) return;
   reconcileNotificationsOnReturn(false);
-  if (now - lastSilentSyncAt < 15000) return;
+  if (now - lastSilentSyncAt < 90000) return;
   lastSilentSyncAt = now;
   loadCloudData(true);
 }
 
 setInterval(() => {
   if (!document.hidden && state.tab === 'community' && state.communityViewTab === 'random') {
-    loadDailyRandomAnime(false);
+    const todayIst = getIstDateKey();
+    if (!state.dailyRandom?.data || state.dailyRandom?.fetchedDate !== todayIst) {
+      loadDailyRandomAnime(false);
+    }
   }
   if (state.session && (!document.hidden || isTauriAppEnvironment())) {
     NotificationRealtimeManager.ensureConnected();
-    refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+    const wsHealthy = NotificationRealtimeManager.ws && NotificationRealtimeManager.ws.readyState === 1;
+    const elapsedSinceUnread = Date.now() - lastUnreadSnapshotFetchedAt;
+    if ((!wsHealthy && elapsedSinceUnread >= 40000) || elapsedSinceUnread >= 180000) {
+      refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+    }
   }
-}, 15000);
+}, 45000);
 
 setInterval(() => {
   if (state.session && !document.hidden) {
     lastSilentSyncAt = Date.now();
     loadCloudData(true);
   }
-}, 30000);
+}, 300000);
 
 // Initial session/notification bootstrap runs inside runPostPaintStartupFetches() after first paint
 
@@ -28659,7 +29259,7 @@ window.addEventListener('focus', () => {
   checkPendingNativeOAuthCallback();
   scheduleTauriOAuthCancelRecovery();
   checkDailyRandomIstRolloverOnResumeWeb();
-  reconcileNotificationsOnReturn(true);
+  reconcileNotificationsOnReturn(false);
   triggerThrottledSilentSync();
   NativeNotificationBridge.detectActualOsPermission()
     .then((perm) => handleNativePermissionStateSync(perm))
@@ -28671,7 +29271,7 @@ document.addEventListener('visibilitychange', () => {
     checkPendingNativeOAuthCallback();
     scheduleTauriOAuthCancelRecovery();
     checkDailyRandomIstRolloverOnResumeWeb();
-    reconcileNotificationsOnReturn(true);
+    reconcileNotificationsOnReturn(false);
     triggerThrottledSilentSync();
   }
 });

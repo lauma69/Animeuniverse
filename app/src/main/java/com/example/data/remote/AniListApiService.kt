@@ -103,10 +103,18 @@ data class AniListMedia(
     val nextAiringEpisode: AniListNextAiringEpisode? = null,
     val startDate: AniListFuzzyDate? = null,
     val endDate: AniListFuzzyDate? = null,
+    val trailer: AniListTrailer? = null,
     val studios: AniListStudioConnection? = null,
     val characters: AniListCharacterConnection? = null,
     val relations: AniListRelationsConnection? = null,
     val recommendations: AniListRecommendationsConnection? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class AniListTrailer(
+    val id: String? = null,
+    val site: String? = null,
+    val thumbnail: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -403,6 +411,11 @@ object AniListQueries {
                     month
                     day
                   }
+                  trailer {
+                    id
+                    site
+                    thumbnail
+                  }
                 }
               }
             }
@@ -526,6 +539,11 @@ object AniListQueries {
                     month
                     day
                   }
+                  trailer {
+                    id
+                    site
+                    thumbnail
+                  }
         """.trimIndent()
 
         val aliasBlocks = buildString {
@@ -604,6 +622,11 @@ $aliasBlocks            }
                 month
                 day
               }
+              trailer {
+                id
+                site
+                thumbnail
+              }
             }
           }
         }
@@ -654,6 +677,11 @@ $aliasBlocks            }
                 year
                 month
                 day
+              }
+              trailer {
+                id
+                site
+                thumbnail
               }
             }
           }
@@ -711,6 +739,11 @@ $aliasBlocks            }
                   month
                   day
                 }
+                trailer {
+                  id
+                  site
+                  thumbnail
+                }
               }
             }
           }
@@ -759,6 +792,11 @@ $aliasBlocks            }
               airingAt
               timeUntilAiring
               episode
+            }
+            trailer {
+              id
+              site
+              thumbnail
             }
             studios(isMain: true) {
               nodes {

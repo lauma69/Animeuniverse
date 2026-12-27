@@ -52,7 +52,13 @@ class AniListMetadataProvider(
         val items: List<TopAnimeRankedItem>
     )
 
+    private data class CachedDetailMedia(
+        val timestampMs: Long,
+        val media: AniListMedia
+    )
+
     private val seasonNodeCache = ConcurrentHashMap<Int, AniListMedia>()
+    private val detailMediaCache = ConcurrentHashMap<Int, CachedDetailMedia>()
     private val searchCache = ConcurrentHashMap<String, CachedSearchPage>()
     private val topRankingCache = ConcurrentHashMap<String, CachedTopRanking>()
     private val fallbackHttpClient by lazy {
@@ -444,6 +450,11 @@ class AniListMetadataProvider(
 
             if (searchCache.size > 80) searchCache.clear()
             searchCache[cacheKey] = CachedSearchPage(System.currentTimeMillis(), finalList, hasNext)
+            for (item in finalList) {
+                if (item.id > 0 && !seasonNodeCache.containsKey(item.id)) {
+                    seasonNodeCache[item.id] = item
+                }
+            }
 
             Result.success(finalList to hasNext)
         } catch (e: Exception) {
@@ -512,6 +523,10 @@ class AniListMetadataProvider(
 
     override suspend fun getMediaDetails(anilistId: Int): Result<AniListMedia?> = withContext(Dispatchers.IO) {
         try {
+            val cached = detailMediaCache[anilistId]
+            if (cached != null && (System.currentTimeMillis() - cached.timestampMs) < 600_000L) {
+                return@withContext Result.success(cached.media)
+            }
             val response = executeWithRetry {
                 apiService.querySingleMedia(
                     AniListRequest(
@@ -526,6 +541,8 @@ class AniListMetadataProvider(
             val media = response.body()?.data?.Media
             if (media != null) {
                 seasonNodeCache[media.id] = media
+                if (detailMediaCache.size > 80) detailMediaCache.clear()
+                detailMediaCache[media.id] = CachedDetailMedia(System.currentTimeMillis(), media)
             }
             Result.success(media)
         } catch (e: Exception) {
@@ -1093,12 +1110,18 @@ class AniListMetadataProvider(
                     averageScore = rec.averageScore
                 )
             }
+            val normalizedTrailerSite = media.trailer?.site?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            val normalizedTrailerId = media.trailer?.id?.trim()?.takeIf { it.isNotBlank() }
+            val normalizedTrailerThumb = media.trailer?.thumbnail?.trim()?.takeIf { it.isNotBlank() }
             return AnimeRichDetail(
                 animeId = media.id,
                 studios = studios,
                 characters = characters,
                 relations = relations,
-                recommendations = recs
+                recommendations = recs,
+                trailerId = normalizedTrailerId,
+                trailerSite = normalizedTrailerSite,
+                trailerThumbnail = normalizedTrailerThumb
             )
         }
     }

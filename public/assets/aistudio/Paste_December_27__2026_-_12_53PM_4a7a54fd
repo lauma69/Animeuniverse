@@ -1,0 +1,1233 @@
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANIME UNIVERSE — VTuber Star Rating</title>
+  <!-- Load Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts: Cormorant Garamond & Plus Jakarta Sans -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      --bg-obsidian: #090B10;
+      --card-surface: #11151E;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --gold: #E3C46B;
+      --gold-deep: #C9A646;
+      --gold-glow: rgba(227, 196, 107, 0.45);
+      --gold-soft: rgba(227, 196, 107, 0.12);
+      --text-primary: #F3F4F6;
+      --text-muted: #8E95A8;
+      --ambient-a: rgba(100, 116, 139, 0.12);
+      --ambient-b: rgba(30, 41, 59, 0.12);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      background-color: var(--bg-obsidian);
+      color: var(--text-primary);
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem 0.75rem;
+      position: relative;
+      overflow-x: hidden;
+    }
+
+    .ambient-glow {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background:
+        radial-gradient(ellipse 75% 50% at 50% 15%, var(--ambient-a), transparent 65%),
+        radial-gradient(ellipse 65% 45% at 50% 85%, var(--ambient-b), transparent 65%);
+      transition: background 0.7s ease;
+    }
+
+    .rating-panel {
+      position: relative;
+      z-index: 10;
+      width: 100%;
+      max-width: 440px;
+      background: var(--card-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 1.75rem;
+      padding: 1.25rem 1.15rem 1.4rem;
+      box-shadow:
+        0 30px 60px -15px rgba(0, 0, 0, 0.8),
+        inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      transition: border-color 0.5s ease, box-shadow 0.5s ease;
+    }
+
+    @media (min-width: 420px) {
+      .rating-panel {
+        padding: 1.4rem 1.35rem 1.5rem;
+      }
+    }
+
+    .rating-panel.mood-masterpiece {
+      border-color: rgba(227, 196, 107, 0.35);
+      box-shadow:
+        0 30px 70px -15px rgba(0, 0, 0, 0.85),
+        0 0 42px -12px rgba(227, 196, 107, 0.28),
+        inset 0 1px 0 rgba(227, 196, 107, 0.2);
+    }
+
+    .rating-panel.mood-terrible {
+      border-color: rgba(139, 92, 246, 0.28);
+      box-shadow:
+        0 30px 70px -15px rgba(0, 0, 0, 0.85),
+        0 0 38px -12px rgba(139, 92, 246, 0.22),
+        inset 0 1px 0 rgba(167, 139, 250, 0.14);
+    }
+
+    .font-serif-display {
+      font-family: 'Cormorant Garamond', Georgia, serif;
+    }
+
+    .label-gold {
+      color: var(--gold);
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+    }
+
+    /* Nudge buttons (-0.1 / +0.1) */
+    .nudge-btn {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #E5E7EB;
+      border-radius: 9999px;
+      padding: 0.38rem 0.76rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.2rem;
+      transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.2s ease, background-color 0.2s ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .nudge-btn:hover {
+      border-color: rgba(227, 196, 107, 0.55);
+      background: rgba(227, 196, 107, 0.09);
+      color: #FFFFFF;
+    }
+
+    .nudge-btn:active {
+      transform: scale(0.92);
+    }
+
+    .score-pop {
+      animation: scorePulse 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes scorePulse {
+      0%   { transform: translateY(3px) scale(0.95); opacity: 0.65; }
+      55%  { transform: translateY(-2px) scale(1.05); opacity: 1; }
+      100% { transform: translateY(0) scale(1); opacity: 1; }
+    }
+
+    /* =========================================
+       HORIZONTAL CHARACTER + REACTION STAGE
+       ========================================= */
+    .vtuber-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      background: linear-gradient(135deg, rgba(22, 27, 38, 0.95) 0%, rgba(15, 19, 28, 0.95) 100%);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 1.25rem;
+      padding: 0.7rem 0.9rem 0.7rem 0.65rem;
+      overflow: hidden;
+      transition: border-color 0.45s ease, background 0.45s ease, box-shadow 0.45s ease;
+    }
+
+    .vtuber-stage[data-mood="masterpiece"] {
+      border-color: rgba(227, 196, 107, 0.4);
+      background: linear-gradient(135deg, rgba(46, 36, 18, 0.75) 0%, rgba(20, 22, 32, 0.96) 100%);
+      box-shadow: inset 0 0 28px rgba(227, 196, 107, 0.14);
+    }
+
+    .vtuber-stage[data-mood="happy"] {
+      border-color: rgba(227, 196, 107, 0.25);
+      background: linear-gradient(135deg, rgba(36, 31, 20, 0.62) 0%, rgba(18, 22, 31, 0.96) 100%);
+    }
+
+    .vtuber-stage[data-mood="average"] {
+      border-color: rgba(148, 163, 184, 0.2);
+      background: linear-gradient(135deg, rgba(25, 32, 46, 0.78) 0%, rgba(16, 20, 29, 0.96) 100%);
+    }
+
+    .vtuber-stage[data-mood="bored"] {
+      border-color: rgba(100, 116, 139, 0.22);
+      background: linear-gradient(135deg, rgba(22, 26, 35, 0.88) 0%, rgba(13, 16, 24, 0.98) 100%);
+    }
+
+    .vtuber-stage[data-mood="terrible"] {
+      border-color: rgba(139, 92, 246, 0.35);
+      background: linear-gradient(135deg, rgba(38, 22, 58, 0.75) 0%, rgba(16, 15, 28, 0.98) 100%);
+      box-shadow: inset 0 0 28px rgba(139, 92, 246, 0.16);
+    }
+
+    /* Square 96x96 Avatar Box */
+    .avatar-frame {
+      position: relative;
+      width: 96px;
+      height: 96px;
+      flex-shrink: 0;
+      border-radius: 1rem;
+      background: radial-gradient(circle at 50% 40%, rgba(227, 196, 107, 0.12), rgba(9, 11, 16, 0.9));
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      transition: border-color 0.4s ease, box-shadow 0.4s ease;
+    }
+
+    .vtuber-stage[data-mood="masterpiece"] .avatar-frame {
+      border-color: rgba(227, 196, 107, 0.55);
+      box-shadow: 0 0 18px rgba(227, 196, 107, 0.3);
+    }
+
+    .vtuber-stage[data-mood="terrible"] .avatar-frame {
+      border-color: rgba(167, 139, 250, 0.5);
+      box-shadow: 0 0 18px rgba(139, 92, 246, 0.28);
+    }
+
+    /* VTuber SVG Root Motion */
+    #vtuberSvg {
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+    }
+
+    #vtuberRig {
+      transform-origin: 60px 108px;
+      animation: vtuberBreathe 3.4s ease-in-out infinite;
+    }
+
+    @keyframes vtuberBreathe {
+      0%, 100% { transform: translateY(0px) rotate(0deg); }
+      50%      { transform: translateY(-2.2px) rotate(0.4deg); }
+    }
+
+    .vtuber-stage[data-mood="masterpiece"] #vtuberRig {
+      animation: vtuberEcstatic 0.65s cubic-bezier(0.34, 1.56, 0.64, 1) infinite alternate;
+    }
+
+    @keyframes vtuberEcstatic {
+      0%   { transform: translateY(0px) scale(1) rotate(-1.5deg); }
+      100% { transform: translateY(-5px) scale(1.03) rotate(1.5deg); }
+    }
+
+    .vtuber-stage[data-mood="happy"] #vtuberRig {
+      animation: vtuberHappyBob 1.8s ease-in-out infinite;
+    }
+
+    @keyframes vtuberHappyBob {
+      0%, 100% { transform: translateY(0px) rotate(0deg); }
+      50%      { transform: translateY(-3px) rotate(1.2deg); }
+    }
+
+    .vtuber-stage[data-mood="average"] #vtuberRig {
+      animation: vtuberTilt 4s ease-in-out infinite;
+    }
+
+    @keyframes vtuberTilt {
+      0%, 100% { transform: rotate(2.5deg) translateY(0px); }
+      50%      { transform: rotate(4deg) translateY(-1.5px); }
+    }
+
+    .vtuber-stage[data-mood="bored"] #vtuberRig {
+      animation: vtuberSlump 4.5s ease-in-out infinite;
+    }
+
+    @keyframes vtuberSlump {
+      0%, 100% { transform: translateY(2.5px) rotate(-1deg); }
+      50%      { transform: translateY(4px) rotate(-2deg); }
+    }
+
+    .vtuber-stage[data-mood="terrible"] #vtuberRig {
+      animation: vtuberShiver 0.18s linear infinite;
+    }
+
+    @keyframes vtuberShiver {
+      0%   { transform: translate(-1.2px, 1px) rotate(-0.8deg); }
+      25%  { transform: translate(1.2px, 0.5px) rotate(0.6deg); }
+      50%  { transform: translate(-0.8px, 1.5px) rotate(-0.4deg); }
+      75%  { transform: translate(1px, 0.8px) rotate(0.8deg); }
+      100% { transform: translate(-1px, 1px) rotate(-0.6deg); }
+    }
+
+    .eye-blink-group {
+      transform-origin: center 54px;
+      animation: naturalBlink 4.6s ease-in-out infinite;
+    }
+
+    @keyframes naturalBlink {
+      0%, 92%, 100% { transform: scaleY(1); }
+      95%           { transform: scaleY(0.08); }
+    }
+
+    .fx-halo {
+      transform-origin: 60px 26px;
+      animation: haloPulse 1.8s ease-in-out infinite;
+    }
+
+    @keyframes haloPulse {
+      0%, 100% { opacity: 0.7; transform: scale(0.95); }
+      50%      { opacity: 1; transform: scale(1.06); }
+    }
+
+    .fx-sparkle {
+      transform-origin: center;
+      animation: sparkleTwinkle 1.3s ease-in-out infinite alternate;
+    }
+
+    @keyframes sparkleTwinkle {
+      0%   { opacity: 0.35; transform: scale(0.75) rotate(0deg); }
+      100% { opacity: 1; transform: scale(1.15) rotate(18deg); }
+    }
+
+    .fx-float {
+      animation: floatUp 2s ease-in-out infinite;
+    }
+
+    @keyframes floatUp {
+      0%, 100% { transform: translateY(0px); opacity: 0.85; }
+      50%      { transform: translateY(-4px); opacity: 1; }
+    }
+
+    .fx-gloom {
+      animation: gloomSway 1.4s ease-in-out infinite alternate;
+    }
+
+    @keyframes gloomSway {
+      0%   { transform: translateY(-1px); opacity: 0.7; }
+      100% { transform: translateY(2px); opacity: 0.98; }
+    }
+
+    .mood-layer {
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.22s ease;
+    }
+
+    .mood-layer.visible {
+      opacity: 1;
+    }
+
+    /* Live Speech Bubble */
+    .speech-bubble {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 1rem;
+      padding: 0.75rem 0.85rem;
+      transition: border-color 0.35s ease, background-color 0.35s ease;
+    }
+
+    .speech-bubble::before {
+      content: "";
+      position: absolute;
+      left: -6px;
+      top: 50%;
+      width: 10px;
+      height: 10px;
+      background: inherit;
+      border-left: 1px solid rgba(255, 255, 255, 0.1);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      transform: translateY(-50%) rotate(45deg);
+    }
+
+    .vtuber-stage[data-mood="masterpiece"] .speech-bubble {
+      border-color: rgba(227, 196, 107, 0.35);
+      background: rgba(227, 196, 107, 0.08);
+    }
+
+    .vtuber-stage[data-mood="terrible"] .speech-bubble {
+      border-color: rgba(167, 139, 250, 0.3);
+      background: rgba(139, 92, 246, 0.08);
+    }
+
+    .speech-text-pop {
+      animation: textFadeIn 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    @keyframes textFadeIn {
+      0%   { opacity: 0; transform: translateY(4px); }
+      100% { opacity: 1; transform: translateY(0); }
+    }
+
+    /* =========================================
+       BARE PRECISION SLIDEBAR (NO RATING BOX)
+       ========================================= */
+    .slider-wrap {
+      position: relative;
+      height: 36px;
+      display: flex;
+      align-items: center;
+    }
+
+    .slider-track-bg {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 8px;
+      border-radius: 9999px;
+      background: #232939;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    .slider-track-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 9999px;
+      background: linear-gradient(90deg, #B8933A 0%, #E3C46B 65%, #F5E199 100%);
+      box-shadow: 0 0 12px rgba(227, 196, 107, 0.52);
+      transition: width 0.14s ease;
+    }
+
+    .slider-track-fill.dragging { transition: none; }
+
+    input[type="range"].precision-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      height: 36px;
+      background: transparent;
+      cursor: pointer;
+      outline: none;
+    }
+
+    input[type="range"].precision-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: radial-gradient(circle at center, #141720 0%, #141720 22%, #E3C46B 26%, #E3C46B 62%, #1B1F2B 70%, #1B1F2B 100%);
+      border: 2px solid #E3C46B;
+      box-shadow: 0 0 0 4px rgba(227, 196, 107, 0.16), 0 0 16px rgba(227, 196, 107, 0.55);
+      transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    input[type="range"].precision-slider::-webkit-slider-thumb:hover {
+      transform: scale(1.12);
+    }
+
+    input[type="range"].precision-slider::-moz-range-thumb {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: radial-gradient(circle at center, #141720 0%, #141720 22%, #E3C46B 26%, #E3C46B 62%, #1B1F2B 70%, #1B1F2B 100%);
+      border: 2px solid #E3C46B;
+      box-shadow: 0 0 0 4px rgba(227, 196, 107, 0.16), 0 0 16px rgba(227, 196, 107, 0.55);
+    }
+
+    .tick-label {
+      font-size: 0.7rem;
+      font-weight: 500;
+      color: #7E879C;
+      transition: color 0.2s ease;
+    }
+
+    .tick-label.tick-active {
+      color: var(--gold);
+      font-weight: 600;
+      text-shadow: 0 0 8px rgba(227, 196, 107, 0.4);
+    }
+
+    /* 3x3 Preset Pills (No Truncation) */
+    .preset-pill {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.24rem;
+      padding: 0.52rem 0.2rem;
+      background: rgba(25, 29, 40, 0.68);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 0.8rem;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.2s ease, background-color 0.2s ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .preset-pill .p-val { font-size: 0.66rem; font-weight: 700; color: #F3F4F6; }
+    .preset-pill .p-div { width: 1px; height: 10px; background: rgba(255, 255, 255, 0.16); flex-shrink: 0; }
+    .preset-pill .p-txt { font-size: 0.54rem; font-weight: 600; color: #9CA3AF; text-transform: uppercase; letter-spacing: 0.01em; }
+
+    @media (min-width: 390px) {
+      .preset-pill { gap: 0.3rem; padding: 0.56rem 0.28rem; }
+      .preset-pill .p-val { font-size: 0.7rem; }
+      .preset-pill .p-txt { font-size: 0.59rem; }
+    }
+
+    .preset-pill:hover {
+      border-color: rgba(227, 196, 107, 0.45);
+      background: rgba(227, 196, 107, 0.07);
+    }
+
+    .preset-pill:active { transform: scale(0.94); }
+
+    .preset-pill.active {
+      background: var(--gold-soft);
+      border-color: var(--gold);
+      box-shadow: 0 0 14px rgba(227, 196, 107, 0.22);
+    }
+
+    .preset-pill.active .p-val { color: var(--gold); }
+    .preset-pill.active .p-div { background: rgba(227, 196, 107, 0.45); }
+    .preset-pill.active .p-txt { color: #F5E6B8; }
+
+    /* Textarea */
+    .review-textarea {
+      width: 100%;
+      min-height: 86px;
+      background: rgba(20, 24, 34, 0.75);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 1rem;
+      padding: 0.75rem 0.9rem 1.5rem;
+      color: #F3F4F6;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      resize: vertical;
+      outline: none;
+      transition: border-color 0.22s ease, box-shadow 0.22s ease;
+    }
+
+    .review-textarea::placeholder { color: #6B7280; }
+    .review-textarea:focus {
+      border-color: rgba(227, 196, 107, 0.65);
+      box-shadow: 0 0 0 3px rgba(227, 196, 107, 0.14);
+    }
+
+    /* Save Button */
+    .save-btn {
+      position: relative;
+      width: 100%;
+      padding: 0.92rem 1.5rem;
+      border-radius: 9999px;
+      border: none;
+      background: linear-gradient(135deg, #E7CB77 0%, #D9B759 100%);
+      color: #111318;
+      font-size: 0.82rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      cursor: pointer;
+      overflow: hidden;
+      box-shadow: 0 10px 26px -6px rgba(227, 196, 107, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+      transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.22s ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .save-btn:hover { transform: translateY(-1px); box-shadow: 0 14px 30px -6px rgba(227, 196, 107, 0.58); }
+    .save-btn:active { transform: scale(0.97); }
+
+    .save-btn::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: -120%;
+      width: 65%;
+      height: 100%;
+      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent);
+      transform: skewX(-22deg);
+    }
+
+    .save-btn.shimmer::after { animation: btnShimmer 0.72s ease forwards; }
+
+    @keyframes btnShimmer {
+      0%   { left: -120%; }
+      100% { left: 160%; }
+    }
+
+    /* Confetti Particle */
+    .particle {
+      position: fixed;
+      border-radius: 50%;
+      pointer-events: none;
+      z-index: 60;
+      animation: particleFly var(--dur, 700ms) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    @keyframes particleFly {
+      0%   { transform: translate(0, 0) scale(1); opacity: 1; }
+      100% { transform: translate(var(--dx), var(--dy)) scale(0.2); opacity: 0; }
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 1.25rem;
+      left: 50%;
+      transform: translateX(-50%) translateY(18px);
+      background: rgba(17, 21, 30, 0.96);
+      border: 1px solid rgba(227, 196, 107, 0.42);
+      color: #F3F4F6;
+      padding: 0.6rem 1.2rem;
+      border-radius: 9999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.65);
+      opacity: 0;
+      pointer-events: none;
+      z-index: 70;
+      white-space: nowrap;
+      transition: opacity 0.25s ease, transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <main id="ratingPanel" class="rating-panel" aria-label="Star Rating Panel">
+
+    <!-- 1. Top Compact Header -->
+    <header class="flex items-start justify-between gap-2 mb-3.5">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2 mb-0.5">
+          <span class="label-gold">Your Star Rating</span>
+        </div>
+
+        <div class="flex items-baseline flex-wrap gap-x-2 gap-y-0.5">
+          <h1
+            id="scoreDisplay"
+            class="font-serif-display text-[2rem] sm:text-[2.2rem] font-semibold leading-none tracking-tight text-slate-400 transition-colors duration-300"
+          >
+            Unrated
+          </h1>
+          <span
+            id="tierBadge"
+            class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-300/10 text-amber-200 border border-amber-300/25 hidden"
+          ></span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-1.5 shrink-0 pt-2">
+        <button type="button" id="minusBtn" class="nudge-btn" aria-label="Decrease rating by 0.1">
+          <span>&minus;0.1</span><span class="text-[10px]">★</span>
+        </button>
+        <button type="button" id="plusBtn" class="nudge-btn" aria-label="Increase rating by 0.1">
+          <span>+0.1</span><span class="text-[10px]">★</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 2. Horizontal Character + Reaction Stage -->
+    <section id="vtuberStage" class="vtuber-stage mb-3.5" data-mood="idle" aria-label="Character reaction">
+      <div class="avatar-frame">
+        <!-- Animated SVG VTuber (all 5 mood states work out of the box) -->
+        <svg id="vtuberSvg" viewBox="0 0 120 112" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <defs>
+            <linearGradient id="hairGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#282E42" />
+              <stop offset="65%" stop-color="#191D2A" />
+              <stop offset="100%" stop-color="#11141E" />
+            </linearGradient>
+            <linearGradient id="hoodieGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#212636" />
+              <stop offset="100%" stop-color="#12151F" />
+            </linearGradient>
+            <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#F6E3A1" />
+              <stop offset="55%" stop-color="#E3C46B" />
+              <stop offset="100%" stop-color="#B8933A" />
+            </linearGradient>
+            <linearGradient id="eyeGold" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#4B3410" />
+              <stop offset="50%" stop-color="#D9A83E" />
+              <stop offset="100%" stop-color="#F7E39B" />
+            </linearGradient>
+            <radialGradient id="blushGrad" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#F472B6" stop-opacity="0.72" />
+              <stop offset="100%" stop-color="#F472B6" stop-opacity="0" />
+            </radialGradient>
+            <linearGradient id="gloomShade" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#4C1D95" stop-opacity="0.75" />
+              <stop offset="100%" stop-color="#4C1D95" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+
+          <!-- Background Mood Effects -->
+          <g id="fxMasterpieceBg" class="mood-layer">
+            <ellipse class="fx-halo" cx="60" cy="24" rx="22" ry="5.5" fill="none" stroke="url(#goldGrad)" stroke-width="2" />
+            <path class="fx-sparkle" d="M16 26 L18 32 L24 34 L18 36 L16 42 L14 36 L8 34 L14 32 Z" fill="#F6E3A1" />
+            <path class="fx-sparkle" style="animation-delay:0.4s" d="M103 22 L105 27 L110 29 L105 31 L103 36 L101 31 L96 29 L101 27 Z" fill="#E3C46B" />
+            <path class="fx-sparkle" style="animation-delay:0.8s" d="M98 62 L99.5 66 L103.5 67.5 L99.5 69 L98 73 L96.5 69 L92.5 67.5 L96.5 66 Z" fill="#F6E3A1" />
+            <path class="fx-sparkle" style="animation-delay:0.25s" d="M22 66 L23.5 70 L27.5 71.5 L23.5 73 L22 77 L20.5 73 L16.5 71.5 L20.5 70 Z" fill="#E3C46B" />
+          </g>
+
+          <g id="fxAverageBg" class="mood-layer">
+            <path class="fx-float" d="M97 26 L99 30 L103 31.5 L99 33 L97 37 L95 33 L91 31.5 L95 30 Z" fill="#E3C46B" opacity="0.7" />
+            <circle class="fx-float" style="animation-delay:0.6s" cx="105" cy="46" r="2.2" fill="#F3DA8A" opacity="0.6" />
+          </g>
+
+          <g id="fxTerribleBg" class="mood-layer">
+            <g class="fx-gloom" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round" fill="none">
+              <path d="M18 16 Q21 23 18 30 Q15 37 18 44" />
+              <path d="M26 14 Q29 20 26 26 Q23 32 26 38" />
+              <path d="M94 14 Q97 20 94 26 Q91 32 94 38" />
+              <path d="M102 18 Q105 24 102 31 Q99 38 102 44" />
+            </g>
+          </g>
+
+          <!-- Main Character Rig -->
+          <g id="vtuberRig">
+            <path d="M28 52 C24 72 22 92 26 112 L94 112 C98 92 96 72 92 52 C92 24 78 14 60 14 C42 14 28 24 28 52 Z" fill="url(#hairGrad)" />
+            <path d="M31 66 C30 78 31 86 35 92 L40 84 Z" fill="#D4AE54" opacity="0.55" />
+            <path d="M89 66 C90 78 89 86 85 92 L80 84 Z" fill="#D4AE54" opacity="0.55" />
+
+            <rect x="53" y="75" width="14" height="14" rx="4" fill="#F8DAC8" />
+            <path d="M53 79 Q60 84 67 79 L67 75 L53 75 Z" fill="#E3BCA6" opacity="0.55" />
+
+            <path d="M20 112 C22 95 36 86 51 84 L69 84 C84 86 98 95 100 112 Z" fill="url(#hoodieGrad)" stroke="#2F364A" stroke-width="1" />
+            <path d="M40 88 Q60 100 80 88" fill="none" stroke="url(#goldGrad)" stroke-width="2.2" stroke-linecap="round" />
+            <path d="M51 94 L51 110 M69 94 L69 110" stroke="url(#goldGrad)" stroke-width="1.6" stroke-linecap="round" />
+            <circle cx="51" cy="109" r="2" fill="#E3C46B" />
+            <circle cx="69" cy="109" r="2" fill="#E3C46B" />
+            <path d="M60 95 L60 112" stroke="#E3C46B" stroke-width="1.2" stroke-dasharray="2.5 2.5" opacity="0.7" />
+
+            <path d="M36 47 C36 33 46 27 60 27 C74 27 84 33 84 47 C84 63 73 77 60 79 C47 77 36 63 36 47 Z" fill="#FCE2D2" />
+            <path d="M48 73 Q60 80 72 73 Q60 76 48 73 Z" fill="#E8BFA9" opacity="0.55" />
+
+            <path id="fxForeheadGloom" class="mood-layer" d="M36 44 C36 32 46 27 60 27 C74 27 84 32 84 44 L84 52 C70 50 50 50 36 52 Z" fill="url(#gloomShade)" />
+
+            <g id="blushSoft" class="mood-layer visible">
+              <ellipse cx="44" cy="61" rx="6.5" ry="3.4" fill="url(#blushGrad)" opacity="0.55" />
+              <ellipse cx="76" cy="61" rx="6.5" ry="3.4" fill="url(#blushGrad)" opacity="0.55" />
+            </g>
+            <g id="blushStrong" class="mood-layer">
+              <ellipse cx="43.5" cy="61.5" rx="8" ry="4.2" fill="url(#blushGrad)" />
+              <ellipse cx="76.5" cy="61.5" rx="8" ry="4.2" fill="url(#blushGrad)" />
+              <path d="M40 60 L38.5 63 M43.5 60 L42 63 M47 60 L45.5 63" stroke="#EC4899" stroke-width="0.9" stroke-linecap="round" opacity="0.65" />
+              <path d="M73 60 L71.5 63 M76.5 60 L75 63 M80 60 L78.5 63" stroke="#EC4899" stroke-width="0.9" stroke-linecap="round" opacity="0.65" />
+            </g>
+
+            <g class="eye-blink-group">
+              <g id="eyesNormal" class="mood-layer visible">
+                <ellipse cx="47.5" cy="54" rx="5.6" ry="6.2" fill="#FFFFFF" />
+                <ellipse cx="47.5" cy="54.6" rx="4.4" ry="5" fill="url(#eyeGold)" />
+                <circle cx="47.5" cy="54.8" r="2.1" fill="#2A1D0A" />
+                <circle cx="45.8" cy="52.4" r="1.6" fill="#FFFFFF" />
+                <circle cx="49.5" cy="56.5" r="0.8" fill="#FFFFFF" />
+                <path d="M41.5 50.5 Q47.5 46.2 53.5 50.5" fill="none" stroke="#191D2A" stroke-width="2.1" stroke-linecap="round" />
+
+                <ellipse cx="72.5" cy="54" rx="5.6" ry="6.2" fill="#FFFFFF" />
+                <ellipse cx="72.5" cy="54.6" rx="4.4" ry="5" fill="url(#eyeGold)" />
+                <circle cx="72.5" cy="54.8" r="2.1" fill="#2A1D0A" />
+                <circle cx="70.8" cy="52.4" r="1.6" fill="#FFFFFF" />
+                <circle cx="74.5" cy="56.5" r="0.8" fill="#FFFFFF" />
+                <path d="M66.5 50.5 Q72.5 46.2 78.5 50.5" fill="none" stroke="#191D2A" stroke-width="2.1" stroke-linecap="round" />
+              </g>
+
+              <g id="eyesStarry" class="mood-layer">
+                <ellipse cx="47.5" cy="54" rx="6" ry="6.8" fill="#FFFFFF" />
+                <ellipse cx="47.5" cy="54.5" rx="4.9" ry="5.6" fill="url(#eyeGold)" />
+                <path d="M47.5 49.5 L49 53.2 L52.5 54.5 L49 55.8 L47.5 59.5 L46 55.8 L42.5 54.5 L46 53.2 Z" fill="#FFF9DB" />
+                <circle cx="45.2" cy="51.6" r="1.4" fill="#FFFFFF" />
+                <path d="M41 50.2 Q47.5 45.2 54 50.2" fill="none" stroke="#191D2A" stroke-width="2.2" stroke-linecap="round" />
+
+                <ellipse cx="72.5" cy="54" rx="6" ry="6.8" fill="#FFFFFF" />
+                <ellipse cx="72.5" cy="54.5" rx="4.9" ry="5.6" fill="url(#eyeGold)" />
+                <path d="M72.5 49.5 L74 53.2 L77.5 54.5 L74 55.8 L72.5 59.5 L71 55.8 L67.5 54.5 L71 53.2 Z" fill="#FFF9DB" />
+                <circle cx="70.2" cy="51.6" r="1.4" fill="#FFFFFF" />
+                <path d="M66 50.2 Q72.5 45.2 79 50.2" fill="none" stroke="#191D2A" stroke-width="2.2" stroke-linecap="round" />
+              </g>
+
+              <g id="eyesBored" class="mood-layer">
+                <path d="M42 53 L53 53 A5.2 4.8 0 0 1 42 53 Z" fill="#FFFFFF" />
+                <path d="M43.5 53 L51.5 53 A3.8 3.6 0 0 1 43.5 53 Z" fill="url(#eyeGold)" />
+                <circle cx="47.5" cy="54.5" r="1.4" fill="#2A1D0A" />
+                <path d="M41.5 52.8 L53.5 52.8" stroke="#191D2A" stroke-width="2.2" stroke-linecap="round" />
+
+                <path d="M67 53 L78 53 A5.2 4.8 0 0 1 67 53 Z" fill="#FFFFFF" />
+                <path d="M68.5 53 L76.5 53 A3.8 3.6 0 0 1 68.5 53 Z" fill="url(#eyeGold)" />
+                <circle cx="72.5" cy="54.5" r="1.4" fill="#2A1D0A" />
+                <path d="M66.5 52.8 L78.5 52.8" stroke="#191D2A" stroke-width="2.2" stroke-linecap="round" />
+              </g>
+
+              <g id="eyesShocked" class="mood-layer">
+                <ellipse cx="47.5" cy="54.5" rx="5.8" ry="6.2" fill="#FFFFFF" />
+                <ellipse cx="47.5" cy="55" rx="3.4" ry="3.8" fill="#6D5CAE" />
+                <circle cx="47.5" cy="55" r="1.4" fill="#1E1B4B" />
+                <circle cx="45.8" cy="52.6" r="1.7" fill="#FFFFFF" />
+                <path d="M42 59.5 Q47.5 62.5 53 59.5" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round" />
+                <path d="M42.5 60 Q41 64 42 66.5" fill="none" stroke="#BAE6FD" stroke-width="1.6" stroke-linecap="round" />
+                <path d="M41.5 50.8 Q47.5 47.6 53.5 50.8" fill="none" stroke="#191D2A" stroke-width="2" stroke-linecap="round" />
+
+                <ellipse cx="72.5" cy="54.5" rx="5.8" ry="6.2" fill="#FFFFFF" />
+                <ellipse cx="72.5" cy="55" rx="3.4" ry="3.8" fill="#6D5CAE" />
+                <circle cx="72.5" cy="55" r="1.4" fill="#1E1B4B" />
+                <circle cx="70.8" cy="52.6" r="1.7" fill="#FFFFFF" />
+                <path d="M67 59.5 Q72.5 62.5 78 59.5" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round" />
+                <path d="M77.5 60 Q79 64 78 66.5" fill="none" stroke="#BAE6FD" stroke-width="1.6" stroke-linecap="round" />
+                <path d="M66.5 50.8 Q72.5 47.6 78.5 50.8" fill="none" stroke="#191D2A" stroke-width="2" stroke-linecap="round" />
+              </g>
+            </g>
+
+            <g id="browsNormal" class="mood-layer visible" stroke="#1F2433" stroke-width="1.8" stroke-linecap="round" fill="none">
+              <path d="M42 44.5 Q47.5 42.5 53 44.5" />
+              <path d="M67 44.5 Q72.5 42.5 78 44.5" />
+            </g>
+            <g id="browsHappy" class="mood-layer" stroke="#1F2433" stroke-width="1.9" stroke-linecap="round" fill="none">
+              <path d="M41.5 42.5 Q47.5 39.5 53.5 42.5" />
+              <path d="M66.5 42.5 Q72.5 39.5 78.5 42.5" />
+            </g>
+            <g id="browsBored" class="mood-layer" stroke="#1F2433" stroke-width="1.8" stroke-linecap="round" fill="none">
+              <path d="M42 47 L53 47" />
+              <path d="M67 47 L78 47" />
+            </g>
+            <g id="browsShocked" class="mood-layer" stroke="#1F2433" stroke-width="1.8" stroke-linecap="round" fill="none">
+              <path d="M42 46 L53 42.5" />
+              <path d="M78 46 L67 42.5" />
+            </g>
+
+            <g id="mouthIdle" class="mood-layer visible">
+              <path d="M55.5 67.5 Q60 70.5 64.5 67.5" fill="none" stroke="#8C4E48" stroke-width="1.8" stroke-linecap="round" />
+            </g>
+            <g id="mouthMasterpiece" class="mood-layer">
+              <path d="M52.5 65.5 Q60 75 67.5 65.5 Q60 67.2 52.5 65.5 Z" fill="#C94A5A" stroke="#7A2D38" stroke-width="1.2" />
+              <path d="M55 70 Q60 74.2 65 70 Q60 68.2 55 70 Z" fill="#F48A97" />
+            </g>
+            <g id="mouthHappy" class="mood-layer">
+              <path d="M54 66 Q60 72.5 66 66 Z" fill="#D45B6A" stroke="#8C3A45" stroke-width="1.1" />
+            </g>
+            <g id="mouthBored" class="mood-layer">
+              <path d="M55.5 69 Q60 67.5 64.5 69" fill="none" stroke="#8C4E48" stroke-width="1.8" stroke-linecap="round" />
+            </g>
+            <g id="mouthShocked" class="mood-layer">
+              <path d="M53.5 68.5 Q56.5 65.8 60 68.5 Q63.5 71.2 66.5 68.5" fill="none" stroke="#7A2D38" stroke-width="1.9" stroke-linecap="round" />
+            </g>
+
+            <path id="fxSweatdrop" class="mood-layer fx-float" d="M84 44 Q88 50 84 53 Q80 50 84 44 Z" fill="#BAE6FD" stroke="#60A5FA" stroke-width="0.9" />
+
+            <g id="fxSigh" class="mood-layer fx-float">
+              <circle cx="88" cy="64" r="3" fill="#CBD5E1" opacity="0.55" />
+              <circle cx="93" cy="61" r="4.2" fill="#E2E8F0" opacity="0.45" />
+            </g>
+
+            <path d="M29 44 C31 24 44 15 60 15 C76 15 89 24 91 44 L86 48 C83 38 77 33 73 42 C68 32 62 34 60 44 C56 34 50 32 45 43 C42 35 37 37 34 48 Z" fill="url(#hairGrad)" />
+            <path d="M38 29 Q50 23 60 25 Q70 23 82 29" fill="none" stroke="#4B556E" stroke-width="1.6" stroke-linecap="round" opacity="0.5" />
+
+            <g stroke="url(#goldGrad)" stroke-width="2" stroke-linecap="round">
+              <line x1="76" y1="30" x2="84" y2="33" />
+              <line x1="74.5" y1="34" x2="82.5" y2="37" />
+            </g>
+            <path d="M38 30 L39.5 33.5 L43 35 L39.5 36.5 L38 40 L36.5 36.5 L33 35 L36.5 33.5 Z" fill="url(#goldGrad)" />
+
+            <path d="M27 52 C27 24 40 12 60 12 C80 12 93 24 93 52" fill="none" stroke="#1C202E" stroke-width="5.5" stroke-linecap="round" />
+            <path d="M27 52 C27 24 40 12 60 12 C80 12 93 24 93 52" fill="none" stroke="url(#goldGrad)" stroke-width="1.6" stroke-linecap="round" />
+            <rect x="21" y="45" width="11" height="22" rx="5.5" fill="#181C27" stroke="url(#goldGrad)" stroke-width="1.8" />
+            <circle cx="26.5" cy="56" r="3.2" fill="none" stroke="#E3C46B" stroke-width="1.2" opacity="0.85" />
+            <rect x="88" y="45" width="11" height="22" rx="5.5" fill="#181C27" stroke="url(#goldGrad)" stroke-width="1.8" />
+            <circle cx="93.5" cy="56" r="3.2" fill="none" stroke="#E3C46B" stroke-width="1.2" opacity="0.85" />
+          </g>
+        </svg>
+      </div>
+
+      <!-- Speech Bubble -->
+      <div class="speech-bubble">
+        <p id="vtuberQuote" class="text-[0.84rem] leading-snug text-slate-200 font-medium">
+          How did this one hit you? Drop your honest verdict.
+        </p>
+      </div>
+    </section>
+
+    <!-- 3. Bare Precision Rating Bar -->
+    <section class="mb-4 px-0.5" aria-label="Star rating selector">
+      <div class="slider-wrap">
+        <div class="slider-track-bg">
+          <div id="sliderFill" class="slider-track-fill"></div>
+        </div>
+        <input
+          type="range"
+          id="ratingSlider"
+          class="precision-slider"
+          min="0.1"
+          max="5.0"
+          step="0.1"
+          value="0.1"
+          aria-label="Star rating from 0.1 to 5.0"
+        />
+      </div>
+
+      <div class="flex items-center justify-between px-1 mt-1">
+        <span class="tick-label tick-active" data-tick="0.1">0.1★</span>
+        <span class="tick-label" data-tick="1">1</span>
+        <span class="tick-label" data-tick="2">2</span>
+        <span class="tick-label" data-tick="3">3</span>
+        <span class="tick-label" data-tick="4">4</span>
+        <span class="tick-label" data-tick="5">5.0★</span>
+      </div>
+    </section>
+
+    <!-- 4. Written Review Note -->
+    <section class="mb-4" aria-label="Written review note">
+      <label for="reviewNote" class="label-gold block mb-2">Written Review Note</label>
+      <div class="relative">
+        <textarea
+          id="reviewNote"
+          class="review-textarea"
+          maxlength="500"
+          placeholder="Write your thoughts on this anime..."
+        ></textarea>
+        <span id="charCounter" class="absolute bottom-2 right-3 text-[10px] font-medium text-slate-500 pointer-events-none">
+          0 / 500
+        </span>
+      </div>
+    </section>
+
+    <!-- 6. Save Button -->
+    <button type="button" id="saveBtn" class="save-btn">
+      <span id="saveBtnText">Save Rating &amp; Note</span>
+    </button>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <span style="color:#E3C46B;">★</span>
+    <span id="toastText">Saved</span>
+  </div>
+
+  <script>
+    (function () {
+      const rootStyle = document.documentElement.style;
+      const ratingPanel = document.getElementById('ratingPanel');
+
+      const vtuberStage = document.getElementById('vtuberStage');
+      const vtuberQuote = document.getElementById('vtuberQuote');
+      const scoreDisplay = document.getElementById('scoreDisplay');
+      const tierBadge = document.getElementById('tierBadge');
+      const minusBtn = document.getElementById('minusBtn');
+      const plusBtn = document.getElementById('plusBtn');
+      const slider = document.getElementById('ratingSlider');
+      const sliderFill = document.getElementById('sliderFill');
+      const tickLabels = document.querySelectorAll('.tick-label');
+      const reviewNote = document.getElementById('reviewNote');
+      const charCounter = document.getElementById('charCounter');
+      const saveBtn = document.getElementById('saveBtn');
+      const saveBtnText = document.getElementById('saveBtnText');
+      const toast = document.getElementById('toast');
+      const toastText = document.getElementById('toastText');
+
+      // VTuber SVG layer references
+      const layers = {
+        fxMasterpieceBg: document.getElementById('fxMasterpieceBg'),
+        fxAverageBg: document.getElementById('fxAverageBg'),
+        fxTerribleBg: document.getElementById('fxTerribleBg'),
+        fxForeheadGloom: document.getElementById('fxForeheadGloom'),
+        fxSweatdrop: document.getElementById('fxSweatdrop'),
+        fxSigh: document.getElementById('fxSigh'),
+        blushSoft: document.getElementById('blushSoft'),
+        blushStrong: document.getElementById('blushStrong'),
+        eyesNormal: document.getElementById('eyesNormal'),
+        eyesStarry: document.getElementById('eyesStarry'),
+        eyesBored: document.getElementById('eyesBored'),
+        eyesShocked: document.getElementById('eyesShocked'),
+        browsNormal: document.getElementById('browsNormal'),
+        browsHappy: document.getElementById('browsHappy'),
+        browsBored: document.getElementById('browsBored'),
+        browsShocked: document.getElementById('browsShocked'),
+        mouthIdle: document.getElementById('mouthIdle'),
+        mouthMasterpiece: document.getElementById('mouthMasterpiece'),
+        mouthHappy: document.getElementById('mouthHappy'),
+        mouthBored: document.getElementById('mouthBored'),
+        mouthShocked: document.getElementById('mouthShocked')
+      };
+
+      let currentRating = null;
+      let currentMoodKey = 'idle';
+      let currentTierKey = 'idle';
+      let saveTimer = null;
+      let toastTimer = null;
+
+      function getTierKey(val) {
+        if (val === null) return 'idle';
+        if (val >= 4.6) return 'masterpiece';
+        if (val >= 4.2) return 'excellent';
+        if (val >= 3.8) return 'great';
+        if (val >= 3.3) return 'good';
+        if (val >= 2.8) return 'average';
+        if (val >= 2.3) return 'belowavg';
+        if (val >= 1.8) return 'boring';
+        if (val >= 1.3) return 'bad';
+        return 'terrible';
+      }
+
+      function getTierLabel(val) {
+        if (val >= 4.6) return 'Masterpiece';
+        if (val >= 4.2) return 'Excellent';
+        if (val >= 3.8) return 'Great';
+        if (val >= 3.3) return 'Good';
+        if (val >= 2.8) return 'Average';
+        if (val >= 2.3) return 'Below Avg';
+        if (val >= 1.8) return 'Boring';
+        if (val >= 1.3) return 'Bad';
+        return 'Terrible';
+      }
+
+      // Distinct anime-fan-voiced reaction quotes for all 9 tiers
+      const TIER_QUOTES = {
+        idle: 'How did this one hit you? Drop your honest verdict.',
+        terrible: 'Oof... my eyes! What did we just watch? Skip this immediately.',
+        bad: "Yeah, that really didn't land. Tough one to sit through.",
+        boring: 'I was fighting for my life trying to stay awake halfway through.',
+        belowavg: 'Had a couple ideas, but it just never clicked for me.',
+        average: 'Not bad, not crazy either. Decent background watch.',
+        good: 'Actually had a good time with this! Definitely worth the watch.',
+        great: "Okay, this one cooked! Really glad I didn't sleep on it.",
+        excellent: 'Seriously impressive from start to finish. Total standout!',
+        masterpiece: 'Absolute peak cinema! Instant hall-of-fame favorite!'
+      };
+
+      function getMoodConfig(val) {
+        const tierKey = getTierKey(val);
+        const quote = TIER_QUOTES[tierKey];
+
+        if (tierKey === 'idle') {
+          return {
+            key: 'idle',
+            tierKey,
+            quote,
+            ambientA: 'rgba(100, 116, 139, 0.12)',
+            ambientB: 'rgba(30, 41, 59, 0.12)',
+            show: ['blushSoft', 'eyesNormal', 'browsNormal', 'mouthIdle']
+          };
+        }
+        if (tierKey === 'masterpiece') {
+          return {
+            key: 'masterpiece',
+            tierKey,
+            quote,
+            ambientA: 'rgba(227, 196, 107, 0.24)',
+            ambientB: 'rgba(180, 130, 45, 0.12)',
+            show: ['fxMasterpieceBg', 'blushStrong', 'eyesStarry', 'browsHappy', 'mouthMasterpiece']
+          };
+        }
+        if (tierKey === 'excellent' || tierKey === 'great' || tierKey === 'good') {
+          return {
+            key: 'happy',
+            tierKey,
+            quote,
+            ambientA: tierKey === 'excellent' ? 'rgba(227, 196, 107, 0.2)' : 'rgba(227, 196, 107, 0.15)',
+            ambientB: 'rgba(161, 130, 62, 0.08)',
+            show: ['blushStrong', 'eyesNormal', 'browsHappy', 'mouthHappy']
+          };
+        }
+        if (tierKey === 'average') {
+          return {
+            key: 'average',
+            tierKey,
+            quote,
+            ambientA: 'rgba(148, 163, 184, 0.13)',
+            ambientB: 'rgba(51, 65, 85, 0.1)',
+            show: ['fxAverageBg', 'blushSoft', 'eyesNormal', 'browsNormal', 'mouthIdle']
+          };
+        }
+        if (tierKey === 'belowavg' || tierKey === 'boring') {
+          return {
+            key: 'bored',
+            tierKey,
+            quote,
+            ambientA: 'rgba(71, 85, 105, 0.16)',
+            ambientB: 'rgba(30, 41, 59, 0.14)',
+            show: ['fxSigh', 'eyesBored', 'browsBored', 'mouthBored']
+          };
+        }
+        return {
+          key: 'terrible',
+          tierKey,
+          quote,
+          ambientA: tierKey === 'terrible' ? 'rgba(139, 92, 246, 0.2)' : 'rgba(139, 92, 246, 0.14)',
+          ambientB: 'rgba(59, 29, 92, 0.16)',
+          show: ['fxTerribleBg', 'fxForeheadGloom', 'fxSweatdrop', 'eyesShocked', 'browsShocked', 'mouthShocked']
+        };
+      }
+
+      function updateVtuber(val) {
+        const cfg = getMoodConfig(val);
+        vtuberStage.setAttribute('data-mood', cfg.key);
+        rootStyle.setProperty('--ambient-a', cfg.ambientA);
+        rootStyle.setProperty('--ambient-b', cfg.ambientB);
+
+        ratingPanel.classList.toggle('mood-masterpiece', cfg.key === 'masterpiece');
+        ratingPanel.classList.toggle('mood-terrible', cfg.key === 'terrible');
+
+        Object.keys(layers).forEach((name) => {
+          layers[name].classList.toggle('visible', cfg.show.includes(name));
+        });
+
+        if (cfg.tierKey !== currentTierKey || vtuberQuote.textContent !== cfg.quote) {
+          currentMoodKey = cfg.key;
+          currentTierKey = cfg.tierKey;
+          vtuberQuote.textContent = cfg.quote;
+          vtuberQuote.classList.remove('speech-text-pop');
+          void vtuberQuote.offsetWidth;
+          vtuberQuote.classList.add('speech-text-pop');
+        }
+      }
+
+      function render(options = {}) {
+        const { immediate = false } = options;
+
+        if (currentRating === null) {
+          scoreDisplay.textContent = 'Unrated';
+          scoreDisplay.classList.remove('text-[#F5E7B8]');
+          scoreDisplay.classList.add('text-slate-400');
+          tierBadge.classList.add('hidden');
+          slider.value = '0.1';
+          sliderFill.style.width = '0%';
+          tickLabels.forEach((t) => t.classList.toggle('tick-active', t.dataset.tick === '0.1'));
+          updateVtuber(null);
+          return;
+        }
+
+        const formatted = currentRating.toFixed(1);
+        scoreDisplay.textContent = `${formatted} ★`;
+        scoreDisplay.classList.remove('text-slate-400');
+        scoreDisplay.classList.add('text-[#F5E7B8]');
+        scoreDisplay.classList.remove('score-pop');
+        void scoreDisplay.offsetWidth;
+        scoreDisplay.classList.add('score-pop');
+
+        tierBadge.textContent = getTierLabel(currentRating);
+        tierBadge.classList.remove('hidden');
+
+        slider.value = formatted;
+        const pct = ((currentRating - 0.1) / (5.0 - 0.1)) * 100;
+        sliderFill.classList.toggle('dragging', immediate);
+        sliderFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+
+        tickLabels.forEach((t) => t.classList.toggle('tick-active', currentRating >= parseFloat(t.dataset.tick)));
+
+        updateVtuber(currentRating);
+      }
+
+      function setRating(val, options = {}) {
+        currentRating = Math.round(Math.max(0.1, Math.min(5.0, val)) * 10) / 10;
+        render(options);
+      }
+
+      minusBtn.addEventListener('click', () => {
+        setRating(currentRating === null ? 0.1 : currentRating - 0.1);
+      });
+
+      plusBtn.addEventListener('click', () => {
+        setRating(currentRating === null ? 0.1 : currentRating + 0.1);
+      });
+
+      slider.addEventListener('input', (e) => {
+        setRating(parseFloat(e.target.value), { immediate: true });
+      });
+
+      slider.addEventListener('change', () => {
+        sliderFill.classList.remove('dragging');
+      });
+
+      reviewNote.addEventListener('input', () => {
+        const len = reviewNote.value.length;
+        charCounter.textContent = `${len} / 500`;
+        charCounter.classList.toggle('text-amber-300', len > 450);
+      });
+
+      function spawnConfetti(originEl) {
+        const rect = originEl.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const colors = ['#E3C46B', '#F7E5A8', '#FFFFFF', '#D1A94A'];
+        for (let i = 0; i < 20; i++) {
+          const p = document.createElement('span');
+          p.className = 'particle';
+          const angle = (Math.PI * 2 * i) / 20 + (Math.random() - 0.5) * 0.35;
+          const dist = 50 + Math.random() * 95;
+          const size = 4 + Math.random() * 4;
+          p.style.left = `${cx}px`;
+          p.style.top = `${cy}px`;
+          p.style.width = `${size}px`;
+          p.style.height = `${size}px`;
+          p.style.background = colors[i % colors.length];
+          p.style.setProperty('--dx', `${Math.cos(angle) * dist}px`);
+          p.style.setProperty('--dy', `${Math.sin(angle) * dist - 24}px`);
+          p.style.setProperty('--dur', `${550 + Math.random() * 350}ms`);
+          document.body.appendChild(p);
+          p.addEventListener('animationend', () => p.remove());
+        }
+      }
+
+      function showToast(msg) {
+        toastText.textContent = msg;
+        toast.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toast.classList.remove('show'), 2500);
+      }
+
+      saveBtn.addEventListener('click', () => {
+        if (currentRating === null) {
+          showToast('Pick a star rating first');
+          ratingPanel.animate(
+            [
+              { transform: 'translateX(0)' },
+              { transform: 'translateX(-5px)' },
+              { transform: 'translateX(5px)' },
+              { transform: 'translateX(0)' }
+            ],
+            { duration: 260, easing: 'ease-out' }
+          );
+          return;
+        }
+        saveBtn.classList.remove('shimmer');
+        void saveBtn.offsetWidth;
+        saveBtn.classList.add('shimmer');
+        saveBtnText.textContent = '✓ Saved';
+        spawnConfetti(saveBtn);
+        showToast(`Saved ${currentRating.toFixed(1)}★ (${getTierLabel(currentRating)})`);
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => {
+          saveBtn.classList.remove('shimmer');
+          saveBtnText.textContent = 'Save Rating & Note';
+        }, 2000);
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>
+```

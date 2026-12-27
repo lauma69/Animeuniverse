@@ -35,7 +35,7 @@ class CommunityEmojiCacheService(private val context: Context) {
         private const val KEY_META_JSON = "emoji_meta_json"
         private const val KEY_META_UPDATED_AT = "emoji_meta_updated_at"
         private const val KEY_LOCAL_USAGE_JSON = "emoji_local_usage_json"
-        private const val META_TTL_MS = 15L * 60L * 1000L // 15 minutes
+        private const val META_TTL_MS = 12L * 60L * 60L * 1000L // 12 hours
         private val SUPPORTED_BUCKETS = listOf("community_emojis", "community-emojis")
         val EMOJI_TOKEN_REGEX = Regex("""\[emoji:([a-zA-Z0-9_-]{1,64})]""")
 

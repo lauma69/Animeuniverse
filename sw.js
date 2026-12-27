@@ -1,5 +1,6 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.38';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.43';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
+const REACTION_VIDEO_CACHE_NAME = 'rating-reaction-video-cache-v1';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -10,6 +11,7 @@ const STATIC_ASSETS = [
   '/useAndroidBack.js',
   '/anime-taste-engine.js',
   '/anime-taste.js',
+  '/vtuber-rating.js',
   '/community-bot.js',
   '/yuki-assistant.js',
   '/yuki-capabilities.js',
@@ -59,7 +61,9 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.filter((key) => key !== CACHE_NAME && key !== EMOJI_CACHE_NAME).map((key) => caches.delete(key))
+        keys
+          .filter((key) => key !== CACHE_NAME && key !== EMOJI_CACHE_NAME && key !== REACTION_VIDEO_CACHE_NAME)
+          .map((key) => caches.delete(key))
       )
     )
   );
@@ -126,9 +130,10 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (/\/storage\/v1\/object\/public\/(?:community[_-]emojis|yuki[_-]bot[_-]emojis)\//i.test(url.pathname)) {
+  if (/\/storage\/v1\/object\/public\/(?:community[_-]emojis|yuki[_-]bot[_-]emojis|avatars|rating[_-]reaction)\//i.test(url.pathname)) {
+    const bucketCacheName = /\/rating[_-]reaction\//i.test(url.pathname) ? REACTION_VIDEO_CACHE_NAME : EMOJI_CACHE_NAME;
     event.respondWith(
-      caches.open(EMOJI_CACHE_NAME).then(async (cache) => {
+      caches.open(bucketCacheName).then(async (cache) => {
         const cached = await cache.match(request);
         if (cached) return cached;
         const net = await fetch(request);
