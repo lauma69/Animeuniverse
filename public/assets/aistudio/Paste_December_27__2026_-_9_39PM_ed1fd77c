@@ -1,0 +1,953 @@
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANIME UNIVERSE — Explore</title>
+
+  <!-- Fonts: Cormorant Garamond (editorial serif) + Plus Jakarta Sans (clean UI) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <style>
+    :root {
+      --bg-obsidian: #07080D;
+      --gold: #E3C46B;
+      --gold-soft: rgba(227, 196, 107, 0.14);
+      --gold-border: rgba(227, 196, 107, 0.35);
+      --gold-border-strong: rgba(227, 196, 107, 0.55);
+      --gold-glow: rgba(227, 196, 107, 0.28);
+      --thread-muted: rgba(148, 163, 184, 0.22);
+      --spring: cubic-bezier(0.22, 1, 0.36, 1);
+      --spring-bounce: cubic-bezier(0.34, 1.28, 0.64, 1);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background-color: var(--bg-obsidian);
+      color: #f4f5f8;
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      overflow-x: hidden;
+    }
+
+    .font-editorial {
+      font-family: 'Cormorant Garamond', Georgia, serif;
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Subtle ambient warm gold glow */
+    .ambient-gold {
+      position: fixed;
+      width: 520px;
+      height: 520px;
+      top: -180px;
+      left: 50%;
+      transform: translateX(-50%);
+      border-radius: 9999px;
+      background: radial-gradient(
+        circle,
+        rgba(227, 196, 107, 0.14) 0%,
+        rgba(176, 138, 48, 0.04) 48%,
+        transparent 72%
+      );
+      filter: blur(80px);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* Frosted-glass capsule trigger */
+    .capsule-trigger {
+      background: rgba(18, 20, 28, 0.78);
+      backdrop-filter: blur(20px) saturate(160%);
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+      border: 1px solid var(--gold-border);
+      box-shadow:
+        0 18px 44px -18px rgba(0, 0, 0, 0.9),
+        0 0 24px -14px var(--gold-glow),
+        inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      transition: border-color 0.24s ease, box-shadow 0.28s ease, background-color 0.24s ease;
+    }
+
+    .capsule-trigger:hover {
+      border-color: var(--gold-border-strong);
+      box-shadow:
+        0 20px 48px -16px rgba(0, 0, 0, 0.92),
+        0 0 30px -12px var(--gold-glow),
+        inset 0 1px 0 rgba(227, 196, 107, 0.24);
+    }
+
+    .capsule-trigger[aria-expanded="true"] {
+      border-color: var(--gold-border-strong);
+      background: rgba(20, 22, 32, 0.88);
+      box-shadow:
+        0 22px 50px -16px rgba(0, 0, 0, 0.95),
+        0 0 32px -10px rgba(227, 196, 107, 0.36),
+        inset 0 1px 0 rgba(227, 196, 107, 0.3);
+    }
+
+    .chevron-rot {
+      transition: transform 0.36s var(--spring-bounce), color 0.22s ease;
+    }
+
+    .capsule-trigger[aria-expanded="true"] .chevron-rot {
+      transform: rotate(180deg);
+      color: var(--gold);
+    }
+
+    /* Thread-connected dropdown panel */
+    .thread-panel {
+      background: rgba(14, 16, 23, 0.94);
+      backdrop-filter: blur(22px) saturate(165%);
+      -webkit-backdrop-filter: blur(22px) saturate(165%);
+      border: 1px solid rgba(227, 196, 107, 0.24);
+      box-shadow:
+        0 28px 60px -18px rgba(0, 0, 0, 0.96),
+        0 0 28px -16px var(--gold-glow),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      transform-origin: top center;
+      opacity: 0;
+      transform: translateY(-10px) scale(0.975);
+      pointer-events: none;
+      visibility: hidden;
+      transition: opacity 0.24s var(--spring), transform 0.32s var(--spring), visibility 0.24s ease;
+      z-index: 40;
+    }
+
+    .thread-panel.is-open {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+      visibility: visible;
+    }
+
+    .thread-bridge {
+      position: absolute;
+      left: 34px;
+      top: -11px;
+      width: 2px;
+      height: 12px;
+      background: linear-gradient(180deg, var(--gold), rgba(227, 196, 107, 0.5));
+      box-shadow: 0 0 10px rgba(227, 196, 107, 0.78);
+      pointer-events: none;
+    }
+
+    .thread-trunk {
+      position: absolute;
+      left: 24px;
+      top: 0;
+      bottom: 24px;
+      width: 2px;
+      border-radius: 999px;
+      background: linear-gradient(
+        180deg,
+        rgba(227, 196, 107, 0.85) 0%,
+        rgba(227, 196, 107, 0.42) 55%,
+        var(--thread-muted) 100%
+      );
+      box-shadow: 0 0 8px rgba(227, 196, 107, 0.28);
+      pointer-events: none;
+    }
+
+    .thread-branch {
+      position: absolute;
+      left: 24px;
+      top: 50%;
+      width: 18px;
+      height: 18px;
+      transform: translateY(-100%);
+      border-left: 2px solid var(--thread-muted);
+      border-bottom: 2px solid var(--thread-muted);
+      border-bottom-left-radius: 10px;
+      pointer-events: none;
+      transition: border-color 0.22s ease;
+    }
+
+    .thread-row:hover .thread-branch,
+    .thread-row.is-active .thread-branch,
+    .thread-row:focus-within .thread-branch {
+      border-color: var(--gold);
+    }
+
+    .thread-dot {
+      position: absolute;
+      left: 40px;
+      top: 50%;
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      transform: translateY(-50%);
+      background: rgba(148, 163, 184, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      pointer-events: none;
+      transition: background-color 0.22s ease, box-shadow 0.22s ease, transform 0.22s var(--spring);
+    }
+
+    .thread-row:hover .thread-dot,
+    .thread-row.is-active .thread-dot,
+    .thread-row:focus-within .thread-dot {
+      background: var(--gold);
+      border-color: #fff6d9;
+      box-shadow: 0 0 11px rgba(227, 196, 107, 0.92);
+      transform: translateY(-50%) scale(1.22);
+    }
+
+    .thread-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.18s var(--spring);
+    }
+
+    .thread-btn:hover {
+      background: linear-gradient(90deg, rgba(227, 196, 107, 0.12) 0%, rgba(227, 196, 107, 0.03) 100%);
+      border-color: rgba(227, 196, 107, 0.26);
+    }
+
+    .thread-row.is-active .thread-btn {
+      background: linear-gradient(90deg, rgba(227, 196, 107, 0.18) 0%, rgba(227, 196, 107, 0.05) 100%);
+      border-color: rgba(227, 196, 107, 0.42);
+      box-shadow: inset 0 1px 0 rgba(227, 196, 107, 0.2);
+    }
+
+    /* Glass cards & pills */
+    .glass-card {
+      background: rgba(16, 18, 26, 0.72);
+      backdrop-filter: blur(18px) saturate(140%);
+      -webkit-backdrop-filter: blur(18px) saturate(140%);
+      border: 1px solid rgba(255, 255, 255, 0.075);
+      box-shadow: 0 14px 36px -18px rgba(0, 0, 0, 0.85);
+      transition: border-color 0.22s ease, transform 0.24s var(--spring);
+    }
+
+    .glass-card:hover {
+      border-color: rgba(227, 196, 107, 0.28);
+    }
+
+    .filter-pill {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: rgba(244, 245, 248, 0.75);
+      transition: all 0.2s ease;
+    }
+
+    .filter-pill:hover {
+      border-color: rgba(227, 196, 107, 0.32);
+      color: #fff;
+    }
+
+    .filter-pill.is-active {
+      background: rgba(227, 196, 107, 0.16);
+      border-color: rgba(227, 196, 107, 0.5);
+      color: #F7E5AE;
+      box-shadow: 0 0 18px -8px rgba(227, 196, 107, 0.55);
+    }
+
+    /* Hide scrollbar on horizontal chip rows */
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+
+    /* Trailer Modal */
+    .modal-backdrop {
+      background: rgba(4, 5, 10, 0.84);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      opacity: 0;
+      pointer-events: none;
+      visibility: hidden;
+      transition: opacity 0.24s ease, visibility 0.24s ease;
+    }
+
+    .modal-backdrop.is-open {
+      opacity: 1;
+      pointer-events: auto;
+      visibility: visible;
+    }
+
+    .modal-window {
+      background: rgba(14, 16, 23, 0.96);
+      border: 1px solid rgba(227, 196, 107, 0.3);
+      box-shadow: 0 32px 80px -18px rgba(0, 0, 0, 0.98), 0 0 40px -20px var(--gold-glow);
+      transform: translateY(14px) scale(0.97);
+      transition: transform 0.28s var(--spring);
+    }
+
+    .modal-backdrop.is-open .modal-window {
+      transform: translateY(0) scale(1);
+    }
+
+    /* Fade in for view switching */
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .view-enter {
+      animation: fadeUp 0.28s var(--spring) forwards;
+    }
+  </style>
+</head>
+<body class="w-full min-h-screen relative px-4 pt-8 sm:pt-12 pb-20">
+
+  <!-- Ambient warm gold glow -->
+  <div class="ambient-gold" aria-hidden="true"></div>
+
+  <div class="relative z-10 w-full max-w-[460px] mx-auto">
+
+    <!-- Subtle top bar (hidden when Catalog is selected) -->
+    <header id="brandHeader" class="hidden items-center justify-between px-1 mb-3.5 text-[11px] font-semibold tracking-[0.22em] uppercase">
+      <div class="flex items-center gap-2">
+        <span class="w-2 h-2 rounded-full bg-[#E3C46B] shadow-[0_0_8px_#E3C46B]"></span>
+        <span class="text-white/85">ANIME</span>
+        <span class="text-[#E3C46B]">UNIVERSE</span>
+      </div>
+      <span class="text-white/55 tracking-normal normal-case font-medium">
+        Watchlist: <span id="watchlistCount" class="tabular-nums text-[#F7E5AE] font-semibold">0</span>
+      </span>
+    </header>
+
+    <!-- Single Sleek Frosted-Glass Capsule Trigger & Thread-Connected Dropdown -->
+    <div class="relative w-full" id="exploreDropdown">
+      <button
+        id="capsuleTrigger"
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded="false"
+        aria-controls="threadPanel"
+        class="capsule-trigger w-full min-h-[70px] rounded-full px-3.5 py-3 flex items-center justify-between gap-3 cursor-pointer focus:outline-none"
+      >
+        <div class="flex items-center gap-3.5 min-w-0">
+          <span
+            id="activeIcon"
+            class="w-11 h-11 rounded-[16px] flex items-center justify-center shrink-0 bg-[#E3C46B]/14 border border-[#E3C46B]/35 text-[#E3C46B]"
+          ></span>
+          <div class="flex flex-col items-start min-w-0 py-0.5">
+            <span class="text-[10px] font-semibold uppercase tracking-[0.2em] text-white/45 leading-snug">
+              EXPLORE
+            </span>
+            <span
+              id="activeLabel"
+              class="text-[16px] font-bold text-[#F7E5AE] leading-snug truncate"
+            >
+              Catalog
+            </span>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2.5 pr-1.5 shrink-0">
+          <span
+            id="activeCount"
+            class="tabular-nums min-w-[42px] h-[28px] px-2.5 rounded-full text-[12px] font-semibold flex items-center justify-center bg-[#E3C46B]/14 border border-[#E3C46B]/38 text-[#F7E5AE]"
+          >
+            30
+          </span>
+          <svg
+            class="chevron-rot w-[18px] h-[18px] text-white/65"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </div>
+      </button>
+
+      <!-- Thread-Connected Dropdown Menu -->
+      <div
+        id="threadPanel"
+        class="thread-panel absolute left-0 right-0 top-[calc(100%+10px)] rounded-[28px] p-2.5"
+        role="menu"
+        aria-labelledby="capsuleTrigger"
+      >
+        <div class="thread-bridge" aria-hidden="true"></div>
+        <div class="relative overflow-hidden rounded-[22px]" id="threadList"></div>
+      </div>
+    </div>
+
+    <!-- Dynamic Section Content (EMPTY when Catalog is selected) -->
+    <main id="sectionContent" class="mt-7 w-full"></main>
+  </div>
+
+  <!-- Frosted-Glass YouTube Embedded Trailer Modal -->
+  <div id="trailerModal" class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="trailerModalTitle">
+    <div class="modal-window w-full max-w-[680px] rounded-[26px] overflow-hidden">
+      <div class="flex items-center justify-between gap-3 px-5 py-4 border-b border-white/10">
+        <div class="min-w-0">
+          <h3 id="trailerModalTitle" class="font-editorial text-[24px] font-semibold text-[#F7E5AE] leading-tight truncate">
+            Trailer Preview
+          </h3>
+          <p id="trailerModalMeta" class="text-[12px] text-white/55 truncate mt-0.5"></p>
+        </div>
+        <button
+          id="closeTrailerBtn"
+          type="button"
+          aria-label="Close trailer"
+          class="w-9 h-9 rounded-full flex items-center justify-center bg-white/[0.06] hover:bg-[#E3C46B]/20 border border-white/10 hover:border-[#E3C46B]/45 text-white/80 hover:text-[#F7E5AE] transition-colors cursor-pointer shrink-0"
+        >
+          ✕
+        </button>
+      </div>
+
+      <!-- 16:9 Responsive YouTube Embed -->
+      <div class="relative w-full aspect-video bg-black">
+        <iframe
+          id="trailerIframe"
+          class="w-full h-full border-0"
+          src=""
+          title="Anime Trailer"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+          referrerpolicy="strict-origin-when-cross-origin"
+          allowfullscreen
+        ></iframe>
+      </div>
+
+      <div class="flex items-center justify-between gap-3 px-5 py-3.5 bg-white/[0.02]">
+        <span class="text-[12px] text-white/45">Embedded via YouTube No-Cookie</span>
+        <a
+          id="trailerFallbackLink"
+          href="https://www.youtube.com"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-[12px] font-semibold text-[#E3C46B] hover:text-[#F7E5AE] transition-colors"
+        >
+          Open on YouTube ↗
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      /* ---------------- NAVIGATION OPTIONS ---------------- */
+      const OPTIONS = [
+        {
+          id: 'catalog',
+          label: 'Catalog',
+          count: 30,
+          icon: '<svg class="w-[18px] h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>'
+        },
+        {
+          id: 'news',
+          label: 'News',
+          count: 49,
+          icon: '<svg class="w-[17px] h-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M7.5 9h5M7.5 13h9M7.5 16.5h6"/></svg>'
+        },
+        {
+          id: 'seasonal',
+          label: 'Seasonal',
+          count: 50,
+          icon: '<svg class="w-[17px] h-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M8 3.5v3M16 3.5v3M3.5 10h17"/></svg>'
+        },
+        {
+          id: 'upcoming',
+          label: 'Upcoming',
+          count: 50,
+          icon: '<svg class="w-[17px] h-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.9 5.4L19.5 11l-5.6 2.1L12 18.5l-1.9-5.4L4.5 11l5.6-2.1L12 3.5z"/></svg>'
+        },
+        {
+          id: 'movies',
+          label: 'Movies',
+          count: 50,
+          icon: '<svg class="w-[17px] h-[17px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9.5h18M9 5v4.5M15 5v4.5"/></svg>'
+        }
+      ];
+
+      /* ---------------- DATA ---------------- */
+      const NEWS_ITEMS = [
+        {
+          id: 'n1',
+          category: 'Announcement',
+          time: '2h ago',
+          title: 'Kagurabachi TV Anime Reveals Lead Cast & Key Visual',
+          summary: 'CygamesPictures unveiled the first character sheets alongside a high-contrast katana teaser for its Spring 2027 premiere.',
+          body: 'The production staff confirmed a two-cour broadcast window with composer Go Shiina returning for the orchestral score. A special stage event with live voice acting is scheduled for AnimeJapan next quarter.'
+        },
+        {
+          id: 'n2',
+          category: 'Donghua',
+          time: '5h ago',
+          title: 'Link Click Bridon Arc Announces Global Simulcast Schedule',
+          summary: 'Studio LAN confirms synchronized weekly subtitles across major streaming regions starting next month.',
+          body: 'Episodes will run 28 minutes on average, featuring new hand-painted urban backgrounds inspired by London architecture and a brand-new opening theme.'
+        },
+        {
+          id: 'n3',
+          category: 'Box Office',
+          time: '1d ago',
+          title: 'Chainsaw Man: Reze Arc Crosses Major Theater Milestone',
+          summary: 'MAPPA’s theatrical feature continues strong weekend legs across Japan, South Korea, and North America.',
+          body: 'IMAX screenings drove nearly 34% of opening-week revenue, prompting distributors to extend Dolby Atmos engagements for four additional weeks.'
+        },
+        {
+          id: 'n4',
+          category: 'Industry',
+          time: '2d ago',
+          title: 'Frieren Season 2 Production Staff Shares Behind-the-Scenes Reel',
+          summary: 'Director and key animators showcase painterly landscape compositing workflows used for the northern plateau arc.',
+          body: 'The reel highlights how traditional watercolor textures are blended digitally under restrained twilight lighting to preserve the series’ quiet emotional pacing.'
+        }
+      ];
+
+      const SEASONAL_DATA = [
+        { id: 's1', title: 'Dandadan Season 2', studio: 'Science SARU', year: '2026', season: 'Fall', day: 'Thu', ep: 8, total: 12, score: '8.9', trailerId: '0XJxfbN36Uw', grad: ['#4c1130', '#160d1f'], accent: '#fb7185', kanji: 'ダンダダン' },
+        { id: 's2', title: 'Sakamoto Days Part 2', studio: 'TMS Entertainment', year: '2026', season: 'Fall', day: 'Sat', ep: 5, total: 11, score: '8.5', trailerId: '7vS1i0pQ3tQ', grad: ['#422a08', '#15100b'], accent: '#fbbf24', kanji: 'サカモト' },
+        { id: 's3', title: 'Bleach: TYBW Cour 4', studio: 'Pierrot Films', year: '2026', season: 'Fall', day: 'Sat', ep: 9, total: 13, score: '9.1', trailerId: 'e8YBesRKq_U', grad: ['#0b2545', '#0a0f1c'], accent: '#38bdf8', kanji: '死神' },
+        { id: 's4', title: 'Blue Box Season 2', studio: 'Telecom Animation', year: '2026', season: 'Fall', day: 'Fri', ep: 4, total: 12, score: '8.4', trailerId: 'n3B0z7eT8hQ', grad: ['#0d3b3e', '#091418'], accent: '#2dd4bf', kanji: 'アオのハコ' },
+        { id: 's5', title: 'Solo Leveling: Arise Arc', studio: 'A-1 Pictures', year: '2026', season: 'Winter', day: 'Sat', ep: 12, total: 12, score: '8.8', trailerId: 'I6JIwjWOhnQ', grad: ['#1e1b4b', '#0a0b14'], accent: '#a78bfa', kanji: '俺だけ' },
+        { id: 's6', title: 'Frieren Season 2', studio: 'Madhouse', year: '2026', season: 'Spring', day: 'Fri', ep: 6, total: 12, score: '9.2', trailerId: 'Iwr1aLEDpe4', grad: ['#16302b', '#091311'], accent: '#6ee7b7', kanji: '葬送' },
+        { id: 's7', title: 'Apothecary Diaries S2', studio: 'OLM / TOHO', year: '2025', season: 'Winter', day: 'Fri', ep: 24, total: 24, score: '8.9', trailerId: 'XYNGkSvFT8c', grad: ['#451a1a', '#140c0e'], accent: '#f87171', kanji: '薬屋' },
+        { id: 's8', title: 'Kaiju No. 8 Season 2', studio: 'Production I.G', year: '2025', season: 'Summer', day: 'Sat', ep: 11, total: 11, score: '8.3', trailerId: 'JwF7bhvnCxI', grad: ['#0f2940', '#0a1017'], accent: '#60a5fa', kanji: '怪獣8号' },
+        { id: 's9', title: 'Shangri-La Frontier S2', studio: 'C2C', year: '2024', season: 'Fall', day: 'Sun', ep: 25, total: 25, score: '8.2', trailerId: 'R8t9B6xN5rE', grad: ['#132d21', '#09110d'], accent: '#4ade80', kanji: 'シャンフロ' },
+        { id: 's10', title: 'Gachiakuta', studio: 'Bones', year: '2027', season: 'Winter', day: 'Sun', ep: 2, total: 24, score: '8.7', trailerId: 'W8k2pL1xQ9M', grad: ['#2b2112', '#100c08'], accent: '#E3C46B', kanji: 'ガチアクタ' }
+      ];
+
+      const UPCOMING_DATA = [
+        { id: 'u1', title: 'Kagurabachi', window: 'Spring 2027', studio: 'CygamesPictures', hype: '98k waiting', trailerId: '0XJxfbN36Uw', grad: ['#3b0d14', '#0f0a0c'], accent: '#ef4444', kanji: 'カグラバチ' },
+        { id: 'u2', title: 'Dandadan Season 3', window: 'Summer 2027', studio: 'Science SARU', hype: '142k waiting', trailerId: '0XJxfbN36Uw', grad: ['#3f1142', '#110a16'], accent: '#f472b6', kanji: 'ダンダダン' },
+        { id: 'u3', title: 'Witch Hat Atelier', window: 'Spring 2027', studio: 'BUG FILMS', hype: '112k waiting', trailerId: 'Iwr1aLEDpe4', grad: ['#1b2b38', '#090e14'], accent: '#7dd3fc', kanji: 'とんがり帽子' },
+        { id: 'u4', title: 'One-Punch Man Season 3', window: 'Fall 2027', studio: 'J.C.Staff', hype: '168k waiting', trailerId: 'I6JIwjWOhnQ', grad: ['#3d2d09', '#120e07'], accent: '#facc15', kanji: 'ワンパンマン' }
+      ];
+
+      const MOVIES_DATA = [
+        { id: 'm1', title: 'Demon Slayer: Infinity Castle', studio: 'ufotable', year: '2026', filter: '2026', runtime: '145 min', trailerId: 'VQGCKyvzIM4', grad: ['#3e0f1c', '#0e090c'], accent: '#fb7185', kanji: '無限城' },
+        { id: 'm2', title: 'Chainsaw Man: Reze Arc', studio: 'MAPPA', year: '2025', filter: '2025', runtime: '108 min', trailerId: 'dFlDRhvM4L0', grad: ['#421b0c', '#120b08'], accent: '#fb923c', kanji: 'レゼ篇' },
+        { id: 'm3', title: 'Look Back', studio: 'Studio Durian', year: '2024', filter: '2024', runtime: '58 min', trailerId: 'gH_xQ2yZ3aA', grad: ['#12263a', '#090e16'], accent: '#38bdf8', kanji: 'ルックバック' },
+        { id: 'm4', title: 'Suzume', studio: 'CoMix Wave Films', year: '2023', filter: '2023', runtime: '122 min', trailerId: '5pTmdR4N2mI', grad: ['#142847', '#080e1a'], accent: '#60a5fa', kanji: 'すずめの戸締まり' },
+        { id: 'm5', title: 'Your Name.', studio: 'CoMix Wave Films', year: '2016', filter: 'Earlier', runtime: '106 min', trailerId: 'xU47nhruN-Q', grad: ['#1a2342', '#0a0c16'], accent: '#c084fc', kanji: '君の名は。' },
+        { id: 'm6', title: 'Black Clover: Sword Return', studio: 'Studio Pierrot', year: '2027', filter: 'Upcoming', runtime: 'TBA', trailerId: 'e8YBesRKq_U', grad: ['#1e1b2e', '#09080f'], accent: '#E3C46B', kanji: 'ブラック' }
+      ];
+
+      /* ---------------- STATE ---------------- */
+      const state = {
+        activeSection: 'catalog',
+        isOpen: false,
+        seasonalYear: '2026',
+        seasonalSeason: 'Fall',
+        seasonalDay: 'All',
+        movieFilter: 'All',
+        expandedNews: new Set(),
+        watchlist: new Set(['s1', 'm1']),
+        reminders: new Set(['u2'])
+      };
+
+      /* ---------------- ELEMENTS ---------------- */
+      const brandHeaderEl = document.getElementById('brandHeader');
+      const watchlistCountEl = document.getElementById('watchlistCount');
+      const dropdownEl = document.getElementById('exploreDropdown');
+      const triggerEl = document.getElementById('capsuleTrigger');
+      const activeIconEl = document.getElementById('activeIcon');
+      const activeLabelEl = document.getElementById('activeLabel');
+      const activeCountEl = document.getElementById('activeCount');
+      const threadPanelEl = document.getElementById('threadPanel');
+      const threadListEl = document.getElementById('threadList');
+      const sectionContentEl = document.getElementById('sectionContent');
+
+      const trailerModalEl = document.getElementById('trailerModal');
+      const trailerTitleEl = document.getElementById('trailerModalTitle');
+      const trailerMetaEl = document.getElementById('trailerModalMeta');
+      const trailerIframeEl = document.getElementById('trailerIframe');
+      const trailerFallbackEl = document.getElementById('trailerFallbackLink');
+
+      /* ---------------- HELPERS ---------------- */
+      function posterHTML(item, wide = false) {
+        const hClass = wide ? 'h-[158px]' : 'h-[144px]';
+        return `
+          <div class="relative w-full ${hClass} overflow-hidden rounded-[18px]" style="background: linear-gradient(135deg, ${item.grad[0]} 0%, ${item.grad[1]} 100%);">
+            <svg class="absolute inset-0 w-full h-full opacity-55" viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+              <circle cx="240" cy="70" r="88" fill="none" stroke="${item.accent}" stroke-width="1.4" stroke-dasharray="6 8" opacity="0.55"/>
+              <circle cx="240" cy="70" r="54" fill="${item.accent}" opacity="0.14"/>
+              <path d="M-10 155 Q120 85 340 135" fill="none" stroke="${item.accent}" stroke-width="1.6" opacity="0.4"/>
+            </svg>
+            <div class="absolute right-3 top-2 text-[28px] font-bold tracking-widest opacity-15 select-none pointer-events-none" style="color:${item.accent}">
+              ${item.kanji || ''}
+            </div>
+            <button
+              type="button"
+              data-action="open-trailer"
+              data-trailer-id="${item.trailerId}"
+              data-title="${item.title.replace(/"/g, '&quot;')}"
+              data-meta="${(item.studio || '') + (item.year ? ' • ' + item.year : item.window ? ' • ' + item.window : '')}"
+              class="absolute top-3 right-3 px-3 py-1.5 rounded-full text-[11px] font-semibold bg-black/55 backdrop-blur-md border border-[#E3C46B]/45 text-[#F7E5AE] hover:bg-[#E3C46B]/22 transition-colors cursor-pointer"
+            >
+              ▶ Trailer
+            </button>
+            <div class="absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/35 to-transparent"></div>
+            <h4 class="font-editorial absolute bottom-3 left-3.5 right-3.5 text-[24px] font-semibold text-white leading-tight drop-shadow">
+              ${item.title}
+            </h4>
+          </div>
+        `;
+      }
+
+      function updateHeader() {
+        const current = OPTIONS.find((o) => o.id === state.activeSection) || OPTIONS[0];
+        activeIconEl.innerHTML = current.icon;
+        activeLabelEl.textContent = current.label;
+        activeCountEl.textContent = String(current.count);
+        watchlistCountEl.textContent = String(state.watchlist.size);
+
+        // Hide brand bar completely on Catalog so ONLY the capsule trigger shows
+        if (state.activeSection === 'catalog') {
+          brandHeaderEl.classList.add('hidden');
+          brandHeaderEl.classList.remove('flex');
+        } else {
+          brandHeaderEl.classList.remove('hidden');
+          brandHeaderEl.classList.add('flex');
+        }
+      }
+
+      function renderThreadOptions() {
+        threadListEl.innerHTML = `
+          <div class="thread-trunk" aria-hidden="true"></div>
+          ${OPTIONS.map((opt) => {
+            const active = opt.id === state.activeSection;
+            return `
+              <div class="thread-row ${active ? 'is-active' : ''} relative pl-[52px] pr-1 py-1">
+                <div class="thread-branch" aria-hidden="true"></div>
+                <div class="thread-dot" aria-hidden="true"></div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="select-section"
+                  data-section="${opt.id}"
+                  aria-current="${active ? 'true' : 'false'}"
+                  class="thread-btn w-full min-h-[50px] rounded-[16px] px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer focus:outline-none"
+                >
+                  <div class="flex items-center gap-3 min-w-0">
+                    <span class="w-9 h-9 rounded-[12px] flex items-center justify-center shrink-0 border transition-colors ${
+                      active
+                        ? 'bg-[#E3C46B]/16 border-[#E3C46B]/40 text-[#E3C46B]'
+                        : 'bg-white/[0.045] border-white/10 text-white/75'
+                    }">
+                      ${opt.icon}
+                    </span>
+                    <span class="text-[14.5px] font-semibold truncate ${active ? 'text-[#F7E5AE]' : 'text-white/90'}">
+                      ${opt.label}
+                    </span>
+                  </div>
+                  <span class="tabular-nums min-w-[38px] h-[25px] px-2 rounded-full text-[11.5px] font-semibold flex items-center justify-center border ${
+                    active
+                      ? 'bg-[#E3C46B]/16 border-[#E3C46B]/42 text-[#F7E5AE]'
+                      : 'bg-white/[0.06] border-white/10 text-white/70'
+                  }">
+                    ${opt.count}
+                  </span>
+                </button>
+              </div>
+            `;
+          }).join('')}
+        `;
+      }
+
+      /* ---------------- SECTION RENDERERS ---------------- */
+      function renderNews() {
+        return `
+          <div class="view-enter space-y-4">
+            <div class="px-1">
+              <h2 class="font-editorial text-[36px] font-semibold text-white leading-none">News</h2>
+              <p class="text-[13px] text-white/55 mt-1.5">Editorial anime &amp; donghua dispatches.</p>
+            </div>
+            ${NEWS_ITEMS.map((item) => {
+              const expanded = state.expandedNews.has(item.id);
+              return `
+                <article class="glass-card rounded-[22px] p-4 space-y-2.5">
+                  <div class="flex items-center justify-between text-[11px]">
+                    <span class="px-2.5 py-1 rounded-full bg-[#E3C46B]/14 border border-[#E3C46B]/30 text-[#F7E5AE] font-semibold">${item.category}</span>
+                    <span class="text-white/45">${item.time}</span>
+                  </div>
+                  <h3 class="font-editorial text-[23px] font-semibold text-white leading-snug">${item.title}</h3>
+                  <p class="text-[13px] text-white/65 leading-relaxed">${item.summary}</p>
+                  ${expanded ? `<p class="text-[13px] text-white/80 leading-relaxed pt-2 border-t border-white/10">${item.body}</p>` : ''}
+                  <button
+                    type="button"
+                    data-action="toggle-news"
+                    data-id="${item.id}"
+                    class="text-[12px] font-semibold text-[#E3C46B] hover:text-[#F7E5AE] cursor-pointer pt-1"
+                  >
+                    ${expanded ? 'Show less ↑' : 'Read full dispatch ↓'}
+                  </button>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }
+
+      function renderSeasonal() {
+        const years = ['2027', '2026', '2025', '2024'];
+        const seasons = ['Winter', 'Spring', 'Summer', 'Fall'];
+        const days = ['All', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+        const filtered = SEASONAL_DATA.filter((item) => {
+          const matchYear = item.year === state.seasonalYear;
+          const matchSeason = item.season === state.seasonalSeason;
+          const matchDay = state.seasonalDay === 'All' || item.day === state.seasonalDay;
+          return matchYear && matchSeason && matchDay;
+        });
+
+        return `
+          <div class="view-enter space-y-4">
+            <div class="px-1">
+              <h2 class="font-editorial text-[36px] font-semibold text-white leading-none">Seasonal</h2>
+              <p class="text-[13px] text-white/55 mt-1.5">${state.seasonalSeason} ${state.seasonalYear} simulcast lineups &amp; episode tracking.</p>
+            </div>
+
+            <!-- Year & Season Selector -->
+            <div class="glass-card rounded-[22px] p-3 space-y-2.5">
+              <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                ${years.map((y) => `
+                  <button type="button" data-action="set-year" data-year="${y}" class="filter-pill ${state.seasonalYear === y ? 'is-active' : ''} px-3.5 py-1.5 rounded-full text-[12px] font-semibold shrink-0 cursor-pointer">${y}</button>
+                `).join('')}
+              </div>
+              <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                ${seasons.map((s) => `
+                  <button type="button" data-action="set-season" data-season="${s}" class="filter-pill ${state.seasonalSeason === s ? 'is-active' : ''} px-3.5 py-1.5 rounded-full text-[12px] font-semibold shrink-0 cursor-pointer">${s}</button>
+                `).join('')}
+              </div>
+              <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 border-t border-white/10">
+                ${days.map((d) => `
+                  <button type="button" data-action="set-day" data-day="${d}" class="filter-pill ${state.seasonalDay === d ? 'is-active' : ''} px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 cursor-pointer">${d}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            ${filtered.length === 0 ? `
+              <div class="glass-card rounded-[22px] p-6 text-center text-[13px] text-white/55">
+                No indexed titles for <span class="text-[#F7E5AE]">${state.seasonalSeason} ${state.seasonalYear}</span> (${state.seasonalDay}). Try Fall 2026!
+              </div>
+            ` : filtered.map((item) => {
+              const saved = state.watchlist.has(item.id);
+              return `
+                <article class="glass-card rounded-[22px] p-3 space-y-3">
+                  ${posterHTML(item, false)}
+                  <div class="flex items-center justify-between gap-2 px-1">
+                    <div class="min-w-0">
+                      <p class="text-[12px] text-white/60 truncate">${item.studio} • ★ ${item.score}</p>
+                      <p class="text-[12px] text-white/45 tabular-nums">${item.day} • Ep ${item.ep}/${item.total}</p>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <button type="button" data-action="inc-ep" data-id="${item.id}" class="px-3 py-1.5 rounded-full text-[11.5px] font-semibold bg-white/[0.06] border border-white/12 hover:border-[#E3C46B]/45 text-white/90 cursor-pointer">+1 Ep</button>
+                      <button type="button" data-action="toggle-watchlist" data-id="${item.id}" class="px-3 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer ${saved ? 'bg-[#E3C46B]/18 border border-[#E3C46B]/48 text-[#F7E5AE]' : 'bg-white/[0.06] border border-white/12 text-white/80'}">
+                        ${saved ? 'Saved' : 'Save'}
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }
+
+      function renderUpcoming() {
+        return `
+          <div class="view-enter space-y-4">
+            <div class="px-1">
+              <h2 class="font-editorial text-[36px] font-semibold text-white leading-none">Upcoming</h2>
+              <p class="text-[13px] text-white/55 mt-1.5">Anticipated 2027 premieres with trailer previews &amp; reminders.</p>
+            </div>
+            ${UPCOMING_DATA.map((item) => {
+              const reminded = state.reminders.has(item.id);
+              return `
+                <article class="glass-card rounded-[22px] p-3 space-y-3">
+                  ${posterHTML(item, false)}
+                  <div class="flex items-center justify-between gap-2 px-1">
+                    <div>
+                      <span class="inline-block px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold bg-[#E3C46B]/14 border border-[#E3C46B]/32 text-[#F7E5AE]">${item.window}</span>
+                      <p class="text-[12px] text-white/55 mt-1">${item.studio} • ${item.hype}</p>
+                    </div>
+                    <button type="button" data-action="toggle-reminder" data-id="${item.id}" class="px-3.5 py-2 rounded-full text-[12px] font-semibold cursor-pointer shrink-0 ${reminded ? 'bg-[#E3C46B]/18 border border-[#E3C46B]/50 text-[#F7E5AE]' : 'bg-white/[0.06] border border-white/12 text-white/85 hover:border-[#E3C46B]/40'}">
+                      ${reminded ? '✓ Reminder Set' : '🔔 Notify Me'}
+                    </button>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }
+
+      function renderMovies() {
+        const filters = ['All', 'Upcoming', '2027', '2026', '2025', '2024', '2023', 'Earlier'];
+        const filtered = state.movieFilter === 'All'
+          ? MOVIES_DATA
+          : MOVIES_DATA.filter((m) => m.filter === state.movieFilter);
+
+        return `
+          <div class="view-enter space-y-4">
+            <div class="px-1">
+              <h2 class="font-editorial text-[36px] font-semibold text-white leading-none">Movies</h2>
+              <p class="text-[13px] text-white/55 mt-1.5">Theatrical anime features — filter by release window or year.</p>
+            </div>
+
+            <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+              ${filters.map((f) => `
+                <button type="button" data-action="set-movie-filter" data-filter="${f}" class="filter-pill ${state.movieFilter === f ? 'is-active' : ''} px-3.5 py-1.5 rounded-full text-[12px] font-semibold shrink-0 cursor-pointer">${f}</button>
+              `).join('')}
+            </div>
+
+            <div class="text-[11.5px] text-white/50 px-1 tabular-nums">
+              Showing ${filtered.length} ${filtered.length === 1 ? 'movie' : 'movies'}
+            </div>
+
+            ${filtered.length === 0 ? `
+              <div class="glass-card rounded-[22px] p-6 text-center text-[13px] text-white/55">
+                No movies indexed under <span class="text-[#F7E5AE]">${state.movieFilter}</span>.
+              </div>
+            ` : filtered.map((item) => {
+              const saved = state.watchlist.has(item.id);
+              return `
+                <article class="glass-card rounded-[22px] p-3 space-y-3">
+                  ${posterHTML(item, true)}
+                  <div class="flex items-center justify-between gap-2 px-1">
+                    <div class="min-w-0">
+                      <p class="text-[12px] text-white/60 truncate">${item.studio} • ${item.year} • ${item.runtime}</p>
+                    </div>
+                    <button type="button" data-action="toggle-watchlist" data-id="${item.id}" class="px-3.5 py-1.5 rounded-full text-[11.5px] font-semibold cursor-pointer shrink-0 ${saved ? 'bg-[#E3C46B]/18 border border-[#E3C46B]/48 text-[#F7E5AE]' : 'bg-white/[0.06] border border-white/12 text-white/80'}">
+                      ${saved ? 'Saved' : 'Save'}
+                    </button>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }
+
+      function renderSection() {
+        updateHeader();
+        if (state.activeSection === 'catalog') {
+          // Catalog view shows ONLY the capsule trigger above — nothing below it
+          sectionContentEl.innerHTML = '';
+          return;
+        }
+        if (state.activeSection === 'news') sectionContentEl.innerHTML = renderNews();
+        if (state.activeSection === 'seasonal') sectionContentEl.innerHTML = renderSeasonal();
+        if (state.activeSection === 'upcoming') sectionContentEl.innerHTML = renderUpcoming();
+        if (state.activeSection === 'movies') sectionContentEl.innerHTML = renderMovies();
+      }
+
+      /* ---------------- DROPDOWN & MODAL ---------------- */
+      function setOpen(next) {
+        state.isOpen = next;
+        triggerEl.setAttribute('aria-expanded', state.isOpen ? 'true' : 'false');
+        threadPanelEl.classList.toggle('is-open', state.isOpen);
+      }
+
+      function openTrailer(trailerId, title, meta) {
+        trailerTitleEl.textContent = title || 'Trailer Preview';
+        trailerMetaEl.textContent = meta || '';
+        trailerIframeEl.src = `https://www.youtube-nocookie.com/embed/${trailerId}?rel=0&modestbranding=1&playsinline=1`;
+        trailerFallbackEl.href = `https://www.youtube.com/watch?v=${trailerId}`;
+        trailerModalEl.classList.add('is-open');
+      }
+
+      function closeTrailer() {
+        trailerModalEl.classList.remove('is-open');
+        trailerIframeEl.src = '';
+      }
+
+      /* ---------------- GLOBAL EVENT DELEGATION ---------------- */
+      document.body.addEventListener('click', (e) => {
+        const actionEl = e.target.closest('[data-action]');
+
+        // Capsule trigger toggle
+        if (e.target.closest('#capsuleTrigger')) {
+          e.stopPropagation();
+          setOpen(!state.isOpen);
+          return;
+        }
+
+        // Modal close button or backdrop
+        if (e.target.closest('#closeTrailerBtn') || e.target === trailerModalEl) {
+          closeTrailer();
+          return;
+        }
+
+        // Close dropdown when clicking outside
+        if (state.isOpen && !dropdownEl.contains(e.target)) {
+          setOpen(false);
+        }
+
+        if (!actionEl) return;
+        const { action } = actionEl.dataset;
+
+        if (action === 'select-section') {
+          state.activeSection = actionEl.dataset.section;
+          setOpen(false);
+          renderThreadOptions();
+          renderSection();
+        } else if (action === 'toggle-news') {
+          const id = actionEl.dataset.id;
+          state.expandedNews.has(id) ? state.expandedNews.delete(id) : state.expandedNews.add(id);
+          renderSection();
+        } else if (action === 'set-year') {
+          state.seasonalYear = actionEl.dataset.year;
+          renderSection();
+        } else if (action === 'set-season') {
+          state.seasonalSeason = actionEl.dataset.season;
+          renderSection();
+        } else if (action === 'set-day') {
+          state.seasonalDay = actionEl.dataset.day;
+          renderSection();
+        } else if (action === 'inc-ep') {
+          const entry = SEASONAL_DATA.find((x) => x.id === actionEl.dataset.id);
+          if (entry && entry.ep < entry.total) entry.ep += 1;
+          renderSection();
+        } else if (action === 'toggle-watchlist') {
+          const id = actionEl.dataset.id;
+          state.watchlist.has(id) ? state.watchlist.delete(id) : state.watchlist.add(id);
+          renderSection();
+        } else if (action === 'toggle-reminder') {
+          const id = actionEl.dataset.id;
+          state.reminders.has(id) ? state.reminders.delete(id) : state.reminders.add(id);
+          renderSection();
+        } else if (action === 'set-movie-filter') {
+          state.movieFilter = actionEl.dataset.filter;
+          renderSection();
+        } else if (action === 'open-trailer') {
+          openTrailer(actionEl.dataset.trailerId, actionEl.dataset.title, actionEl.dataset.meta);
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          if (trailerModalEl.classList.contains('is-open')) closeTrailer();
+          if (state.isOpen) {
+            setOpen(false);
+            triggerEl.focus();
+          }
+        }
+      });
+
+      // Initialize
+      renderThreadOptions();
+      renderSection();
+    })();
+  </script>
+</body>
+</html>
+```

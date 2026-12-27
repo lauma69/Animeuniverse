@@ -2,10 +2,17 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,6 +74,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.platform.LocalContext
@@ -74,6 +82,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.example.data.local.AnimeEntity
 import com.example.model.ExploreAnimeEntry
 import com.example.model.ExploreFormatFilter
@@ -345,7 +354,6 @@ fun DiscoverScreen(
                 ExploreDataService.cachedFeedStates[sec] ?: when (sec) {
                     ExploreSection.SEASONAL -> ExploreSectionFeedState(items = exploreSnapshot.seasonal)
                     ExploreSection.UPCOMING -> ExploreSectionFeedState(items = exploreSnapshot.upcoming)
-                    ExploreSection.SEQUELS -> ExploreSectionFeedState(items = exploreSnapshot.sequels)
                     ExploreSection.MOVIES -> ExploreSectionFeedState(items = exploreSnapshot.movies)
                     else -> ExploreSectionFeedState()
                 }
@@ -409,13 +417,6 @@ fun DiscoverScreen(
                             includeAdult = includeAdult,
                             forceRefresh = force
                         )
-                        ExploreSection.SEQUELS -> ExploreDataService.fetchSequelsPage(
-                            startApiPage = targetPage,
-                            search = searchArg,
-                            sortMode = sortArg,
-                            includeAdult = includeAdult,
-                            forceRefresh = force
-                        )
                         ExploreSection.MOVIES -> ExploreDataService.fetchMoviesPage(
                             page = targetPage,
                             movieFilter = movieArg,
@@ -455,7 +456,6 @@ fun DiscoverScreen(
                             lastUpdatedEpochMs = System.currentTimeMillis()
                         )
                         ExploreSection.UPCOMING -> exploreSnapshot.copy(upcoming = merged, lastUpdatedEpochMs = System.currentTimeMillis())
-                        ExploreSection.SEQUELS -> exploreSnapshot.copy(sequels = merged, lastUpdatedEpochMs = System.currentTimeMillis())
                         ExploreSection.MOVIES -> exploreSnapshot.copy(movies = merged, lastUpdatedEpochMs = System.currentTimeMillis())
                         else -> exploreSnapshot
                     }
@@ -471,7 +471,7 @@ fun DiscoverScreen(
         { force, seasonArg, yearArg ->
             scope.launch {
                 val hasWarm = exploreSnapshot.lastUpdatedEpochMs > 0L &&
-                    (exploreSnapshot.seasonal.isNotEmpty() || exploreSnapshot.news.isNotEmpty() || exploreSnapshot.dubs.isNotEmpty())
+                    (exploreSnapshot.seasonal.isNotEmpty() || exploreSnapshot.news.isNotEmpty() || exploreSnapshot.upcoming.isNotEmpty() || exploreSnapshot.movies.isNotEmpty())
                 val isFresh = hasWarm && System.currentTimeMillis() - exploreSnapshot.lastUpdatedEpochMs < 15 * 60 * 1000L
                 if (!force && isFresh) return@launch
 
@@ -510,17 +510,6 @@ fun DiscoverScreen(
                             }
                             res.items
                         }
-                        val sequelsDef = async {
-                            val res = ExploreDataService.fetchSequelsPage(startApiPage = 1, includeAdult = includeAdult, forceRefresh = force)
-                            if (res.items.isNotEmpty()) {
-                                updateSectionFeed(ExploreSection.SEQUELS) {
-                                    it.copy(items = res.items, pageInfo = res.pageInfo, nextApiPage = res.nextApiPage, isLoading = false, errorMessage = res.errorMessage)
-                                }
-                                exploreSnapshot = exploreSnapshot.copy(sequels = res.items, lastUpdatedEpochMs = System.currentTimeMillis())
-                                ExploreDataService.cachedSnapshot = exploreSnapshot
-                            }
-                            res.items
-                        }
                         val moviesDef = async {
                             val res = ExploreDataService.fetchMoviesPage(page = 1, includeAdult = includeAdult, forceRefresh = force)
                             if (res.items.isNotEmpty()) {
@@ -532,14 +521,11 @@ fun DiscoverScreen(
                             }
                             res.items
                         }
-                        val news = newsDef.await()
-                        val seasonal = seasonalDef.await()
-                        val upcoming = upcomingDef.await()
-                        sequelsDef.await()
+                        newsDef.await()
+                        seasonalDef.await()
+                        upcomingDef.await()
                         moviesDef.await()
-                        val dubs = ExploreDataService.fetchDubExplorerEntries(seasonal, upcoming, news)
                         val finalSnap = exploreSnapshot.copy(
-                            dubs = dubs,
                             lastUpdatedEpochMs = System.currentTimeMillis(),
                             seasonalKey = "${seasonArg}_$yearArg"
                         )
@@ -560,7 +546,7 @@ fun DiscoverScreen(
 
     LaunchedEffect(activeExploreSection) {
         if (activeExploreSection != ExploreSection.CATALOG) {
-            if (activeExploreSection in listOf(ExploreSection.SEASONAL, ExploreSection.UPCOMING, ExploreSection.SEQUELS, ExploreSection.MOVIES)) {
+            if (activeExploreSection in listOf(ExploreSection.SEASONAL, ExploreSection.UPCOMING, ExploreSection.MOVIES)) {
                 val curFeed = exploreFeeds[activeExploreSection]
                 if (curFeed == null || curFeed.items.isEmpty()) {
                     loadExploreSectionPage(
@@ -600,12 +586,10 @@ fun DiscoverScreen(
                 exploreFeeds[ExploreSection.UPCOMING]?.items?.size ?: 0,
                 exploreFeeds[ExploreSection.UPCOMING]?.pageInfo?.total ?: 0
             ),
-            ExploreSection.SEQUELS to (exploreFeeds[ExploreSection.SEQUELS]?.items?.size ?: exploreSnapshot.sequels.size),
             ExploreSection.MOVIES to maxOf(
                 exploreFeeds[ExploreSection.MOVIES]?.items?.size ?: 0,
                 exploreFeeds[ExploreSection.MOVIES]?.pageInfo?.total ?: 0
-            ),
-            ExploreSection.DUB_EXPLORER to exploreSnapshot.dubs.size
+            )
         )
     }
 
@@ -613,7 +597,6 @@ fun DiscoverScreen(
         mapOf(
             ExploreSection.SEASONAL to (exploreFeeds[ExploreSection.SEASONAL]?.pageInfo?.hasNextPage == true),
             ExploreSection.UPCOMING to (exploreFeeds[ExploreSection.UPCOMING]?.pageInfo?.hasNextPage == true),
-            ExploreSection.SEQUELS to (exploreFeeds[ExploreSection.SEQUELS]?.pageInfo?.hasNextPage == true),
             ExploreSection.MOVIES to (exploreFeeds[ExploreSection.MOVIES]?.pageInfo?.hasNextPage == true)
         )
     }
@@ -667,20 +650,24 @@ fun DiscoverScreen(
                     .statusBarsPadding()
                     .testTag("discover_screen")
             ) {
-                // Header + Search + Gold Capsule Discovery Dock + Genres
+                BackHandler(enabled = showExploreMenu) {
+                    showExploreMenu = false
+                }
+
+                // Top Header + Sleek Frosted Capsule Trigger
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(start = AppSpacing.md, end = AppSpacing.md, top = AppSpacing.xs, bottom = 0.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ObsidianTopBar(
-                        title = if (activeExploreSection == ExploreSection.CATALOG) "Discover" else "Explore",
-                        subtitle = if (activeExploreSection == ExploreSection.CATALOG) "The Global Catalog" else activeExploreSection.label,
-                        userProfile = userProfile,
-                        onOpenProfile = onNavigateToProfile,
-                        actions = {
-                            if (activeExploreSection == ExploreSection.CATALOG) {
+                    if (activeExploreSection == ExploreSection.CATALOG) {
+                        ObsidianTopBar(
+                            title = "Discover",
+                            subtitle = "The Global Catalog",
+                            userProfile = userProfile,
+                            onOpenProfile = onNavigateToProfile,
+                            actions = {
                                 AppIconButton(
                                     icon = if (preferences.watchlistLayout == WatchlistLayoutMode.GRID) {
                                         Icons.Filled.ViewList
@@ -716,8 +703,51 @@ fun DiscoverScreen(
                                     )
                                 }
                             }
+                        )
+                    } else {
+                        val savedTotal = watchlist.size + bookmarkedAnimeIds.size
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accentPrimary)
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "ANIME ",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 2.4.sp,
+                                        color = colors.textPrimary.copy(alpha = 0.86f)
+                                    )
+                                    Text(
+                                        text = "UNIVERSE",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 2.4.sp,
+                                        color = colors.accentPrimary
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Watchlist: $savedTotal",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textSecondary
+                            )
                         }
-                    )
+                    }
 
                     val activeFeedLoading = exploreLoading || (exploreFeeds[activeExploreSection]?.isLoading == true)
                     ExploreMenuTriggerBar(
@@ -729,7 +759,7 @@ fun DiscoverScreen(
                         isLoading = activeFeedLoading,
                         onToggleMenu = { showExploreMenu = !showExploreMenu },
                         onRefresh = {
-                            if (activeExploreSection in listOf(ExploreSection.SEASONAL, ExploreSection.UPCOMING, ExploreSection.SEQUELS, ExploreSection.MOVIES)) {
+                            if (activeExploreSection in listOf(ExploreSection.SEASONAL, ExploreSection.UPCOMING, ExploreSection.MOVIES)) {
                                 loadExploreSectionPage(
                                     activeExploreSection,
                                     false,
@@ -746,20 +776,25 @@ fun DiscoverScreen(
                             }
                         }
                     )
+                }
 
-                    AnimatedVisibility(visible = showExploreMenu) {
-                        ExploreNavMenuPanel(
-                            activeSection = activeExploreSection,
-                            counts = exploreCounts,
-                            hasMoreMap = exploreHasMoreMap,
-                            onSelectSection = { section ->
-                                activeExploreSection = section
-                                showExploreMenu = false
-                            }
-                        )
-                    }
-
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = 8.dp)
+                ) {
                     if (activeExploreSection == ExploreSection.CATALOG) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = AppSpacing.md, vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                     AppSearchField(
                         value = searchQuery,
                         onValueChange = { viewModel.updateSearchQuery(it) },
@@ -971,33 +1006,6 @@ fun DiscoverScreen(
                                 loadExploreSectionPage(ExploreSection.UPCOMING, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             }
                         )
-                        ExploreSection.SEQUELS -> ExploreAnimeListView(
-                            title = "Confirmed Sequels",
-                            subtitleTag = "VERIFIED PREQUEL EDGE",
-                            feedState = exploreFeeds[ExploreSection.SEQUELS] ?: ExploreSectionFeedState(),
-                            searchQuery = exploreSearchQuery,
-                            sortMode = exploreSortMode,
-                            bookmarkedAnimeIds = bookmarkedAnimeIds,
-                            followedAlertIds = followedAlertIds,
-                            emptyDescription = "Only anime with verified AniList prequel relations appear here.",
-                            onSearchChange = { q -> onSearchChangedDebounced(ExploreSection.SEQUELS, q) },
-                            onSortChange = { sort ->
-                                exploreSortMode = sort
-                                triggerReloadSection(ExploreSection.SEQUELS, exploreSeason, exploreYear, exploreSearchQuery, sort, exploreFormatFilter, exploreMovieFilter)
-                            },
-                            onLoadMore = {
-                                loadExploreSectionPage(ExploreSection.SEQUELS, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
-                            },
-                            onOpenDetail = { entry, playTrailer ->
-                                selectedExploreEntry = entry
-                                autoPlayExploreTrailer = playTrailer
-                            },
-                            onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
-                            onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
-                            onRetry = {
-                                loadExploreSectionPage(ExploreSection.SEQUELS, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
-                            }
-                        )
                         ExploreSection.MOVIES -> ExploreAnimeListView(
                             title = "Anime Movies",
                             subtitleTag = "THEATRICAL & STREAMING",
@@ -1030,12 +1038,8 @@ fun DiscoverScreen(
                                 loadExploreSectionPage(ExploreSection.MOVIES, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             }
                         )
-                        ExploreSection.DUB_EXPLORER -> ExploreDubExplorerView(
-                            dubs = exploreSnapshot.dubs,
-                            isLoading = exploreLoading,
-                            onOpenAnimeById = { animeId -> onSelectAnime(animeId) },
-                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
-                        )
+                        ExploreSection.SEQUELS,
+                        ExploreSection.DUB_EXPLORER,
                         ExploreSection.CATALOG -> Unit
                     }
                 } else {
@@ -1197,6 +1201,45 @@ fun DiscoverScreen(
                     }
                 }
                 } // end Catalog content
+                } // end content Column
+
+                if (showExploreMenu) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(30f)
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { showExploreMenu = false }
+                    )
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showExploreMenu,
+                    enter = fadeIn() +
+                        scaleIn(initialScale = 0.97f, transformOrigin = TransformOrigin(0.5f, 0f)) +
+                        slideInVertically { -14 },
+                    exit = fadeOut() +
+                        scaleOut(targetScale = 0.97f, transformOrigin = TransformOrigin(0.5f, 0f)) +
+                        slideOutVertically { -14 },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = AppSpacing.md)
+                        .zIndex(40f)
+                ) {
+                    ExploreNavMenuPanel(
+                        activeSection = activeExploreSection,
+                        counts = exploreCounts,
+                        hasMoreMap = exploreHasMoreMap,
+                        onSelectSection = { section ->
+                            activeExploreSection = section
+                            showExploreMenu = false
+                        }
+                    )
+                }
+                } // end overlay Box
             }
         }
     }

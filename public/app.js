@@ -43,7 +43,7 @@ import {
   loadExploreSectionPage,
   renderExploreHeaderHtml,
   renderExploreSectionBodyHtml
-} from './explore-hub.js?v=2.99.47';
+} from './explore-hub.js?v=2.99.49';
 import {
   configureRatingReactionBridge,
   getVtuberMoodConfig,
@@ -17419,8 +17419,21 @@ function renderDiscoverScreen() {
 
   const exploreHeaderHtml = renderExploreHeaderHtml(exploreState, state.discover.length);
   if (!isExploreCatalog) {
+    const savedCount = (state.vault?.length || 0) + (exploreState.bookmarkAnimeIds?.size || 0);
+    const exploreSubTopBar = `
+      <header class="ex-brand-header" style="margin-top:4px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="ex-brand-dot"></span>
+          <span style="color:var(--text-primary);opacity:0.88;">ANIME</span>
+          <span style="color:var(--accent-primary);">UNIVERSE</span>
+        </div>
+        <span style="color:var(--text-secondary);letter-spacing:0;text-transform:none;font-weight:500;">
+          Watchlist: <span style="font-variant-numeric:tabular-nums;color:var(--accent-primary);font-weight:700;">${savedCount}</span>
+        </span>
+      </header>
+    `;
     return `
-      ${topBar}
+      ${exploreSubTopBar}
       ${exploreHeaderHtml}
       <div id="explore-section-body">
         ${renderExploreSectionBodyHtml(exploreState, { getCommunityRatingSummary: getExploreCommunityRatingSummary })}

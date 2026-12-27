@@ -92,6 +92,7 @@ object ExploreDataService {
         season
         seasonYear
         startDate { year month day }
+        nextAiringEpisode { airingAt episode }
         episodes
         duration
         genres
@@ -246,7 +247,9 @@ object ExploreDataService {
                         val link = it.optString("link").trim()
                         if (headline.isBlank() || !isSafeExternalUrl(link)) continue
                         val rawSum = stripHtml(it.optString("description"))
-                        val summary = if (rawSum.equals(headline, true)) "" else rawSum.take(260)
+                        val cleanSum = if (rawSum.equals(headline, true)) "" else rawSum
+                        val summary = cleanSum.take(200)
+                        val body = if (cleanSum.length > 200) cleanSum.drop(200).take(500).trim() else ""
                         val pubRaw = it.optString("pubDate")
                         val ms = runCatching { inFmt.parse(pubRaw)?.time ?: 0L }.getOrDefault(0L)
                         val dateLabel = if (ms > 0L) outFmt.format(ms) else pubRaw.take(10)
@@ -265,6 +268,7 @@ object ExploreDataService {
                                 id = it.optString("guid").ifBlank { link },
                                 headline = headline,
                                 summary = summary,
+                                body = body,
                                 coverImage = it.optString("thumbnail").takeIf(::isSafeExternalUrl),
                                 publishedAtLabel = dateLabel,
                                 publishedSortKey = ms,
@@ -340,7 +344,9 @@ object ExploreDataService {
                         if (title.isNotBlank() && isSafeExternalUrl(link)) {
                             val (headlineClean, parsedSource) = splitHeadlineSource(title, defaultSource)
                             val rawSummary = stripHtml(description)
-                            val cleanSummary = if (rawSummary.equals(headlineClean, true)) "" else rawSummary.take(260)
+                            val cleanFull = if (rawSummary.equals(headlineClean, true)) "" else rawSummary
+                            val cleanSummary = cleanFull.take(200)
+                            val body = if (cleanFull.length > 200) cleanFull.drop(200).take(500).trim() else ""
                             val parsedMs = runCatching { rfc822.parse(pubDate)?.time ?: 0L }.getOrDefault(0L)
                             val dateLabel = if (parsedMs > 0L) outFmt.format(parsedMs) else pubDate.take(16)
                             val lower = "$headlineClean $cleanSummary $category".lowercase(Locale.US)
@@ -362,6 +368,7 @@ object ExploreDataService {
                                     id = guid.ifBlank { link },
                                     headline = headlineClean,
                                     summary = cleanSummary,
+                                    body = body,
                                     coverImage = imageUrl?.takeIf(::isSafeExternalUrl),
                                     publishedAtLabel = dateLabel,
                                     publishedSortKey = parsedMs,
@@ -449,12 +456,13 @@ object ExploreDataService {
                     ExploreMovieFilter.YEAR_2027,
                     ExploreMovieFilter.YEAR_2026,
                     ExploreMovieFilter.YEAR_2025,
-                    ExploreMovieFilter.YEAR_2024 -> {
+                    ExploreMovieFilter.YEAR_2024,
+                    ExploreMovieFilter.YEAR_2023 -> {
                         val yr = movieFilter.id.toIntOrNull() ?: 2026
                         mediaArgs.add("startDate_greater: ${yr - 1}1231")
                         mediaArgs.add("startDate_lesser: ${yr + 1}0101")
                     }
-                    ExploreMovieFilter.EARLIER -> mediaArgs.add("startDate_lesser: 20240101")
+                    ExploreMovieFilter.EARLIER -> mediaArgs.add("startDate_lesser: 20230101")
                     ExploreMovieFilter.ALL -> Unit
                 }
             }
@@ -1276,6 +1284,18 @@ object ExploreDataService {
                 }
             }
 
+            val nextAiringObj = obj.optJSONObject("nextAiringEpisode")
+            val nextAiringAt = nextAiringObj?.optLong("airingAt", 0L)?.takeIf { it > 0L }
+            val nextEpNum = nextAiringObj?.optInt("episode", 0)?.takeIf { it > 0 }
+            val airingDay = when {
+                nextAiringAt != null -> SimpleDateFormat("EEE", Locale.US).format(java.util.Date(nextAiringAt * 1000L))
+                y != null && m != null && d != null -> {
+                    val cal = java.util.Calendar.getInstance().apply { set(y, m - 1, d) }
+                    SimpleDateFormat("EEE", Locale.US).format(cal.time)
+                }
+                else -> null
+            }
+
             val parsedEntry = ExploreAnimeEntry(
                 id = id,
                 title = title,
@@ -1288,6 +1308,8 @@ object ExploreDataService {
                 status = obj.optString("status", "NOT_YET_RELEASED"),
                 season = obj.optString("season").takeIf { it.isNotBlank() && it != "null" },
                 seasonYear = obj.optInt("seasonYear", 0).takeIf { it > 0 } ?: y,
+                airingDay = airingDay,
+                nextEpisodeNumber = nextEpNum,
                 releaseDateLabel = releaseLabel,
                 releaseSortKey = sortKey,
                 episodes = obj.optInt("episodes", 0).takeIf { it > 0 },

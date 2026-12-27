@@ -26,13 +26,14 @@ enum class ExploreFormatFilter(val id: String, val label: String) {
 }
 
 enum class ExploreMovieFilter(val id: String, val label: String) {
-    ALL("all", "All Movies"),
+    ALL("all", "All"),
     UPCOMING("upcoming", "Upcoming"),
     RELEASED("released", "Released"),
     YEAR_2027("2027", "2027"),
     YEAR_2026("2026", "2026"),
     YEAR_2025("2025", "2025"),
     YEAR_2024("2024", "2024"),
+    YEAR_2023("2023", "2023"),
     EARLIER("earlier", "Earlier")
 }
 
@@ -92,6 +93,8 @@ data class ExploreAnimeEntry(
     val status: String = "NOT_YET_RELEASED", // RELEASING, FINISHED, NOT_YET_RELEASED, HIATUS, CANCELLED
     val season: String? = null,
     val seasonYear: Int? = null,
+    val airingDay: String? = null,
+    val nextEpisodeNumber: Int? = null,
     val releaseDateLabel: String = "Date TBA",
     val releaseSortKey: Long = Long.MAX_VALUE,
     val episodes: Int? = null,
@@ -140,6 +143,7 @@ data class ExploreNewsArticle(
     val id: String,
     val headline: String,
     val summary: String,
+    val body: String = "",
     val coverImage: String? = null,
     val publishedAtLabel: String,
     val publishedSortKey: Long = 0L,

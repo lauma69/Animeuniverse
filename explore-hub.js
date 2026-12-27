@@ -10,9 +10,7 @@ export const EXPLORE_SECTIONS = [
   { id: 'news', label: 'News' },
   { id: 'seasonal', label: 'Seasonal' },
   { id: 'upcoming', label: 'Upcoming' },
-  { id: 'sequels', label: 'Sequels' },
-  { id: 'movies', label: 'Movies' },
-  { id: 'dub_explorer', label: 'Dub Explorer' }
+  { id: 'movies', label: 'Movies' }
 ];
 
 export const DUB_LANGUAGES = [
@@ -49,7 +47,9 @@ const SEASON_OPTIONS = [
   { id: 'FALL', label: 'Fall' }
 ];
 
-const SEASON_YEARS = [2024, 2025, 2026, 2027];
+const SEASON_YEARS = [2027, 2026, 2025, 2024];
+
+const SEASON_DAYS = ['All', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 const EXPLORE_SORT_OPTIONS = [
   { id: 'popularity', label: 'Popularity' },
@@ -67,13 +67,13 @@ const FORMAT_FILTER_OPTIONS = [
 ];
 
 const MOVIE_FILTER_OPTIONS = [
-  { id: 'all', label: 'All Movies' },
+  { id: 'all', label: 'All' },
   { id: 'upcoming', label: 'Upcoming' },
-  { id: 'released', label: 'Released' },
   { id: '2027', label: '2027' },
   { id: '2026', label: '2026' },
   { id: '2025', label: '2025' },
   { id: '2024', label: '2024' },
+  { id: '2023', label: '2023' },
   { id: 'earlier', label: 'Earlier' }
 ];
 
@@ -93,6 +93,7 @@ const EDGE_OFF_SESSION_KEY = 'au_explore_edge_off';
 
 let activeFullLoadPromise = null;
 const activeSectionPromises = new Map();
+const activePagePromises = new Map();
 const pageResultCache = new Map();
 const entryDetailCache = new Map();
 
@@ -128,6 +129,7 @@ const ANILIST_MEDIA_FIELDS = `
   season
   seasonYear
   startDate { year month day }
+  nextAiringEpisode { airingAt episode }
   episodes
   duration
   genres
@@ -352,6 +354,8 @@ export function createInitialExploreState() {
     lastUpdatedLabel: cached?.lastUpdatedLabel || '',
     season: defaultSeason,
     seasonYear: defaultYear,
+    seasonalDay: 'All',
+    expandedNews: new Set(),
     searchQuery: '',
     sortMode: 'popularity',
     formatFilter: 'all',
@@ -689,6 +693,14 @@ export function normalizeAniListMedia(obj, todayLabel) {
     )
   );
 
+  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  let airingDay = null;
+  if (obj?.nextAiringEpisode?.airingAt) {
+    airingDay = dayNames[new Date(Number(obj.nextAiringEpisode.airingAt) * 1000).getDay()] || null;
+  } else if (obj?.startDate?.year && obj?.startDate?.month && obj?.startDate?.day) {
+    airingDay = dayNames[new Date(obj.startDate.year, obj.startDate.month - 1, obj.startDate.day).getDay()] || null;
+  }
+
   const entry = {
     id: obj.id,
     idMal: obj.idMal || null,
@@ -702,6 +714,8 @@ export function normalizeAniListMedia(obj, todayLabel) {
     status: obj?.status || 'NOT_YET_RELEASED',
     season: obj?.season || null,
     seasonYear: obj?.seasonYear || obj?.startDate?.year || null,
+    airingDay,
+    nextEpisodeNumber: obj?.nextAiringEpisode?.episode || null,
     releaseDateLabel: fd.label,
     releaseSortKey: fd.sortKey,
     episodes: obj?.episodes || null,
@@ -807,11 +821,10 @@ export function buildExploreAniListQueryConfig({
     } else if (movieFilter === 'released') {
       mediaArgs.push('status_in: [FINISHED, RELEASING]');
     } else if (/^20\d{2}$/.test(String(movieFilter || ''))) {
-      varDefs.push('$movieYear: Int');
-      mediaArgs.push('seasonYear: $movieYear');
-      vars.movieYear = Number(movieFilter);
+      const yr = Number(movieFilter);
+      mediaArgs.push(`startDate_greater: ${yr - 1}1231`, `startDate_lesser: ${yr + 1}0101`);
     } else if (movieFilter === 'earlier') {
-      mediaArgs.push('startDate_lesser: 20240101');
+      mediaArgs.push('startDate_lesser: 20230101');
     }
   }
 
@@ -1146,7 +1159,9 @@ async function fetchSingleRssViaJson(feed) {
       const link = String(it?.link || '').trim();
       if (!headline || !isSafeExternalUrl(link)) continue;
       const summaryRaw = stripHtml(it?.description || '');
-      const summary = summaryRaw.toLowerCase() === headline.toLowerCase() ? '' : summaryRaw.slice(0, 260);
+      const cleanSummary = summaryRaw.toLowerCase() === headline.toLowerCase() ? '' : summaryRaw;
+      const summary = cleanSummary.slice(0, 200);
+      const body = cleanSummary.length > 200 ? cleanSummary.slice(200, 700).trim() : '';
       const rawDate = String(it?.pubDate || '');
       const iso = rawDate.includes(' ') ? `${rawDate.replace(' ', 'T')}Z` : rawDate;
       const pubMs = Date.parse(iso) || Date.parse(rawDate) || 0;
@@ -1161,6 +1176,7 @@ async function fetchSingleRssViaJson(feed) {
         id: String(it?.guid || link),
         headline,
         summary,
+        body,
         coverImage: cover,
         publishedAtLabel: pubLabel,
         publishedSortKey: pubMs,
@@ -1349,36 +1365,21 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
       let tasks = [];
       tasks.push(loadExploreSectionPage(exState, 'seasonal', { page: 1, includeAdult, force, onProgress: notify }));
       tasks.push(loadExploreSectionPage(exState, 'upcoming', { page: 1, includeAdult, force, onProgress: notify }));
-      tasks.push(loadExploreSectionPage(exState, 'sequels', { page: 1, includeAdult, force, onProgress: notify }));
       tasks.push(loadExploreSectionPage(exState, 'movies', { page: 1, includeAdult, force, onProgress: notify }));
       tasks.push(
         fetchLiveBrowserNews(force).then((items) => {
           if (items.length) {
             exState.news = items;
-            mergeAllDubEntries(exState);
             notify();
           }
         })
       );
-
-      if (force) {
-        exState.myDubListLoadedLangs = {};
-        exState.myDubListEntries = [];
-      }
-
-      if (!exState.myDubListLoadedLangs.hindi) {
-        tasks.push(loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 }).then(() => notify()));
-      }
-      if (!exState.myDubListLoadedLangs.english) {
-        tasks.push(loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 }).then(() => notify()));
-      }
 
       await Promise.allSettled(tasks);
 
       const directLoaded =
         exState.seasonal.length > 0 ||
         exState.upcoming.length > 0 ||
-        exState.sequels.length > 0 ||
         exState.movies.length > 0;
 
       if (!directLoaded && baseUrl && !skipEdge && !exState.searchQuery.trim()) {
@@ -1514,29 +1515,30 @@ export function renderExploreStylesOnce() {
   const style = document.createElement('style');
   style.id = 'au-explore-styles';
   style.textContent = `
-    .ex-trigger-wrap { position:relative; margin:8px 0 14px; z-index:25; }
+    .ex-trigger-wrap { position:relative; margin:6px 0 14px; z-index:45; }
     .ex-trigger-row { display:flex; align-items:center; gap:8px; }
     .ex-trigger-btn {
-      width:100%; min-height:68px; display:flex; align-items:center; gap:14px;
-      padding:10px 14px; border-radius:999px; border:1px solid var(--accent-border);
+      width:100%; min-height:70px; display:flex; align-items:center; gap:14px;
+      padding:11px 14px; border-radius:9999px; border:1px solid var(--accent-border);
       background:var(--glass-surface, rgba(18, 20, 28, 0.78));
       backdrop-filter:blur(20px) saturate(160%); -webkit-backdrop-filter:blur(20px) saturate(160%);
       color:var(--text-primary); cursor:pointer; text-align:left;
-      box-shadow:0 18px 44px -18px rgba(0,0,0,0.88), 0 0 24px -14px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.09);
+      box-shadow:0 18px 44px -18px rgba(0,0,0,0.90), 0 0 24px -14px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.09);
       transition:border-color 0.24s ease, box-shadow 0.28s ease, background-color 0.24s ease;
     }
     .ex-trigger-btn:hover, .ex-trigger-btn.open {
       border-color:var(--accent-primary);
-      box-shadow:0 22px 50px -16px rgba(0,0,0,0.94), 0 0 32px -10px var(--accent-glow), inset 0 1px 0 rgba(227,196,107,0.28);
+      background:var(--glass-surface-strong, rgba(20, 22, 32, 0.88));
+      box-shadow:0 22px 50px -16px rgba(0,0,0,0.95), 0 0 32px -10px var(--accent-glow), inset 0 1px 0 rgba(227,196,107,0.30);
     }
     .ex-trigger-icon {
       width:44px; height:44px; border-radius:16px; display:grid; place-items:center; flex-shrink:0;
       background:var(--accent-soft); border:1px solid var(--accent-border); color:var(--accent-primary);
     }
-    .ex-chevron { transition:transform 0.34s cubic-bezier(0.34,1.28,0.64,1), color 0.22s ease; color:var(--text-secondary); flex-shrink:0; }
+    .ex-chevron { transition:transform 0.36s cubic-bezier(0.34,1.28,0.64,1), color 0.22s ease; color:var(--text-secondary); flex-shrink:0; }
     .ex-trigger-btn.open .ex-chevron { transform:rotate(180deg); color:var(--accent-primary); }
     .ex-refresh-pill {
-      min-height:42px; padding:0 13px; display:inline-flex; align-items:center; gap:6px; border-radius:999px;
+      min-height:36px; padding:0 13px; display:inline-flex; align-items:center; gap:6px; border-radius:9999px;
       border:1px solid var(--border-subtle); background:var(--card-bg);
       color:var(--text-secondary); font-size:11.5px; font-weight:600; cursor:pointer; flex-shrink:0;
       transition:border-color 0.18s ease, color 0.18s ease, background-color 0.18s ease;
@@ -1544,27 +1546,39 @@ export function renderExploreStylesOnce() {
     .ex-refresh-pill:hover { border-color:var(--accent-border); color:var(--accent-primary); background:var(--accent-soft); }
     .ex-refresh-pill:disabled { opacity:0.55; cursor:default; }
 
+    @keyframes exPanelEnter {
+      from { opacity:0; transform:translateY(-10px) scale(0.975); }
+      to { opacity:1; transform:translateY(0) scale(1); }
+    }
     .ex-menu-panel {
-      position:relative; margin-top:10px;
-      background:var(--glass-surface, rgba(14, 16, 23, 0.94));
+      position:absolute; left:0; right:0; top:calc(100% + 10px); z-index:45;
+      background:var(--glass-surface-strong, rgba(14, 16, 23, 0.95));
       backdrop-filter:blur(22px) saturate(165%); -webkit-backdrop-filter:blur(22px) saturate(165%);
       border:1px solid var(--accent-border);
       border-radius:28px; padding:10px;
-      box-shadow:0 28px 60px -18px rgba(0,0,0,0.95), 0 0 28px -16px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.08);
-      display:flex; flex-direction:column; gap:3px;
+      box-shadow:0 28px 60px -18px rgba(0,0,0,0.96), 0 0 28px -16px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.08);
+      transform-origin:top center;
+      opacity:0; transform:translateY(-10px) scale(0.975);
+      pointer-events:none; visibility:hidden;
+      transition:opacity 0.22s cubic-bezier(0.22,1,0.36,1), transform 0.30s cubic-bezier(0.22,1,0.36,1), visibility 0.22s ease;
+    }
+    .ex-menu-panel.is-open {
+      opacity:1; transform:translateY(0) scale(1);
+      pointer-events:auto; visibility:visible;
+      animation:exPanelEnter 0.26s cubic-bezier(0.22,1,0.36,1);
     }
     .ex-thread-bridge {
       position:absolute; left:34px; top:-11px; width:2px; height:12px;
-      background:linear-gradient(180deg, var(--accent-primary), rgba(227,196,107,0.45));
+      background:linear-gradient(180deg, var(--accent-primary), rgba(227,196,107,0.5));
       box-shadow:0 0 10px var(--accent-glow); pointer-events:none;
     }
-    .ex-menu-list { position:relative; display:flex; flex-direction:column; gap:4px; }
+    .ex-menu-list { position:relative; display:flex; flex-direction:column; gap:2px; overflow:hidden; border-radius:22px; }
     .ex-thread-trunk {
       position:absolute; left:24px; top:0; bottom:24px; width:2px; border-radius:999px;
-      background:linear-gradient(180deg, var(--accent-primary) 0%, var(--border-medium) 100%);
-      box-shadow:0 0 8px var(--accent-glow); opacity:0.75; pointer-events:none;
+      background:linear-gradient(180deg, var(--accent-primary) 0%, var(--accent-soft-strong) 55%, var(--border-medium) 100%);
+      box-shadow:0 0 8px var(--accent-glow); opacity:0.82; pointer-events:none;
     }
-    .ex-menu-row { position:relative; padding-left:50px; padding-right:2px; }
+    .ex-menu-row { position:relative; padding-left:52px; padding-right:4px; padding-top:4px; padding-bottom:4px; }
     .ex-thread-branch {
       position:absolute; left:24px; top:50%; width:18px; height:18px;
       transform:translateY(-100%); border-left:2px solid var(--border-medium);
@@ -1598,13 +1612,22 @@ export function renderExploreStylesOnce() {
     }
     .ex-menu-label { flex:1; }
     .ex-badge {
-      min-width:40px; height:27px; padding:0 9px; border-radius:999px;
+      min-width:40px; height:26px; padding:0 9px; border-radius:999px;
       display:inline-flex; align-items:center; justify-content:center;
       font-size:12px; font-weight:600; font-variant-numeric:tabular-nums;
       background:var(--surface-pill); color:var(--text-secondary); border:1px solid var(--border-subtle);
     }
     .ex-menu-item.active .ex-badge, .ex-trigger-btn .ex-badge {
       background:var(--accent-soft); color:var(--accent-primary); border-color:var(--accent-border);
+    }
+
+    .ex-brand-header {
+      display:flex; align-items:center; justify-content:space-between; gap:12px;
+      padding:2px 4px 8px; font-size:11px; font-weight:600; letter-spacing:0.22em; text-transform:uppercase;
+    }
+    .ex-brand-dot {
+      width:8px; height:8px; border-radius:9999px; background:var(--accent-primary);
+      box-shadow:0 0 8px var(--accent-primary); display:inline-block;
     }
 
     .ex-section-hero {
@@ -1652,10 +1675,10 @@ export function renderExploreStylesOnce() {
     .ex-card:hover { border-color:var(--accent-border); transform:translateY(-2px); box-shadow:0 18px 40px -16px rgba(0,0,0,0.82); }
     .ex-card.rumour { border-color:rgba(245,186,59,0.48); }
     .ex-banner-media {
-      position:relative; width:100%; height:154px; border-radius:18px; overflow:hidden;
+      position:relative; width:100%; height:144px; border-radius:18px; overflow:hidden;
       background:linear-gradient(135deg, #1b1e2e 0%, #0b0d14 100%);
     }
-    .ex-banner-media.wide { height:166px; }
+    .ex-banner-media.wide { height:158px; }
     .ex-banner-img {
       width:100%; height:100%; object-fit:cover; display:block;
       transition:transform 0.4s cubic-bezier(0.22,1,0.36,1);
@@ -1790,8 +1813,8 @@ export function renderExploreHeaderHtml(exState, catalogCount = 0) {
   const activeMeta = exState.sectionMeta?.[activeObj.id];
   const activeBadgeLabel = activeMeta?.hasNextPage && activeCount >= 50 ? `${activeCount}+` : `${activeCount}`;
 
-  const menuHtml = exState.menuOpen
-    ? `<nav class="ex-menu-panel" aria-label="Explore Categories" data-testid="explore-nav-menu-panel">
+  const menuHtml = `
+      <nav class="ex-menu-panel ${exState.menuOpen ? 'is-open' : ''}" aria-label="Explore Categories" aria-hidden="${!exState.menuOpen}" data-testid="explore-nav-menu-panel">
         <div class="ex-thread-bridge" aria-hidden="true"></div>
         <div class="ex-menu-list">
           <div class="ex-thread-trunk" aria-hidden="true"></div>
@@ -1811,8 +1834,7 @@ export function renderExploreHeaderHtml(exState, catalogCount = 0) {
             </div>`;
           }).join('')}
         </div>
-      </nav>`
-    : '';
+      </nav>`;
 
   return `
     <div class="ex-trigger-wrap" id="ex-dropdown-wrap">
@@ -1849,119 +1871,157 @@ function renderSectionRefreshButtonHtml(exState) {
   `;
 }
 
-function renderAnimeCardHtml(entry, exState, { wide = false } = {}) {
+function formatWaitingCount(pop) {
+  const n = Number(pop || 0);
+  if (!n) return '';
+  if (n >= 1000) return `${Math.round(n / 1000)}k waiting`;
+  return `${n} waiting`;
+}
+
+function renderCleanAnimeCardHtml(entry, exState, mode) {
   const isBm = exState.bookmarkAnimeIds.has(entry.id);
   const isFl = exState.followAlertIds.has(entry.id);
   const artwork = isSafeExternalUrl(entry.bannerImage) ? entry.bannerImage : entry.coverImage;
-  const metaParts = [
-    entry.studio,
-    String(entry.format || 'TV').replace(/_/g, ' '),
-    entry.episodes ? `${entry.episodes} ep` : entry.duration ? `${entry.duration}m` : null
-  ].filter(Boolean);
-  const meta = metaParts.join(' • ');
-  const scoreOutOfTen = entry.averageScore ? (entry.averageScore / 10).toFixed(1) : null;
   const hasTrailer = Boolean(entry.trailer?.id);
+  const wide = mode === 'movies';
+  const scoreOutOfTen = entry.averageScore ? (entry.averageScore / 10).toFixed(1) : null;
+
+  let footerLeft = '';
+  let footerRight = '';
+
+  if (mode === 'seasonal') {
+    const line1 = [entry.studio || String(entry.format || 'TV').replace(/_/g, ' '), scoreOutOfTen ? `★ ${scoreOutOfTen}` : null].filter(Boolean).join(' • ');
+    const epStr = entry.nextEpisodeNumber
+      ? `Ep ${Math.max(1, entry.nextEpisodeNumber - 1)}/${entry.episodes || '?'}`
+      : entry.episodes
+      ? `${entry.episodes} ep`
+      : entry.releaseDateLabel || 'TBA';
+    const dayStr = entry.airingDay || (entry.season ? entry.season.charAt(0) + entry.season.slice(1).toLowerCase() : '');
+    const line2 = [dayStr, epStr].filter(Boolean).join(' • ');
+    footerLeft = `
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(line1)}</div>
+        <div style="font-size:12px;color:var(--text-muted);font-variant-numeric:tabular-nums;margin-top:2px;">${esc(line2)}</div>
+      </div>
+    `;
+    footerRight = `
+      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:34px;padding:0 13px;font-size:11.5px;flex-shrink:0;">
+        ${isBm ? 'Saved' : 'Save'}
+      </button>
+    `;
+  } else if (mode === 'upcoming') {
+    const windowLabel = entry.season
+      ? `${entry.season.charAt(0) + entry.season.slice(1).toLowerCase()} ${entry.seasonYear || ''}`.trim()
+      : entry.releaseDateLabel || 'Date TBA';
+    const popStr = formatWaitingCount(entry.popularity);
+    const subLine = [entry.studio || String(entry.format || 'TV').replace(/_/g, ' '), popStr].filter(Boolean).join(' • ');
+    footerLeft = `
+      <div style="min-width:0;flex:1;">
+        <span style="display:inline-block;padding:2px 10px;border-radius:999px;font-size:10.5px;font-weight:600;background:var(--accent-soft);border:1px solid var(--accent-border);color:var(--accent-primary);">${esc(windowLabel)}</span>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(subLine)}</div>
+      </div>
+    `;
+    footerRight = `
+      <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${entry.id}" style="min-height:36px;padding:0 14px;font-size:12px;flex-shrink:0;">
+        ${isFl ? '✓ Reminder Set' : '🔔 Notify Me'}
+      </button>
+    `;
+  } else {
+    const runtimeLabel = entry.duration ? `${entry.duration} min` : (entry.status === 'NOT_YET_RELEASED' ? 'TBA' : null);
+    const line1 = [entry.studio || 'Feature', entry.seasonYear || entry.releaseDateLabel, runtimeLabel].filter(Boolean).join(' • ');
+    footerLeft = `
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(line1)}</div>
+      </div>
+    `;
+    footerRight = `
+      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:34px;padding:0 14px;font-size:11.5px;flex-shrink:0;">
+        ${isBm ? 'Saved' : 'Save'}
+      </button>
+    `;
+  }
 
   return `
     <article class="ex-card" data-ex-open-detail="${entry.id}">
       <div class="ex-banner-media ${wide ? 'wide' : ''}">
         ${artwork ? `<img class="ex-banner-img" src="${esc(artwork)}" alt="${esc(entry.title)}" loading="lazy" />` : ''}
         <div class="ex-banner-scrim"></div>
-        <div class="ex-banner-top">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            ${scoreOutOfTen ? `<span class="ex-score-chip">★ ${scoreOutOfTen}</span>` : ''}
-            ${entry.isConfirmedSequel ? renderStatusPill('Sequel', 'green') : ''}
-            ${entry.status === 'RELEASING' ? renderStatusPill('Airing', 'green') : ''}
-          </div>
-          ${
-            hasTrailer
-              ? `<button type="button" class="ex-banner-trailer-btn" data-ex-play-card-trailer="${entry.id}">▶ Trailer</button>`
-              : ''
-          }
-        </div>
+        ${
+          hasTrailer
+            ? `<div style="position:absolute;top:10px;right:10px;z-index:2;">
+                <button type="button" class="ex-banner-trailer-btn" data-ex-play-card-trailer="${entry.id}">▶ Trailer</button>
+              </div>`
+            : ''
+        }
         <h4 class="serif-heading ex-banner-title">${esc(entry.title)}</h4>
       </div>
       <div class="ex-banner-footer">
-        <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:5px;">
-          ${meta ? `<div style="font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(meta)}</div>` : ''}
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            ${renderStatusPill(entry.releaseDateLabel || 'Date TBA', entry.releaseDateLabel === 'Date TBA' ? 'muted' : 'gold')}
-            ${entry.confirmedAudioLanguages?.length ? `<span style="font-size:11px;color:var(--text-muted);">${esc(entry.confirmedAudioLanguages.slice(0, 2).join(', '))}</span>` : ''}
-          </div>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-          <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:36px;padding:0 12px;font-size:11.5px;">${isBm ? 'Saved' : 'Save'}</button>
-          <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${entry.id}" style="min-height:36px;padding:0 12px;font-size:11.5px;">${isFl ? '✓ Notify' : '🔔 Notify'}</button>
-        </div>
+        ${footerLeft}
+        ${footerRight}
       </div>
     </article>
   `;
 }
 
-function renderNewsBodyHtml(exState) {
-  const filters = ['All', 'Official', 'Dub', 'Sequel', 'Movie', 'Rumoured', 'Bookmarked'];
-  const q = exState.searchQuery.trim().toLowerCase();
-  const filtered = exState.news.filter((a) => {
-    const okQ = !q || `${a.headline} ${a.summary}`.toLowerCase().includes(q);
-    const f = exState.newsFilter;
-    const okF =
-      f === 'All'
-        ? true
-        : f === 'Bookmarked'
-        ? exState.bookmarkNewsIds.has(String(a.id))
-        : f === 'Rumoured'
-        ? Boolean(a.isRumoured)
-        : f === 'Official'
-        ? !a.isRumoured && (a.categoryTag === 'Official' || a.categoryTag === 'Industry')
-        : String(a.categoryTag || '').toLowerCase() === f.toLowerCase();
-    return okQ && okF;
-  });
-
+function renderPagerFooterHtml(sectionId, meta, count) {
   return `
-    <div class="ex-section-hero">
+    <div class="ex-pager-footer" id="ex-load-more-sentinel" data-ex-section-sentinel="${sectionId}">
+      ${meta.error && count ? `<div style="font-size:12px;color:#F0646F;">${esc(meta.error)}</div>` : ''}
+      ${
+        meta.loadingMore
+          ? `<div style="font-size:12.5px;color:var(--accent-primary);font-weight:600;">Loading more anime from AniList...</div>`
+          : meta.hasNextPage
+          ? `<button type="button" class="ex-load-more-btn" id="btn-explore-load-more" data-ex-load-more="${sectionId}">Load More Anime</button>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderNewsBodyHtml(exState) {
+  const articles = exState.news || [];
+  return `
+    <div class="ex-section-hero" style="padding-bottom:8px;">
       <div>
-        <h2 class="serif-heading ex-section-title">News</h2>
-        <p class="ex-section-sub">Official Anime News Network &amp; global dub dispatches.</p>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span class="ex-badge">${filtered.length}</span>
-        ${renderSectionRefreshButtonHtml(exState)}
+        <h2 class="serif-heading ex-section-title" style="font-size:36px;">News</h2>
+        <p class="ex-section-sub">Editorial anime &amp; donghua dispatches.</p>
       </div>
     </div>
-    <div class="app-search-bar" style="margin-bottom:8px;">
-      <input id="inp-explore-search" placeholder="Search anime news &amp; announcements..." value="${esc(exState.searchQuery)}" />
-    </div>
-    <div class="ex-pill-row" style="margin-bottom:6px;">
-      ${filters.map((f) => `<button type="button" class="ex-pill ${f === 'Rumoured' ? 'rumour' : ''} ${exState.newsFilter === f ? 'active' : ''}" data-ex-news-filter="${f}">${f}</button>`).join('')}
-    </div>
-    ${exState.newsSourceNote ? `<div style="margin-top:8px;padding:10px 12px;border-radius:14px;font-size:12px;background:var(--accent-soft);color:var(--accent-primary);border:1px solid var(--accent-border);">${esc(exState.newsSourceNote)}</div>` : ''}
     ${
-      exState.loading && !exState.news.length
+      exState.loading && !articles.length
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">Loading live Anime News Network headlines...</div>`
-        : !filtered.length
-        ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">No matching news articles right now.</div>`
-        : `<div class="ex-grid" style="padding-bottom:96px;">
-            ${filtered
+        : !articles.length
+        ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">
+            <div>No news dispatches available right now.</div>
+            <button type="button" class="ex-load-more-btn" id="btn-explore-refresh" style="margin-top:12px;">Retry</button>
+          </div>`
+        : `<div style="display:flex;flex-direction:column;gap:14px;padding:6px 0 96px;">
+            ${articles
               .map((a) => {
-                const isBm = exState.bookmarkNewsIds.has(String(a.id));
+                const expanded = exState.expandedNews?.has?.(a.id);
                 const safeLink = isSafeExternalUrl(a.sourceUrl) ? a.sourceUrl : '';
-                return `<article class="ex-news-card ${a.isRumoured ? 'rumour' : ''}">
-                  ${isSafeExternalUrl(a.coverImage) ? `<img src="${esc(a.coverImage)}" alt="${esc(a.headline)}" style="width:100%;height:152px;object-fit:cover;" loading="lazy" />` : ''}
-                  <div style="padding:16px;display:flex;flex-direction:column;gap:9px;flex:1;">
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        ${renderStatusPill(a.isRumoured ? 'Rumoured • Unconfirmed' : a.categoryTag || 'News', a.isRumoured ? 'amber' : 'gold')}
-                        <span style="font-size:11px;color:var(--text-muted);">${esc(a.publishedAtLabel)}</span>
-                      </div>
-                      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-news="${esc(a.id)}" style="min-height:34px;padding:0 11px;font-size:11px;">${isBm ? '★' : '☆'}</button>
-                    </div>
-                    <h3 class="serif-heading" style="margin:0;font-size:22px;font-weight:600;color:var(--text-primary);line-height:1.24;">${esc(a.headline)}</h3>
-                    ${a.summary ? `<p style="margin:0;font-size:13px;color:var(--text-secondary);line-height:1.5;">${esc(a.summary)}</p>` : ''}
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:6px;">
-                      <span style="font-size:11px;color:var(--text-muted);">${esc(a.sourceName)}</span>
-                      ${safeLink ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;font-weight:600;color:var(--accent-primary);text-decoration:none;">Read full dispatch ↗</a>` : ''}
-                    </div>
+                const extraBody = a.body || '';
+                return `<article class="ex-card ${a.isRumoured ? 'rumour' : ''}" style="padding:16px;gap:10px;cursor:default;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;">
+                    ${renderStatusPill(a.isRumoured ? 'Rumoured' : (a.categoryTag || 'News'), a.isRumoured ? 'amber' : 'gold')}
+                    <span style="color:var(--text-muted);">${esc(a.publishedAtLabel)}</span>
                   </div>
+                  <h3 class="serif-heading" style="margin:0;font-size:23px;font-weight:600;color:var(--text-primary);line-height:1.25;">${esc(a.headline)}</h3>
+                  ${a.summary ? `<p style="margin:0;font-size:13px;color:var(--text-secondary);line-height:1.6;">${esc(a.summary)}</p>` : ''}
+                  ${
+                    expanded
+                      ? `<div style="padding-top:10px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
+                          ${extraBody ? `<p style="margin:0;font-size:13px;color:var(--text-primary);opacity:0.88;line-height:1.6;">${esc(extraBody)}</p>` : ''}
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">
+                            <span style="color:var(--text-muted);">Source: ${esc(a.sourceName || 'Anime News Network')}</span>
+                            ${safeLink ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);font-weight:600;text-decoration:none;">Open article ↗</a>` : ''}
+                          </div>
+                        </div>`
+                      : ''
+                  }
+                  <button type="button" data-ex-toggle-news="${esc(a.id)}" style="align-self:flex-start;background:none;border:none;padding:4px 0;font-size:12px;font-weight:600;color:var(--accent-primary);cursor:pointer;">
+                    ${expanded ? 'Show less ↑' : 'Read full dispatch ↓'}
+                  </button>
                 </article>`;
               })
               .join('')}
@@ -1970,94 +2030,128 @@ function renderNewsBodyHtml(exState) {
   `;
 }
 
-function renderListSectionBodyHtml(exState, sectionId, title, entries, subtitleText = '') {
-  const meta = exState.sectionMeta?.[sectionId] || createEmptySectionMeta();
-  const isLoadingFirst = (meta.loading || exState.loading || (sectionId === 'seasonal' && exState.seasonalLoading)) && !(entries || []).length;
-  const q = exState.searchQuery.trim().toLowerCase();
-  const baseList = (entries || []).filter((e) => !q || `${e.title || ''} ${e.titleRomaji || ''} ${e.studio || ''}`.toLowerCase().includes(q));
-  const displayed = sortEntries(baseList, exState.sortMode);
-
-  const countBadge = meta.totalCount > displayed.length
-    ? `${displayed.length} / ${meta.totalCount}`
-    : meta.hasNextPage
-    ? `${displayed.length}+`
-    : `${displayed.length}`;
+function renderSeasonalBodyHtml(exState) {
+  const meta = exState.sectionMeta?.seasonal || createEmptySectionMeta();
+  const entries = exState.seasonal || [];
+  const day = exState.seasonalDay || 'All';
+  const displayed = day === 'All'
+    ? entries
+    : entries.filter((e) => e.airingDay === day);
+  const sLabel = exState.season.charAt(0) + exState.season.slice(1).toLowerCase();
+  const isLoadingFirst = (meta.loading || exState.seasonalLoading || exState.loading) && !entries.length;
 
   return `
-    <div class="ex-section-hero">
-      <div style="min-width:0;flex:1;">
-        <h2 class="serif-heading ex-section-title">${esc(title)}</h2>
-        ${subtitleText ? `<p class="ex-section-sub">${esc(subtitleText)}</p>` : ''}
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <span class="ex-badge" title="Loaded titles">${esc(countBadge)}</span>
-        ${renderSectionRefreshButtonHtml(exState)}
+    <div class="ex-section-hero" style="padding-bottom:8px;">
+      <div>
+        <h2 class="serif-heading ex-section-title" style="font-size:36px;">Seasonal</h2>
+        <p class="ex-section-sub">${esc(sLabel)} ${esc(exState.seasonYear)} simulcast lineups &amp; episode tracking.</p>
       </div>
     </div>
 
-    <div class="app-search-bar" style="margin-bottom:8px;">
-      <input id="inp-explore-search" placeholder="Search ${esc(title.toLowerCase())} across AniList..." value="${esc(exState.searchQuery)}" />
-    </div>
     <div class="ex-filter-panel">
-      ${
-        sectionId === 'seasonal'
-          ? `<div class="ex-pill-row">
-              ${SEASON_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.seasonYear === y ? 'active' : ''}" data-ex-season-year="${y}">${y}</button>`).join('')}
-            </div>
-            <div class="ex-pill-row">
-              ${SEASON_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.season === s.id ? 'active' : ''}" data-ex-season="${s.id}">${s.label}</button>`).join('')}
-            </div>`
-          : ''
-      }
-      ${
-        sectionId === 'movies'
-          ? `<div class="ex-pill-row">
-              ${MOVIE_FILTER_OPTIONS.map((f) => `<button type="button" class="ex-pill ${exState.movieFilter === f.id ? 'active' : ''}" data-ex-movie-filter="${f.id}">${esc(f.label)}</button>`).join('')}
-            </div>`
-          : ''
-      }
-      ${
-        sectionId === 'seasonal' || sectionId === 'upcoming'
-          ? `<div class="ex-pill-row ${sectionId === 'seasonal' ? 'ex-filter-divider' : ''}">
-              ${FORMAT_FILTER_OPTIONS.map((f) => `<button type="button" class="ex-pill ${exState.formatFilter === f.id ? 'active' : ''}" data-ex-format-filter="${f.id}">${esc(f.label)}</button>`).join('')}
-            </div>`
-          : ''
-      }
-      <div class="ex-pill-row ${sectionId !== 'sequels' ? 'ex-filter-divider' : ''}">
-        ${EXPLORE_SORT_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.sortMode === s.id ? 'active' : ''}" data-ex-sort="${s.id}">Sort: ${esc(s.label)}</button>`).join('')}
+      <div class="ex-pill-row">
+        ${SEASON_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.seasonYear === y ? 'active' : ''}" data-ex-season-year="${y}" style="min-height:34px;padding:0 14px;">${y}</button>`).join('')}
+      </div>
+      <div class="ex-pill-row">
+        ${SEASON_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.season === s.id ? 'active' : ''}" data-ex-season="${s.id}" style="min-height:34px;padding:0 14px;">${s.label}</button>`).join('')}
+      </div>
+      <div class="ex-pill-row ex-filter-divider">
+        ${SEASON_DAYS.map((d) => `<button type="button" class="ex-pill ${day === d ? 'active' : ''}" data-ex-season-day="${d}" style="min-height:30px;padding:0 12px;font-size:11px;">${d}</button>`).join('')}
       </div>
     </div>
 
     ${
-      meta.error && !displayed.length
+      meta.error && !entries.length
         ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">
             <div style="margin-bottom:10px;">${esc(meta.error)}</div>
-            <button type="button" class="ex-load-more-btn" id="btn-explore-retry-section" data-ex-retry-section="${sectionId}">Retry</button>
+            <button type="button" class="ex-load-more-btn" id="btn-explore-retry-section" data-ex-retry-section="seasonal">Retry</button>
           </div>`
         : isLoadingFirst
-        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">Loading live catalogue from AniList...</div>`
+        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">Loading live ${esc(sLabel)} ${esc(exState.seasonYear)} lineup from AniList...</div>`
         : !displayed.length
-        ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">No matching titles found for these filters.</div>`
-        : `<div class="ex-grid">${displayed.map((item) => renderAnimeCardHtml(item, exState, { wide: sectionId === 'movies' })).join('')}</div>`
+        ? `<div class="ex-filter-panel" style="padding:24px 16px;text-align:center;font-size:13px;color:var(--text-secondary);">
+            No titles found for <span style="color:var(--accent-primary);">${esc(sLabel)} ${esc(exState.seasonYear)}</span> (${esc(day)}).
+          </div>`
+        : `<div class="ex-grid" style="padding-bottom:8px;">${displayed.map((item) => renderCleanAnimeCardHtml(item, exState, 'seasonal')).join('')}</div>`
     }
 
-    <div class="ex-pager-footer" id="ex-load-more-sentinel" data-ex-section-sentinel="${sectionId}">
-      ${
-        meta.error && displayed.length
-          ? `<div style="font-size:12px;color:#F0646F;">${esc(meta.error)}</div>`
-          : ''
-      }
-      ${
-        meta.loadingMore
-          ? `<div style="font-size:12.5px;color:var(--accent-primary);font-weight:600;">Loading more anime from AniList...</div>`
-          : meta.hasNextPage
-          ? `<button type="button" class="ex-load-more-btn" id="btn-explore-load-more" data-ex-load-more="${sectionId}">Load More Anime</button>`
-          : displayed.length
-          ? `<div style="font-size:11.5px;color:var(--text-muted);">Showing all ${displayed.length} matching titles</div>`
-          : ''
-      }
-    </div>
+    ${renderPagerFooterHtml('seasonal', meta, displayed.length)}
   `;
+}
+
+function renderUpcomingBodyHtml(exState) {
+  const meta = exState.sectionMeta?.upcoming || createEmptySectionMeta();
+  const entries = exState.upcoming || [];
+  const isLoadingFirst = (meta.loading || exState.loading) && !entries.length;
+
+  return `
+    <div class="ex-section-hero" style="padding-bottom:8px;">
+      <div>
+        <h2 class="serif-heading ex-section-title" style="font-size:36px;">Upcoming</h2>
+        <p class="ex-section-sub">Anticipated premieres with trailer previews &amp; reminders.</p>
+      </div>
+    </div>
+
+    ${
+      meta.error && !entries.length
+        ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">
+            <div style="margin-bottom:10px;">${esc(meta.error)}</div>
+            <button type="button" class="ex-load-more-btn" id="btn-explore-retry-section" data-ex-retry-section="upcoming">Retry</button>
+          </div>`
+        : isLoadingFirst
+        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">Loading upcoming premieres from AniList...</div>`
+        : !entries.length
+        ? `<div class="ex-filter-panel" style="padding:24px 16px;text-align:center;font-size:13px;color:var(--text-secondary);">No upcoming releases listed right now.</div>`
+        : `<div class="ex-grid" style="padding-bottom:8px;">${entries.map((item) => renderCleanAnimeCardHtml(item, exState, 'upcoming')).join('')}</div>`
+    }
+
+    ${renderPagerFooterHtml('upcoming', meta, entries.length)}
+  `;
+}
+
+function renderMoviesBodyHtml(exState) {
+  const meta = exState.sectionMeta?.movies || createEmptySectionMeta();
+  const entries = exState.movies || [];
+  const isLoadingFirst = (meta.loading || exState.loading) && !entries.length;
+
+  return `
+    <div class="ex-section-hero" style="padding-bottom:8px;">
+      <div>
+        <h2 class="serif-heading ex-section-title" style="font-size:36px;">Movies</h2>
+        <p class="ex-section-sub">Theatrical anime features — filter by release window or year.</p>
+      </div>
+    </div>
+
+    <div class="ex-pill-row" style="padding-bottom:6px;">
+      ${MOVIE_FILTER_OPTIONS.map((f) => `<button type="button" class="ex-pill ${exState.movieFilter === f.id ? 'active' : ''}" data-ex-movie-filter="${f.id}" style="min-height:34px;padding:0 14px;">${esc(f.label)}</button>`).join('')}
+    </div>
+
+    <div style="font-size:11.5px;color:var(--text-muted);padding:0 2px 6px;font-variant-numeric:tabular-nums;">
+      Showing ${entries.length}${meta.totalCount > entries.length ? ` of ${meta.totalCount}` : ''} ${entries.length === 1 ? 'movie' : 'movies'}
+    </div>
+
+    ${
+      meta.error && !entries.length
+        ? `<div class="ex-filter-panel" style="padding:28px 16px;text-align:center;color:var(--text-secondary);">
+            <div style="margin-bottom:10px;">${esc(meta.error)}</div>
+            <button type="button" class="ex-load-more-btn" id="btn-explore-retry-section" data-ex-retry-section="movies">Retry</button>
+          </div>`
+        : isLoadingFirst
+        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">Loading theatrical features from AniList...</div>`
+        : !entries.length
+        ? `<div class="ex-filter-panel" style="padding:24px 16px;text-align:center;font-size:13px;color:var(--text-secondary);">No movies found for <span style="color:var(--accent-primary);">${esc(exState.movieFilter)}</span>.</div>`
+        : `<div class="ex-grid" style="padding-bottom:8px;">${entries.map((item) => renderCleanAnimeCardHtml(item, exState, 'movies')).join('')}</div>`
+    }
+
+    ${renderPagerFooterHtml('movies', meta, entries.length)}
+  `;
+}
+
+function renderListSectionBodyHtml(exState, sectionId) {
+  if (sectionId === 'seasonal') return renderSeasonalBodyHtml(exState);
+  if (sectionId === 'upcoming') return renderUpcomingBodyHtml(exState);
+  if (sectionId === 'movies') return renderMoviesBodyHtml(exState);
+  return '';
 }
 
 function renderDubExplorerBodyHtml(exState) {
@@ -2374,21 +2468,8 @@ function renderDetailModalHtml(exState, getCommunityRatingSummary) {
 export function renderExploreSectionBodyHtml(exState, { getCommunityRatingSummary } = {}) {
   const modal = renderDetailModalHtml(exState, getCommunityRatingSummary);
   if (exState.activeSection === 'news') return renderNewsBodyHtml(exState) + modal;
-  if (exState.activeSection === 'seasonal') {
-    const sLabel = exState.season.charAt(0) + exState.season.slice(1).toLowerCase();
-    return renderListSectionBodyHtml(exState, 'seasonal', 'Seasonal', exState.seasonal, `${sLabel} ${exState.seasonYear} simulcast lineups & episode tracking.`) + modal;
-  }
-  if (exState.activeSection === 'upcoming') {
-    return renderListSectionBodyHtml(exState, 'upcoming', 'Upcoming', exState.upcoming, 'Anticipated premieres with trailer previews & release alerts.') + modal;
-  }
-  if (exState.activeSection === 'sequels') {
-    return renderListSectionBodyHtml(exState, 'sequels', 'Sequels', exState.sequels, 'Confirmed continuations & returning seasons from AniList.') + modal;
-  }
-  if (exState.activeSection === 'movies') {
-    return renderListSectionBodyHtml(exState, 'movies', 'Movies', exState.movies, 'Theatrical anime features — filter by release window or year.') + modal;
-  }
-  if (exState.activeSection === 'dub_explorer') {
-    return renderDubExplorerBodyHtml(exState) + modal;
+  if (['seasonal', 'upcoming', 'movies'].includes(exState.activeSection)) {
+    return renderListSectionBodyHtml(exState, exState.activeSection) + modal;
   }
   return '';
 }
@@ -2546,9 +2627,13 @@ export function bindExploreSectionEvents(
     };
   }
 
-  document.querySelectorAll('[data-ex-news-filter]').forEach((btn) => {
+  document.querySelectorAll('[data-ex-toggle-news]').forEach((btn) => {
     btn.onclick = () => {
-      exState.newsFilter = btn.getAttribute('data-ex-news-filter') || 'All';
+      const id = btn.getAttribute('data-ex-toggle-news');
+      if (!id) return;
+      if (!exState.expandedNews) exState.expandedNews = new Set();
+      if (exState.expandedNews.has(id)) exState.expandedNews.delete(id);
+      else exState.expandedNews.add(id);
       onRender();
     };
   });
@@ -2564,6 +2649,13 @@ export function bindExploreSectionEvents(
     btn.onclick = () => {
       exState.seasonYear = Number(btn.getAttribute('data-ex-season-year')) || 2026;
       triggerReloadCurrentSection();
+    };
+  });
+
+  document.querySelectorAll('[data-ex-season-day]').forEach((btn) => {
+    btn.onclick = () => {
+      exState.seasonalDay = btn.getAttribute('data-ex-season-day') || 'All';
+      onRender();
     };
   });
 
