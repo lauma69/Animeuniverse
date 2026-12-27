@@ -34,15 +34,16 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.42';
+} from './yuki-assistant.js?v=2.99.46';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
   loadExploreHubData,
   loadExploreSeasonalOnly,
+  loadExploreSectionPage,
   renderExploreHeaderHtml,
   renderExploreSectionBodyHtml
-} from './explore-hub.js?v=2.99.10';
+} from './explore-hub.js?v=2.99.46';
 import {
   configureRatingReactionBridge,
   getVtuberMoodConfig,
@@ -52,7 +53,7 @@ import {
   renderVtuberStageHtml,
   spawnVtuberConfetti,
   syncVtuberStageEl
-} from './vtuber-rating.js?v=2.99.44';
+} from './vtuber-rating.js?v=2.99.46';
 
 configureRatingReactionBridge({
   getBaseUrl: () => getVaultBaseUrl(),
@@ -4887,13 +4888,13 @@ function buildUserCloudWatermark(uaRows, homeRows, colRows) {
 
 function schedulePostCloudSyncTasks(silent, activeUserId) {
   const nowMs = Date.now();
-  const commCooldownMs = state.tab === 'community' || state.tab === 'taste' ? 90000 : 600000;
+  const commCooldownMs = state.tab === 'community' || state.tab === 'taste' ? 300000 : 900000;
   const needsCommRefresh = !silent ? true : nowMs - lastCommunityReviewsFetchedAt >= commCooldownMs;
   const notifWsHealthy =
     typeof NotificationRealtimeManager !== 'undefined' &&
     NotificationRealtimeManager.ws &&
     NotificationRealtimeManager.ws.readyState === 1;
-  const needsUnreadRefresh = !silent || !notifWsHealthy || nowMs - lastUnreadSnapshotFetchedAt >= 120000;
+  const needsUnreadRefresh = !silent || !notifWsHealthy || nowMs - lastUnreadSnapshotFetchedAt >= 600000;
   const postCloudTasks = [];
   if (needsCommRefresh) postCloudTasks.push(loadCommunityReviews({ force: !silent }));
   if (needsUnreadRefresh) postCloudTasks.push(refreshUnreadNotificationCount());
@@ -5575,7 +5576,7 @@ async function loadCommunityReviews({ force = false } = {}) {
       const wmRows = await supabaseRequest('/rest/v1/community_notes?select=id,updated_at&order=updated_at.desc&limit=150').catch(() => null);
       if (Array.isArray(wmRows) && buildCommunityNotesWatermark(wmRows) === lastCommunityNotesWatermark) {
         const isViewingCommunity = state.tab === 'community' || state.tab === 'detail' || state.tab === 'taste';
-        if (isViewingCommunity && Date.now() - lastCommunityLikesRefreshedAt >= 120000) {
+        if (isViewingCommunity && Date.now() - lastCommunityLikesRefreshedAt >= 300000) {
           const existingNoteIds = state.communityReviews
             .map((r) => String(r.id || '').trim())
             .filter((id) => uuidPattern.test(id));
@@ -13654,7 +13655,7 @@ async function searchMentionableUsers(query, limit = 10) {
 
 const EMOJI_META_STORAGE_KEY = 'livtrak_community_emojis_meta_v1';
 const EMOJI_USAGE_LOCAL_KEY = 'livtrak_emoji_local_usage_v1';
-const EMOJI_META_TTL_MS = 12 * 60 * 60 * 1000;
+const EMOJI_META_TTL_MS = 72 * 60 * 60 * 1000;
 const EMOJI_IMAGE_CACHE_NAME = 'livtrak-emoji-cache-v1';
 const EMOJI_TOKEN_REGEX = /\[emoji:([a-zA-Z0-9_-]{1,64})\]/g;
 const EMOJI_BUCKET_CANDIDATES = ['community_emojis', 'community-emojis'];
@@ -13949,7 +13950,7 @@ const EmojiCacheManager = {
     return task;
   },
 
-  preloadTopEmojis(count = 8) {
+  preloadTopEmojis(count = 3) {
     const top = this.getTopEmojis(count);
     if (!top.length) return;
     const schedule = typeof requestIdleCallback === 'function' ? requestIdleCallback : (fn) => setTimeout(fn, 60);
@@ -17405,13 +17406,24 @@ function renderDiscoverScreen() {
     ? `Search Results${isAdultMode ? ' (18+)' : ''}`
     : `${activeModeObj.title}${isAdultMode ? ' • 18+ Catalog' : ''}`;
 
+  const getExploreCommunityRatingSummary = (animeId) => {
+    const aid = Number(animeId);
+    const rated = (state.communityReviews || [])
+      .filter((r) => Number(r.anime_id) === aid)
+      .map((r) => normalizeStarRating(r.rating ?? r.personal_rating))
+      .filter((v) => v !== null && v > 0);
+    if (!rated.length) return { avg10: null, count: 0 };
+    const avg10 = Math.round((rated.reduce((s, v) => s + v, 0) / rated.length) * 10) / 10;
+    return { avg10, count: rated.length };
+  };
+
   const exploreHeaderHtml = renderExploreHeaderHtml(exploreState, state.discover.length);
   if (!isExploreCatalog) {
     return `
       ${topBar}
       ${exploreHeaderHtml}
       <div id="explore-section-body">
-        ${renderExploreSectionBodyHtml(exploreState)}
+        ${renderExploreSectionBodyHtml(exploreState, { getCommunityRatingSummary: getExploreCommunityRatingSummary })}
       </div>
     `;
   }
@@ -20453,8 +20465,14 @@ function formatDownloadByteSize(bytes) {
   return `${Math.max(1, Math.round(num / 1024))} KB`;
 }
 
-async function loadDownloadsConfig() {
+let downloadsConfigFetchedAt = 0;
+
+async function loadDownloadsConfig(force = false) {
   if (isTauriAppEnvironment()) return;
+  if (!force && downloadsConfigFetchedAt > 0 && Date.now() - downloadsConfigFetchedAt < 6 * 60 * 60 * 1000) {
+    if (state.tab === 'downloads') renderApp();
+    return;
+  }
   try {
     const base = getVaultBaseUrl();
     const key = getVaultPublicKey();
@@ -20466,9 +20484,10 @@ async function loadDownloadsConfig() {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ prefix: '', limit: 100, sortBy: { column: 'updated_at', order: 'desc' } }),
-      cache: 'no-store'
+      cache: force ? 'no-store' : 'default'
     });
     if (resp.ok) {
+      downloadsConfigFetchedAt = Date.now();
       const files = await resp.json();
       if (Array.isArray(files) && files.length > 0) {
         const nextPlatforms = { ...(state.downloadsConfig?.platforms || {}) };
@@ -23610,6 +23629,7 @@ function bindAppEvents() {
     };
     bindExploreSectionEvents(exploreState, {
       onRender: () => renderApp(),
+      includeAdult: Boolean(state.prefs.showAdultContent),
       onLoadData: async (force = false) => {
         await loadExploreHubData(exploreState, {
           baseUrl: getVaultBaseUrl(),
@@ -23623,6 +23643,13 @@ function bindAppEvents() {
         await loadExploreSeasonalOnly(exploreState, {
           includeAdult: Boolean(state.prefs.showAdultContent),
           force,
+          onProgress: safeProgressRender
+        });
+      },
+      onLoadSectionPage: async (section, opts = {}) => {
+        await loadExploreSectionPage(exploreState, section, {
+          ...opts,
+          includeAdult: Boolean(state.prefs.showAdultContent),
           onProgress: safeProgressRender
         });
       },
@@ -29088,7 +29115,7 @@ let lastNotifReconcileAt = 0;
 function reconcileNotificationsOnReturn(force = false) {
   if (!state.session) return;
   const now = Date.now();
-  const minCooldown = force ? 12000 : 30000;
+  const minCooldown = force ? 12000 : 60000;
   if (now - lastNotifReconcileAt < minCooldown) return;
   lastNotifReconcileAt = now;
   adoptFresherNativeSession()
@@ -29107,20 +29134,20 @@ function reconcileNotificationsOnReturn(force = false) {
       } else {
         NotificationRealtimeManager.ensureConnected();
       }
-      if (!wsHealthy || Date.now() - lastUnreadSnapshotFetchedAt >= 45000) {
+      if (!wsHealthy || Date.now() - lastUnreadSnapshotFetchedAt >= 300000) {
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
       }
     })
     .catch(() => {});
 }
 
-// Gentle egress-friendly background sync: 5-minute full sync + WebSocket-first unread safety reconcile
+// Gentle egress-friendly background sync: 10-minute silent sync + WebSocket-first unread safety reconcile
 let lastSilentSyncAt = 0;
 function triggerThrottledSilentSync() {
   const now = Date.now();
   if (!state.session || document.hidden) return;
   reconcileNotificationsOnReturn(false);
-  if (now - lastSilentSyncAt < 90000) return;
+  if (now - lastSilentSyncAt < 300000) return;
   lastSilentSyncAt = now;
   loadCloudData(true);
 }
@@ -29136,18 +29163,18 @@ setInterval(() => {
     NotificationRealtimeManager.ensureConnected();
     const wsHealthy = NotificationRealtimeManager.ws && NotificationRealtimeManager.ws.readyState === 1;
     const elapsedSinceUnread = Date.now() - lastUnreadSnapshotFetchedAt;
-    if ((!wsHealthy && elapsedSinceUnread >= 40000) || elapsedSinceUnread >= 180000) {
+    if ((!wsHealthy && elapsedSinceUnread >= 60000) || elapsedSinceUnread >= 600000) {
       refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
     }
   }
-}, 45000);
+}, 60000);
 
 setInterval(() => {
   if (state.session && !document.hidden) {
     lastSilentSyncAt = Date.now();
     loadCloudData(true);
   }
-}, 300000);
+}, 600000);
 
 // Initial session/notification bootstrap runs inside runPostPaintStartupFetches() after first paint
 

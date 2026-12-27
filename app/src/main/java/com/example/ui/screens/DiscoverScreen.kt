@@ -76,13 +76,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.AnimeEntity
 import com.example.model.ExploreAnimeEntry
+import com.example.model.ExploreFormatFilter
 import com.example.model.ExploreHubSnapshot
+import com.example.model.ExploreMovieFilter
 import com.example.model.ExploreSection
+import com.example.model.ExploreSectionFeedState
+import com.example.model.ExploreSortMode
 import com.example.model.WatchStatus
 import com.example.model.WatchlistLayoutMode
 import com.example.service.ExploreDataService
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import com.example.ui.theme.AppRadius
@@ -307,6 +313,7 @@ fun DiscoverScreen(
     val searchError by viewModel.searchError.collectAsState()
     val preferences by viewModel.preferences.collectAsState()
     val watchlist by viewModel.watchlist.collectAsState()
+    val communityReviews by viewModel.communityReviews.collectAsState()
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -327,28 +334,134 @@ fun DiscoverScreen(
     var exploreLoading by remember { mutableStateOf(false) }
     var exploreError by remember { mutableStateOf<String?>(null) }
     var exploreSeason by remember { mutableStateOf(curSeason.ifBlank { "WINTER" }) }
-    var exploreYear by remember { mutableStateOf(curYear.coerceIn(2025, 2027)) }
+    var exploreYear by remember { mutableStateOf(curYear.coerceIn(2024, 2027)) }
+    var exploreSearchQuery by remember { mutableStateOf("") }
+    var exploreSortMode by remember { mutableStateOf(ExploreSortMode.POPULARITY) }
+    var exploreFormatFilter by remember { mutableStateOf(ExploreFormatFilter.ALL) }
+    var exploreMovieFilter by remember { mutableStateOf(ExploreMovieFilter.ALL) }
+    var exploreFeeds by remember {
+        mutableStateOf(
+            ExploreSection.entries.associateWith { sec ->
+                ExploreDataService.cachedFeedStates[sec] ?: when (sec) {
+                    ExploreSection.SEASONAL -> ExploreSectionFeedState(items = exploreSnapshot.seasonal)
+                    ExploreSection.UPCOMING -> ExploreSectionFeedState(items = exploreSnapshot.upcoming)
+                    ExploreSection.SEQUELS -> ExploreSectionFeedState(items = exploreSnapshot.sequels)
+                    ExploreSection.MOVIES -> ExploreSectionFeedState(items = exploreSnapshot.movies)
+                    else -> ExploreSectionFeedState()
+                }
+            }
+        )
+    }
     var selectedExploreEntry by remember { mutableStateOf<ExploreAnimeEntry?>(null) }
     var bookmarkedAnimeIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedAnimeIds(context)) }
     var bookmarkedNewsIds by remember { mutableStateOf(ExploreDataService.loadBookmarkedNewsIds(context)) }
     var followedAlertIds by remember { mutableStateOf(ExploreDataService.loadFollowedAlertIds(context)) }
+    val sectionJobs = remember { mutableMapOf<ExploreSection, Job>() }
+    var searchDebounceJob by remember { mutableStateOf<Job?>(null) }
 
-    val loadSeasonalOnly: (String, Int) -> Unit = remember(preferences.safeModeEnabled) {
-        { seasonArg, yearArg ->
-            scope.launch {
-                val includeAdult = !preferences.safeModeEnabled
-                exploreLoading = exploreSnapshot.seasonal.isEmpty()
-                runCatching {
-                    val items = ExploreDataService.fetchSeasonal(seasonArg, yearArg, includeAdult, forceRefresh = false)
-                    val updated = exploreSnapshot.copy(
-                        seasonal = items,
-                        seasonalKey = "${seasonArg}_$yearArg",
-                        lastUpdatedEpochMs = System.currentTimeMillis()
-                    )
-                    exploreSnapshot = updated
-                    ExploreDataService.cachedSnapshot = updated
+    fun updateSectionFeed(section: ExploreSection, transform: (ExploreSectionFeedState) -> ExploreSectionFeedState) {
+        val next = transform(exploreFeeds[section] ?: ExploreSectionFeedState())
+        exploreFeeds = exploreFeeds + (section to next)
+        ExploreDataService.cachedFeedStates[section] = next
+    }
+
+    val loadExploreSectionPage: (
+        ExploreSection,
+        Boolean,
+        Boolean,
+        String,
+        Int,
+        String,
+        ExploreSortMode,
+        ExploreFormatFilter,
+        ExploreMovieFilter
+    ) -> Unit = remember(preferences.safeModeEnabled) {
+        { sec, append, force, seasonArg, yearArg, searchArg, sortArg, formatArg, movieArg ->
+            val current = exploreFeeds[sec] ?: ExploreSectionFeedState()
+            if (append && (current.isLoadingMore || !current.pageInfo.hasNextPage)) {
+                // Skip duplicate append requests
+            } else {
+                if (!append) sectionJobs[sec]?.cancel()
+                val job = scope.launch {
+                    val includeAdult = !preferences.safeModeEnabled
+                    val targetPage = if (append) maxOf(2, current.nextApiPage) else 1
+                    updateSectionFeed(sec) { cur ->
+                        if (append) cur.copy(isLoadingMore = true, errorMessage = null)
+                        else cur.copy(isLoading = cur.items.isEmpty() || force, errorMessage = null)
+                    }
+                    val res = when (sec) {
+                        ExploreSection.SEASONAL -> ExploreDataService.fetchSeasonalPage(
+                            season = seasonArg,
+                            year = yearArg,
+                            page = targetPage,
+                            search = searchArg,
+                            sortMode = sortArg,
+                            formatFilter = formatArg,
+                            includeAdult = includeAdult,
+                            forceRefresh = force
+                        )
+                        ExploreSection.UPCOMING -> ExploreDataService.fetchUpcomingPage(
+                            page = targetPage,
+                            search = searchArg,
+                            sortMode = sortArg,
+                            formatFilter = formatArg,
+                            includeAdult = includeAdult,
+                            forceRefresh = force
+                        )
+                        ExploreSection.SEQUELS -> ExploreDataService.fetchSequelsPage(
+                            startApiPage = targetPage,
+                            search = searchArg,
+                            sortMode = sortArg,
+                            includeAdult = includeAdult,
+                            forceRefresh = force
+                        )
+                        ExploreSection.MOVIES -> ExploreDataService.fetchMoviesPage(
+                            page = targetPage,
+                            movieFilter = movieArg,
+                            search = searchArg,
+                            sortMode = sortArg,
+                            includeAdult = includeAdult,
+                            forceRefresh = force
+                        )
+                        else -> return@launch
+                    }
+
+                    val existingItems = exploreFeeds[sec]?.items.orEmpty()
+                    val merged = if (append) {
+                        ExploreDataService.mergeUniqueEntries(existingItems, res.items)
+                    } else if (res.errorMessage != null && res.items.isEmpty()) {
+                        existingItems
+                    } else {
+                        res.items
+                    }
+
+                    updateSectionFeed(sec) { cur ->
+                        cur.copy(
+                            items = merged,
+                            pageInfo = if (res.errorMessage != null && res.items.isEmpty()) cur.pageInfo else res.pageInfo,
+                            nextApiPage = if (res.errorMessage != null && res.items.isEmpty()) cur.nextApiPage else res.nextApiPage,
+                            isLoading = false,
+                            isLoadingMore = false,
+                            errorMessage = res.errorMessage,
+                            signature = "$seasonArg|$yearArg|$searchArg|${sortArg.id}|${formatArg.id}|${movieArg.id}|$includeAdult"
+                        )
+                    }
+
+                    val updatedSnap = when (sec) {
+                        ExploreSection.SEASONAL -> exploreSnapshot.copy(
+                            seasonal = merged,
+                            seasonalKey = "${seasonArg}_$yearArg",
+                            lastUpdatedEpochMs = System.currentTimeMillis()
+                        )
+                        ExploreSection.UPCOMING -> exploreSnapshot.copy(upcoming = merged, lastUpdatedEpochMs = System.currentTimeMillis())
+                        ExploreSection.SEQUELS -> exploreSnapshot.copy(sequels = merged, lastUpdatedEpochMs = System.currentTimeMillis())
+                        ExploreSection.MOVIES -> exploreSnapshot.copy(movies = merged, lastUpdatedEpochMs = System.currentTimeMillis())
+                        else -> exploreSnapshot
+                    }
+                    exploreSnapshot = updatedSnap
+                    ExploreDataService.cachedSnapshot = updatedSnap
                 }
-                exploreLoading = false
+                if (!append) sectionJobs[sec] = job
             }
         }
     }
@@ -375,36 +488,48 @@ fun DiscoverScreen(
                             items
                         }
                         val seasonalDef = async {
-                            val items = ExploreDataService.fetchSeasonal(seasonArg, yearArg, includeAdult, forceRefresh = force)
-                            if (items.isNotEmpty()) {
-                                exploreSnapshot = exploreSnapshot.copy(seasonal = items, seasonalKey = "${seasonArg}_$yearArg", lastUpdatedEpochMs = System.currentTimeMillis())
+                            val res = ExploreDataService.fetchSeasonalPage(seasonArg, yearArg, page = 1, includeAdult = includeAdult, forceRefresh = force)
+                            if (res.items.isNotEmpty()) {
+                                updateSectionFeed(ExploreSection.SEASONAL) {
+                                    it.copy(items = res.items, pageInfo = res.pageInfo, nextApiPage = res.nextApiPage, isLoading = false, errorMessage = res.errorMessage)
+                                }
+                                exploreSnapshot = exploreSnapshot.copy(seasonal = res.items, seasonalKey = "${seasonArg}_$yearArg", lastUpdatedEpochMs = System.currentTimeMillis())
                                 ExploreDataService.cachedSnapshot = exploreSnapshot
                             }
-                            items
+                            res.items
                         }
                         val upcomingDef = async {
-                            val items = ExploreDataService.fetchUpcoming(includeAdult, forceRefresh = force)
-                            if (items.isNotEmpty()) {
-                                exploreSnapshot = exploreSnapshot.copy(upcoming = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                            val res = ExploreDataService.fetchUpcomingPage(page = 1, includeAdult = includeAdult, forceRefresh = force)
+                            if (res.items.isNotEmpty()) {
+                                updateSectionFeed(ExploreSection.UPCOMING) {
+                                    it.copy(items = res.items, pageInfo = res.pageInfo, nextApiPage = res.nextApiPage, isLoading = false, errorMessage = res.errorMessage)
+                                }
+                                exploreSnapshot = exploreSnapshot.copy(upcoming = res.items, lastUpdatedEpochMs = System.currentTimeMillis())
                                 ExploreDataService.cachedSnapshot = exploreSnapshot
                             }
-                            items
+                            res.items
                         }
                         val sequelsDef = async {
-                            val items = ExploreDataService.fetchSequels(includeAdult, forceRefresh = force)
-                            if (items.isNotEmpty()) {
-                                exploreSnapshot = exploreSnapshot.copy(sequels = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                            val res = ExploreDataService.fetchSequelsPage(startApiPage = 1, includeAdult = includeAdult, forceRefresh = force)
+                            if (res.items.isNotEmpty()) {
+                                updateSectionFeed(ExploreSection.SEQUELS) {
+                                    it.copy(items = res.items, pageInfo = res.pageInfo, nextApiPage = res.nextApiPage, isLoading = false, errorMessage = res.errorMessage)
+                                }
+                                exploreSnapshot = exploreSnapshot.copy(sequels = res.items, lastUpdatedEpochMs = System.currentTimeMillis())
                                 ExploreDataService.cachedSnapshot = exploreSnapshot
                             }
-                            items
+                            res.items
                         }
                         val moviesDef = async {
-                            val items = ExploreDataService.fetchMovies(includeAdult, forceRefresh = force)
-                            if (items.isNotEmpty()) {
-                                exploreSnapshot = exploreSnapshot.copy(movies = items, lastUpdatedEpochMs = System.currentTimeMillis())
+                            val res = ExploreDataService.fetchMoviesPage(page = 1, includeAdult = includeAdult, forceRefresh = force)
+                            if (res.items.isNotEmpty()) {
+                                updateSectionFeed(ExploreSection.MOVIES) {
+                                    it.copy(items = res.items, pageInfo = res.pageInfo, nextApiPage = res.nextApiPage, isLoading = false, errorMessage = res.errorMessage)
+                                }
+                                exploreSnapshot = exploreSnapshot.copy(movies = res.items, lastUpdatedEpochMs = System.currentTimeMillis())
                                 ExploreDataService.cachedSnapshot = exploreSnapshot
                             }
-                            items
+                            res.items
                         }
                         val news = newsDef.await()
                         val seasonal = seasonalDef.await()
@@ -433,10 +558,27 @@ fun DiscoverScreen(
     }
 
     LaunchedEffect(activeExploreSection) {
-        if (activeExploreSection != ExploreSection.CATALOG && !exploreLoading) {
-            val isStale = exploreSnapshot.lastUpdatedEpochMs == 0L ||
-                System.currentTimeMillis() - exploreSnapshot.lastUpdatedEpochMs >= 15 * 60 * 1000L
-            if (isStale) loadExploreData(false, exploreSeason, exploreYear)
+        if (activeExploreSection != ExploreSection.CATALOG) {
+            if (activeExploreSection in listOf(ExploreSection.SEASONAL, ExploreSection.UPCOMING, ExploreSection.SEQUELS, ExploreSection.MOVIES)) {
+                val curFeed = exploreFeeds[activeExploreSection]
+                if (curFeed == null || curFeed.items.isEmpty()) {
+                    loadExploreSectionPage(
+                        activeExploreSection,
+                        false,
+                        false,
+                        exploreSeason,
+                        exploreYear,
+                        exploreSearchQuery,
+                        exploreSortMode,
+                        exploreFormatFilter,
+                        exploreMovieFilter
+                    )
+                }
+            } else if (!exploreLoading) {
+                val isStale = exploreSnapshot.lastUpdatedEpochMs == 0L ||
+                    System.currentTimeMillis() - exploreSnapshot.lastUpdatedEpochMs >= 15 * 60 * 1000L
+                if (isStale) loadExploreData(false, exploreSeason, exploreYear)
+            }
         }
     }
 
@@ -445,15 +587,33 @@ fun DiscoverScreen(
         else activeExploreSection = ExploreSection.CATALOG
     }
 
-    val exploreCounts = remember(results.size, exploreSnapshot) {
+    val exploreCounts = remember(results.size, exploreSnapshot, exploreFeeds) {
         mapOf(
             ExploreSection.CATALOG to results.size,
             ExploreSection.NEWS to exploreSnapshot.news.size,
-            ExploreSection.SEASONAL to exploreSnapshot.seasonal.size,
-            ExploreSection.UPCOMING to exploreSnapshot.upcoming.size,
-            ExploreSection.SEQUELS to exploreSnapshot.sequels.size,
-            ExploreSection.MOVIES to exploreSnapshot.movies.size,
+            ExploreSection.SEASONAL to maxOf(
+                exploreFeeds[ExploreSection.SEASONAL]?.items?.size ?: 0,
+                exploreFeeds[ExploreSection.SEASONAL]?.pageInfo?.total ?: 0
+            ),
+            ExploreSection.UPCOMING to maxOf(
+                exploreFeeds[ExploreSection.UPCOMING]?.items?.size ?: 0,
+                exploreFeeds[ExploreSection.UPCOMING]?.pageInfo?.total ?: 0
+            ),
+            ExploreSection.SEQUELS to (exploreFeeds[ExploreSection.SEQUELS]?.items?.size ?: exploreSnapshot.sequels.size),
+            ExploreSection.MOVIES to maxOf(
+                exploreFeeds[ExploreSection.MOVIES]?.items?.size ?: 0,
+                exploreFeeds[ExploreSection.MOVIES]?.pageInfo?.total ?: 0
+            ),
             ExploreSection.DUB_EXPLORER to exploreSnapshot.dubs.size
+        )
+    }
+
+    val exploreHasMoreMap = remember(exploreFeeds) {
+        mapOf(
+            ExploreSection.SEASONAL to (exploreFeeds[ExploreSection.SEASONAL]?.pageInfo?.hasNextPage == true),
+            ExploreSection.UPCOMING to (exploreFeeds[ExploreSection.UPCOMING]?.pageInfo?.hasNextPage == true),
+            ExploreSection.SEQUELS to (exploreFeeds[ExploreSection.SEQUELS]?.pageInfo?.hasNextPage == true),
+            ExploreSection.MOVIES to (exploreFeeds[ExploreSection.MOVIES]?.pageInfo?.hasNextPage == true)
         )
     }
 
@@ -558,20 +718,39 @@ fun DiscoverScreen(
                         }
                     )
 
+                    val activeFeedLoading = exploreLoading || (exploreFeeds[activeExploreSection]?.isLoading == true)
                     ExploreMenuTriggerBar(
                         activeSection = activeExploreSection,
                         counts = exploreCounts,
+                        hasMoreMap = exploreHasMoreMap,
                         isExpanded = showExploreMenu,
                         lastUpdatedEpochMs = exploreSnapshot.lastUpdatedEpochMs,
-                        isLoading = exploreLoading,
+                        isLoading = activeFeedLoading,
                         onToggleMenu = { showExploreMenu = !showExploreMenu },
-                        onRefresh = { loadExploreData(true, exploreSeason, exploreYear) }
+                        onRefresh = {
+                            if (activeExploreSection in listOf(ExploreSection.SEASONAL, ExploreSection.UPCOMING, ExploreSection.SEQUELS, ExploreSection.MOVIES)) {
+                                loadExploreSectionPage(
+                                    activeExploreSection,
+                                    false,
+                                    true,
+                                    exploreSeason,
+                                    exploreYear,
+                                    exploreSearchQuery,
+                                    exploreSortMode,
+                                    exploreFormatFilter,
+                                    exploreMovieFilter
+                                )
+                            } else {
+                                loadExploreData(true, exploreSeason, exploreYear)
+                            }
+                        }
                     )
 
                     AnimatedVisibility(visible = showExploreMenu) {
                         ExploreNavMenuPanel(
                             activeSection = activeExploreSection,
                             counts = exploreCounts,
+                            hasMoreMap = exploreHasMoreMap,
                             onSelectSection = { section ->
                                 activeExploreSection = section
                                 showExploreMenu = false
@@ -701,6 +880,19 @@ fun DiscoverScreen(
                 }
 
                 if (activeExploreSection != ExploreSection.CATALOG) {
+                    val triggerReloadSection: (ExploreSection, String, Int, String, ExploreSortMode, ExploreFormatFilter, ExploreMovieFilter) -> Unit =
+                        { sec, sArg, yArg, qArg, sortArg, fmtArg, movArg ->
+                            loadExploreSectionPage(sec, false, false, sArg, yArg, qArg, sortArg, fmtArg, movArg)
+                        }
+                    val onSearchChangedDebounced: (ExploreSection, String) -> Unit = { sec, q ->
+                        exploreSearchQuery = q
+                        searchDebounceJob?.cancel()
+                        searchDebounceJob = scope.launch {
+                            delay(360L)
+                            triggerReloadSection(sec, exploreSeason, exploreYear, q, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                        }
+                    }
+
                     when (activeExploreSection) {
                         ExploreSection.NEWS -> ExploreNewsView(
                             articles = exploreSnapshot.news,
@@ -713,58 +905,117 @@ fun DiscoverScreen(
                         ExploreSection.SEASONAL -> ExploreSeasonalView(
                             selectedSeason = exploreSeason,
                             selectedYear = exploreYear,
-                            entries = exploreSnapshot.seasonal,
+                            searchQuery = exploreSearchQuery,
+                            sortMode = exploreSortMode,
+                            formatFilter = exploreFormatFilter,
+                            feedState = exploreFeeds[ExploreSection.SEASONAL] ?: ExploreSectionFeedState(),
                             bookmarkedAnimeIds = bookmarkedAnimeIds,
                             followedAlertIds = followedAlertIds,
-                            isLoading = exploreLoading,
                             onChangeSeasonYear = { s, y ->
                                 exploreSeason = s
                                 exploreYear = y
-                                loadSeasonalOnly(s, y)
+                                triggerReloadSection(ExploreSection.SEASONAL, s, y, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            },
+                            onSearchChange = { q -> onSearchChangedDebounced(ExploreSection.SEASONAL, q) },
+                            onSortChange = { sort ->
+                                exploreSortMode = sort
+                                triggerReloadSection(ExploreSection.SEASONAL, exploreSeason, exploreYear, exploreSearchQuery, sort, exploreFormatFilter, exploreMovieFilter)
+                            },
+                            onFormatChange = { fmt ->
+                                exploreFormatFilter = fmt
+                                triggerReloadSection(ExploreSection.SEASONAL, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, fmt, exploreMovieFilter)
+                            },
+                            onLoadMore = {
+                                loadExploreSectionPage(ExploreSection.SEASONAL, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
                             },
                             onOpenDetail = { selectedExploreEntry = it },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
-                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                            onRetry = {
+                                loadExploreSectionPage(ExploreSection.SEASONAL, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            }
                         )
                         ExploreSection.UPCOMING -> ExploreAnimeListView(
                             title = "Upcoming Anime",
-                            subtitleTag = "ANNOUNCED • ANILIST",
-                            entries = exploreSnapshot.upcoming,
+                            subtitleTag = "NOT YET RELEASED • ANILIST",
+                            feedState = exploreFeeds[ExploreSection.UPCOMING] ?: ExploreSectionFeedState(),
+                            searchQuery = exploreSearchQuery,
+                            sortMode = exploreSortMode,
+                            formatFilter = exploreFormatFilter,
                             bookmarkedAnimeIds = bookmarkedAnimeIds,
                             followedAlertIds = followedAlertIds,
-                            isLoading = exploreLoading,
-                            emptyDescription = "No upcoming releases returned right now.",
+                            emptyDescription = "No genuinely upcoming releases matched right now.",
+                            onSearchChange = { q -> onSearchChangedDebounced(ExploreSection.UPCOMING, q) },
+                            onSortChange = { sort ->
+                                exploreSortMode = sort
+                                triggerReloadSection(ExploreSection.UPCOMING, exploreSeason, exploreYear, exploreSearchQuery, sort, exploreFormatFilter, exploreMovieFilter)
+                            },
+                            onFormatChange = { fmt ->
+                                exploreFormatFilter = fmt
+                                triggerReloadSection(ExploreSection.UPCOMING, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, fmt, exploreMovieFilter)
+                            },
+                            onLoadMore = {
+                                loadExploreSectionPage(ExploreSection.UPCOMING, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            },
                             onOpenDetail = { selectedExploreEntry = it },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
-                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                            onRetry = {
+                                loadExploreSectionPage(ExploreSection.UPCOMING, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            }
                         )
                         ExploreSection.SEQUELS -> ExploreAnimeListView(
                             title = "Confirmed Sequels",
                             subtitleTag = "VERIFIED PREQUEL EDGE",
-                            entries = exploreSnapshot.sequels,
+                            feedState = exploreFeeds[ExploreSection.SEQUELS] ?: ExploreSectionFeedState(),
+                            searchQuery = exploreSearchQuery,
+                            sortMode = exploreSortMode,
                             bookmarkedAnimeIds = bookmarkedAnimeIds,
                             followedAlertIds = followedAlertIds,
-                            isLoading = exploreLoading,
                             emptyDescription = "Only anime with verified AniList prequel relations appear here.",
+                            onSearchChange = { q -> onSearchChangedDebounced(ExploreSection.SEQUELS, q) },
+                            onSortChange = { sort ->
+                                exploreSortMode = sort
+                                triggerReloadSection(ExploreSection.SEQUELS, exploreSeason, exploreYear, exploreSearchQuery, sort, exploreFormatFilter, exploreMovieFilter)
+                            },
+                            onLoadMore = {
+                                loadExploreSectionPage(ExploreSection.SEQUELS, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            },
                             onOpenDetail = { selectedExploreEntry = it },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
-                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                            onRetry = {
+                                loadExploreSectionPage(ExploreSection.SEQUELS, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            }
                         )
                         ExploreSection.MOVIES -> ExploreAnimeListView(
                             title = "Anime Movies",
                             subtitleTag = "THEATRICAL & STREAMING",
-                            entries = exploreSnapshot.movies,
+                            feedState = exploreFeeds[ExploreSection.MOVIES] ?: ExploreSectionFeedState(),
+                            searchQuery = exploreSearchQuery,
+                            sortMode = exploreSortMode,
+                            movieFilter = exploreMovieFilter,
                             bookmarkedAnimeIds = bookmarkedAnimeIds,
                             followedAlertIds = followedAlertIds,
-                            isLoading = exploreLoading,
-                            emptyDescription = "No upcoming or releasing anime movies returned right now.",
+                            emptyDescription = "No anime movies matched this filter right now.",
+                            onSearchChange = { q -> onSearchChangedDebounced(ExploreSection.MOVIES, q) },
+                            onSortChange = { sort ->
+                                exploreSortMode = sort
+                                triggerReloadSection(ExploreSection.MOVIES, exploreSeason, exploreYear, exploreSearchQuery, sort, exploreFormatFilter, exploreMovieFilter)
+                            },
+                            onMovieFilterChange = { mf ->
+                                exploreMovieFilter = mf
+                                triggerReloadSection(ExploreSection.MOVIES, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, mf)
+                            },
+                            onLoadMore = {
+                                loadExploreSectionPage(ExploreSection.MOVIES, true, false, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            },
                             onOpenDetail = { selectedExploreEntry = it },
                             onToggleBookmark = { id -> bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, id) },
                             onToggleFollowAlert = { id -> followedAlertIds = ExploreDataService.toggleFollowedAlert(context, id) },
-                            onRetry = { loadExploreData(true, exploreSeason, exploreYear) }
+                            onRetry = {
+                                loadExploreSectionPage(ExploreSection.MOVIES, false, true, exploreSeason, exploreYear, exploreSearchQuery, exploreSortMode, exploreFormatFilter, exploreMovieFilter)
+                            }
                         )
                         ExploreSection.DUB_EXPLORER -> ExploreDubExplorerView(
                             dubs = exploreSnapshot.dubs,
@@ -940,10 +1191,22 @@ fun DiscoverScreen(
     selectedExploreEntry?.let { entry ->
         ExploreAnimeDetailSheet(
             entry = entry,
+            communityReviews = communityReviews,
             isBookmarked = bookmarkedAnimeIds.contains(entry.id),
             isFollowingAlerts = followedAlertIds.contains(entry.id),
             onToggleBookmark = { bookmarkedAnimeIds = ExploreDataService.toggleBookmarkedAnime(context, entry.id) },
             onToggleFollowAlert = { followedAlertIds = ExploreDataService.toggleFollowedAlert(context, entry.id) },
+            onSelectRelatedAnime = { relId ->
+                scope.launch {
+                    val fetched = ExploreDataService.fetchAnimeById(relId)
+                    if (fetched != null) {
+                        selectedExploreEntry = fetched
+                    } else {
+                        selectedExploreEntry = null
+                        onSelectAnime(relId)
+                    }
+                }
+            },
             onOpenFullProfile = { id ->
                 selectedExploreEntry = null
                 onSelectAnime(id)

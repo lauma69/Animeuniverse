@@ -967,7 +967,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private fun startAutoCloudSyncLoop() {
         viewModelScope.launch {
             while (isActive) {
-                delay(180_000L)
+                delay(480_000L)
                 if (AppVisibilityTracker.isAppVisible) {
                     triggerSilentCloudSync()
                 }
@@ -1018,14 +1018,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             }
             val nowAfterWatchlist = System.currentTimeMillis()
             if (_userProfile.value?.memberStatus == MemberStatus.ACTIVE &&
-                nowAfterWatchlist - lastCommunityBackgroundSyncAtMs >= 300_000L
+                nowAfterWatchlist - lastCommunityBackgroundSyncAtMs >= 600_000L
             ) {
                 lastCommunityBackgroundSyncAtMs = nowAfterWatchlist
                 val skipCommunityDownload =
                     _communityReviews.value.isNotEmpty() &&
                     supabaseDb.isCommunityFeedUnchanged(activeSession)
                 if (!skipCommunityDownload) {
-                    val membersRes = supabaseDb.fetchCommunityMembers(activeSession)
+                    val membersRes = supabaseDb.fetchCommunityMembers(activeSession, forceRefresh = false)
                     membersRes.onSuccess { members ->
                         if (_authSession.value?.userId != capturedUserId) return@onSuccess
                         _communityMembers.value = members
@@ -1040,7 +1040,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             }
             ensureNotificationRealtimeConnected(activeSession)
             if (notificationRealtimeSocket == null ||
-                System.currentTimeMillis() - lastUnreadReconcileAtMs >= 90_000L
+                System.currentTimeMillis() - lastUnreadReconcileAtMs >= 300_000L
             ) {
                 reconcileUnreadNotificationCount(activeSession)
             }
@@ -1056,7 +1056,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         val current = _authSession.value
         if (current != null && AppConfig.isSupabaseConfigured) {
             ensureNotificationRealtimeConnected(current)
-            if (notificationRealtimeSocket == null || nowMs - lastUnreadReconcileAtMs >= 30_000L) {
+            if (notificationRealtimeSocket == null || nowMs - lastUnreadReconcileAtMs >= 180_000L) {
                 reconcileUnreadNotificationCount(current)
             }
             syncPushDeviceRegistration(current)
@@ -3534,7 +3534,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             refreshUnseenDiscussionAnime()
             val (capacityRes, membersRes) = coroutineScope {
                 val capacityDeferred = async { supabaseDb.fetchCommunityCapacity(session) }
-                val membersDeferred = async { supabaseDb.fetchCommunityMembers(session) }
+                val membersDeferred = async { supabaseDb.fetchCommunityMembers(session, forceRefresh = true) }
                 capacityDeferred.await() to membersDeferred.await()
             }
             capacityRes.onSuccess { _communityCapacity.value = it }
@@ -4310,12 +4310,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         if (notificationPollJob?.isActive == true) return
         notificationPollJob = viewModelScope.launch {
             while (isActive) {
-                delay(60_000L)
+                delay(90_000L)
                 val session = _authSession.value
                 if (session != null && AppConfig.isSupabaseConfigured && AppVisibilityTracker.isAppVisible) {
                     ensureNotificationRealtimeConnected(session)
                     val elapsed = System.currentTimeMillis() - lastUnreadReconcileAtMs
-                    if (notificationRealtimeSocket == null || elapsed >= 120_000L) {
+                    if (notificationRealtimeSocket == null || elapsed >= 600_000L) {
                         reconcileUnreadNotificationCount(session)
                     }
                 }

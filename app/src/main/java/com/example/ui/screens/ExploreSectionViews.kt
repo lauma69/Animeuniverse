@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,9 +23,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,6 +39,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Layers
@@ -41,8 +47,10 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsNone
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SearchOff
+import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,45 +58,63 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.model.CommunityReview
 import com.example.model.DubLanguage
 import com.example.model.DubReleaseStatus
 import com.example.model.ExploreAnimeEntry
 import com.example.model.ExploreDubEntry
+import com.example.model.ExploreFormatFilter
+import com.example.model.ExploreMovieFilter
 import com.example.model.ExploreNewsArticle
 import com.example.model.ExploreSection
+import com.example.model.ExploreSectionFeedState
 import com.example.model.ExploreSortMode
 import com.example.service.ExploreDataService
-import com.example.ui.widgets.AppEmptyState
-import com.example.ui.widgets.AppSearchField
-import com.example.ui.theme.AppRadius
+import com.example.ui.components.YouTubeLazyTrailerPlayer
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.AppTheme
 import com.example.ui.theme.CormorantSerifFamily
 import com.example.ui.theme.MicroUpperLabel
+import com.example.ui.widgets.AppEmptyState
+import com.example.ui.widgets.AppSearchField
+import com.example.ui.widgets.AppSecondaryButton
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -107,6 +133,7 @@ private fun exploreSectionIcon(section: ExploreSection): ImageVector = when (sec
 fun ExploreMenuTriggerBar(
     activeSection: ExploreSection,
     counts: Map<ExploreSection, Int>,
+    hasMoreMap: Map<ExploreSection, Boolean> = emptyMap(),
     isExpanded: Boolean,
     lastUpdatedEpochMs: Long,
     isLoading: Boolean,
@@ -116,6 +143,7 @@ fun ExploreMenuTriggerBar(
 ) {
     val colors = AppTheme.colors
     val activeBadge = counts[activeSection] ?: 0
+    val activeHasMore = hasMoreMap[activeSection] == true
     val updatedText = remember(lastUpdatedEpochMs) {
         if (lastUpdatedEpochMs <= 0L) null
         else SimpleDateFormat("h:mm a", Locale.US).format(Date(lastUpdatedEpochMs))
@@ -127,13 +155,17 @@ fun ExploreMenuTriggerBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = colors.backgroundSecondary.copy(alpha = 0.94f),
-            border = BorderStroke(1.dp, if (isExpanded) colors.accentPrimary.copy(alpha = 0.6f) else colors.borderSubtle),
+            shape = RoundedCornerShape(18.dp),
+            color = colors.backgroundSecondary.copy(alpha = if (colors.isDark) 0.90f else 0.96f),
+            border = BorderStroke(
+                1.dp,
+                if (isExpanded) colors.accentPrimary.copy(alpha = 0.65f) else colors.borderSubtle
+            ),
+            shadowElevation = if (isExpanded) 6.dp else 2.dp,
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(16.dp))
+                .heightIn(min = 50.dp)
+                .clip(RoundedCornerShape(18.dp))
                 .clickable(onClick = onToggleMenu)
                 .testTag("explore_menu_trigger")
         ) {
@@ -142,16 +174,25 @@ fun ExploreMenuTriggerBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = exploreSectionIcon(activeSection),
-                    contentDescription = activeSection.label,
-                    tint = colors.accentPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.accentPrimary.copy(alpha = if (colors.isDark) 0.16f else 0.13f),
+                    border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.35f)),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = exploreSectionIcon(activeSection),
+                            contentDescription = activeSection.label,
+                            tint = colors.accentPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = activeSection.label,
-                        fontSize = 14.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.accentPrimary,
                         maxLines = 1,
@@ -167,7 +208,7 @@ fun ExploreMenuTriggerBar(
                     }
                 }
                 if (activeBadge > 0) {
-                    ExploreCountBadge(count = activeBadge, isActive = true)
+                    ExploreCountBadge(count = activeBadge, isActive = true, hasMore = activeHasMore)
                 }
                 Icon(
                     imageVector = Icons.Filled.KeyboardArrowDown,
@@ -180,8 +221,8 @@ fun ExploreMenuTriggerBar(
 
         if (activeSection != ExploreSection.CATALOG) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = colors.backgroundSecondary.copy(alpha = 0.94f),
+                shape = RoundedCornerShape(16.dp),
+                color = colors.backgroundSecondary.copy(alpha = if (colors.isDark) 0.90f else 0.96f),
                 border = BorderStroke(1.dp, colors.borderSubtle),
                 modifier = Modifier
                     .size(48.dp)
@@ -212,15 +253,16 @@ fun ExploreMenuTriggerBar(
 fun ExploreNavMenuPanel(
     activeSection: ExploreSection,
     counts: Map<ExploreSection, Int>,
+    hasMoreMap: Map<ExploreSection, Boolean> = emptyMap(),
     onSelectSection: (ExploreSection) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = AppTheme.colors
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = colors.backgroundSecondary,
-        border = BorderStroke(1.dp, colors.borderSubtle),
-        shadowElevation = 10.dp,
+        color = colors.backgroundSecondary.copy(alpha = if (colors.isDark) 0.96f else 0.99f),
+        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.25f)),
+        shadowElevation = 12.dp,
         modifier = modifier
             .fillMaxWidth()
             .testTag("explore_nav_menu_panel")
@@ -234,6 +276,7 @@ fun ExploreNavMenuPanel(
             ExploreSection.entries.forEach { section ->
                 val isSelected = section == activeSection
                 val badgeCount = counts[section] ?: 0
+                val hasMore = hasMoreMap[section] == true
                 val rowBg = if (isSelected) {
                     colors.accentPrimary.copy(alpha = if (colors.isDark) 0.16f else 0.14f)
                 } else {
@@ -266,7 +309,7 @@ fun ExploreNavMenuPanel(
                         color = contentColor,
                         modifier = Modifier.weight(1f)
                     )
-                    ExploreCountBadge(count = badgeCount, isActive = isSelected)
+                    ExploreCountBadge(count = badgeCount, isActive = isSelected, hasMore = hasMore)
                 }
             }
         }
@@ -274,7 +317,7 @@ fun ExploreNavMenuPanel(
 }
 
 @Composable
-private fun ExploreCountBadge(count: Int, isActive: Boolean) {
+private fun ExploreCountBadge(count: Int, isActive: Boolean, hasMore: Boolean = false) {
     val colors = AppTheme.colors
     val bg = if (isActive) {
         colors.accentPrimary.copy(alpha = if (colors.isDark) 0.24f else 0.20f)
@@ -282,6 +325,7 @@ private fun ExploreCountBadge(count: Int, isActive: Boolean) {
         colors.elevatedSurface
     }
     val fg = if (isActive) colors.accentPrimary else colors.textSecondary
+    val label = if (hasMore && count >= 50) "$count+" else count.toString()
     Box(
         modifier = Modifier
             .heightIn(min = 24.dp)
@@ -291,7 +335,7 @@ private fun ExploreCountBadge(count: Int, isActive: Boolean) {
         contentAlignment = Alignment.Center
     ) {
         Text(
-            text = count.toString(),
+            text = label,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
             color = fg
@@ -367,6 +411,19 @@ private fun dubStatusColor(status: DubReleaseStatus): Color {
         DubReleaseStatus.DATE_TBA -> colors.textMuted
         DubReleaseStatus.RUMOURED -> colors.warning
         DubReleaseStatus.ALL -> colors.accentPrimary
+    }
+}
+
+@Composable
+private fun animeStatusLabelAndTone(status: String): Pair<String, Color> {
+    val colors = AppTheme.colors
+    return when (status.uppercase(Locale.US)) {
+        "RELEASING" -> "Airing" to colors.success
+        "FINISHED" -> "Released" to colors.accentSecondary
+        "NOT_YET_RELEASED" -> "Upcoming" to colors.accentPrimary
+        "HIATUS" -> "Hiatus" to colors.warning
+        "CANCELLED" -> "Cancelled" to colors.error
+        else -> status.replace('_', ' ') to colors.textMuted
     }
 }
 
@@ -569,24 +626,35 @@ fun ExploreNewsView(
 fun ExploreSeasonalView(
     selectedSeason: String,
     selectedYear: Int,
-    entries: List<ExploreAnimeEntry>,
+    searchQuery: String,
+    sortMode: ExploreSortMode,
+    formatFilter: ExploreFormatFilter,
+    feedState: ExploreSectionFeedState,
     bookmarkedAnimeIds: Set<Int>,
     followedAlertIds: Set<Int>,
-    isLoading: Boolean,
     onChangeSeasonYear: (String, Int) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onSortChange: (ExploreSortMode) -> Unit,
+    onFormatChange: (ExploreFormatFilter) -> Unit,
+    onLoadMore: () -> Unit,
     onOpenDetail: (ExploreAnimeEntry) -> Unit,
     onToggleBookmark: (Int) -> Unit,
     onToggleFollowAlert: (Int) -> Unit,
     onRetry: () -> Unit
 ) {
     val seasons = listOf("WINTER" to "Winter", "SPRING" to "Spring", "SUMMER" to "Summer", "FALL" to "Fall")
-    val years = listOf(2025, 2026, 2027)
-    var search by remember { mutableStateOf("") }
-    var sortMode by remember { mutableStateOf(ExploreSortMode.RELEASE_DATE) }
-
-    val filtered = remember(entries, search, sortMode) {
-        val base = entries.filter { search.isBlank() || it.title.contains(search, true) }
-        sortExploreEntries(base, sortMode)
+    val years = listOf(2024, 2025, 2026, 2027)
+    val formatOptions = listOf(
+        ExploreFormatFilter.ALL,
+        ExploreFormatFilter.TV,
+        ExploreFormatFilter.ONA,
+        ExploreFormatFilter.MOVIE,
+        ExploreFormatFilter.OVA
+    )
+    val totalLabel = if (feedState.pageInfo.total > feedState.items.size) {
+        "${feedState.items.size} OF ${feedState.pageInfo.total} • ANILIST"
+    } else {
+        "${feedState.items.size} TITLES • ANILIST"
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -595,9 +663,9 @@ fun ExploreSeasonalView(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             AppSearchField(
-                value = search,
-                onValueChange = { search = it },
-                placeholder = "Search seasonal schedule...",
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = "Search seasonal schedule across AniList...",
                 modifier = Modifier.testTag("explore_seasonal_search")
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -618,18 +686,28 @@ fun ExploreSeasonalView(
                     )
                 }
             }
-            ExploreSortRow(sortMode = sortMode, onSelect = { sortMode = it })
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(formatOptions) { fmt ->
+                    ExploreFilterPill(
+                        label = fmt.label,
+                        selected = formatFilter == fmt,
+                        onClick = { onFormatChange(fmt) },
+                        testTagName = "explore_format_${fmt.id}"
+                    )
+                }
+            }
+            ExploreSortRow(sortMode = sortMode, onSelect = onSortChange)
         }
 
         ExploreAnimeFeed(
             title = "${selectedSeason.lowercase(Locale.US).replaceFirstChar { it.uppercase() }} $selectedYear Schedule",
-            meta = "${filtered.size} TITLES • ANILIST",
-            entries = filtered,
-            isLoading = isLoading && entries.isEmpty(),
+            meta = totalLabel,
+            feedState = feedState,
             emptyTitle = "No seasonal entries found",
-            emptyDescription = "No anime titles were returned for this season and year yet.",
+            emptyDescription = feedState.errorMessage ?: "No anime titles matched this season, year, or filter.",
             bookmarkedAnimeIds = bookmarkedAnimeIds,
             followedAlertIds = followedAlertIds,
+            onLoadMore = onLoadMore,
             onOpenDetail = onOpenDetail,
             onToggleBookmark = onToggleBookmark,
             onToggleFollowAlert = onToggleFollowAlert,
@@ -642,22 +720,30 @@ fun ExploreSeasonalView(
 fun ExploreAnimeListView(
     title: String,
     subtitleTag: String,
-    entries: List<ExploreAnimeEntry>,
+    feedState: ExploreSectionFeedState,
+    searchQuery: String,
+    sortMode: ExploreSortMode,
+    formatFilter: ExploreFormatFilter? = null,
+    movieFilter: ExploreMovieFilter? = null,
     bookmarkedAnimeIds: Set<Int>,
     followedAlertIds: Set<Int>,
-    isLoading: Boolean,
     emptyDescription: String,
+    onSearchChange: (String) -> Unit,
+    onSortChange: (ExploreSortMode) -> Unit,
+    onFormatChange: ((ExploreFormatFilter) -> Unit)? = null,
+    onMovieFilterChange: ((ExploreMovieFilter) -> Unit)? = null,
+    onLoadMore: () -> Unit,
     onOpenDetail: (ExploreAnimeEntry) -> Unit,
     onToggleBookmark: (Int) -> Unit,
     onToggleFollowAlert: (Int) -> Unit,
     onRetry: () -> Unit
 ) {
-    var search by remember { mutableStateOf("") }
-    var sortMode by remember { mutableStateOf(ExploreSortMode.RELEASE_DATE) }
-
-    val filtered = remember(entries, search, sortMode) {
-        val base = entries.filter { search.isBlank() || it.title.contains(search, true) }
-        sortExploreEntries(base, sortMode)
+    val totalLabel = if (feedState.pageInfo.total > feedState.items.size && subtitleTag != "VERIFIED PREQUEL EDGE") {
+        "${feedState.items.size} OF ${feedState.pageInfo.total} • $subtitleTag"
+    } else if (feedState.pageInfo.hasNextPage) {
+        "${feedState.items.size}+ • $subtitleTag"
+    } else {
+        "${feedState.items.size} $subtitleTag"
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -666,23 +752,54 @@ fun ExploreAnimeListView(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             AppSearchField(
-                value = search,
-                onValueChange = { search = it },
-                placeholder = "Search ${title.lowercase(Locale.US)}...",
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = "Search ${title.lowercase(Locale.US)} across AniList...",
                 modifier = Modifier.testTag("explore_list_search")
             )
-            ExploreSortRow(sortMode = sortMode, onSelect = { sortMode = it })
+            if (movieFilter != null && onMovieFilterChange != null) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(ExploreMovieFilter.entries) { mf ->
+                        ExploreFilterPill(
+                            label = mf.label,
+                            selected = movieFilter == mf,
+                            onClick = { onMovieFilterChange(mf) },
+                            testTagName = "explore_movie_${mf.id}"
+                        )
+                    }
+                }
+            }
+            if (formatFilter != null && onFormatChange != null) {
+                val opts = listOf(
+                    ExploreFormatFilter.ALL,
+                    ExploreFormatFilter.TV,
+                    ExploreFormatFilter.ONA,
+                    ExploreFormatFilter.MOVIE,
+                    ExploreFormatFilter.OVA
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(opts) { fmt ->
+                        ExploreFilterPill(
+                            label = fmt.label,
+                            selected = formatFilter == fmt,
+                            onClick = { onFormatChange(fmt) },
+                            testTagName = "explore_format_${fmt.id}"
+                        )
+                    }
+                }
+            }
+            ExploreSortRow(sortMode = sortMode, onSelect = onSortChange)
         }
 
         ExploreAnimeFeed(
             title = title,
-            meta = "${filtered.size} $subtitleTag",
-            entries = filtered,
-            isLoading = isLoading && entries.isEmpty(),
-            emptyTitle = "Nothing listed yet",
-            emptyDescription = emptyDescription,
+            meta = totalLabel,
+            feedState = feedState,
+            emptyTitle = if (feedState.errorMessage != null) "Feed unavailable" else "Nothing listed yet",
+            emptyDescription = feedState.errorMessage ?: emptyDescription,
             bookmarkedAnimeIds = bookmarkedAnimeIds,
             followedAlertIds = followedAlertIds,
+            onLoadMore = onLoadMore,
             onOpenDetail = onOpenDetail,
             onToggleBookmark = onToggleBookmark,
             onToggleFollowAlert = onToggleFollowAlert,
@@ -708,32 +825,49 @@ private fun ExploreSortRow(
     }
 }
 
-private fun sortExploreEntries(entries: List<ExploreAnimeEntry>, mode: ExploreSortMode): List<ExploreAnimeEntry> {
-    return when (mode) {
-        ExploreSortMode.RELEASE_DATE -> entries.sortedBy { it.releaseSortKey }
-        ExploreSortMode.POPULARITY -> entries.sortedByDescending { it.popularity }
-        ExploreSortMode.LATEST_ANNOUNCEMENT -> entries.sortedByDescending { it.id }
-    }
-}
-
 @Composable
 private fun ExploreAnimeFeed(
     title: String,
     meta: String,
-    entries: List<ExploreAnimeEntry>,
-    isLoading: Boolean,
+    feedState: ExploreSectionFeedState,
     emptyTitle: String,
     emptyDescription: String,
     bookmarkedAnimeIds: Set<Int>,
     followedAlertIds: Set<Int>,
+    onLoadMore: () -> Unit,
     onOpenDetail: (ExploreAnimeEntry) -> Unit,
     onToggleBookmark: (Int) -> Unit,
     onToggleFollowAlert: (Int) -> Unit,
     onRetry: () -> Unit
 ) {
     val colors = AppTheme.colors
-    if (isLoading) {
-        ExploreLoadingState("Loading verified anime schedule...")
+    val entries = feedState.items
+    val listState = rememberLazyListState()
+
+    // Automatic infinite scroll trigger when scrolling within 5 items of the bottom
+    LaunchedEffect(listState, entries.size, feedState.pageInfo.hasNextPage, feedState.isLoadingMore, feedState.isLoading) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible to info.totalItemsCount
+        }
+            .distinctUntilChanged()
+            .collect { (lastVisible, total) ->
+                if (
+                    entries.isNotEmpty() &&
+                    feedState.pageInfo.hasNextPage &&
+                    !feedState.isLoadingMore &&
+                    !feedState.isLoading &&
+                    total > 0 &&
+                    lastVisible >= total - 5
+                ) {
+                    onLoadMore()
+                }
+            }
+    }
+
+    if (feedState.isLoading && entries.isEmpty()) {
+        ExploreLoadingState("Loading complete catalogue from AniList...")
     } else if (entries.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(AppSpacing.xl), contentAlignment = Alignment.Center) {
             AppEmptyState(
@@ -746,6 +880,7 @@ private fun ExploreAnimeFeed(
         }
     } else {
         LazyColumn(
+            state = listState,
             contentPadding = PaddingValues(start = AppSpacing.md, end = AppSpacing.md, top = 8.dp, bottom = 112.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize()
@@ -756,6 +891,7 @@ private fun ExploreAnimeFeed(
             items(entries, key = { it.id }) { entry ->
                 val isBookmarked = bookmarkedAnimeIds.contains(entry.id)
                 val isFollowing = followedAlertIds.contains(entry.id)
+                val (_, statusTone) = animeStatusLabelAndTone(entry.status)
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = colors.cardBackground,
@@ -764,22 +900,62 @@ private fun ExploreAnimeFeed(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
                         .clickable { onOpenDetail(entry) }
+                        .testTag("explore_anime_card_${entry.id}")
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalAlignment = Alignment.Top
                     ) {
-                        AsyncImage(
-                            model = entry.coverImage,
-                            contentDescription = entry.title,
-                            contentScale = ContentScale.Crop,
+                        Box(
                             modifier = Modifier
-                                .width(82.dp)
+                                .width(86.dp)
                                 .aspectRatio(0.70f)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(colors.elevatedSurface)
-                        )
+                        ) {
+                            AsyncImage(
+                                model = entry.coverImage,
+                                contentDescription = entry.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            entry.averageScore?.let { score ->
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(5.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.Black.copy(alpha = 0.74f))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "★ ${String.format(Locale.US, "%.1f", score / 10.0)}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.accentPrimary
+                                    )
+                                }
+                            }
+                            if (!entry.trailerId.isNullOrBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(5.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(colors.accentPrimary.copy(alpha = 0.92f))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "▶ Trailer",
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.onAccentPrimary
+                                    )
+                                }
+                            }
+                        }
+
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -796,7 +972,7 @@ private fun ExploreAnimeFeed(
                                 text = listOfNotNull(
                                     entry.format.replace('_', ' '),
                                     entry.studio,
-                                    entry.episodes?.let { "$it ep" }
+                                    entry.episodes?.let { "$it ep" } ?: entry.duration?.let { "${it}m" }
                                 ).joinToString(" • "),
                                 fontSize = 11.5.sp,
                                 color = colors.textSecondary,
@@ -811,6 +987,9 @@ private fun ExploreAnimeFeed(
                                     label = entry.releaseDateLabel,
                                     toneColor = if (entry.releaseDateLabel == "Date TBA") colors.textMuted else colors.accentPrimary
                                 )
+                                if (entry.status.equals("RELEASING", true)) {
+                                    ExploreStatusPill(label = "Airing", toneColor = statusTone)
+                                }
                                 if (entry.isConfirmedSequel) {
                                     ExploreStatusPill(label = "Confirmed Sequel", toneColor = colors.success)
                                 }
@@ -858,6 +1037,90 @@ private fun ExploreAnimeFeed(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            if (feedState.errorMessage != null) {
+                item(key = "explore_feed_error") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.error.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = feedState.errorMessage,
+                                fontSize = 12.sp,
+                                color = colors.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onRetry,
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("Retry", color = colors.accentPrimary, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "explore_feed_pagination_footer") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        feedState.isLoadingMore -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.padding(vertical = 10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = colors.accentPrimary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Loading more anime...",
+                                    fontSize = 12.5.sp,
+                                    color = colors.textSecondary
+                                )
+                            }
+                        }
+                        feedState.pageInfo.hasNextPage -> {
+                            OutlinedButton(
+                                onClick = onLoadMore,
+                                border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.55f)),
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("explore_load_more_button")
+                            ) {
+                                Text(
+                                    text = "LOAD MORE ANIME",
+                                    style = MicroUpperLabel.copy(fontSize = 10.5.sp, letterSpacing = 1.2.sp),
+                                    color = colors.accentPrimary
+                                )
+                            }
+                        }
+                        else -> {
+                            Text(
+                                text = "Showing all ${entries.size} verified titles",
+                                fontSize = 11.5.sp,
+                                color = colors.textMuted,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
                         }
                     }
                 }
@@ -955,7 +1218,7 @@ fun ExploreDubExplorerView(
                         fontSize = 11.sp,
                         color = colors.textSecondary,
                         modifier = Modifier
-                            .clickable { runCatching { uriHandler.openUri("https://mydublist.com") } }
+                            .minimumTouchPaddingClickable { runCatching { uriHandler.openUri("https://mydublist.com") } }
                     )
                     Text(
                         text = "Report issue",
@@ -963,7 +1226,7 @@ fun ExploreDubExplorerView(
                         fontWeight = FontWeight.Medium,
                         color = colors.accentPrimary,
                         modifier = Modifier
-                            .clickable { runCatching { uriHandler.openUri("https://github.com/Joelis57/MyDubList/issues/new/choose") } }
+                            .minimumTouchPaddingClickable { runCatching { uriHandler.openUri("https://github.com/Joelis57/MyDubList/issues/new/choose") } }
                     )
                 }
             }
@@ -1048,6 +1311,9 @@ fun ExploreDubExplorerView(
         }
     }
 }
+
+private fun Modifier.minimumTouchPaddingClickable(onClick: () -> Unit): Modifier =
+    this.minimumInteractiveComponentSize().clickable(onClick = onClick)
 
 @Composable
 private fun DubExplorerCard(
@@ -1150,16 +1416,48 @@ private fun DubExplorerCard(
 @Composable
 fun ExploreAnimeDetailSheet(
     entry: ExploreAnimeEntry,
+    communityReviews: List<CommunityReview> = emptyList(),
     isBookmarked: Boolean,
     isFollowingAlerts: Boolean,
     onToggleBookmark: () -> Unit,
     onToggleFollowAlert: () -> Unit,
+    onSelectRelatedAnime: (Int) -> Unit = {},
     onOpenFullProfile: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = AppTheme.colors
     val uriHandler = LocalUriHandler.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var synopsisExpanded by rememberSaveable(entry.id) { mutableStateOf(false) }
+
+    val matchingRatings = remember(entry.id, communityReviews) {
+        communityReviews
+            .filter { it.animeId == entry.id && (it.rating ?: 0.0) > 0.0 }
+            .mapNotNull { it.rating?.coerceIn(0.0, 10.0) }
+    }
+    val communityAvgFive = remember(matchingRatings) {
+        if (matchingRatings.isEmpty()) null else matchingRatings.average() / 2.0
+    }
+    val heroImage = entry.bannerImage?.takeIf { ExploreDataService.isSafeExternalUrl(it) }
+        ?: entry.coverImage.takeIf { ExploreDataService.isSafeExternalUrl(it) }
+    val usingPosterBackdrop = entry.bannerImage.isNullOrBlank() || !ExploreDataService.isSafeExternalUrl(entry.bannerImage)
+    val (statusLabel, statusTone) = animeStatusLabelAndTone(entry.status)
+    val altTitles = remember(entry.title, entry.titleNative, entry.titleRomaji) {
+        listOfNotNull(
+            entry.titleNative?.takeIf { it.isNotBlank() && it != entry.title },
+            entry.titleRomaji?.takeIf { it.isNotBlank() && it != entry.title && it != entry.titleNative }
+        ).joinToString(" • ")
+    }
+    val metaSummary = remember(entry) {
+        listOfNotNull(
+            entry.format.replace('_', ' '),
+            entry.season?.let {
+                "${it.lowercase(Locale.US).replaceFirstChar { c -> c.uppercase() }} ${entry.seasonYear ?: ""}".trim()
+            } ?: entry.seasonYear?.toString(),
+            entry.episodes?.let { "$it Episodes" },
+            entry.duration?.let { "${it}m" }
+        ).joinToString(" • ")
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1169,145 +1467,683 @@ fun ExploreAnimeDetailSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = AppSpacing.md, vertical = 8.dp),
+                .widthIn(max = 760.dp)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                AsyncImage(
-                    model = entry.coverImage,
-                    contentDescription = entry.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .width(100.dp)
-                        .aspectRatio(0.70f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.elevatedSurface)
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = entry.title,
-                        fontFamily = CormorantSerifFamily,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.textPrimary,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = listOfNotNull(
-                            entry.format.replace('_', ' '),
-                            entry.season?.let { "$it ${entry.seasonYear ?: ""}".trim() },
-                            entry.episodes?.let { "$it Episodes" }
-                        ).joinToString(" • "),
-                        fontSize = 12.sp,
-                        color = colors.textSecondary
-                    )
-                    if (!entry.studio.isNullOrBlank()) {
-                        Text("Studio: ${entry.studio}", fontSize = 12.sp, color = colors.textMuted)
-                    }
-                    ExploreStatusPill(label = entry.releaseDateLabel, toneColor = colors.accentPrimary)
-                }
-            }
-
-            if (entry.synopsis.isNotBlank()) {
-                Text(
-                    text = entry.synopsis,
-                    fontSize = 13.sp,
-                    color = colors.textSecondary,
-                    lineHeight = 19.sp
-                )
-            }
-
-            if (entry.genres.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    entry.genres.forEach { g ->
-                        ExploreStatusPill(label = g, toneColor = colors.accentSecondary)
-                    }
-                }
-            }
-
-            ExploreDetailInfoBlock(
-                label = "CONFIRMED AUDIO LANGUAGES",
-                value = if (entry.confirmedAudioLanguages.isNotEmpty()) entry.confirmedAudioLanguages.joinToString(", ") else "Not yet confirmed"
-            )
-            ExploreDetailInfoBlock(
-                label = "SUBTITLES & STREAMING",
-                value = buildString {
-                    if (entry.streamingLinks.isNotEmpty()) {
-                        append(entry.streamingLinks.joinToString(", ") { it.site })
+            // ── 1. Cinematic Top Backdrop & Poster Hero ──────────────────────
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(232.dp)
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .background(colors.elevatedSurface)
+            ) {
+                if (heroImage != null) {
+                    val backdropModifier = if (usingPosterBackdrop && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        Modifier.fillMaxSize().blur(14.dp)
                     } else {
-                        append("No confirmed streaming platform listed yet")
+                        Modifier.fillMaxSize()
+                    }
+                    AsyncImage(
+                        model = heroImage,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = backdropModifier
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.28f),
+                                    Color.Black.copy(alpha = 0.65f),
+                                    Color.Black.copy(alpha = 0.92f)
+                                )
+                            )
+                        )
+                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(horizontal = AppSpacing.md, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    AsyncImage(
+                        model = entry.coverImage,
+                        contentDescription = entry.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(98.dp)
+                            .aspectRatio(0.70f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+                            .background(colors.elevatedSurface)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            ExploreStatusPill(label = statusLabel, toneColor = statusTone)
+                            ExploreStatusPill(
+                                label = entry.releaseDateLabel,
+                                toneColor = if (entry.releaseDateLabel == "Date TBA") colors.textMuted else colors.accentPrimary
+                            )
+                            if (entry.isConfirmedSequel) {
+                                ExploreStatusPill(label = "Sequel", toneColor = colors.success)
+                            }
+                        }
+                        Text(
+                            text = entry.title,
+                            fontFamily = CormorantSerifFamily,
+                            fontSize = 23.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            lineHeight = 26.sp
+                        )
+                        if (altTitles.isNotBlank()) {
+                            Text(
+                                text = altTitles,
+                                fontSize = 11.5.sp,
+                                color = Color.White.copy(alpha = 0.78f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (metaSummary.isNotBlank()) {
+                            Text(
+                                text = metaSummary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.86f),
+                                maxLines = 2
+                            )
+                        }
                     }
                 }
-            )
-            if (entry.relatedMedia.isNotEmpty()) {
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AppSpacing.md),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // ── 2. Dual Scores (AniList + Real Community Rating) ──────────
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.cardBackground,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text("ANILIST SCORE", style = MicroUpperLabel, color = colors.textMuted)
+                            Text(
+                                text = entry.averageScore?.let {
+                                    "${String.format(Locale.US, "%.1f", it / 10.0)} / 10 ($it%)"
+                                } ?: "Unrated",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.accentPrimary
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.cardBackground,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text("COMMUNITY RATING", style = MicroUpperLabel, color = colors.textMuted)
+                            Text(
+                                text = if (communityAvgFive != null) {
+                                    "★ ${String.format(Locale.US, "%.1f", communityAvgFive)} / 5 (${matchingRatings.size})"
+                                } else {
+                                    "No community ratings yet"
+                                },
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // ── 3. Watch Trailer Section (High Priority) ──────────────────
+                ExploreDetailTrailerBlock(entry = entry)
+
+                // ── 4. Synopsis with Read More / Show Less ────────────────────
+                if (entry.synopsis.isNotBlank()) {
+                    val isLong = entry.synopsis.length > 230
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.cardBackground,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("SYNOPSIS", style = MicroUpperLabel, color = colors.textMuted)
+                            Text(
+                                text = entry.synopsis,
+                                fontSize = 13.sp,
+                                color = colors.textSecondary,
+                                lineHeight = 19.sp,
+                                maxLines = if (synopsisExpanded || !isLong) Int.MAX_VALUE else 4,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isLong) {
+                                TextButton(
+                                    onClick = { synopsisExpanded = !synopsisExpanded },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("explore_detail_read_more")
+                                ) {
+                                    Text(
+                                        text = if (synopsisExpanded) "Show Less ▲" else "Read More ▼",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.accentPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── 5. Genres & Non-Spoiler Tags ──────────────────────────────
+                if (entry.genres.isNotEmpty() || entry.tags.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.cardBackground,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("GENRES & THEMES", style = MicroUpperLabel, color = colors.textMuted)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                entry.genres.forEach { g ->
+                                    ExploreStatusPill(label = g, toneColor = colors.accentPrimary)
+                                }
+                                entry.tags.forEach { tag ->
+                                    ExploreStatusPill(label = tag, toneColor = colors.textSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── 6. Studio & Production ────────────────────────────────────
+                val animStudios = entry.studios.ifEmpty { listOfNotNull(entry.studio) }
                 ExploreDetailInfoBlock(
-                    label = "RELATED SEASONS & SEQUELS",
-                    value = entry.relatedMedia.joinToString(" • ") { "${it.relationType.replace('_', ' ')}: ${it.title}" }
+                    label = "STUDIO & PRODUCTION",
+                    value = buildString {
+                        if (animStudios.isNotEmpty()) append("Animation Studio: ${animStudios.joinToString(", ")}")
+                        else append("Studio not yet announced")
+                        if (entry.producers.isNotEmpty()) append("\nProducers: ${entry.producers.joinToString(", ")}")
+                        if (!entry.countryOfOrigin.isNullOrBlank()) append("\nOrigin: ${entry.countryOfOrigin}")
+                    }
                 )
-            }
-            ExploreDetailInfoBlock(
-                label = "OFFICIAL SOURCE",
-                value = "${entry.officialSourceName} • Updated ${entry.lastUpdatedLabel}"
-            )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onToggleBookmark,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                // ── 7. Confirmed Audio Languages ──────────────────────────────
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.cardBackground,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = if (isBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (isBookmarked) "Bookmarked" else "Bookmark", fontSize = 12.sp)
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("CONFIRMED AUDIO LANGUAGES", style = MicroUpperLabel, color = colors.textMuted)
+                        if (entry.confirmedAudioLanguages.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                entry.confirmedAudioLanguages.forEach { lang ->
+                                    ExploreStatusPill(label = lang, toneColor = colors.success)
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = "Audio languages not yet confirmed",
+                                fontSize = 12.5.sp,
+                                color = colors.textMuted
+                            )
+                        }
+                    }
                 }
-                OutlinedButton(
-                    onClick = onToggleFollowAlert,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+
+                // ── 8. Streaming Platforms & Subtitles ────────────────────────
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.cardBackground,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = if (isFollowingAlerts) Icons.Filled.NotificationsActive else Icons.Filled.NotificationsNone,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (isFollowingAlerts) "Alerts On" else "Follow Alerts", fontSize = 12.sp)
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("STREAMING PLATFORMS & SUBTITLES", style = MicroUpperLabel, color = colors.textMuted)
+                        if (entry.streamingLinks.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                entry.streamingLinks.forEach { link ->
+                                    val label = buildString {
+                                        append(link.site)
+                                        if (!link.language.isNullOrBlank()) append(" (${link.language})")
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = colors.accentPrimary.copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, colors.accentPrimary.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                if (ExploreDataService.isSafeExternalUrl(link.url)) {
+                                                    runCatching { uriHandler.openUri(link.url) }
+                                                }
+                                            }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.accentPrimary
+                                            )
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                                contentDescription = "Open ${link.site}",
+                                                tint = colors.accentPrimary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (entry.confirmedSubtitleLanguages.isNotEmpty()) {
+                                Text(
+                                    text = "Verified regions/subtitles: ${entry.confirmedSubtitleLanguages.joinToString(", ")}",
+                                    fontSize = 11.5.sp,
+                                    color = colors.textSecondary
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "No confirmed streaming platform listed yet",
+                                fontSize = 12.5.sp,
+                                color = colors.textMuted
+                            )
+                        }
+                    }
                 }
-            }
 
-            Button(
-                onClick = { onOpenFullProfile(entry.id) },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accentPrimary, contentColor = colors.onAccentPrimary),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            ) {
-                Text("Open Full Anime Profile", fontWeight = FontWeight.SemiBold)
-            }
+                // ── 9. Related Seasons, Prequels & Sequels (Interactive) ───────
+                if (entry.relatedMedia.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.cardBackground,
+                        border = BorderStroke(1.dp, colors.borderSubtle),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("RELATED SEASONS, PREQUELS & SEQUELS", style = MicroUpperLabel, color = colors.textMuted)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                entry.relatedMedia.forEach { rel ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = colors.elevatedSurface,
+                                        border = BorderStroke(1.dp, colors.borderSubtle),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { onSelectRelatedAnime(rel.id) }
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = buildString {
+                                                    append(rel.relationType.replace('_', ' '))
+                                                    if (rel.year != null) append(" • ${rel.year}")
+                                                },
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = colors.accentPrimary
+                                            )
+                                            Text(
+                                                text = rel.title,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 220.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
-            if (ExploreDataService.isSafeExternalUrl(entry.officialSourceUrl)) {
-                OutlinedButton(
-                    onClick = { runCatching { uriHandler.openUri(entry.officialSourceUrl) } },
+                // ── 10. Actions: Bookmark, Follow, Profile, Official Source ───
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onToggleBookmark,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isBookmarked) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isBookmarked) "Bookmarked" else "Bookmark", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onToggleFollowAlert,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isFollowingAlerts) Icons.Filled.NotificationsActive else Icons.Filled.NotificationsNone,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isFollowingAlerts) "Alerts On" else "Follow Alerts", fontSize = 12.sp)
+                    }
+                }
+
+                Button(
+                    onClick = { onOpenFullProfile(entry.id) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accentPrimary,
+                        contentColor = colors.onAccentPrimary
+                    ),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {
-                    Text("View Official Announcement / AniList Page", fontSize = 12.sp)
-                    Spacer(Modifier.width(6.dp))
-                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text("Open Full Anime Profile", fontWeight = FontWeight.SemiBold)
+                }
+
+                if (ExploreDataService.isSafeExternalUrl(entry.officialSourceUrl)) {
+                    OutlinedButton(
+                        onClick = { runCatching { uriHandler.openUri(entry.officialSourceUrl) } },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) {
+                        Text("Official Source (${entry.officialSourceName})", fontSize = 12.sp)
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExploreDetailTrailerBlock(entry: ExploreAnimeEntry) {
+    val colors = AppTheme.colors
+    val context = LocalContext.current
+    val safeVideoId = entry.trailerId?.trim().takeIf { ExploreDataService.isValidYouTubeTrailerId(it) }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = colors.cardBackground,
+        border = BorderStroke(1.dp, colors.borderSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("explore_detail_trailer_section")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "WATCH OFFICIAL TRAILER",
+                    style = MicroUpperLabel.copy(letterSpacing = 1.4.sp),
+                    color = colors.accentPrimary
+                )
+                if (safeVideoId != null) {
+                    Text(
+                        text = "YouTube ↗",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textSecondary,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                val watchUri = Uri.parse("https://www.youtube.com/watch?v=$safeVideoId")
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, watchUri)) }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
                 }
             }
-            Spacer(Modifier.height(16.dp))
+
+            if (safeVideoId == null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.elevatedSurface.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("explore_detail_trailer_unavailable")
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 20.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SmartDisplay,
+                            contentDescription = "No trailer available",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = "No official trailer available",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "AniList has not published a verified YouTube trailer for this title yet.",
+                            fontSize = 12.sp,
+                            color = colors.textMuted,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            } else {
+                val fallbackThumbUrl = "https://i.ytimg.com/vi/$safeVideoId/hqdefault.jpg"
+                val primaryThumbUrl = entry.trailerThumbnail?.trim()
+                    ?.takeIf { ExploreDataService.isSafeExternalUrl(it) }
+                    ?: fallbackThumbUrl
+                var isPlaying by rememberSaveable(entry.id, safeVideoId) { mutableStateOf(false) }
+                var embedFailed by rememberSaveable(entry.id, safeVideoId) { mutableStateOf(false) }
+                var thumbStage by rememberSaveable(entry.id, safeVideoId) { mutableIntStateOf(0) }
+
+                val activeThumb = when (thumbStage) {
+                    0 -> primaryThumbUrl
+                    1 -> if (fallbackThumbUrl != primaryThumbUrl) fallbackThumbUrl else null
+                    else -> null
+                }
+
+                when {
+                    embedFailed -> {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = colors.elevatedSurface.copy(alpha = 0.72f),
+                            border = BorderStroke(1.dp, colors.borderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .testTag("explore_detail_trailer_embed_fallback")
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                                modifier = Modifier.fillMaxSize().padding(16.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ErrorOutline,
+                                    contentDescription = "Trailer unavailable",
+                                    tint = colors.accentPrimary,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Text(
+                                    text = "This trailer is unavailable or embedding is disabled.",
+                                    fontSize = 12.5.sp,
+                                    color = colors.textSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                                AppSecondaryButton(
+                                    text = "Watch on YouTube",
+                                    onClick = {
+                                        val watchUri = Uri.parse("https://www.youtube.com/watch?v=$safeVideoId")
+                                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, watchUri)) }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    isPlaying -> {
+                        YouTubeLazyTrailerPlayer(
+                            videoId = safeVideoId,
+                            onRenderError = { embedFailed = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(14.dp))
+                                .testTag("explore_detail_youtube_player")
+                        )
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(1.dp, colors.borderSubtle, RoundedCornerShape(14.dp))
+                                .background(
+                                    Brush.radialGradient(
+                                        colors = listOf(colors.elevatedSurface, colors.cardBackground)
+                                    )
+                                )
+                                .pointerHoverIcon(PointerIcon.Hand)
+                                .clickable { isPlaying = true }
+                                .testTag("explore_detail_play_trailer"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (activeThumb != null) {
+                                AsyncImage(
+                                    model = activeThumb,
+                                    contentDescription = "${entry.title} Official Trailer thumbnail",
+                                    contentScale = ContentScale.Crop,
+                                    onError = {
+                                        thumbStage = if (thumbStage == 0 && fallbackThumbUrl != primaryThumbUrl) 1 else 2
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Black.copy(alpha = 0.14f),
+                                                Color.Black.copy(alpha = 0.52f)
+                                            )
+                                        )
+                                    )
+                            )
+                            Surface(
+                                shape = CircleShape,
+                                color = colors.accentPrimary,
+                                shadowElevation = 8.dp,
+                                modifier = Modifier.size(58.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = "Play Official Trailer",
+                                        tint = colors.onAccentPrimary,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1316,7 +2152,7 @@ fun ExploreAnimeDetailSheet(
 private fun ExploreDetailInfoBlock(label: String, value: String) {
     val colors = AppTheme.colors
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = colors.cardBackground,
         border = BorderStroke(1.dp, colors.borderSubtle),
         modifier = Modifier.fillMaxWidth()

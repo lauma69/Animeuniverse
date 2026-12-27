@@ -100,6 +100,12 @@ class SupabaseDatabaseService {
     @Volatile
     private var cachedCommunityFeedWatermark: String? = null
     @Volatile
+    private var cachedCommunityMembers: List<CommunityMember> = emptyList()
+    @Volatile
+    private var cachedCommunityMembersAtMs: Long = 0L
+    @Volatile
+    private var cachedCommunityMembersUserId: String? = null
+    @Volatile
     private var supportsUserSeasonColumn = true
     @Volatile
     private var supportsPrevEpColumn = true
@@ -110,9 +116,17 @@ class SupabaseDatabaseService {
         if (userId.isNullOrBlank()) {
             cachedWatchlistWatermarks.clear()
             cachedCollectionsWatermarks.clear()
+            cachedCommunityMembers = emptyList()
+            cachedCommunityMembersAtMs = 0L
+            cachedCommunityMembersUserId = null
         } else {
             cachedWatchlistWatermarks.remove(userId)
             cachedCollectionsWatermarks.remove(userId)
+            if (cachedCommunityMembersUserId == userId) {
+                cachedCommunityMembers = emptyList()
+                cachedCommunityMembersAtMs = 0L
+                cachedCommunityMembersUserId = null
+            }
         }
     }
 
@@ -2062,8 +2076,19 @@ class SupabaseDatabaseService {
         }
     }
 
-    suspend fun fetchCommunityMembers(session: AuthSession): Result<List<CommunityMember>> = withContext(Dispatchers.IO) {
+    suspend fun fetchCommunityMembers(
+        session: AuthSession,
+        forceRefresh: Boolean = false
+    ): Result<List<CommunityMember>> = withContext(Dispatchers.IO) {
         if (!AppConfig.isSupabaseConfigured) return@withContext Result.failure(Exception("Supabase not configured"))
+        val nowMs = System.currentTimeMillis()
+        if (!forceRefresh &&
+            cachedCommunityMembersUserId == session.userId &&
+            cachedCommunityMembers.isNotEmpty() &&
+            (nowMs - cachedCommunityMembersAtMs) < 600_000L
+        ) {
+            return@withContext Result.success(cachedCommunityMembers)
+        }
         try {
             val membersReq = requestBuilder(
                 "/rest/v1/community_members?status=eq.active&select=user_id,role,status,joined_at",
@@ -2138,6 +2163,10 @@ class SupabaseDatabaseService {
                     )
                 }
             }.sortedBy { it.username.lowercase() }
+
+            cachedCommunityMembers = members
+            cachedCommunityMembersAtMs = System.currentTimeMillis()
+            cachedCommunityMembersUserId = session.userId
 
             Result.success(members)
         } catch (e: Exception) {

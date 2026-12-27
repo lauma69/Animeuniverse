@@ -11,9 +11,29 @@ enum class ExploreSection(val id: String, val label: String) {
 }
 
 enum class ExploreSortMode(val id: String, val label: String) {
+    POPULARITY("popularity", "Popular"),
     RELEASE_DATE("release_date", "Release Date"),
-    POPULARITY("popularity", "Popularity"),
+    TOP_RATED("score", "Top Rated"),
     LATEST_ANNOUNCEMENT("announcement", "Latest")
+}
+
+enum class ExploreFormatFilter(val id: String, val label: String) {
+    ALL("all", "All Formats"),
+    TV("TV", "TV Series"),
+    ONA("ONA", "ONA"),
+    OVA("OVA", "OVA / Special"),
+    MOVIE("MOVIE", "Movie")
+}
+
+enum class ExploreMovieFilter(val id: String, val label: String) {
+    ALL("all", "All Movies"),
+    UPCOMING("upcoming", "Upcoming"),
+    RELEASED("released", "Released"),
+    YEAR_2027("2027", "2027"),
+    YEAR_2026("2026", "2026"),
+    YEAR_2025("2025", "2025"),
+    YEAR_2024("2024", "2024"),
+    EARLIER("earlier", "Earlier")
 }
 
 enum class DubLanguage(val id: String, val label: String, val aniListVaLang: String?) {
@@ -41,18 +61,30 @@ data class ExploreRelatedMedia(
     val id: Int,
     val title: String,
     val relationType: String,
-    val format: String? = null
+    val format: String? = null,
+    val status: String? = null,
+    val year: Int? = null
 )
 
 data class ExploreStreamingLink(
     val site: String,
-    val url: String
+    val url: String,
+    val language: String? = null
+)
+
+data class ExplorePageInfo(
+    val total: Int = 0,
+    val perPage: Int = 50,
+    val currentPage: Int = 1,
+    val lastPage: Int = 1,
+    val hasNextPage: Boolean = false
 )
 
 data class ExploreAnimeEntry(
     val id: Int,
     val title: String,
     val titleRomaji: String? = null,
+    val titleNative: String? = null,
     val coverImage: String = "",
     val bannerImage: String? = null,
     val synopsis: String = "",
@@ -63,8 +95,16 @@ data class ExploreAnimeEntry(
     val releaseDateLabel: String = "Date TBA",
     val releaseSortKey: Long = Long.MAX_VALUE,
     val episodes: Int? = null,
+    val duration: Int? = null,
     val genres: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val studio: String? = null,
+    val studios: List<String> = emptyList(),
+    val producers: List<String> = emptyList(),
+    val countryOfOrigin: String? = null,
+    val trailerId: String? = null,
+    val trailerSite: String? = null,
+    val trailerThumbnail: String? = null,
     val popularity: Int = 0,
     val averageScore: Int? = null,
     val isAdult: Boolean = false,
@@ -77,6 +117,23 @@ data class ExploreAnimeEntry(
     val officialSourceName: String = "AniList",
     val officialSourceUrl: String = "",
     val lastUpdatedLabel: String = ""
+)
+
+data class ExplorePagedResult(
+    val items: List<ExploreAnimeEntry> = emptyList(),
+    val pageInfo: ExplorePageInfo = ExplorePageInfo(),
+    val nextApiPage: Int = 1,
+    val errorMessage: String? = null
+)
+
+data class ExploreSectionFeedState(
+    val items: List<ExploreAnimeEntry> = emptyList(),
+    val pageInfo: ExplorePageInfo = ExplorePageInfo(),
+    val nextApiPage: Int = 1,
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val errorMessage: String? = null,
+    val signature: String = ""
 )
 
 data class ExploreNewsArticle(

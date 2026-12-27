@@ -35,7 +35,7 @@ class CommunityEmojiCacheService(private val context: Context) {
         private const val KEY_META_JSON = "emoji_meta_json"
         private const val KEY_META_UPDATED_AT = "emoji_meta_updated_at"
         private const val KEY_LOCAL_USAGE_JSON = "emoji_local_usage_json"
-        private const val META_TTL_MS = 12L * 60L * 60L * 1000L // 12 hours
+        private const val META_TTL_MS = 72L * 60L * 60L * 1000L // 72 hours
         private val SUPPORTED_BUCKETS = listOf("community_emojis", "community-emojis")
         val EMOJI_TOKEN_REGEX = Regex("""\[emoji:([a-zA-Z0-9_-]{1,64})]""")
 
@@ -117,7 +117,7 @@ class CommunityEmojiCacheService(private val context: Context) {
      * Non-blocking preload of the top N most frequently used emojis into Coil's memory + disk cache.
      * Never blocks chat messages or community screen rendering.
      */
-    fun preloadTopEmojis(emojis: List<CommunityEmoji>, count: Int = 8) {
+    fun preloadTopEmojis(emojis: List<CommunityEmoji>, count: Int = 3) {
         if (emojis.isEmpty()) return
         val loader = context.applicationContext.imageLoader
         val top = emojis.take(count.coerceAtLeast(1))

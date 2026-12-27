@@ -15,7 +15,8 @@ const ANN_RSS_URL = "https://www.animenewsnetwork.com/all/rss.xml?ann-edition=w"
 
 const MEDIA_FIELDS = `
   id
-  title { romaji english }
+  idMal
+  title { romaji english native }
   coverImage { large extraLarge }
   bannerImage
   description(asHtml: false)
@@ -25,18 +26,21 @@ const MEDIA_FIELDS = `
   seasonYear
   startDate { year month day }
   episodes
+  duration
   genres
+  tags { name rank isMediaSpoiler }
   isAdult
   popularity
   averageScore
+  trailer { id site thumbnail }
   siteUrl
   countryOfOrigin
-  studios(isMain: true) { nodes { name } }
+  studios { nodes { id name isAnimationStudio } }
   externalLinks { site url type language }
   relations {
     edges {
       relationType
-      node { id title { english romaji } format }
+      node { id title { english romaji } format status startDate { year } }
     }
   }
   characters(perPage: 6, sort: ROLE) {
@@ -244,18 +248,31 @@ function normalizeMedia(obj: any, todayLabel: string) {
       if (!prequelTitle) prequelTitle = nt;
     }
     if (["PREQUEL", "SEQUEL", "SIDE_STORY", "PARENT", "ALTERNATIVE"].includes(rt)) {
-      relatedMedia.push({ id: node.id, title: nt, relationType: rt, format: node.format || null });
+      relatedMedia.push({
+        id: node.id,
+        title: nt,
+        relationType: rt,
+        format: node.format || null,
+        status: node.status || null,
+        year: node?.startDate?.year || null,
+      });
     }
   }
   const streamingLinks = (Array.isArray(obj?.externalLinks) ? obj.externalLinks : [])
     .filter((l: { type?: string; url?: string; site?: string }) =>
       String(l?.type || "").toUpperCase() === "STREAMING" && l?.site && isSafeUrl(l?.url || "")
     )
-    .map((l: { site: string; url: string }) => ({ site: l.site, url: l.url }))
-    .slice(0, 6);
+    .map((l: { site: string; url: string; language?: string }) => ({
+      site: l.site,
+      url: l.url,
+      language: l.language || null,
+    }))
+    .slice(0, 8);
 
   const audioSet = new Set<string>();
   if (String(obj?.countryOfOrigin || "").toUpperCase() === "JP") audioSet.add("Japanese");
+  else if (String(obj?.countryOfOrigin || "").toUpperCase() === "CN") audioSet.add("Mandarin");
+  else if (String(obj?.countryOfOrigin || "").toUpperCase() === "KR") audioSet.add("Korean");
   const vaEdges = obj?.characters?.edges || [];
   for (const c of vaEdges) {
     for (const va of (c?.voiceActors || [])) {
@@ -264,13 +281,52 @@ function normalizeMedia(obj: any, todayLabel: string) {
     }
   }
 
+  const studioNodes = Array.isArray(obj?.studios?.nodes) ? obj.studios.nodes : [];
+  const animationStudios = studioNodes
+    .filter((s: { isAnimationStudio?: boolean; name?: string }) => s?.isAnimationStudio && s?.name)
+    .map((s: { name: string }) => s.name);
+  const producers = studioNodes
+    .filter((s: { isAnimationStudio?: boolean; name?: string }) => !s?.isAnimationStudio && s?.name)
+    .map((s: { name: string }) => s.name);
+
+  const rawTrailer = obj?.trailer;
+  const trailerSite = String(rawTrailer?.site || "").toLowerCase();
+  const trailerId = typeof rawTrailer?.id === "string" ? rawTrailer.id.trim() : "";
+  const validTrailer = trailerSite === "youtube" && /^[A-Za-z0-9_-]{6,20}$/.test(trailerId)
+    ? {
+        id: trailerId,
+        site: "youtube",
+        thumbnail: isSafeUrl(rawTrailer?.thumbnail || "")
+          ? rawTrailer.thumbnail
+          : `https://i.ytimg.com/vi/${trailerId}/hqdefault.jpg`,
+      }
+    : null;
+
+  const tags = (Array.isArray(obj?.tags) ? obj.tags : [])
+    .filter((t: { name?: string; rank?: number; isMediaSpoiler?: boolean }) =>
+      t?.name && !t?.isMediaSpoiler && Number(t?.rank || 0) >= 50
+    )
+    .sort((a: { rank?: number }, b: { rank?: number }) => Number(b.rank || 0) - Number(a.rank || 0))
+    .slice(0, 8)
+    .map((t: { name: string }) => t.name);
+
+  const subLangs = Array.from(
+    new Set(
+      streamingLinks
+        .map((l: { language?: string | null }) => String(l.language || "").trim())
+        .filter(Boolean)
+    )
+  );
+
   return {
     id: obj.id,
+    idMal: obj.idMal || null,
     title,
     titleRomaji: obj?.title?.romaji || null,
+    titleNative: obj?.title?.native || null,
     coverImage: obj?.coverImage?.extraLarge || obj?.coverImage?.large || "",
     bannerImage: obj?.bannerImage || null,
-    synopsis: stripHtml(obj?.description || "").slice(0, 800),
+    synopsis: stripHtml(obj?.description || "").slice(0, 1400),
     format: obj?.format || "TV",
     status: obj?.status || "NOT_YET_RELEASED",
     season: obj?.season || null,
@@ -278,16 +334,23 @@ function normalizeMedia(obj: any, todayLabel: string) {
     releaseDateLabel: fd.label,
     releaseSortKey: fd.sortKey,
     episodes: obj?.episodes || null,
+    duration: obj?.duration || null,
     genres: Array.isArray(obj?.genres) ? obj.genres : [],
-    studio: obj?.studios?.nodes?.[0]?.name || null,
+    tags,
+    studio: animationStudios[0] || studioNodes[0]?.name || null,
+    studios: animationStudios,
+    producers: producers.slice(0, 4),
+    countryOfOrigin: obj?.countryOfOrigin || null,
     popularity: obj?.popularity || 0,
     averageScore: obj?.averageScore || null,
+    trailer: validTrailer,
     isAdult: Boolean(obj?.isAdult),
     isConfirmedSequel,
     prequelTitle,
     relatedMedia: relatedMedia.slice(0, 8),
     streamingLinks,
     confirmedAudioLanguages: Array.from(audioSet),
+    confirmedSubtitleLanguages: subLangs,
     officialSourceName: "AniList",
     officialSourceUrl: isSafeUrl(obj?.siteUrl || "") ? obj.siteUrl : `https://anilist.co/anime/${obj.id}`,
     lastUpdatedLabel: todayLabel,
@@ -300,14 +363,17 @@ async function fetchAniList(query: string, variables: Record<string, unknown>, t
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ query, variables }),
   });
-  if (!resp.ok) return [];
+  if (!resp.ok) return { items: [], pageInfo: { total: 0, perPage: 50, currentPage: 1, lastPage: 1, hasNextPage: false } };
   const data = await resp.json().catch(() => null);
-  const arr = data?.data?.Page?.media;
-  if (!Array.isArray(arr)) return [];
+  const pageObj = data?.data?.Page;
+  const arr = pageObj?.media;
+  const pageInfo = pageObj?.pageInfo || { total: Array.isArray(arr) ? arr.length : 0, perPage: 50, currentPage: 1, lastPage: 1, hasNextPage: false };
+  if (!Array.isArray(arr)) return { items: [], pageInfo };
   const seen = new Set<number>();
-  return arr
+  const items = arr
     .filter((m) => m?.id && !seen.has(m.id) && seen.add(m.id))
     .map((m) => normalizeMedia(m, todayLabel));
+  return { items, pageInfo };
 }
 
 Deno.serve(async (req: Request) => {
@@ -316,12 +382,14 @@ Deno.serve(async (req: Request) => {
   const section = String(body?.section || "all").toLowerCase();
   const season = String(body?.season || "SPRING").toUpperCase();
   const year = Number(body?.year) || 2026;
+  const page = Math.max(1, Number(body?.page) || 1);
   const includeAdult = Boolean(body?.includeAdult);
   const todayLabel = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 
   try {
     const tasks: Array<Promise<void>> = [];
     const out: Record<string, unknown> = { ok: true, lastUpdated: todayLabel, lastUpdatedMs: Date.now() };
+    const pageMeta: Record<string, unknown> = {};
 
     if (section === "all" || section === "news" || section === "dubs") {
       tasks.push(
@@ -333,35 +401,43 @@ Deno.serve(async (req: Request) => {
     if (section === "all" || section === "seasonal" || section === "dubs") {
       tasks.push(
         fetchAniList(
-          `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} } } }`,
-          includeAdult ? { season, year } : { season, year, isAdult: false },
+          `query ($page: Int, $season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: $page, perPage: 50) { pageInfo { total perPage currentPage lastPage hasNextPage } media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} } } }`,
+          includeAdult ? { page, season, year } : { page, season, year, isAdult: false },
           todayLabel,
-        ).then((arr) => { out.seasonal = arr; }),
+        ).then((res) => {
+          out.seasonal = res.items;
+          pageMeta.seasonal = res.pageInfo;
+        }),
       );
     }
     if (section === "all" || section === "upcoming" || section === "sequels" || section === "dubs") {
       tasks.push(
         fetchAniList(
-          `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, status: NOT_YET_RELEASED, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} } } }`,
-          includeAdult ? {} : { isAdult: false },
+          `query ($page: Int, $isAdult: Boolean) { Page(page: $page, perPage: 50) { pageInfo { total perPage currentPage lastPage hasNextPage } media(type: ANIME, status: NOT_YET_RELEASED, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} } } }`,
+          includeAdult ? { page } : { page, isAdult: false },
           todayLabel,
-        ).then((arr) => {
-          out.upcoming = arr;
-          out.sequels = arr.filter((m) => m.isConfirmedSequel);
+        ).then((res) => {
+          out.upcoming = res.items;
+          pageMeta.upcoming = res.pageInfo;
+          out.sequels = res.items.filter((m) => m.isConfirmedSequel);
         }),
       );
     }
     if (section === "all" || section === "movies") {
       tasks.push(
         fetchAniList(
-          `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, format: MOVIE, status_in: [NOT_YET_RELEASED, RELEASING], isAdult: $isAdult, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} } } }`,
-          includeAdult ? {} : { isAdult: false },
+          `query ($page: Int, $isAdult: Boolean) { Page(page: $page, perPage: 50) { pageInfo { total perPage currentPage lastPage hasNextPage } media(type: ANIME, format: MOVIE, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} } } }`,
+          includeAdult ? { page } : { page, isAdult: false },
           todayLabel,
-        ).then((arr) => { out.movies = arr; }),
+        ).then((res) => {
+          out.movies = res.items;
+          pageMeta.movies = res.pageInfo;
+        }),
       );
     }
 
     await Promise.all(tasks);
+    out.pageInfo = pageMeta;
     return jsonRes(out);
   } catch (err) {
     return jsonRes({ ok: false, error: err instanceof Error ? err.message : "Explore fetch error" }, 500);

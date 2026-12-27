@@ -52,8 +52,8 @@ object RatingReactionVideoStore {
     private const val PREFS_NAME = "anime_universe_rating_reactions_v2"
     private const val KEY_MANIFEST_JSON = "manifest_json"
     private const val KEY_MANIFEST_AT = "manifest_at"
-    private const val MANIFEST_TTL_MS = 24L * 60L * 60L * 1000L // 24h when non-empty
-    private const val EMPTY_TTL_MS = 10L * 1000L // 10s in-memory only when empty/pending
+    private const val MANIFEST_TTL_MS = 7L * 24L * 60L * 60L * 1000L // 7 days when non-empty
+    private const val EMPTY_TTL_MS = 5L * 60L * 1000L // 5m in-memory only when empty/pending
     private val BUCKET_CANDIDATES = listOf("Rating_reaction", "rating_reaction", "Rating_Reaction", "rating-reaction")
     private val SUPPORTED_EXTS = setOf("mp4", "webm", "mov", "m4v", "gif", "webp", "apng")
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -73,6 +73,22 @@ object RatingReactionVideoStore {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .build()
+    }
+
+    fun isClipCachedLocally(
+        context: Context,
+        tierKey: String,
+        moodKey: String
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val manifest = readCachedManifestSync(appCtx)
+        if (manifest.isEmpty()) return false
+        val match = matchReaction(manifest, tierKey, moodKey) ?: return false
+        val dir = File(appCtx.cacheDir, "rating_reactions")
+        val hash = sha256Short(match.url)
+        val safeExt = match.ext.ifBlank { "mp4" }
+        val target = File(dir, "${hash}_${match.slug.take(24)}.$safeExt")
+        return target.exists() && target.length() > 0L
     }
 
     suspend fun resolveAndCacheLocalMedia(

@@ -1,11 +1,8 @@
 // ============================================================================
 // ANIME UNIVERSE — EXPLORE HUB (Web & PWA)
-// Matches the exact 7-item obsidian + champagne-gold navigation menu:
-//   Catalog | News | Seasonal | Upcoming | Sequels | Movies | Dub Explorer
-// Sources: Supabase Edge Function `/functions/v1/explore-hub` (ANN RSS + AniList)
-//          with graceful direct AniList GraphQL fallback if Edge Function isn't deployed.
-// Zero-fabrication policy: never invents dates, dub languages, or streaming platforms.
-// Rumoured entries are ALWAYS separated from confirmed releases.
+// Full AniList GraphQL pagination (pageInfo.hasNextPage), category-accurate
+// queries, zero-fabrication Dub Explorer & News RSS, and Cinematic Details
+// with in-app YouTube trailer embed & real community ratings.
 // ============================================================================
 
 export const EXPLORE_SECTIONS = [
@@ -52,21 +49,53 @@ const SEASON_OPTIONS = [
   { id: 'FALL', label: 'Fall' }
 ];
 
-const SEASON_YEARS = [2025, 2026, 2027];
+const SEASON_YEARS = [2024, 2025, 2026, 2027];
+
+const EXPLORE_SORT_OPTIONS = [
+  { id: 'popularity', label: 'Popularity' },
+  { id: 'release_date', label: 'Release Date' },
+  { id: 'score', label: 'Top Rated' },
+  { id: 'announcement', label: 'Latest Added' }
+];
+
+const FORMAT_FILTER_OPTIONS = [
+  { id: 'all', label: 'All Formats' },
+  { id: 'TV', label: 'TV Series' },
+  { id: 'ONA', label: 'ONA' },
+  { id: 'MOVIE', label: 'Movie' },
+  { id: 'OVA', label: 'OVA / Special' }
+];
+
+const MOVIE_FILTER_OPTIONS = [
+  { id: 'all', label: 'All Movies' },
+  { id: 'upcoming', label: 'Upcoming' },
+  { id: 'released', label: 'Released' },
+  { id: '2027', label: '2027' },
+  { id: '2026', label: '2026' },
+  { id: '2025', label: '2025' },
+  { id: '2024', label: '2024' },
+  { id: 'earlier', label: 'Earlier' }
+];
 
 const STORAGE_KEYS = {
   bookmarkAnime: 'au_explore_bookmark_anime',
   bookmarkNews: 'au_explore_bookmark_news',
   followAlerts: 'au_explore_follow_alerts',
   newsCache: 'au_explore_news_cache_v2',
-  snapshotCache: 'au_explore_snapshot_v3'
+  snapshotCache: 'au_explore_snapshot_v4'
 };
 
 const NEWS_CACHE_TTL_MS = 15 * 60 * 1000;
 const SNAPSHOT_TTL_MS = 15 * 60 * 1000;
+const PAGE_CACHE_TTL_MS = 12 * 60 * 1000;
+const PER_PAGE_LIMIT = 50;
 const EDGE_OFF_SESSION_KEY = 'au_explore_edge_off';
+
 let activeFullLoadPromise = null;
-const activeSeasonalPromises = new Map();
+const activeSectionPromises = new Map();
+const pageResultCache = new Map();
+const entryDetailCache = new Map();
+
 const MYDUBLIST_BASE = 'https://raw.githubusercontent.com/Joelis57/MyDubList/main/dubs/counts';
 const MYDUBLIST_HOME = 'https://mydublist.com';
 const MYDUBLIST_ISSUES = 'https://github.com/Joelis57/MyDubList/issues/new/choose';
@@ -90,8 +119,9 @@ const ANILIST_URL = 'https://graphql.anilist.co';
 const ANILIST_MEDIA_FIELDS = `
   id
   idMal
-  title { romaji english }
-  coverImage { large }
+  title { romaji english native }
+  coverImage { large extraLarge }
+  bannerImage
   description(asHtml: false)
   format
   status
@@ -99,18 +129,32 @@ const ANILIST_MEDIA_FIELDS = `
   seasonYear
   startDate { year month day }
   episodes
+  duration
   genres
+  tags { name rank isMediaSpoiler }
   isAdult
   popularity
+  averageScore
+  trailer { id site thumbnail }
   siteUrl
   countryOfOrigin
-  studios(isMain: true) { nodes { name } }
-  externalLinks { site url type }
-  relations { edges { relationType node { id title { english romaji } format } } }
-  characters(perPage: 2, sort: ROLE) { edges { voiceActors { languageV2 } } }
+  studios { nodes { id name isAnimationStudio } }
+  externalLinks { site url type language }
+  relations {
+    edges {
+      relationType
+      node {
+        id
+        title { english romaji }
+        format
+        status
+        startDate { year }
+      }
+    }
+  }
+  characters(perPage: 6, sort: ROLE) { edges { voiceActors { languageV2 } } }
 `;
 
-// Ultra-light query for MyDubList enrichment (~80% smaller payload — MyDubList already verifies the dub language!)
 const MYDUBLIST_MEDIA_FIELDS = `
   id
   idMal
@@ -125,7 +169,7 @@ const MYDUBLIST_MEDIA_FIELDS = `
 `;
 
 const LIVE_RSS_FEEDS = [
-  { url: 'https://www.animenewsnetwork.com/all/rss.xml?ann-edition=w', source: 'Anime News Network', max: 15 },
+  { url: 'https://www.animenewsnetwork.com/all/rss.xml?ann-edition=w', source: 'Anime News Network', max: 20 },
   { url: 'https://news.google.com/rss/search?q=anime+hindi+dub+crunchyroll+OR+netflix&hl=en-IN&gl=IN&ceid=IN:en', source: 'Anime Dub News', max: 10 },
   { url: 'https://news.google.com/rss/search?q=anime+announcement+season+trailer+when:14d&hl=en-US&gl=US&ceid=US:en', source: 'Anime News', max: 10 },
   { url: 'https://news.google.com/rss/search?q=anime+tamil+telugu+malayalam+dub&hl=en-IN&gl=IN&ceid=IN:en', source: 'Regional Dub News', max: 10 },
@@ -134,6 +178,10 @@ const LIVE_RSS_FEEDS = [
 
 export function isSafeExternalUrl(raw) {
   return /^https?:\/\//i.test(String(raw || '').trim());
+}
+
+export function isValidYouTubeTrailerId(raw) {
+  return /^[A-Za-z0-9_-]{6,20}$/.test(String(raw || '').trim());
 }
 
 function esc(raw) {
@@ -161,19 +209,19 @@ function stripHtml(raw) {
 function sectionIconSvg(id) {
   switch (id) {
     case 'catalog':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>`;
     case 'news':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/><line x1="7" y1="17" x2="15" y2="17"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M7.5 9h5M7.5 13h9M7.5 16.5h6"/></svg>`;
     case 'seasonal':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="8" y1="3" x2="8" y2="7"/><line x1="16" y1="3" x2="16" y2="7"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M8 3.5v3M16 3.5v3M3.5 10h17"/></svg>`;
     case 'upcoming':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><path d="M12 3.5l1.9 5.4L19.5 11l-5.6 2.1L12 18.5l-1.9-5.4L4.5 11l5.6-2.1L12 3.5z"/></svg>`;
     case 'sequels':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><polygon points="12 3 3 8 12 13 21 8 12 3"/><polyline points="3 13 12 18 21 13"/><polyline points="3 17 12 22 21 17"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><polygon points="12 3 3 8 12 13 21 8 12 3"/><polyline points="3 13 12 18 21 13"/><polyline points="3 17 12 22 21 17"/></svg>`;
     case 'movies':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="9" y1="5" x2="9" y2="19"/><line x1="15" y1="5" x2="15" y2="19"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9.5h18M9 5v4.5M15 5v4.5"/></svg>`;
     case 'dub_explorer':
-      return `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/></svg>`;
     default:
       return '';
   }
@@ -205,6 +253,21 @@ function writeIdSet(key, set) {
   }
 }
 
+function createEmptySectionMeta() {
+  return {
+    totalCount: 0,
+    currentPage: 0,
+    lastPage: 1,
+    hasNextPage: false,
+    loading: false,
+    loadingMore: false,
+    error: null,
+    signature: '',
+    nextApiPage: 1,
+    apiHasNextPage: false
+  };
+}
+
 function readSnapshotCache() {
   try {
     if (typeof localStorage === 'undefined') return null;
@@ -220,16 +283,31 @@ function readSnapshotCache() {
 function writeSnapshotCache(exState) {
   try {
     if (typeof localStorage === 'undefined') return;
+    // Keep only first page per section in localStorage to stay comfortably under 5MB quota
+    const compactMeta = {};
+    for (const sec of ['seasonal', 'upcoming', 'sequels', 'movies']) {
+      const m = exState.sectionMeta?.[sec];
+      if (m) {
+        compactMeta[sec] = {
+          totalCount: m.totalCount || 0,
+          lastPage: m.lastPage || 1,
+          hasNextPage: Boolean(m.hasNextPage)
+        };
+      }
+    }
     const payload = {
       ts: exState.lastUpdatedMs || Date.now(),
       lastUpdatedLabel: exState.lastUpdatedLabel || '',
       season: exState.season,
       seasonYear: exState.seasonYear,
-      news: (exState.news || []).slice(0, 50),
-      seasonalByKey: exState.seasonalByKey || {},
+      news: (exState.news || []).slice(0, 45),
+      seasonalByKey: Object.fromEntries(
+        Object.entries(exState.seasonalByKey || {}).map(([k, arr]) => [k, Array.isArray(arr) ? arr.slice(0, 50) : []])
+      ),
       upcoming: (exState.upcoming || []).slice(0, 50),
       sequels: (exState.sequels || []).slice(0, 50),
       movies: (exState.movies || []).slice(0, 50),
+      sectionMeta: compactMeta,
       myDubListEntries: (exState.myDubListEntries || []).slice(0, 220),
       myDubListCounts: exState.myDubListCounts || {},
       myDubListLoadedLangs: exState.myDubListLoadedLangs || {}
@@ -247,6 +325,22 @@ export function createInitialExploreState() {
   const cached = readSnapshotCache();
   const seasonalByKey = cached?.seasonalByKey && typeof cached.seasonalByKey === 'object' ? cached.seasonalByKey : {};
   const initKey = `${defaultSeason}_${defaultYear}`;
+  const initSeasonal = Array.isArray(seasonalByKey[initKey]) ? seasonalByKey[initKey] : [];
+  const initUpcoming = Array.isArray(cached?.upcoming) ? cached.upcoming : [];
+  const initSequels = Array.isArray(cached?.sequels) ? cached.sequels : [];
+  const initMovies = Array.isArray(cached?.movies) ? cached.movies : [];
+
+  const cachedMeta = cached?.sectionMeta || {};
+  const makeMeta = (sec, arr) => ({
+    ...createEmptySectionMeta(),
+    totalCount: Number(cachedMeta?.[sec]?.totalCount || arr.length || 0),
+    currentPage: arr.length ? 1 : 0,
+    lastPage: Number(cachedMeta?.[sec]?.lastPage || 1),
+    hasNextPage: Boolean(cachedMeta?.[sec]?.hasNextPage),
+    nextApiPage: arr.length ? 2 : 1,
+    apiHasNextPage: Boolean(cachedMeta?.[sec]?.hasNextPage)
+  });
+
   const state = {
     activeSection: 'catalog',
     menuOpen: false,
@@ -259,7 +353,9 @@ export function createInitialExploreState() {
     season: defaultSeason,
     seasonYear: defaultYear,
     searchQuery: '',
-    sortMode: 'release_date',
+    sortMode: 'popularity',
+    formatFilter: 'all',
+    movieFilter: 'all',
     newsFilter: 'All',
     dubLang: 'all',
     dubStatus: 'all',
@@ -272,12 +368,21 @@ export function createInitialExploreState() {
     myDubListCounts: cached?.myDubListCounts || {},
     news: Array.isArray(cached?.news) ? cached.news : [],
     seasonalByKey,
-    seasonal: Array.isArray(seasonalByKey[initKey]) ? seasonalByKey[initKey] : [],
-    upcoming: Array.isArray(cached?.upcoming) ? cached.upcoming : [],
-    sequels: Array.isArray(cached?.sequels) ? cached.sequels : [],
-    movies: Array.isArray(cached?.movies) ? cached.movies : [],
+    seasonal: initSeasonal,
+    upcoming: initUpcoming,
+    sequels: initSequels,
+    movies: initMovies,
     dubs: [],
+    sectionMeta: {
+      seasonal: makeMeta('seasonal', initSeasonal),
+      upcoming: makeMeta('upcoming', initUpcoming),
+      sequels: makeMeta('sequels', initSequels),
+      movies: makeMeta('movies', initMovies)
+    },
     selectedEntry: null,
+    detailLoading: false,
+    detailSynopsisExpanded: false,
+    detailTrailerState: { id: null, playing: false, unavailable: false },
     bookmarkAnimeIds: readIdSet(STORAGE_KEYS.bookmarkAnime),
     bookmarkNewsIds: readIdSet(STORAGE_KEYS.bookmarkNews),
     followAlertIds: readIdSet(STORAGE_KEYS.followAlerts)
@@ -286,6 +391,24 @@ export function createInitialExploreState() {
     mergeAllDubEntries(state);
   }
   return state;
+}
+
+export function mergeUniqueExploreEntries(existing = [], incoming = []) {
+  const seen = new Set();
+  const out = [];
+  for (const item of existing || []) {
+    const id = Number(item?.id || 0);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(item);
+  }
+  for (const item of incoming || []) {
+    const id = Number(item?.id || 0);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(item);
+  }
+  return out;
 }
 
 export function toggleExploreBookmarkAnime(exState, animeId) {
@@ -372,7 +495,6 @@ export function buildDubEntries({ seasonal = [], upcoming = [], news = [], lastU
     const mentionsDub = /\b(dub|dubs|dubbed|english cast|voice cast|audio|indian languages|hindi|tamil|telugu|malayalam)\b/.test(lower);
     const mentionsAnimeContext = /\b(anime|crunchyroll|netflix|cartoon network|animated|muse|ani-one|manga|season|dub|dubbed|dubs|voice cast|english cast)\b/.test(lower);
     if (!mentionsDub || !mentionsAnimeContext) continue;
-    // Skip articles that only discuss cinema/manga influence without dubs
     if (!/\b(dub|dubs|dubbed|voice cast|english cast|audio)\b/.test(lower)) continue;
 
     const langs = [];
@@ -444,10 +566,6 @@ export function buildDubEntries({ seasonal = [], upcoming = [], news = [], lastU
   return Array.from(map.values());
 }
 
-/**
- * Pure filter helper (exported for automated Node tests).
- * Strictly separates verified releases from rumoured reports.
- */
 export function filterDubEntries(dubs, { lang = 'all', status = 'all', year = 'all', query = '', otherLang = '' } = {}) {
   const q = String(query || '').trim().toLowerCase();
   const yNum = year !== 'all' ? Number(year) : null;
@@ -477,7 +595,33 @@ function fmtDate(sd) {
   };
 }
 
-function normalizeAniListMedia(obj, todayLabel) {
+function formatStatusLabel(status) {
+  switch (String(status || '').toUpperCase()) {
+    case 'RELEASING': return 'Airing';
+    case 'FINISHED': return 'Completed';
+    case 'NOT_YET_RELEASED': return 'Upcoming';
+    case 'HIATUS': return 'Hiatus';
+    case 'CANCELLED': return 'Cancelled';
+    default: return 'Unknown';
+  }
+}
+
+export function normalizeExploreTrailer(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const site = String(raw.site || '').trim().toLowerCase();
+  const id = String(raw.id || '').trim();
+  if (site !== 'youtube' || !isValidYouTubeTrailerId(id)) return null;
+  const fallbackThumbnail = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  const rawThumb = String(raw.thumbnail || '').trim();
+  return {
+    id,
+    site: 'youtube',
+    thumbnail: isSafeExternalUrl(rawThumb) ? rawThumb : fallbackThumbnail,
+    fallbackThumbnail
+  };
+}
+
+export function normalizeAniListMedia(obj, todayLabel) {
   const fd = fmtDate(obj?.startDate);
   let isConfirmedSequel = false;
   let prequelTitle = null;
@@ -492,16 +636,30 @@ function normalizeAniListMedia(obj, todayLabel) {
       if (!prequelTitle) prequelTitle = nt;
     }
     if (['PREQUEL', 'SEQUEL', 'SIDE_STORY', 'PARENT', 'ALTERNATIVE'].includes(rt)) {
-      relatedMedia.push({ id: node.id, title: nt, relationType: rt, format: node.format || null });
+      relatedMedia.push({
+        id: node.id,
+        title: nt,
+        relationType: rt,
+        format: node.format || null,
+        status: node.status || null,
+        year: node?.startDate?.year || null
+      });
     }
   }
   const streamingLinks = (obj?.externalLinks || [])
     .filter((l) => String(l?.type || '').toUpperCase() === 'STREAMING' && l?.site && isSafeExternalUrl(l?.url))
-    .map((l) => ({ site: l.site, url: l.url }))
-    .slice(0, 6);
+    .map((l) => ({
+      site: l.site,
+      url: l.url,
+      language: l.language ? String(l.language).trim() : null
+    }))
+    .slice(0, 8);
 
   const audioSet = new Set();
-  if (String(obj?.countryOfOrigin || '').toUpperCase() === 'JP') audioSet.add('Japanese');
+  const origin = String(obj?.countryOfOrigin || '').toUpperCase();
+  if (origin === 'JP') audioSet.add('Japanese');
+  else if (origin === 'CN') audioSet.add('Mandarin');
+  else if (origin === 'KR') audioSet.add('Korean');
   for (const c of obj?.characters?.edges || []) {
     for (const va of c?.voiceActors || []) {
       const lv = String(va?.languageV2 || '').trim();
@@ -509,14 +667,37 @@ function normalizeAniListMedia(obj, todayLabel) {
     }
   }
 
-  return {
+  const studioNodes = Array.isArray(obj?.studios?.nodes) ? obj.studios.nodes : [];
+  const animationStudios = studioNodes
+    .filter((s) => s?.isAnimationStudio && s?.name)
+    .map((s) => s.name);
+  const producers = studioNodes
+    .filter((s) => !s?.isAnimationStudio && s?.name)
+    .map((s) => s.name);
+
+  const tags = (Array.isArray(obj?.tags) ? obj.tags : [])
+    .filter((t) => t?.name && !t?.isMediaSpoiler && Number(t?.rank || 0) >= 50)
+    .sort((a, b) => Number(b.rank || 0) - Number(a.rank || 0))
+    .slice(0, 8)
+    .map((t) => t.name);
+
+  const subtitleLangs = Array.from(
+    new Set(
+      streamingLinks
+        .map((l) => String(l.language || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const entry = {
     id: obj.id,
     idMal: obj.idMal || null,
     title: obj?.title?.english || obj?.title?.romaji || `Anime #${obj.id}`,
     titleRomaji: obj?.title?.romaji || null,
+    titleNative: obj?.title?.native || null,
     coverImage: obj?.coverImage?.extraLarge || obj?.coverImage?.large || '',
     bannerImage: obj?.bannerImage || null,
-    synopsis: stripHtml(obj?.description || '').slice(0, 800),
+    synopsis: stripHtml(obj?.description || '').slice(0, 1400),
     format: obj?.format || 'TV',
     status: obj?.status || 'NOT_YET_RELEASED',
     season: obj?.season || null,
@@ -524,40 +705,380 @@ function normalizeAniListMedia(obj, todayLabel) {
     releaseDateLabel: fd.label,
     releaseSortKey: fd.sortKey,
     episodes: obj?.episodes || null,
+    duration: obj?.duration || null,
     genres: Array.isArray(obj?.genres) ? obj.genres : [],
-    studio: obj?.studios?.nodes?.[0]?.name || null,
+    tags,
+    studio: animationStudios[0] || studioNodes[0]?.name || null,
+    studios: animationStudios,
+    producers: producers.slice(0, 4),
+    countryOfOrigin: obj?.countryOfOrigin || null,
     popularity: obj?.popularity || 0,
     averageScore: obj?.averageScore || null,
+    trailer: normalizeExploreTrailer(obj?.trailer),
     isAdult: Boolean(obj?.isAdult),
     isConfirmedSequel,
     prequelTitle,
     relatedMedia: relatedMedia.slice(0, 8),
     streamingLinks,
     confirmedAudioLanguages: Array.from(audioSet),
+    confirmedSubtitleLanguages: subtitleLangs,
     officialSourceName: 'AniList',
     officialSourceUrl: isSafeExternalUrl(obj?.siteUrl) ? obj.siteUrl : `https://anilist.co/anime/${obj.id}`,
     lastUpdatedLabel: todayLabel
   };
+
+  if (entry.id) entryDetailCache.set(entry.id, entry);
+  return entry;
+}
+
+export function buildExploreAniListQueryConfig({
+  section,
+  page = 1,
+  season = 'SPRING',
+  seasonYear = 2026,
+  search = '',
+  sortMode = 'popularity',
+  formatFilter = 'all',
+  movieFilter = 'all',
+  includeAdult = false
+} = {}) {
+  const safePage = Math.max(1, Number(page) || 1);
+  const q = String(search || '').trim();
+  const sortEnum = (() => {
+    if (q && sortMode === 'popularity') return 'SEARCH_MATCH';
+    if (sortMode === 'score') return 'SCORE_DESC';
+    if (sortMode === 'announcement') return 'ID_DESC';
+    if (sortMode === 'release_date') {
+      return section === 'upcoming' || section === 'sequels' ? 'POPULARITY_DESC' : 'START_DATE_DESC';
+    }
+    return 'POPULARITY_DESC';
+  })();
+
+  const varDefs = ['$page: Int', '$perPage: Int'];
+  const mediaArgs = ['type: ANIME', 'sort: ' + sortEnum];
+  const vars = { page: safePage, perPage: PER_PAGE_LIMIT };
+
+  if (!includeAdult) {
+    varDefs.push('$isAdult: Boolean');
+    mediaArgs.push('isAdult: $isAdult');
+    vars.isAdult = false;
+  }
+
+  if (q) {
+    varDefs.push('$search: String');
+    mediaArgs.push('search: $search');
+    vars.search = q;
+  }
+
+  if (section === 'seasonal') {
+    varDefs.push('$season: MediaSeason', '$seasonYear: Int');
+    mediaArgs.push('season: $season', 'seasonYear: $seasonYear');
+    vars.season = String(season || 'SPRING').toUpperCase();
+    vars.seasonYear = Number(seasonYear) || 2026;
+    if (formatFilter && formatFilter !== 'all') {
+      if (formatFilter === 'OVA') {
+        mediaArgs.push('format_in: [OVA, SPECIAL]');
+      } else {
+        varDefs.push('$format: MediaFormat');
+        mediaArgs.push('format: $format');
+        vars.format = formatFilter;
+      }
+    }
+  } else if (section === 'upcoming') {
+    // Strictly NOT_YET_RELEASED — never currently airing (RELEASING) shows
+    mediaArgs.push('status: NOT_YET_RELEASED');
+    if (formatFilter && formatFilter !== 'all') {
+      if (formatFilter === 'OVA') {
+        mediaArgs.push('format_in: [OVA, SPECIAL]');
+      } else {
+        varDefs.push('$format: MediaFormat');
+        mediaArgs.push('format: $format');
+        vars.format = formatFilter;
+      }
+    }
+  } else if (section === 'sequels') {
+    // Candidates with active/upcoming status + series formats; confirmed via PREQUEL edge
+    mediaArgs.push('status_in: [NOT_YET_RELEASED, RELEASING]');
+    mediaArgs.push('format_in: [TV, TV_SHORT, ONA]');
+  } else if (section === 'movies') {
+    mediaArgs.push('format: MOVIE');
+    if (movieFilter === 'upcoming') {
+      mediaArgs.push('status: NOT_YET_RELEASED');
+    } else if (movieFilter === 'released') {
+      mediaArgs.push('status_in: [FINISHED, RELEASING]');
+    } else if (/^20\d{2}$/.test(String(movieFilter || ''))) {
+      varDefs.push('$movieYear: Int');
+      mediaArgs.push('seasonYear: $movieYear');
+      vars.movieYear = Number(movieFilter);
+    } else if (movieFilter === 'earlier') {
+      mediaArgs.push('startDate_lesser: 20240101');
+    }
+  }
+
+  const query = `query (${varDefs.join(', ')}) {
+    Page(page: $page, perPage: $perPage) {
+      pageInfo { total perPage currentPage lastPage hasNextPage }
+      media(${mediaArgs.join(', ')}) {
+        ${ANILIST_MEDIA_FIELDS}
+      }
+    }
+  }`;
+
+  const signature = JSON.stringify({
+    section,
+    season: vars.season || null,
+    seasonYear: vars.seasonYear || null,
+    search: q,
+    sortMode,
+    formatFilter,
+    movieFilter,
+    includeAdult: Boolean(includeAdult)
+  });
+
+  return { query, variables: vars, signature };
+}
+
+async function queryAniListPage(query, variables, todayLabel, { bypassCache = false } = {}) {
+  const cacheKey = `${query}::${JSON.stringify(variables || {})}`;
+  const cached = pageResultCache.get(cacheKey);
+  if (!bypassCache && cached && Date.now() - cached.ts < PAGE_CACHE_TTL_MS) {
+    return cached.result;
+  }
+  if (activePagePromises.has(cacheKey)) {
+    return activePagePromises.get(cacheKey);
+  }
+
+  const reqPromise = (async () => {
+    const delays = [900, 1900, 3200];
+    let lastErr = null;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const resp = await fetch(ANILIST_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ query, variables })
+        });
+        if (resp.status === 429 || resp.status >= 500) {
+          const retrySec = Number(resp.headers?.get?.('retry-after') || 0);
+          const waitMs = retrySec > 0 ? Math.min(retrySec * 1000, 5000) : delays[attempt];
+          if (attempt < delays.length) {
+            await new Promise((r) => setTimeout(r, waitMs || 1000));
+            continue;
+          }
+          lastErr = resp.status === 429
+            ? 'AniList rate limit reached. Wait a moment and tap Retry.'
+            : `AniList returned HTTP ${resp.status}.`;
+          break;
+        }
+        if (!resp.ok) {
+          lastErr = `AniList request failed (HTTP ${resp.status}).`;
+          break;
+        }
+        const data = await resp.json();
+        const pageObj = data?.data?.Page;
+        const arr = pageObj?.media;
+        const rawInfo = pageObj?.pageInfo || {};
+        if (!Array.isArray(arr)) {
+          lastErr = data?.errors?.[0]?.message || 'Empty response from AniList.';
+          break;
+        }
+        const seen = new Set();
+        const items = arr
+          .filter((m) => m?.id && !seen.has(m.id) && seen.add(m.id))
+          .map((m) => normalizeAniListMedia(m, todayLabel));
+
+        const pageInfo = {
+          total: Number(rawInfo.total || items.length || 0),
+          perPage: Number(rawInfo.perPage || PER_PAGE_LIMIT),
+          currentPage: Number(rawInfo.currentPage || variables?.page || 1),
+          lastPage: Number(rawInfo.lastPage || 1),
+          hasNextPage: Boolean(rawInfo.hasNextPage)
+        };
+        const result = { items, pageInfo, error: null };
+        if (pageResultCache.size > 160) {
+          const firstKey = pageResultCache.keys().next().value;
+          if (firstKey) pageResultCache.delete(firstKey);
+        }
+        pageResultCache.set(cacheKey, { ts: Date.now(), result });
+        return result;
+      } catch (err) {
+        lastErr = err?.message || 'Network error while reaching AniList.';
+        if (attempt < delays.length) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
+        }
+      }
+    }
+    return {
+      items: [],
+      pageInfo: {
+        total: 0,
+        perPage: PER_PAGE_LIMIT,
+        currentPage: Number(variables?.page || 1),
+        lastPage: 1,
+        hasNextPage: false
+      },
+      error: lastErr || 'Unable to reach AniList.'
+    };
+  })().finally(() => {
+    activePagePromises.delete(cacheKey);
+  });
+
+  activePagePromises.set(cacheKey, reqPromise);
+  return reqPromise;
 }
 
 async function queryAniList(query, variables, todayLabel) {
+  const res = await queryAniListPage(query, variables, todayLabel);
+  return res.items;
+}
+
+export async function fetchExploreEntryById(animeId) {
+  const aid = Number(animeId);
+  if (!aid) return null;
+  if (entryDetailCache.has(aid)) return entryDetailCache.get(aid);
+  const query = `query ($id: Int) { Media(id: $id, type: ANIME) { ${ANILIST_MEDIA_FIELDS} } }`;
   try {
     const resp = await fetch(ANILIST_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ query, variables })
+      body: JSON.stringify({ query, variables: { id: aid } })
     });
-    if (!resp.ok) return [];
+    if (!resp.ok) return null;
     const data = await resp.json();
-    const arr = data?.data?.Page?.media;
-    if (!Array.isArray(arr)) return [];
-    const seen = new Set();
-    return arr
-      .filter((m) => m?.id && !seen.has(m.id) && seen.add(m.id))
-      .map((m) => normalizeAniListMedia(m, todayLabel));
+    const media = data?.data?.Media;
+    if (!media?.id) return null;
+    const todayLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return normalizeAniListMedia(media, todayLabel);
   } catch {
-    return [];
+    return null;
   }
+}
+
+export async function loadExploreSectionPage(
+  exState,
+  section,
+  { page = 1, append = false, includeAdult = false, force = false, onProgress } = {}
+) {
+  if (!['seasonal', 'upcoming', 'sequels', 'movies'].includes(section)) return [];
+  const meta = exState.sectionMeta[section] || createEmptySectionMeta();
+  exState.sectionMeta[section] = meta;
+
+  const { signature } = buildExploreAniListQueryConfig({
+    section,
+    page,
+    season: exState.season,
+    seasonYear: exState.seasonYear,
+    search: exState.searchQuery,
+    sortMode: exState.sortMode,
+    formatFilter: exState.formatFilter,
+    movieFilter: exState.movieFilter,
+    includeAdult
+  });
+
+  if (append && (meta.loadingMore || !meta.hasNextPage)) {
+    return exState[section] || [];
+  }
+
+  const reqToken = `${section}:${signature}:${append ? `next_${meta.nextApiPage}` : `p_${page}`}`;
+  if (!force && activeSectionPromises.has(reqToken)) {
+    return activeSectionPromises.get(reqToken);
+  }
+
+  const todayLabel = exState.lastUpdatedLabel || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  const notify = () => {
+    if (typeof onProgress === 'function') onProgress();
+  };
+
+  if (append) {
+    meta.loadingMore = true;
+  } else {
+    meta.loading = !(exState[section]?.length && meta.signature === signature);
+    if (section === 'seasonal') exState.seasonalLoading = true;
+  }
+  meta.error = null;
+  meta.signature = signature;
+  notify();
+
+  const task = (async () => {
+    try {
+      let collected = [];
+      let apiPage = append ? Math.max(2, Number(meta.nextApiPage) || 2) : Math.max(1, Number(page) || 1);
+      let latestPageInfo = null;
+      let latestError = null;
+      // Sequels filter for verified PREQUEL edges so scan up to 3 pages per step to guarantee rich batches
+      const maxScan = section === 'sequels' ? 3 : 1;
+
+      for (let step = 0; step < maxScan; step++) {
+        const cfg = buildExploreAniListQueryConfig({
+          section,
+          page: apiPage,
+          season: exState.season,
+          seasonYear: exState.seasonYear,
+          search: exState.searchQuery,
+          sortMode: exState.sortMode,
+          formatFilter: exState.formatFilter,
+          movieFilter: exState.movieFilter,
+          includeAdult
+        });
+        const res = await queryAniListPage(cfg.query, cfg.variables, todayLabel, { bypassCache: force });
+        if (res.error) {
+          latestError = res.error;
+          break;
+        }
+        latestPageInfo = res.pageInfo;
+        const pageItems = section === 'sequels'
+          ? res.items.filter((m) => m.isConfirmedSequel)
+          : res.items;
+        collected = mergeUniqueExploreEntries(collected, pageItems);
+        apiPage += 1;
+        if (!latestPageInfo?.hasNextPage) break;
+        if (section !== 'sequels' || collected.length >= 20) break;
+      }
+
+      if (latestError && !collected.length) {
+        meta.error = latestError;
+        return exState[section] || [];
+      }
+
+      const prevList = append && Array.isArray(exState[section]) ? exState[section] : [];
+      const merged = append ? mergeUniqueExploreEntries(prevList, collected) : collected;
+      exState[section] = merged;
+
+      if (section === 'seasonal' && !exState.searchQuery.trim() && exState.formatFilter === 'all') {
+        exState.seasonalByKey[`${exState.season}_${exState.seasonYear}`] = merged;
+      }
+
+      meta.currentPage = (append ? meta.currentPage : 0) + 1;
+      meta.nextApiPage = apiPage;
+      meta.lastPage = Number(latestPageInfo?.lastPage || meta.lastPage || 1);
+      meta.hasNextPage = Boolean(latestPageInfo?.hasNextPage);
+      meta.apiHasNextPage = meta.hasNextPage;
+      meta.totalCount = section === 'sequels'
+        ? merged.length
+        : Math.max(merged.length, Number(latestPageInfo?.total || merged.length || 0));
+      meta.error = null;
+
+      if (section === 'seasonal' || section === 'upcoming') {
+        mergeAllDubEntries(exState);
+      }
+      writeSnapshotCache(exState);
+      return merged;
+    } finally {
+      meta.loading = false;
+      meta.loadingMore = false;
+      if (section === 'seasonal') exState.seasonalLoading = false;
+      activeSectionPromises.delete(reqToken);
+      notify();
+    }
+  })();
+
+  activeSectionPromises.set(reqToken, task);
+  return task;
+}
+
+export async function loadExploreNextPage(exState, section, opts = {}) {
+  return loadExploreSectionPage(exState, section, { ...opts, append: true });
 }
 
 function splitHeadlineSource(rawTitle, fallbackSource) {
@@ -660,7 +1181,6 @@ async function fetchLiveBrowserNews(force = false) {
     const cached = readCachedNews();
     if (cached) return cached;
   }
-  // Gentle 2-batch fetch to avoid rss2json burst rate limits
   const batch1 = await Promise.all(LIVE_RSS_FEEDS.slice(0, 2).map(fetchSingleRssViaJson));
   await new Promise((r) => setTimeout(r, 250));
   const batch2 = await Promise.all(LIVE_RSS_FEEDS.slice(2).map(fetchSingleRssViaJson));
@@ -692,7 +1212,7 @@ async function fetchMyDubListCounts(langKey) {
       .filter((k) => /^[0-9]+$/.test(k))
       .map((k) => ({ malId: Number(k), sourceCount: Number(raw[k]) || 1 }))
       .filter((item) => item.malId > 0 && !partial.has(item.malId))
-      .sort((a, b) => b.malId - a.malId); // newest anime first
+      .sort((a, b) => b.malId - a.malId);
     return { langKey: safeKey, total: entries.length, entries };
   } catch {
     return null;
@@ -710,13 +1230,11 @@ export async function loadMyDubListForLanguage(exState, langKey, { includeAdult 
 
   exState.myDubListCounts[safeKey] = countsData.total;
   const countMap = new Map(countsData.entries.map((e) => [e.malId, e.sourceCount]));
-  // Fetch the newest MAL IDs first (up to maxTitles, batched in chunks of 50)
   const targetIds = countsData.entries.slice(0, maxTitles).map((e) => e.malId);
   const chunks = [];
   for (let i = 0; i < targetIds.length; i += 50) chunks.push(targetIds.slice(i, i + 50));
 
-  const query = `query ($ids: [Int], $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, idMal_in: $ids, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MYDUBLIST_MEDIA_FIELDS} } } }`;
-  // Run chunks in parallel instead of sequentially!
+  const query = `query ($ids: [Int], $isAdult: Boolean) { Page(page: 1, perPage: 50) { pageInfo { total perPage currentPage lastPage hasNextPage } media(type: ANIME, idMal_in: $ids, isAdult: $isAdult, sort: POPULARITY_DESC) { ${MYDUBLIST_MEDIA_FIELDS} } } }`;
   const chunkArrays = await Promise.all(
     chunks.map((chunk) => queryAniList(query, includeAdult ? { ids: chunk } : { ids: chunk, isAdult: false }, todayLabel))
   );
@@ -760,7 +1278,6 @@ export async function loadMyDubListForLanguage(exState, langKey, { includeAdult 
     });
   }
 
-  // Merge without duplicates
   const existing = new Map((exState.myDubListEntries || []).map((d) => [d.id, d]));
   for (const entry of built) existing.set(entry.id, entry);
   exState.myDubListEntries = Array.from(existing.values());
@@ -778,7 +1295,6 @@ function mergeAllDubEntries(exState) {
     lastUpdatedLabel: exState.lastUpdatedLabel
   });
   const byKey = new Map();
-  // Put MyDubList entries FIRST so authoritative MAL-verified dubs take priority!
   for (const entry of exState.myDubListEntries || []) {
     byKey.set(entry.id, entry);
   }
@@ -792,43 +1308,8 @@ function mergeAllDubEntries(exState) {
   exState.dubs = Array.from(byKey.values());
 }
 
-/**
- * Fetches ONLY the requested season/year and caches it per key.
- * Switching Winter / Spring / Summer / Fall / Year is instant once visited!
- */
 export async function loadExploreSeasonalOnly(exState, { includeAdult = false, force = false, onProgress } = {}) {
-  const key = `${exState.season}_${exState.seasonYear}`;
-  if (!force && Array.isArray(exState.seasonalByKey[key]) && exState.seasonalByKey[key].length > 0) {
-    exState.seasonal = exState.seasonalByKey[key];
-    mergeAllDubEntries(exState);
-    if (typeof onProgress === 'function') onProgress();
-    return exState.seasonal;
-  }
-  if (activeSeasonalPromises.has(key)) return activeSeasonalPromises.get(key);
-  const todayLabel = exState.lastUpdatedLabel || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-  exState.seasonalLoading = true;
-  if (typeof onProgress === 'function') onProgress();
-  const promise = queryAniList(
-    `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-    includeAdult ? { season: exState.season, year: exState.seasonYear } : { season: exState.season, year: exState.seasonYear, isAdult: false },
-    todayLabel
-  )
-    .then((arr) => {
-      if (arr.length) {
-        exState.seasonalByKey[key] = arr;
-        exState.seasonal = arr;
-        mergeAllDubEntries(exState);
-        writeSnapshotCache(exState);
-      }
-      return arr;
-    })
-    .finally(() => {
-      exState.seasonalLoading = false;
-      activeSeasonalPromises.delete(key);
-      if (typeof onProgress === 'function') onProgress();
-    });
-  activeSeasonalPromises.set(key, promise);
-  return promise;
+  return loadExploreSectionPage(exState, 'seasonal', { page: 1, append: false, includeAdult, force, onProgress });
 }
 
 export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', includeAdult = false, force = false, onProgress } = {}) {
@@ -837,13 +1318,11 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
     (exState.seasonal.length > 0 || exState.news.length > 0 || exState.dubs.length > 0);
   const isFresh = hasWarmCache && Date.now() - exState.lastUpdatedMs < SNAPSHOT_TTL_MS;
 
-  // Instant 0ms return when cache is still fresh and user didn't tap Refresh!
   if (!force && isFresh) {
     if (typeof onProgress === 'function') onProgress();
     return;
   }
 
-  // Deduplicate simultaneous calls
   if (activeFullLoadPromise && !force) return activeFullLoadPromise;
 
   const todayLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
@@ -851,7 +1330,6 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
     if (typeof onProgress === 'function') onProgress();
   };
 
-  // Only show full loading spinner if we have NOTHING cached to display yet
   exState.loading = !hasWarmCache;
   exState.error = null;
   exState.newsSourceNote = '';
@@ -868,8 +1346,42 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
         }
       })();
 
-      let loadedFromEdge = false;
-      if (baseUrl && !skipEdge && !hasWarmCache) {
+      let tasks = [];
+      tasks.push(loadExploreSectionPage(exState, 'seasonal', { page: 1, includeAdult, force, onProgress: notify }));
+      tasks.push(loadExploreSectionPage(exState, 'upcoming', { page: 1, includeAdult, force, onProgress: notify }));
+      tasks.push(loadExploreSectionPage(exState, 'sequels', { page: 1, includeAdult, force, onProgress: notify }));
+      tasks.push(loadExploreSectionPage(exState, 'movies', { page: 1, includeAdult, force, onProgress: notify }));
+      tasks.push(
+        fetchLiveBrowserNews(force).then((items) => {
+          if (items.length) {
+            exState.news = items;
+            mergeAllDubEntries(exState);
+            notify();
+          }
+        })
+      );
+
+      if (force) {
+        exState.myDubListLoadedLangs = {};
+        exState.myDubListEntries = [];
+      }
+
+      if (!exState.myDubListLoadedLangs.hindi) {
+        tasks.push(loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 }).then(() => notify()));
+      }
+      if (!exState.myDubListLoadedLangs.english) {
+        tasks.push(loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 }).then(() => notify()));
+      }
+
+      await Promise.allSettled(tasks);
+
+      const directLoaded =
+        exState.seasonal.length > 0 ||
+        exState.upcoming.length > 0 ||
+        exState.sequels.length > 0 ||
+        exState.movies.length > 0;
+
+      if (!directLoaded && baseUrl && !skipEdge && !exState.searchQuery.trim()) {
         try {
           const headers = { 'Content-Type': 'application/json' };
           if (anonKey) {
@@ -894,104 +1406,37 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
           if (resp.ok) {
             const payload = await resp.json();
             if (payload?.ok) {
-              exState.news = Array.isArray(payload.news) ? payload.news : [];
+              if (!exState.news.length) exState.news = Array.isArray(payload.news) ? payload.news : [];
               exState.seasonal = Array.isArray(payload.seasonal) ? payload.seasonal : [];
               exState.seasonalByKey[seasonKey] = exState.seasonal;
               exState.upcoming = Array.isArray(payload.upcoming) ? payload.upcoming : [];
               exState.sequels = Array.isArray(payload.sequels) ? payload.sequels : [];
               exState.movies = Array.isArray(payload.movies) ? payload.movies : [];
-              exState.lastUpdatedLabel = payload.lastUpdated || todayLabel;
-              exState.lastUpdatedMs = payload.lastUpdatedMs || Date.now();
-              loadedFromEdge = true;
-              mergeAllDubEntries(exState);
-              notify();
+              const pm = payload.pageInfo || {};
+              const applyMeta = (sec, arr, info) => {
+                exState.sectionMeta[sec] = {
+                  ...createEmptySectionMeta(),
+                  totalCount: Number(info?.total || arr.length || 0),
+                  currentPage: arr.length ? 1 : 0,
+                  lastPage: Number(info?.lastPage || 1),
+                  hasNextPage: Boolean(info?.hasNextPage),
+                  nextApiPage: 2,
+                  apiHasNextPage: Boolean(info?.hasNextPage)
+                };
+              };
+              applyMeta('seasonal', exState.seasonal, pm.seasonal);
+              applyMeta('upcoming', exState.upcoming, pm.upcoming);
+              applyMeta('sequels', exState.sequels, pm.upcoming);
+              applyMeta('movies', exState.movies, pm.movies);
             }
           } else if (resp.status === 404 || resp.status === 401 || resp.status === 403) {
             try { sessionStorage.setItem(EDGE_OFF_SESSION_KEY, '1'); } catch {}
           }
         } catch {
           try { sessionStorage.setItem(EDGE_OFF_SESSION_KEY, '1'); } catch {}
-          loadedFromEdge = false;
         }
       }
 
-      if (force) {
-        exState.myDubListLoadedLangs = {};
-        exState.myDubListEntries = [];
-      }
-
-      // Run ALL sources in parallel and render EACH section the instant it completes!
-      const tasks = [];
-      if (!loadedFromEdge) {
-        tasks.push(
-          queryAniList(
-            `query ($season: MediaSeason, $year: Int, $isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, season: $season, seasonYear: $year, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-            includeAdult ? { season: exState.season, year: exState.seasonYear } : { season: exState.season, year: exState.seasonYear, isAdult: false },
-            todayLabel
-          ).then((arr) => {
-            if (arr.length) {
-              exState.seasonal = arr;
-              exState.seasonalByKey[seasonKey] = arr;
-              mergeAllDubEntries(exState);
-              notify();
-            }
-          })
-        );
-        tasks.push(
-          queryAniList(
-            `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, status: NOT_YET_RELEASED, isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-            includeAdult ? {} : { isAdult: false },
-            todayLabel
-          ).then((arr) => {
-            if (arr.length) {
-              exState.upcoming = arr;
-              exState.sequels = arr.filter((m) => m.isConfirmedSequel);
-              mergeAllDubEntries(exState);
-              notify();
-            }
-          })
-        );
-        tasks.push(
-          queryAniList(
-            `query ($isAdult: Boolean) { Page(page: 1, perPage: 50) { media(type: ANIME, format: MOVIE, status_in: [NOT_YET_RELEASED, RELEASING], isAdult: $isAdult, sort: POPULARITY_DESC) { ${ANILIST_MEDIA_FIELDS} } } }`,
-            includeAdult ? {} : { isAdult: false },
-            todayLabel
-          ).then((arr) => {
-            if (arr.length) {
-              exState.movies = arr;
-              notify();
-            }
-          })
-        );
-        tasks.push(
-          fetchLiveBrowserNews(force).then((items) => {
-            if (items.length) {
-              exState.news = items;
-              mergeAllDubEntries(exState);
-              notify();
-            }
-          })
-        );
-      } else if (!exState.news.length) {
-        tasks.push(
-          fetchLiveBrowserNews(force).then((items) => {
-            if (items.length) {
-              exState.news = items;
-              mergeAllDubEntries(exState);
-              notify();
-            }
-          })
-        );
-      }
-
-      if (!exState.myDubListLoadedLangs.hindi) {
-        tasks.push(loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 }).then(() => notify()));
-      }
-      if (!exState.myDubListLoadedLangs.english) {
-        tasks.push(loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 }).then(() => notify()));
-      }
-
-      await Promise.allSettled(tasks);
       exState.lastUpdatedLabel = todayLabel;
       exState.lastUpdatedMs = Date.now();
       mergeAllDubEntries(exState);
@@ -1012,13 +1457,18 @@ export async function loadExploreHubData(exState, { baseUrl = '', anonKey = '', 
 }
 
 export function getExploreCounts(exState, catalogCount = 0) {
+  const countFor = (sec) => {
+    const loaded = (exState[sec] || []).length;
+    const total = Number(exState.sectionMeta?.[sec]?.totalCount || 0);
+    return Math.max(loaded, total);
+  };
   return {
     catalog: Number(catalogCount) || 0,
     news: exState.news.length,
-    seasonal: exState.seasonal.length,
-    upcoming: exState.upcoming.length,
-    sequels: exState.sequels.length,
-    movies: exState.movies.length,
+    seasonal: countFor('seasonal'),
+    upcoming: countFor('upcoming'),
+    sequels: countFor('sequels'),
+    movies: countFor('movies'),
     dub_explorer: exState.dubs.length
   };
 }
@@ -1040,7 +1490,7 @@ function renderStatusPill(label, tone = 'gold') {
   };
   const c = colorMap[tone] || colorMap.gold;
   const bg = bgMap[tone] || bgMap.gold;
-  return `<span style="display:inline-flex;align-items:center;padding:3px 7px;border-radius:7px;font-size:10px;font-weight:700;letter-spacing:0.5px;text-transform:uppercase;color:${c};background:${bg};border:1px solid ${c}44;white-space:nowrap;">${esc(label)}</span>`;
+  return `<span style="display:inline-flex;align-items:center;padding:3px 8px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:0.45px;text-transform:uppercase;color:${c};background:${bg};border:1px solid ${c}44;white-space:nowrap;">${esc(label)}</span>`;
 }
 
 function statusToneForDub(status) {
@@ -1051,91 +1501,227 @@ function statusToneForDub(status) {
   return 'gold';
 }
 
+function statusToneForAnime(status) {
+  const s = String(status || '').toUpperCase();
+  if (s === 'RELEASING') return 'green';
+  if (s === 'NOT_YET_RELEASED') return 'gold';
+  if (s === 'CANCELLED') return 'red';
+  return 'muted';
+}
+
 export function renderExploreStylesOnce() {
   if (document.getElementById('au-explore-styles')) return;
   const style = document.createElement('style');
   style.id = 'au-explore-styles';
   style.textContent = `
-    .ex-trigger-row { display:flex; align-items:center; gap:8px; margin:8px 0; }
+    .ex-trigger-wrap { position:relative; margin:8px 0 12px; z-index:25; }
+    .ex-trigger-row { display:flex; align-items:center; gap:8px; }
     .ex-trigger-btn {
-      flex:1; min-height:48px; display:flex; align-items:center; gap:10px;
-      padding:10px 14px; border-radius:16px; border:1px solid var(--border-subtle);
-      background:var(--bg-secondary); color:var(--accent-primary); cursor:pointer;
-      text-align:left; transition:border-color 0.16s ease, background 0.16s ease;
+      flex:1; min-height:62px; display:flex; align-items:center; gap:12px;
+      padding:10px 14px; border-radius:999px; border:1px solid var(--accent-border);
+      background:var(--glass-surface, var(--bg-secondary));
+      backdrop-filter:blur(20px) saturate(155%); -webkit-backdrop-filter:blur(20px) saturate(155%);
+      color:var(--text-primary); cursor:pointer; text-align:left;
+      box-shadow:0 14px 36px -16px rgba(0,0,0,0.65), 0 0 22px -14px var(--accent-glow);
+      transition:border-color 0.2s ease, box-shadow 0.22s ease, transform 0.18s ease;
     }
-    .ex-trigger-btn:hover, .ex-trigger-btn.open { border-color:var(--accent-border); }
+    .ex-trigger-btn:hover, .ex-trigger-btn.open {
+      border-color:var(--accent-primary);
+      box-shadow:0 18px 42px -14px rgba(0,0,0,0.72), 0 0 26px -10px var(--accent-glow);
+    }
+    .ex-trigger-icon {
+      width:40px; height:40px; border-radius:14px; display:grid; place-items:center; flex-shrink:0;
+      background:var(--accent-soft); border:1px solid var(--accent-border); color:var(--accent-primary);
+    }
+    .ex-chevron { transition:transform 0.28s cubic-bezier(0.34,1.28,0.64,1); color:var(--text-secondary); }
+    .ex-trigger-btn.open .ex-chevron { transform:rotate(180deg); color:var(--accent-primary); }
     .ex-refresh-btn {
-      width:48px; height:48px; display:grid; place-items:center; border-radius:14px;
-      border:1px solid var(--border-subtle); background:var(--bg-secondary);
+      width:48px; height:48px; display:grid; place-items:center; border-radius:999px;
+      border:1px solid var(--border-subtle); background:var(--glass-surface, var(--bg-secondary));
       color:var(--text-primary); cursor:pointer; flex-shrink:0;
     }
+    .ex-refresh-btn:hover { border-color:var(--accent-border); color:var(--accent-primary); }
+
     .ex-menu-panel {
-      background:var(--bg-secondary); border:1px solid var(--border-subtle);
-      border-radius:22px; padding:10px; margin-bottom:12px;
-      box-shadow:0 16px 36px rgba(0,0,0,0.34);
-      display:flex; flex-direction:column; gap:4px;
+      position:relative; margin-top:10px;
+      background:var(--glass-surface, var(--bg-secondary));
+      backdrop-filter:blur(22px) saturate(160%); -webkit-backdrop-filter:blur(22px) saturate(160%);
+      border:1px solid var(--accent-border);
+      border-radius:26px; padding:10px 10px 10px 8px;
+      box-shadow:0 24px 56px -16px rgba(0,0,0,0.75);
+      display:flex; flex-direction:column; gap:3px;
+    }
+    .ex-thread-bridge {
+      position:absolute; left:34px; top:-11px; width:2px; height:12px;
+      background:linear-gradient(180deg, var(--accent-primary), transparent); pointer-events:none;
+    }
+    .ex-menu-list { position:relative; display:flex; flex-direction:column; gap:4px; }
+    .ex-thread-trunk {
+      position:absolute; left:22px; top:8px; bottom:24px; width:2px; border-radius:999px;
+      background:linear-gradient(180deg, var(--accent-primary) 0%, var(--border-medium) 100%);
+      opacity:0.65; pointer-events:none;
+    }
+    .ex-menu-row { position:relative; padding-left:44px; }
+    .ex-thread-branch {
+      position:absolute; left:22px; top:50%; width:16px; height:16px;
+      transform:translateY(-100%); border-left:2px solid var(--border-medium);
+      border-bottom:2px solid var(--border-medium); border-bottom-left-radius:10px; pointer-events:none;
+    }
+    .ex-thread-dot {
+      position:absolute; left:36px; top:50%; width:7px; height:7px; border-radius:999px;
+      transform:translateY(-50%); background:var(--text-muted); pointer-events:none;
+      transition:transform 0.18s ease, background 0.18s ease;
+    }
+    .ex-menu-row.active .ex-thread-branch { border-color:var(--accent-primary); }
+    .ex-menu-row.active .ex-thread-dot,
+    .ex-menu-row:hover .ex-thread-dot {
+      background:var(--accent-primary); box-shadow:0 0 10px var(--accent-glow);
+      transform:translateY(-50%) scale(1.22);
     }
     .ex-menu-item {
-      min-height:50px; width:100%; display:flex; align-items:center; gap:14px;
-      padding:10px 14px; border-radius:16px; border:none; background:transparent;
-      color:var(--text-primary); font-size:15px; font-weight:500; cursor:pointer;
-      text-align:left; transition:background 0.15s ease, color 0.15s ease;
+      min-height:48px; width:100%; display:flex; align-items:center; gap:12px;
+      padding:8px 12px; border-radius:16px; border:1px solid transparent; background:transparent;
+      color:var(--text-primary); font-size:14.5px; font-weight:500; cursor:pointer; text-align:left;
+      transition:background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
     }
-    .ex-menu-item:hover { background:var(--surface-subtle); }
+    .ex-menu-item:hover { background:var(--surface-subtle); border-color:var(--border-subtle); }
     .ex-menu-item.active {
-      background:var(--accent-soft-strong); color:var(--accent-primary); font-weight:600;
+      background:var(--accent-soft); color:var(--accent-primary); font-weight:700;
+      border-color:var(--accent-border);
     }
-    .ex-menu-item svg { flex-shrink:0; opacity:0.88; }
-    .ex-menu-item.active svg { opacity:1; }
     .ex-menu-label { flex:1; }
     .ex-badge {
-      min-width:26px; height:24px; padding:0 8px; border-radius:999px;
+      min-width:30px; height:24px; padding:0 8px; border-radius:999px;
       display:inline-flex; align-items:center; justify-content:center;
-      font-size:12px; font-weight:600; background:var(--surface-pill);
-      color:var(--text-secondary);
+      font-size:11.5px; font-weight:700; font-variant-numeric:tabular-nums;
+      background:var(--surface-pill); color:var(--text-secondary); border:1px solid var(--border-subtle);
     }
     .ex-menu-item.active .ex-badge, .ex-trigger-btn .ex-badge {
-      background:var(--accent-soft-strong); color:var(--accent-primary);
+      background:var(--accent-soft-strong); color:var(--accent-primary); border-color:var(--accent-border);
     }
-    .ex-pill-row { display:flex; gap:6px; overflow-x:auto; padding:4px 0; scrollbar-width:none; }
+
+    .ex-filter-panel {
+      background:var(--card-bg); border:1px solid var(--border-subtle);
+      border-radius:20px; padding:10px 12px; display:flex; flex-direction:column; gap:6px;
+      margin-bottom:8px;
+    }
+    .ex-pill-row { display:flex; gap:6px; overflow-x:auto; padding:2px 0; scrollbar-width:none; }
     .ex-pill-row::-webkit-scrollbar { display:none; }
     .ex-pill {
       min-height:40px; padding:0 14px; border-radius:999px; border:1px solid var(--border-subtle);
-      background:var(--card-bg); color:var(--text-secondary); font-size:12px; font-weight:500;
-      cursor:pointer; white-space:nowrap; flex-shrink:0;
+      background:var(--surface-pill); color:var(--text-secondary); font-size:12px; font-weight:600;
+      cursor:pointer; white-space:nowrap; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; gap:6px;
+      transition:border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
     }
+    .ex-pill:hover { border-color:var(--accent-border); color:var(--text-primary); }
     .ex-pill.active {
       background:var(--accent-soft-strong); color:var(--accent-primary);
-      border-color:var(--accent-border); font-weight:600;
+      border-color:var(--accent-border); font-weight:700;
     }
     .ex-pill.rumour.active {
       background:rgba(245,186,59,0.2); color:#F5BA3B; border-color:#F5BA3B99;
     }
+    .ex-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(305px, 1fr)); gap:13px; padding:8px 0 18px; }
     .ex-card {
       background:var(--card-bg); border:1px solid var(--border-subtle);
-      border-radius:18px; padding:12px; display:flex; gap:12px;
-      cursor:pointer; transition:border-color 0.15s ease;
+      border-radius:20px; padding:12px; display:flex; gap:12px;
+      cursor:pointer; transition:border-color 0.18s ease, transform 0.2s ease, box-shadow 0.2s ease;
     }
-    .ex-card:hover { border-color:var(--accent-border); }
+    .ex-card:hover { border-color:var(--accent-border); transform:translateY(-2px); box-shadow:0 14px 32px -18px rgba(0,0,0,0.65); }
     .ex-card.rumour { border-color:rgba(245,186,59,0.48); }
+    .ex-poster-wrap { position:relative; width:88px; aspect-ratio:0.68; border-radius:14px; overflow:hidden; background:var(--elevated-surface); flex-shrink:0; }
+    .ex-poster { width:100%; height:100%; object-fit:cover; display:block; }
+    .ex-score-chip {
+      position:absolute; bottom:6px; left:6px; padding:2px 7px; border-radius:999px;
+      font-size:10.5px; font-weight:700; font-variant-numeric:tabular-nums;
+      background:rgba(8,10,16,0.82); color:#F7E5AE; border:1px solid rgba(227,196,107,0.42);
+      backdrop-filter:blur(8px);
+    }
+    .ex-trailer-tag {
+      position:absolute; top:6px; right:6px; padding:2px 6px; border-radius:999px;
+      font-size:9.5px; font-weight:700; background:rgba(8,10,16,0.82); color:#FFFFFF;
+      border:1px solid rgba(255,255,255,0.22);
+    }
     .ex-news-card {
       background:var(--card-bg); border:1px solid var(--border-subtle);
-      border-radius:18px; overflow:hidden; display:flex; flex-direction:column;
+      border-radius:20px; overflow:hidden; display:flex; flex-direction:column;
     }
     .ex-news-card.rumour { border-color:rgba(245,186,59,0.48); }
-    .ex-list { display:flex; flex-direction:column; gap:12px; padding:8px 0 96px; }
-    .ex-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:12px; padding:8px 0 96px; }
-    .ex-poster { width:80px; aspect-ratio:0.7; object-fit:cover; border-radius:12px; background:var(--surface-pill); flex-shrink:0; }
+
+    .ex-pager-footer {
+      display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px;
+      padding:12px 0 96px;
+    }
+    .ex-load-more-btn {
+      min-height:48px; padding:0 22px; border-radius:999px;
+      background:var(--accent-soft-strong); border:1px solid var(--accent-border);
+      color:var(--accent-primary); font-size:12.5px; font-weight:700; letter-spacing:0.6px;
+      text-transform:uppercase; cursor:pointer; display:inline-flex; align-items:center; gap:8px;
+    }
+    .ex-load-more-btn:disabled { opacity:0.6; cursor:default; }
+
+    /* Cinematic Explore Anime Details Modal */
     .ex-modal-backdrop {
-      position:fixed; inset:0; background:rgba(0,0,0,0.68); z-index:9900;
-      display:flex; align-items:flex-end; justify-content:center; padding:12px;
+      position:fixed; inset:0; background:rgba(4,5,10,0.80); backdrop-filter:blur(10px);
+      -webkit-backdrop-filter:blur(10px); z-index:9900;
+      display:flex; align-items:flex-end; justify-content:center; padding:8px;
     }
+    @media (min-width:720px) { .ex-modal-backdrop { align-items:center; padding:20px; } }
     .ex-modal {
-      width:100%; max-width:560px; max-height:88vh; overflow-y:auto;
-      background:var(--bg-secondary); border:1px solid var(--border-medium);
-      border-radius:22px; padding:18px; color:var(--text-primary);
+      width:100%; max-width:720px; max-height:92vh; overflow-y:auto;
+      background:var(--bg-secondary); border:1px solid var(--accent-border);
+      border-radius:26px; color:var(--text-primary); box-shadow:0 30px 80px rgba(0,0,0,0.88);
     }
-    @media (min-width:720px) { .ex-modal-backdrop { align-items:center; } }
+    .ex-hero { position:relative; min-height:215px; overflow:hidden; border-radius:26px 26px 0 0; }
+    .ex-hero-bg {
+      position:absolute; inset:0; width:100%; height:100%; object-fit:cover;
+      filter:brightness(0.58) saturate(1.15); transform:scale(1.03);
+    }
+    .ex-hero-bg.is-poster-fallback { filter:blur(14px) brightness(0.42); transform:scale(1.14); }
+    .ex-hero-scrim {
+      position:absolute; inset:0;
+      background:linear-gradient(180deg, rgba(8,10,16,0.28) 0%, rgba(8,10,16,0.72) 55%, var(--bg-secondary) 100%);
+    }
+    .ex-modal-close {
+      position:absolute; top:14px; right:14px; z-index:5; width:48px; height:48px;
+      border-radius:999px; border:1px solid rgba(255,255,255,0.22);
+      background:rgba(10,12,18,0.72); backdrop-filter:blur(10px);
+      color:#FFFFFF; font-size:18px; cursor:pointer; display:grid; place-items:center;
+    }
+    .ex-modal-close:hover { border-color:var(--accent-primary); color:var(--accent-primary); }
+    .ex-hero-content {
+      position:relative; z-index:2; display:flex; gap:16px; align-items:flex-end;
+      padding:62px 20px 16px;
+    }
+    .ex-hero-poster {
+      width:104px; aspect-ratio:0.68; object-fit:cover; border-radius:16px; flex-shrink:0;
+      border:1.5px solid var(--accent-border); box-shadow:0 16px 36px rgba(0,0,0,0.68);
+      background:var(--elevated-surface);
+    }
+    @media (min-width:600px) { .ex-hero-poster { width:122px; } }
+    .ex-modal-body { padding:6px 20px 22px; display:flex; flex-direction:column; gap:14px; }
+    .ex-ratings-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+    .ex-rating-box {
+      background:var(--card-bg); border:1px solid var(--border-subtle); border-radius:16px;
+      padding:10px 13px; display:flex; flex-direction:column; gap:3px;
+    }
+    .ex-info-card {
+      background:var(--card-bg); border:1px solid var(--border-subtle); border-radius:18px;
+      padding:13px 14px; display:flex; flex-direction:column; gap:8px;
+    }
+    .ex-trailer-unavail {
+      aspect-ratio:16 / 9; border-radius:18px; background:var(--elevated-surface);
+      border:1px dashed var(--border-medium); display:flex; flex-direction:column;
+      align-items:center; justify-content:center; gap:8px; text-align:center; padding:18px;
+      color:var(--text-secondary);
+    }
+    .ex-rel-chip {
+      display:inline-flex; flex-direction:column; align-items:flex-start; gap:2px;
+      padding:8px 12px; border-radius:14px; background:var(--surface-pill);
+      border:1px solid var(--border-subtle); cursor:pointer; text-align:left; min-height:48px;
+      max-width:220px; transition:border-color 0.16s ease;
+    }
+    .ex-rel-chip:hover { border-color:var(--accent-primary); }
   `;
   document.head.appendChild(style);
 }
@@ -1145,50 +1731,67 @@ export function renderExploreHeaderHtml(exState, catalogCount = 0) {
   const counts = getExploreCounts(exState, catalogCount);
   const activeObj = EXPLORE_SECTIONS.find((s) => s.id === exState.activeSection) || EXPLORE_SECTIONS[0];
   const activeCount = counts[activeObj.id] || 0;
+  const activeMeta = exState.sectionMeta?.[activeObj.id];
+  const activeBadgeLabel = activeMeta?.hasNextPage && activeCount >= 50 ? `${activeCount}+` : `${activeCount}`;
   const updatedStr =
     exState.activeSection !== 'catalog' && exState.lastUpdatedMs
       ? `Updated ${new Date(exState.lastUpdatedMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
-      : '';
+      : 'Live Discovery Feeds';
 
   const menuHtml = exState.menuOpen
     ? `<nav class="ex-menu-panel" aria-label="Explore Categories" data-testid="explore-nav-menu-panel">
-        ${EXPLORE_SECTIONS.map((s) => {
-          const active = s.id === exState.activeSection;
-          return `<button type="button" class="ex-menu-item ${active ? 'active' : ''}" data-ex-section="${s.id}" data-testid="explore-menu-item-${s.id}">
-            ${sectionIconSvg(s.id)}
-            <span class="ex-menu-label">${esc(s.label)}</span>
-            <span class="ex-badge">${counts[s.id] || 0}</span>
-          </button>`;
-        }).join('')}
+        <div class="ex-thread-bridge" aria-hidden="true"></div>
+        <div class="ex-menu-list">
+          <div class="ex-thread-trunk" aria-hidden="true"></div>
+          ${EXPLORE_SECTIONS.map((s) => {
+            const active = s.id === exState.activeSection;
+            const c = counts[s.id] || 0;
+            const m = exState.sectionMeta?.[s.id];
+            const cLabel = m?.hasNextPage && c >= 50 ? `${c}+` : `${c}`;
+            return `<div class="ex-menu-row ${active ? 'active' : ''}">
+              <div class="ex-thread-branch" aria-hidden="true"></div>
+              <div class="ex-thread-dot" aria-hidden="true"></div>
+              <button type="button" class="ex-menu-item ${active ? 'active' : ''}" data-ex-section="${s.id}" data-testid="explore-menu-item-${s.id}">
+                <span class="ex-trigger-icon" style="width:34px;height:34px;border-radius:11px;">${sectionIconSvg(s.id)}</span>
+                <span class="ex-menu-label">${esc(s.label)}</span>
+                <span class="ex-badge">${esc(cLabel)}</span>
+              </button>
+            </div>`;
+          }).join('')}
+        </div>
       </nav>`
     : '';
 
   return `
-    <div class="ex-trigger-row">
-      <button type="button" class="ex-trigger-btn ${exState.menuOpen ? 'open' : ''}" id="btn-explore-menu-toggle" aria-expanded="${Boolean(exState.menuOpen)}">
-        ${sectionIconSvg(activeObj.id)}
-        <div style="flex:1;min-width:0;">
-          <div style="font-size:14px;font-weight:600;line-height:1.2;">${esc(activeObj.label)}</div>
-          ${updatedStr ? `<div style="font-size:10px;color:var(--text-muted);margin-top:2px;">${esc(updatedStr)}</div>` : ''}
-        </div>
-        ${activeCount > 0 ? `<span class="ex-badge">${activeCount}</span>` : ''}
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="var(--text-secondary)" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
-      </button>
-      ${
-        exState.activeSection !== 'catalog'
-          ? `<button type="button" class="ex-refresh-btn" id="btn-explore-refresh" title="Refresh Explore Data" ${exState.loading ? 'disabled' : ''}>
-              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
-            </button>`
-          : ''
-      }
+    <div class="ex-trigger-wrap" id="ex-dropdown-wrap">
+      <div class="ex-trigger-row">
+        <button type="button" class="ex-trigger-btn ${exState.menuOpen ? 'open' : ''}" id="btn-explore-menu-toggle" aria-expanded="${Boolean(exState.menuOpen)}">
+          <span class="ex-trigger-icon">${sectionIconSvg(activeObj.id)}</span>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:10px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-muted);">EXPLORE</div>
+            <div style="font-size:15.5px;font-weight:700;line-height:1.25;color:var(--accent-primary);">${esc(activeObj.label)}</div>
+            <div style="font-size:10.5px;color:var(--text-muted);margin-top:1px;">${esc(updatedStr)}</div>
+          </div>
+          ${activeCount > 0 ? `<span class="ex-badge">${esc(activeBadgeLabel)}</span>` : ''}
+          <svg class="ex-chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
+        ${
+          exState.activeSection !== 'catalog'
+            ? `<button type="button" class="ex-refresh-btn" id="btn-explore-refresh" title="Refresh Explore Data" ${exState.loading ? 'disabled' : ''}>
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+              </button>`
+            : ''
+        }
+      </div>
+      ${menuHtml}
     </div>
-    ${menuHtml}
   `;
 }
 
 function sortEntries(entries, mode) {
   const arr = [...entries];
   if (mode === 'popularity') return arr.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  if (mode === 'score') return arr.sort((a, b) => (b.averageScore || 0) - (a.averageScore || 0));
   if (mode === 'announcement') return arr.sort((a, b) => (b.id || 0) - (a.id || 0));
   return arr.sort((a, b) => (a.releaseSortKey || 99999999) - (b.releaseSortKey || 99999999));
 }
@@ -1196,23 +1799,35 @@ function sortEntries(entries, mode) {
 function renderAnimeCardHtml(entry, exState) {
   const isBm = exState.bookmarkAnimeIds.has(entry.id);
   const isFl = exState.followAlertIds.has(entry.id);
-  const meta = [String(entry.format || 'TV').replace(/_/g, ' '), entry.studio, entry.episodes ? `${entry.episodes} ep` : null]
+  const meta = [
+    String(entry.format || 'TV').replace(/_/g, ' '),
+    entry.studio,
+    entry.episodes ? `${entry.episodes} ep` : entry.duration ? `${entry.duration}m` : null
+  ]
     .filter(Boolean)
     .join(' • ');
+  const scoreOutOfTen = entry.averageScore ? (entry.averageScore / 10).toFixed(1) : null;
+  const hasTrailer = Boolean(entry.trailer?.id);
+
   return `
     <article class="ex-card" data-ex-open-detail="${entry.id}">
-      ${entry.coverImage ? `<img class="ex-poster" src="${esc(entry.coverImage)}" alt="${esc(entry.title)}" loading="lazy" />` : `<div class="ex-poster"></div>`}
+      <div class="ex-poster-wrap">
+        ${entry.coverImage ? `<img class="ex-poster" src="${esc(entry.coverImage)}" alt="${esc(entry.title)}" loading="lazy" />` : ''}
+        ${scoreOutOfTen ? `<span class="ex-score-chip">★ ${scoreOutOfTen}</span>` : ''}
+        ${hasTrailer ? `<span class="ex-trailer-tag">▶ Trailer</span>` : ''}
+      </div>
       <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;">
-        <div style="font-size:14.5px;font-weight:600;color:var(--text-primary);line-height:1.3;">${esc(entry.title)}</div>
+        <div style="font-size:15px;font-weight:700;color:var(--text-primary);line-height:1.28;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(entry.title)}</div>
         <div style="font-size:11.5px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(meta)}</div>
         <div style="display:flex;flex-wrap:wrap;gap:5px;">
           ${renderStatusPill(entry.releaseDateLabel || 'Date TBA', entry.releaseDateLabel === 'Date TBA' ? 'muted' : 'gold')}
           ${entry.isConfirmedSequel ? renderStatusPill('Confirmed Sequel', 'green') : ''}
+          ${entry.status === 'RELEASING' ? renderStatusPill('Airing', 'green') : ''}
         </div>
-        ${entry.confirmedAudioLanguages?.length ? `<div style="font-size:11px;color:var(--text-muted);">Audio: ${esc(entry.confirmedAudioLanguages.join(', '))}</div>` : ''}
-        <div style="display:flex;align-items:center;gap:6px;margin-top:auto;">
-          <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:32px;padding:0 10px;font-size:11px;">${isBm ? '★ Saved' : '☆ Save'}</button>
-          <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${entry.id}" style="min-height:32px;padding:0 10px;font-size:11px;">${isFl ? '🔔 Alerts On' : '🔕 Notify'}</button>
+        ${entry.confirmedAudioLanguages?.length ? `<div style="font-size:11px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Audio: ${esc(entry.confirmedAudioLanguages.join(', '))}</div>` : ''}
+        <div style="display:flex;align-items:center;gap:6px;margin-top:auto;padding-top:2px;">
+          <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${entry.id}" style="min-height:36px;padding:0 11px;font-size:11px;">${isBm ? '★ Saved' : '☆ Save'}</button>
+          <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${entry.id}" style="min-height:36px;padding:0 11px;font-size:11px;">${isFl ? '🔔 Alerts On' : '🔕 Notify'}</button>
         </div>
       </div>
     </article>
@@ -1251,7 +1866,7 @@ function renderNewsBodyHtml(exState) {
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">Loading live Anime News Network headlines...</div>`
         : !filtered.length
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">No matching news articles right now.</div>`
-        : `<div class="ex-grid">
+        : `<div class="ex-grid" style="padding-bottom:96px;">
             ${filtered
               .map((a) => {
                 const isBm = exState.bookmarkNewsIds.has(String(a.id));
@@ -1264,13 +1879,13 @@ function renderNewsBodyHtml(exState) {
                         ${renderStatusPill(a.isRumoured ? 'Rumoured • Unconfirmed' : a.categoryTag || 'News', a.isRumoured ? 'amber' : 'gold')}
                         <span style="font-size:11px;color:var(--text-muted);">${esc(a.publishedAtLabel)}</span>
                       </div>
-                      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-news="${esc(a.id)}" style="min-height:32px;padding:0 9px;font-size:11px;">${isBm ? '★' : '☆'}</button>
+                      <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-news="${esc(a.id)}" style="min-height:36px;padding:0 11px;font-size:11px;">${isBm ? '★' : '☆'}</button>
                     </div>
                     <h3 style="margin:0;font-size:15px;font-weight:600;color:var(--text-primary);line-height:1.35;">${esc(a.headline)}</h3>
                     ${a.summary ? `<p style="margin:0;font-size:13px;color:var(--text-secondary);line-height:1.45;">${esc(a.summary)}</p>` : ''}
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:6px;">
                       <span style="font-size:11px;color:var(--text-muted);">Source: ${esc(a.sourceName)}</span>
-                      ${safeLink ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" class="ex-pill active" style="display:inline-flex;align-items:center;text-decoration:none;min-height:34px;font-size:11.5px;">Read More ↗</a>` : ''}
+                      ${safeLink ? `<a href="${esc(safeLink)}" target="_blank" rel="noopener noreferrer" class="ex-pill active" style="display:inline-flex;align-items:center;text-decoration:none;min-height:36px;font-size:11.5px;">Read More ↗</a>` : ''}
                     </div>
                   </div>
                 </article>`;
@@ -1281,40 +1896,87 @@ function renderNewsBodyHtml(exState) {
   `;
 }
 
-function renderListSectionBodyHtml(exState, title, entries, showSeasonBar = false) {
+function renderListSectionBodyHtml(exState, sectionId, title, entries) {
+  const meta = exState.sectionMeta?.[sectionId] || createEmptySectionMeta();
+  const isLoadingFirst = (meta.loading || exState.loading || (sectionId === 'seasonal' && exState.seasonalLoading)) && !(entries || []).length;
   const q = exState.searchQuery.trim().toLowerCase();
-  const filtered = sortEntries(
-    (entries || []).filter((e) => !q || String(e.title || '').toLowerCase().includes(q)),
-    exState.sortMode
-  );
+  const baseList = (entries || []).filter((e) => !q || `${e.title || ''} ${e.titleRomaji || ''} ${e.studio || ''}`.toLowerCase().includes(q));
+  const displayed = sortEntries(baseList, exState.sortMode);
+
+  const countBadge = meta.totalCount > displayed.length
+    ? `${displayed.length} OF ${meta.totalCount} TITLES`
+    : meta.hasNextPage
+    ? `${displayed.length}+ TITLES`
+    : `${displayed.length} TITLES`;
+
   return `
     <div class="app-search-bar" style="margin-bottom:8px;">
-      <input id="inp-explore-search" placeholder="Search ${esc(title.toLowerCase())}..." value="${esc(exState.searchQuery)}" />
+      <input id="inp-explore-search" placeholder="Search ${esc(title.toLowerCase())} across AniList..." value="${esc(exState.searchQuery)}" />
     </div>
-    ${
-      showSeasonBar
-        ? `<div class="ex-pill-row">
-            ${SEASON_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.season === s.id ? 'active' : ''}" data-ex-season="${s.id}">${s.label}</button>`).join('')}
-            ${SEASON_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.seasonYear === y ? 'active' : ''}" data-ex-season-year="${y}">${y}</button>`).join('')}
-          </div>`
-        : ''
-    }
-    <div class="ex-pill-row">
-      <button type="button" class="ex-pill ${exState.sortMode === 'release_date' ? 'active' : ''}" data-ex-sort="release_date">Sort: Release Date</button>
-      <button type="button" class="ex-pill ${exState.sortMode === 'popularity' ? 'active' : ''}" data-ex-sort="popularity">Sort: Popularity</button>
-      <button type="button" class="ex-pill ${exState.sortMode === 'announcement' ? 'active' : ''}" data-ex-sort="announcement">Sort: Latest</button>
+    <div class="ex-filter-panel">
+      ${
+        sectionId === 'seasonal'
+          ? `<div class="ex-pill-row">
+              ${SEASON_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.season === s.id ? 'active' : ''}" data-ex-season="${s.id}">${s.label}</button>`).join('')}
+            </div>
+            <div class="ex-pill-row">
+              ${SEASON_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.seasonYear === y ? 'active' : ''}" data-ex-season-year="${y}">${y}</button>`).join('')}
+            </div>`
+          : ''
+      }
+      ${
+        sectionId === 'movies'
+          ? `<div class="ex-pill-row">
+              ${MOVIE_FILTER_OPTIONS.map((f) => `<button type="button" class="ex-pill ${exState.movieFilter === f.id ? 'active' : ''}" data-ex-movie-filter="${f.id}">${esc(f.label)}</button>`).join('')}
+            </div>`
+          : ''
+      }
+      ${
+        sectionId === 'seasonal' || sectionId === 'upcoming'
+          ? `<div class="ex-pill-row">
+              ${FORMAT_FILTER_OPTIONS.map((f) => `<button type="button" class="ex-pill ${exState.formatFilter === f.id ? 'active' : ''}" data-ex-format-filter="${f.id}">${esc(f.label)}</button>`).join('')}
+            </div>`
+          : ''
+      }
+      <div class="ex-pill-row">
+        ${EXPLORE_SORT_OPTIONS.map((s) => `<button type="button" class="ex-pill ${exState.sortMode === s.id ? 'active' : ''}" data-ex-sort="${s.id}">Sort: ${esc(s.label)}</button>`).join('')}
+      </div>
     </div>
+
     <div class="section-header-row" style="margin-top:8px;">
-      <h2 class="serif-heading" style="font-size:24px;">${esc(title)}</h2>
-      <span class="micro-label" style="color:var(--accent-primary);">${filtered.length} TITLES</span>
+      <h2 class="serif-heading" style="font-size:25px;">${esc(title)}</h2>
+      <span class="micro-label" style="color:var(--accent-primary);font-variant-numeric:tabular-nums;">${esc(countBadge)}</span>
     </div>
+
     ${
-      exState.loading && !entries.length
-        ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">Loading verified schedule from AniList...</div>`
-        : !filtered.length
-        ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">No matching titles found for this view.</div>`
-        : `<div class="ex-grid">${filtered.map((item) => renderAnimeCardHtml(item, exState)).join('')}</div>`
+      meta.error && !displayed.length
+        ? `<div style="padding:36px 16px;text-align:center;color:var(--text-secondary);">
+            <div style="margin-bottom:10px;">${esc(meta.error)}</div>
+            <button type="button" class="ex-load-more-btn" id="btn-explore-retry-section" data-ex-retry-section="${sectionId}">Retry</button>
+          </div>`
+        : isLoadingFirst
+        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">Loading live catalogue from AniList...</div>`
+        : !displayed.length
+        ? `<div style="padding:42px 16px;text-align:center;color:var(--text-secondary);">No matching titles found for these filters.</div>`
+        : `<div class="ex-grid">${displayed.map((item) => renderAnimeCardHtml(item, exState)).join('')}</div>`
     }
+
+    <div class="ex-pager-footer" id="ex-load-more-sentinel" data-ex-section-sentinel="${sectionId}">
+      ${
+        meta.error && displayed.length
+          ? `<div style="font-size:12px;color:#F0646F;">${esc(meta.error)}</div>`
+          : ''
+      }
+      ${
+        meta.loadingMore
+          ? `<div style="font-size:12.5px;color:var(--accent-primary);font-weight:600;">Loading more anime from AniList...</div>`
+          : meta.hasNextPage
+          ? `<button type="button" class="ex-load-more-btn" id="btn-explore-load-more" data-ex-load-more="${sectionId}">Load More Anime</button>`
+          : displayed.length
+          ? `<div style="font-size:11.5px;color:var(--text-muted);">Showing all ${displayed.length} matching titles</div>`
+          : ''
+      }
+    </div>
   `;
 }
 
@@ -1329,8 +1991,8 @@ function renderDubExplorerBodyHtml(exState) {
 
   const renderCard = (d) => {
     const safeUrl = isSafeExternalUrl(d.sourceUrl) ? d.sourceUrl : '';
-    return `<article class="ex-card ${d.isRumoured ? 'rumour' : ''}" ${d.animeId ? `data-ex-open-anime="${d.animeId}"` : ''}>
-      ${d.coverImage ? `<img class="ex-poster" src="${esc(d.coverImage)}" alt="${esc(d.title)}" loading="lazy" style="width:72px;" />` : ''}
+    return `<article class="ex-card ${d.isRumoured ? 'rumour' : ''}" ${d.animeId ? `data-ex-open-detail="${d.animeId}"` : ''}>
+      ${d.coverImage ? `<div class="ex-poster-wrap" style="width:74px;"><img class="ex-poster" src="${esc(d.coverImage)}" alt="${esc(d.title)}" loading="lazy" /></div>` : ''}
       <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;">
         <div style="font-size:14px;font-weight:600;color:var(--text-primary);line-height:1.3;">${esc(d.title)}</div>
         <div style="font-size:11px;color:var(--text-secondary);">${esc([String(d.format || 'TV').replace(/_/g, ' '), ...(d.genres || []).slice(0, 2)].join(' • '))}</div>
@@ -1351,133 +2013,382 @@ function renderDubExplorerBodyHtml(exState) {
     <div class="app-search-bar" style="margin-bottom:8px;">
       <input id="inp-explore-dub-search" placeholder="Filter dub database by title or language..." value="${esc(exState.dubSearch)}" />
     </div>
-    <div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">DUB LANGUAGE</div>
-    <div class="ex-pill-row">
-      ${DUB_LANGUAGES.map((l) => `<button type="button" class="ex-pill ${exState.dubLang === l.id ? 'active' : ''}" data-ex-dub-lang="${l.id}">${esc(l.label)}</button>`).join('')}
-    </div>
-    ${
-      exState.dubLang === 'other'
-        ? `<div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">OTHER MYDUBLIST LANGUAGE</div>
-           <div class="ex-pill-row">
-             ${MYDUBLIST_OTHER_LANGS.map((l) => `<button type="button" class="ex-pill ${exState.dubOtherLang === l.id ? 'active' : ''}" data-ex-dub-other="${l.id}">${esc(l.label)}</button>`).join('')}
-           </div>`
-        : ''
-    }
-    <div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">RELEASE STATUS</div>
-    <div class="ex-pill-row">
-      ${DUB_STATUSES.map((s) => `<button type="button" class="ex-pill ${s.id === 'rumoured' ? 'rumour' : ''} ${exState.dubStatus === s.id ? 'active' : ''}" data-ex-dub-status="${s.id}">${esc(s.label)}</button>`).join('')}
-    </div>
-    <div class="micro-label" style="color:var(--text-muted);margin:6px 0 2px;">YEAR</div>
-    <div class="ex-pill-row">
-      ${DUB_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.dubYear === y.id ? 'active' : ''}" data-ex-dub-year="${y.id}">${esc(y.label)}</button>`).join('')}
+    <div class="ex-filter-panel">
+      <div class="micro-label" style="color:var(--text-muted);">DUB LANGUAGE</div>
+      <div class="ex-pill-row">
+        ${DUB_LANGUAGES.map((l) => `<button type="button" class="ex-pill ${exState.dubLang === l.id ? 'active' : ''}" data-ex-dub-lang="${l.id}">${esc(l.label)}</button>`).join('')}
+      </div>
+      ${
+        exState.dubLang === 'other'
+          ? `<div class="micro-label" style="color:var(--text-muted);margin-top:4px;">OTHER MYDUBLIST LANGUAGE</div>
+             <div class="ex-pill-row">
+               ${MYDUBLIST_OTHER_LANGS.map((l) => `<button type="button" class="ex-pill ${exState.dubOtherLang === l.id ? 'active' : ''}" data-ex-dub-other="${l.id}">${esc(l.label)}</button>`).join('')}
+             </div>`
+          : ''
+      }
+      <div class="micro-label" style="color:var(--text-muted);margin-top:4px;">RELEASE STATUS</div>
+      <div class="ex-pill-row">
+        ${DUB_STATUSES.map((s) => `<button type="button" class="ex-pill ${s.id === 'rumoured' ? 'rumour' : ''} ${exState.dubStatus === s.id ? 'active' : ''}" data-ex-dub-status="${s.id}">${esc(s.label)}</button>`).join('')}
+      </div>
+      <div class="micro-label" style="color:var(--text-muted);margin-top:4px;">YEAR</div>
+      <div class="ex-pill-row">
+        ${DUB_YEARS.map((y) => `<button type="button" class="ex-pill ${exState.dubYear === y.id ? 'active' : ''}" data-ex-dub-year="${y.id}">${esc(y.label)}</button>`).join('')}
+      </div>
     </div>
     <div style="margin:6px 0 4px;padding:8px 11px;border-radius:12px;font-size:11px;color:var(--text-secondary);background:var(--surface-subtle);border:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
       <span>Dub data © <a href="${MYDUBLIST_HOME}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);text-decoration:none;font-weight:600;">MyDubList</a> (CC BY 4.0)${exState.dubLang === 'hindi' && exState.myDubListCounts.hindi ? ` • ${exState.myDubListCounts.hindi} total Hindi entries` : exState.dubLang === 'english' && exState.myDubListCounts.english ? ` • ${exState.myDubListCounts.english} total English entries` : ''}</span>
       <a href="${MYDUBLIST_ISSUES}" target="_blank" rel="noopener noreferrer" style="color:var(--text-muted);text-decoration:underline;">Report inaccurate dub</a>
     </div>
-    ${
-      exState.dubsLoadingMore
-        ? `<div style="padding:18px;text-align:center;color:var(--accent-primary);font-size:12.5px;">Loading verified MyDubList entries...</div>`
-        : ''
-    }
+    ${exState.dubsLoadingMore ? `<div style="padding:18px;text-align:center;color:var(--accent-primary);font-size:12.5px;">Loading verified MyDubList entries...</div>` : ''}
     ${
       exState.loading && !exState.dubs.length
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">Loading verified audio &amp; dub database...</div>`
         : !verified.length && !rumoured.length
         ? `<div style="padding:40px 16px;text-align:center;color:var(--text-secondary);">No verified dub entries match these filters yet. We never invent dub announcements.<br/><button type="button" class="ex-pill active" id="btn-explore-dub-reset" style="margin-top:12px;">Reset Filters</button></div>`
         : `
-          ${
-            verified.length
-              ? `<div class="section-header-row" style="margin-top:10px;"><h2 class="serif-heading" style="font-size:22px;">Verified Releases</h2><span class="micro-label" style="color:var(--accent-primary);">${verified.length} LISTED</span></div><div class="ex-grid">${verified.map(renderCard).join('')}</div>`
-              : ''
-          }
-          ${
-            rumoured.length
-              ? `<div class="section-header-row" style="margin-top:10px;"><h2 class="serif-heading" style="font-size:22px;color:#F5BA3B;">⚠ Rumoured Reports (Unconfirmed)</h2><span class="micro-label" style="color:#F5BA3B;">${rumoured.length}</span></div><div class="ex-grid">${rumoured.map(renderCard).join('')}</div>`
-              : ''
-          }
+          ${verified.length ? `<div class="section-header-row" style="margin-top:10px;"><h2 class="serif-heading" style="font-size:22px;">Verified Releases</h2><span class="micro-label" style="color:var(--accent-primary);">${verified.length} LISTED</span></div><div class="ex-grid" style="padding-bottom:24px;">${verified.map(renderCard).join('')}</div>` : ''}
+          ${rumoured.length ? `<div class="section-header-row" style="margin-top:10px;"><h2 class="serif-heading" style="font-size:22px;color:#F5BA3B;">⚠ Rumoured Reports (Unconfirmed)</h2><span class="micro-label" style="color:#F5BA3B;">${rumoured.length}</span></div><div class="ex-grid" style="padding-bottom:96px;">${rumoured.map(renderCard).join('')}</div>` : `<div style="height:72px;"></div>`}
         `
     }
   `;
 }
 
-function renderDetailModalHtml(exState) {
+function renderExploreTrailerSectionHtml(exState, e) {
+  const trailer = normalizeExploreTrailer(e.trailer);
+  if (!trailer) {
+    return `
+      <div class="ex-info-card">
+        <div class="micro-label" style="color:var(--accent-primary);letter-spacing:0.12em;">WATCH TRAILER</div>
+        <div class="ex-trailer-unavail" role="status">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="var(--text-muted)" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 9.5h18M9.5 14l5-2.5-5-2.5v5z"/></svg>
+          <div style="font-size:13px;font-weight:600;color:var(--text-primary);">No official trailer available</div>
+          <div style="font-size:12px;color:var(--text-muted);max-width:300px;">AniList has not published a verified YouTube trailer for this title yet.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const tState = exState.detailTrailerState || {};
+  const isPlaying = tState.id === trailer.id && tState.playing && !exploreTrailerErrorIds.has(trailer.id);
+  const isUnavailable = (tState.id === trailer.id && tState.unavailable) || exploreTrailerErrorIds.has(trailer.id);
+  const watchUrl = `https://www.youtube.com/watch?v=${trailer.id}`;
+  const originParam = typeof window !== 'undefined' && /^https?:/.test(window.location?.origin || '')
+    ? `&origin=${encodeURIComponent(window.location.origin)}`
+    : '';
+  const embedUrl = `https://www.youtube-nocookie.com/embed/${trailer.id}?autoplay=1&playsinline=1&rel=0&modestbranding=1&fs=1&enablejsapi=1${originParam}`;
+
+  return `
+    <div class="ex-info-card" data-testid="explore-detail-trailer-section">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span class="micro-label" style="color:var(--accent-primary);letter-spacing:0.12em;">WATCH OFFICIAL TRAILER</span>
+        <a href="${esc(watchUrl)}" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;color:var(--text-secondary);text-decoration:none;font-weight:600;">YouTube ↗</a>
+      </div>
+      ${
+        isUnavailable
+          ? `<div class="ex-trailer-unavail" role="status">
+              <div style="font-size:13px;font-weight:600;color:var(--text-primary);">This trailer is unavailable or embedding is disabled.</div>
+              <a href="${esc(watchUrl)}" target="_blank" rel="noopener noreferrer" class="ex-pill active" style="text-decoration:none;">Watch Official Trailer on YouTube ↗</a>
+            </div>`
+          : isPlaying
+          ? `<div class="detail-trailer-player-wrap">
+              <iframe
+                id="ex-detail-trailer-iframe"
+                class="detail-trailer-iframe"
+                data-trailer-id="${esc(trailer.id)}"
+                src="${esc(embedUrl)}"
+                title="${esc(e.title)} Official Trailer"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                referrerpolicy="strict-origin-when-cross-origin"
+                allowfullscreen
+              ></iframe>
+            </div>`
+          : `<button type="button" class="detail-trailer-poster-btn" id="btn-ex-play-trailer" data-ex-play-trailer="${esc(trailer.id)}" aria-label="Play ${esc(e.title)} Official Trailer">
+              <img class="detail-trailer-thumb" id="img-ex-trailer-thumb" src="${esc(trailer.thumbnail)}" data-fallback="${esc(trailer.fallbackThumbnail)}" alt="${esc(e.title)} Official Trailer thumbnail" loading="lazy" />
+              <span class="detail-trailer-overlay">
+                <span class="detail-trailer-play-btn" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+                </span>
+              </span>
+            </button>`
+      }
+    </div>
+  `;
+}
+
+function renderDetailModalHtml(exState, getCommunityRatingSummary) {
   const e = exState.selectedEntry;
   if (!e) return '';
   const isBm = exState.bookmarkAnimeIds.has(e.id);
   const isFl = exState.followAlertIds.has(e.id);
   const safeSource = isSafeExternalUrl(e.officialSourceUrl) ? e.officialSourceUrl : '';
+  const heroBg = isSafeExternalUrl(e.bannerImage) ? e.bannerImage : e.coverImage;
+  const usingPosterFallback = !isSafeExternalUrl(e.bannerImage);
+
+  const subTitleParts = [
+    e.titleNative && e.titleNative !== e.title ? e.titleNative : null,
+    e.titleRomaji && e.titleRomaji !== e.title && e.titleRomaji !== e.titleNative ? e.titleRomaji : null
+  ].filter(Boolean);
+
+  const metaLine = [
+    String(e.format || 'TV').replace(/_/g, ' '),
+    e.season ? `${e.season.charAt(0) + e.season.slice(1).toLowerCase()} ${e.seasonYear || ''}`.trim() : e.seasonYear ? `${e.seasonYear}` : null,
+    e.episodes ? `${e.episodes} Episodes` : null,
+    e.duration ? `${e.duration}m` : null
+  ].filter(Boolean).join(' • ');
+
+  const aniListScoreText = e.averageScore ? `${(e.averageScore / 10).toFixed(1)} / 10 (${e.averageScore}%)` : 'Unrated';
+  const communitySummary = typeof getCommunityRatingSummary === 'function' ? getCommunityRatingSummary(e.id) : null;
+  const commText = communitySummary && communitySummary.count > 0 && communitySummary.avg10
+    ? `★ ${(communitySummary.avg10 / 2).toFixed(1)} / 5 (${communitySummary.count})`
+    : 'No community ratings yet';
+
+  const synopsisText = String(e.synopsis || '').trim();
+  const isLongSynopsis = synopsisText.length > 260;
+  const shownSynopsis = isLongSynopsis && !exState.detailSynopsisExpanded
+    ? `${synopsisText.slice(0, 255).trim()}…`
+    : synopsisText;
+
+  const studiosList = e.studios?.length ? e.studios : e.studio ? [e.studio] : [];
+  const producersList = e.producers?.length ? e.producers : [];
+
   return `
     <div class="ex-modal-backdrop" id="ex-detail-backdrop">
       <div class="ex-modal" role="dialog" aria-modal="true" aria-label="${esc(e.title)}">
-        <div style="display:flex;gap:12px;align-items:flex-start;">
-          ${e.coverImage ? `<img class="ex-poster" src="${esc(e.coverImage)}" alt="${esc(e.title)}" style="width:94px;" />` : ''}
-          <div style="flex:1;min-width:0;">
-            <h2 class="serif-heading" style="margin:0 0 4px;font-size:22px;line-height:1.2;">${esc(e.title)}</h2>
-            <div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">${esc([String(e.format || 'TV').replace(/_/g, ' '), e.season ? `${e.season} ${e.seasonYear || ''}`.trim() : null, e.episodes ? `${e.episodes} Episodes` : null].filter(Boolean).join(' • '))}</div>
-            ${e.studio ? `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">Studio: ${esc(e.studio)}</div>` : ''}
-            ${renderStatusPill(e.releaseDateLabel || 'Date TBA', 'gold')}
+        <div class="ex-hero">
+          ${heroBg ? `<img class="ex-hero-bg ${usingPosterFallback ? 'is-poster-fallback' : ''}" src="${esc(heroBg)}" alt="" />` : ''}
+          <div class="ex-hero-scrim"></div>
+          <button type="button" class="ex-modal-close" id="btn-ex-detail-close" aria-label="Close anime details">✕</button>
+          <div class="ex-hero-content">
+            ${e.coverImage ? `<img class="ex-hero-poster" src="${esc(e.coverImage)}" alt="${esc(e.title)}" />` : ''}
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                ${renderStatusPill(formatStatusLabel(e.status), statusToneForAnime(e.status))}
+                ${renderStatusPill(e.releaseDateLabel || 'Date TBA', e.releaseDateLabel === 'Date TBA' ? 'muted' : 'gold')}
+                ${e.isConfirmedSequel ? renderStatusPill('Sequel', 'green') : ''}
+              </div>
+              <h2 class="serif-heading" style="margin:0;font-size:26px;line-height:1.12;color:#FFFFFF;text-shadow:0 2px 12px rgba(0,0,0,0.65);">${esc(e.title)}</h2>
+              ${subTitleParts.length ? `<div style="font-size:12px;color:rgba(255,255,255,0.78);line-height:1.3;">${esc(subTitleParts.join(' • '))}</div>` : ''}
+              ${metaLine ? `<div style="font-size:12px;color:rgba(255,255,255,0.82);font-weight:500;">${esc(metaLine)}</div>` : ''}
+            </div>
           </div>
-          <button type="button" class="ex-pill" id="btn-ex-detail-close" style="min-height:36px;padding:0 11px;">✕</button>
         </div>
-        ${e.synopsis ? `<p style="font-size:13px;color:var(--text-secondary);line-height:1.5;margin:12px 0;">${esc(e.synopsis)}</p>` : ''}
-        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
-          ${(e.genres || []).map((g) => renderStatusPill(g, 'muted')).join('')}
-        </div>
-        <div style="background:var(--card-bg);border:1px solid var(--border-subtle);border-radius:12px;padding:10px;margin-bottom:8px;font-size:12.5px;">
-          <div class="micro-label" style="color:var(--text-muted);margin-bottom:3px;">CONFIRMED AUDIO LANGUAGES</div>
-          <div>${esc(e.confirmedAudioLanguages?.length ? e.confirmedAudioLanguages.join(', ') : 'Not yet confirmed')}</div>
-        </div>
-        <div style="background:var(--card-bg);border:1px solid var(--border-subtle);border-radius:12px;padding:10px;margin-bottom:8px;font-size:12.5px;">
-          <div class="micro-label" style="color:var(--text-muted);margin-bottom:3px;">STREAMING &amp; SUBTITLES</div>
-          <div>${esc(e.streamingLinks?.length ? e.streamingLinks.map((s) => s.site).join(', ') : 'No confirmed streaming platform listed yet')}</div>
-        </div>
-        ${
-          e.relatedMedia?.length
-            ? `<div style="background:var(--card-bg);border:1px solid var(--border-subtle);border-radius:12px;padding:10px;margin-bottom:8px;font-size:12.5px;">
-                <div class="micro-label" style="color:var(--text-muted);margin-bottom:3px;">RELATED SEASONS &amp; SEQUELS</div>
-                <div>${esc(e.relatedMedia.map((r) => `${r.relationType.replace(/_/g, ' ')}: ${r.title}`).join(' • '))}</div>
-              </div>`
-            : ''
-        }
-        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
-          <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${e.id}" style="flex:1;">${isBm ? '★ Bookmarked' : '☆ Bookmark'}</button>
-          <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${e.id}" style="flex:1;">${isFl ? '🔔 Alerts On' : '🔕 Follow Alerts'}</button>
-        </div>
-        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-          <button type="button" class="ex-pill active" id="btn-ex-open-full" data-ex-open-anime="${e.id}" style="flex:1;min-height:44px;font-weight:600;">Open Full Anime Profile</button>
-          ${safeSource ? `<a href="${esc(safeSource)}" target="_blank" rel="noopener noreferrer" class="ex-pill" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none;min-height:44px;">Official Source ↗</a>` : ''}
+
+        <div class="ex-modal-body">
+          <div class="ex-ratings-grid">
+            <div class="ex-rating-box">
+              <span class="micro-label" style="color:var(--text-muted);">ANILIST SCORE</span>
+              <span style="font-size:14.5px;font-weight:700;color:var(--accent-primary);font-variant-numeric:tabular-nums;">${esc(aniListScoreText)}</span>
+            </div>
+            <div class="ex-rating-box">
+              <span class="micro-label" style="color:var(--text-muted);">COMMUNITY RATING</span>
+              <span style="font-size:14.5px;font-weight:700;color:var(--text-primary);font-variant-numeric:tabular-nums;">${esc(commText)}</span>
+            </div>
+          </div>
+
+          ${renderExploreTrailerSectionHtml(exState, e)}
+
+          ${
+            synopsisText
+              ? `<div class="ex-info-card">
+                  <div class="micro-label" style="color:var(--text-muted);">SYNOPSIS</div>
+                  <p style="margin:0;font-size:13.5px;color:var(--text-secondary);line-height:1.6;">${esc(shownSynopsis)}</p>
+                  ${
+                    isLongSynopsis
+                      ? `<button type="button" id="btn-ex-toggle-synopsis" style="align-self:flex-start;background:none;border:none;padding:4px 0;color:var(--accent-primary);font-size:12px;font-weight:700;cursor:pointer;">${exState.detailSynopsisExpanded ? 'Show Less ▲' : 'Read More ▼'}</button>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
+
+          ${
+            (e.genres?.length || e.tags?.length)
+              ? `<div class="ex-info-card">
+                  <div class="micro-label" style="color:var(--text-muted);">GENRES &amp; THEMES</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    ${(e.genres || []).map((g) => renderStatusPill(g, 'gold')).join('')}
+                    ${(e.tags || []).map((t) => renderStatusPill(t, 'muted')).join('')}
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <div class="ex-info-card">
+            <div class="micro-label" style="color:var(--text-muted);">STUDIO &amp; PRODUCTION</div>
+            <div style="font-size:13px;color:var(--text-primary);line-height:1.45;">
+              ${studiosList.length ? `<strong>Animation Studio:</strong> ${esc(studiosList.join(', '))}` : 'Studio not yet announced'}
+              ${producersList.length ? `<br/><span style="color:var(--text-secondary);"><strong>Producers:</strong> ${esc(producersList.join(', '))}</span>` : ''}
+              ${e.countryOfOrigin ? `<br/><span style="color:var(--text-muted);font-size:12px;">Origin: ${esc(e.countryOfOrigin)}</span>` : ''}
+            </div>
+          </div>
+
+          <div class="ex-info-card">
+            <div class="micro-label" style="color:var(--text-muted);">CONFIRMED AUDIO LANGUAGES</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${
+                e.confirmedAudioLanguages?.length
+                  ? e.confirmedAudioLanguages.map((lang) => renderStatusPill(lang, 'green')).join('')
+                  : `<span style="font-size:12.5px;color:var(--text-muted);">Audio languages not yet confirmed</span>`
+              }
+            </div>
+          </div>
+
+          <div class="ex-info-card">
+            <div class="micro-label" style="color:var(--text-muted);">STREAMING PLATFORMS &amp; SUBTITLES</div>
+            ${
+              e.streamingLinks?.length
+                ? `<div style="display:flex;flex-wrap:wrap;gap:7px;">
+                    ${e.streamingLinks
+                      .map((s) => `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" class="ex-pill active" style="min-height:38px;text-decoration:none;">${esc(s.site)}${s.language ? ` (${esc(s.language)})` : ''} ↗</a>`)
+                      .join('')}
+                  </div>`
+                : `<span style="font-size:12.5px;color:var(--text-muted);">No confirmed streaming platform listed yet</span>`
+            }
+            ${
+              e.confirmedSubtitleLanguages?.length
+                ? `<div style="font-size:11.5px;color:var(--text-secondary);">Verified stream regions/languages: ${esc(e.confirmedSubtitleLanguages.join(', '))}</div>`
+                : ''
+            }
+          </div>
+
+          ${
+            e.relatedMedia?.length
+              ? `<div class="ex-info-card">
+                  <div class="micro-label" style="color:var(--text-muted);">RELATED SEASONS, PREQUELS &amp; SEQUELS</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                    ${e.relatedMedia
+                      .map((r) => `<button type="button" class="ex-rel-chip" data-ex-open-related="${r.id}">
+                        <span style="font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:var(--accent-primary);">${esc(r.relationType.replace(/_/g, ' '))}${r.year ? ` • ${r.year}` : ''}</span>
+                        <span style="font-size:12.5px;font-weight:600;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:195px;">${esc(r.title)}</span>
+                      </button>`)
+                      .join('')}
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="ex-pill ${isBm ? 'active' : ''}" data-ex-bm-anime="${e.id}" style="flex:1;min-height:48px;">${isBm ? '★ Bookmarked' : '☆ Bookmark'}</button>
+            <button type="button" class="ex-pill ${isFl ? 'active' : ''}" data-ex-fl-anime="${e.id}" style="flex:1;min-height:48px;">${isFl ? '🔔 Alerts On' : '🔕 Follow Alerts'}</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="ex-pill active" id="btn-ex-open-full" data-ex-open-anime="${e.id}" style="flex:1;min-height:48px;font-weight:700;">Open Full Anime Profile</button>
+            ${safeSource ? `<a href="${esc(safeSource)}" target="_blank" rel="noopener noreferrer" class="ex-pill" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none;min-height:48px;">Official Source ↗</a>` : ''}
+          </div>
         </div>
       </div>
     </div>
   `;
 }
 
-export function renderExploreSectionBodyHtml(exState) {
-  if (exState.activeSection === 'news') return renderNewsBodyHtml(exState) + renderDetailModalHtml(exState);
+export function renderExploreSectionBodyHtml(exState, { getCommunityRatingSummary } = {}) {
+  const modal = renderDetailModalHtml(exState, getCommunityRatingSummary);
+  if (exState.activeSection === 'news') return renderNewsBodyHtml(exState) + modal;
   if (exState.activeSection === 'seasonal') {
     const sLabel = exState.season.charAt(0) + exState.season.slice(1).toLowerCase();
-    return renderListSectionBodyHtml(exState, `${sLabel} ${exState.seasonYear} Schedule`, exState.seasonal, true) + renderDetailModalHtml(exState);
+    return renderListSectionBodyHtml(exState, 'seasonal', `${sLabel} ${exState.seasonYear} Schedule`, exState.seasonal) + modal;
   }
   if (exState.activeSection === 'upcoming') {
-    return renderListSectionBodyHtml(exState, 'Upcoming Anime', exState.upcoming, false) + renderDetailModalHtml(exState);
+    return renderListSectionBodyHtml(exState, 'upcoming', 'Upcoming Anime', exState.upcoming) + modal;
   }
   if (exState.activeSection === 'sequels') {
-    return renderListSectionBodyHtml(exState, 'Confirmed Sequels', exState.sequels, false) + renderDetailModalHtml(exState);
+    return renderListSectionBodyHtml(exState, 'sequels', 'Confirmed Sequels', exState.sequels) + modal;
   }
   if (exState.activeSection === 'movies') {
-    return renderListSectionBodyHtml(exState, 'Anime Movies', exState.movies, false) + renderDetailModalHtml(exState);
+    return renderListSectionBodyHtml(exState, 'movies', 'Anime Movies', exState.movies) + modal;
   }
   if (exState.activeSection === 'dub_explorer') {
-    return renderDubExplorerBodyHtml(exState) + renderDetailModalHtml(exState);
+    return renderDubExplorerBodyHtml(exState) + modal;
   }
   return '';
 }
 
-export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoadSeasonal, onOpenAnimeDetail }) {
+let activeInfiniteObserver = null;
+let exploreSearchTimer = null;
+const exploreTrailerErrorIds = new Set();
+let activeExploreGlobalHandlers = null;
+
+export function bindExploreSectionEvents(
+  exState,
+  { onRender, onLoadData, onLoadSeasonal, onLoadSectionPage, onOpenAnimeDetail, includeAdult = false }
+) {
+  if (activeInfiniteObserver) {
+    activeInfiniteObserver.disconnect();
+    activeInfiniteObserver = null;
+  }
+
+  if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+    if (activeExploreGlobalHandlers) {
+      document.removeEventListener('click', activeExploreGlobalHandlers.onDocClick);
+      document.removeEventListener('keydown', activeExploreGlobalHandlers.onKeyDown);
+      window.removeEventListener('message', activeExploreGlobalHandlers.onMessage);
+    }
+    const onDocClick = (ev) => {
+      if (!exState.menuOpen) return;
+      const wrap = document.getElementById('ex-dropdown-wrap');
+      if (wrap && !wrap.contains(ev.target)) {
+        exState.menuOpen = false;
+        onRender();
+      }
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (exState.selectedEntry) {
+        exState.selectedEntry = null;
+        exState.detailTrailerState = { id: null, playing: false, unavailable: false };
+        onRender();
+      } else if (exState.menuOpen) {
+        exState.menuOpen = false;
+        onRender();
+      }
+    };
+    const onMessage = (ev) => {
+      const origin = String(ev?.origin || '').toLowerCase();
+      if (!origin.includes('youtube.com') && !origin.includes('youtube-nocookie.com')) return;
+      let payload = ev.data;
+      if (typeof payload === 'string') {
+        if (!payload.startsWith('{')) return;
+        try {
+          payload = JSON.parse(payload);
+        } catch {
+          return;
+        }
+      }
+      if (!payload || typeof payload !== 'object') return;
+      const isErrorEvent =
+        payload.event === 'onError' ||
+        (payload.event === 'infoDelivery' && payload.info?.videoData?.errorCode);
+      if (!isErrorEvent) return;
+      const code = Number(payload.info?.videoData?.errorCode ?? payload.info ?? 0);
+      if (![2, 5, 100, 101, 150, 152, 153].includes(code)) return;
+      const iframe = document.getElementById('ex-detail-trailer-iframe');
+      const vid = iframe?.getAttribute('data-trailer-id') || exState.detailTrailerState?.id || '';
+      if (vid) exploreTrailerErrorIds.add(vid);
+      if (exState.selectedEntry && exState.detailTrailerState?.playing) {
+        exState.detailTrailerState = { id: vid, playing: false, unavailable: true };
+        onRender();
+      }
+    };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('message', onMessage);
+    activeExploreGlobalHandlers = { onDocClick, onKeyDown, onMessage };
+  }
+
+  const triggerReloadCurrentSection = () => {
+    if (['seasonal', 'upcoming', 'sequels', 'movies'].includes(exState.activeSection) && typeof onLoadSectionPage === 'function') {
+      onLoadSectionPage(exState.activeSection, { page: 1, append: false, force: false });
+    } else if (exState.activeSection === 'seasonal' && typeof onLoadSeasonal === 'function') {
+      onLoadSeasonal(false);
+    } else {
+      onLoadData(false);
+    }
+  };
+
   const toggleBtn = document.getElementById('btn-explore-menu-toggle');
   if (toggleBtn) {
-    toggleBtn.onclick = () => {
+    toggleBtn.onclick = (ev) => {
+      ev.stopPropagation();
       exState.menuOpen = !exState.menuOpen;
       onRender();
     };
@@ -1485,20 +2396,29 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
 
   const refreshBtn = document.getElementById('btn-explore-refresh');
   if (refreshBtn) {
-    refreshBtn.onclick = () => onLoadData(true);
+    refreshBtn.onclick = () => {
+      if (['seasonal', 'upcoming', 'sequels', 'movies'].includes(exState.activeSection) && typeof onLoadSectionPage === 'function') {
+        onLoadSectionPage(exState.activeSection, { page: 1, append: false, force: true });
+      } else {
+        onLoadData(true);
+      }
+    };
   }
 
   document.querySelectorAll('[data-ex-section]').forEach((btn) => {
     btn.onclick = () => {
-      const next = btn.getAttribute('data-ex-section');
-      exState.activeSection = next || 'catalog';
+      const next = btn.getAttribute('data-ex-section') || 'catalog';
+      exState.activeSection = next;
       exState.menuOpen = false;
       exState.selectedEntry = null;
       onRender();
-      if (exState.activeSection !== 'catalog') {
+      if (next !== 'catalog') {
         const isStale = !exState.lastUpdatedMs || Date.now() - exState.lastUpdatedMs >= SNAPSHOT_TTL_MS;
-        if (isStale && !exState.loading) onLoadData(false);
-        else if (exState.activeSection === 'seasonal' && !exState.seasonal.length && typeof onLoadSeasonal === 'function') onLoadSeasonal(false);
+        if (['seasonal', 'upcoming', 'sequels', 'movies'].includes(next) && !exState[next]?.length && typeof onLoadSectionPage === 'function') {
+          onLoadSectionPage(next, { page: 1, append: false, force: false });
+        } else if (isStale && !exState.loading) {
+          onLoadData(false);
+        }
       }
     };
   });
@@ -1507,12 +2427,19 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
   if (inpSearch) {
     inpSearch.oninput = (ev) => {
       exState.searchQuery = ev.target.value;
-      onRender();
-      const el = document.getElementById('inp-explore-search');
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
+      if (exState.activeSection === 'news') {
+        onRender();
+        const el = document.getElementById('inp-explore-search');
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+        return;
       }
+      if (exploreSearchTimer) clearTimeout(exploreSearchTimer);
+      exploreSearchTimer = setTimeout(() => {
+        triggerReloadCurrentSection();
+      }, 360);
     };
   }
 
@@ -1539,25 +2466,75 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
   document.querySelectorAll('[data-ex-season]').forEach((btn) => {
     btn.onclick = () => {
       exState.season = btn.getAttribute('data-ex-season') || 'WINTER';
-      if (typeof onLoadSeasonal === 'function') onLoadSeasonal(false);
-      else onLoadData(false);
+      triggerReloadCurrentSection();
     };
   });
 
   document.querySelectorAll('[data-ex-season-year]').forEach((btn) => {
     btn.onclick = () => {
       exState.seasonYear = Number(btn.getAttribute('data-ex-season-year')) || 2026;
-      if (typeof onLoadSeasonal === 'function') onLoadSeasonal(false);
-      else onLoadData(false);
+      triggerReloadCurrentSection();
+    };
+  });
+
+  document.querySelectorAll('[data-ex-movie-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      exState.movieFilter = btn.getAttribute('data-ex-movie-filter') || 'all';
+      triggerReloadCurrentSection();
+    };
+  });
+
+  document.querySelectorAll('[data-ex-format-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      exState.formatFilter = btn.getAttribute('data-ex-format-filter') || 'all';
+      triggerReloadCurrentSection();
     };
   });
 
   document.querySelectorAll('[data-ex-sort]').forEach((btn) => {
     btn.onclick = () => {
-      exState.sortMode = btn.getAttribute('data-ex-sort') || 'release_date';
-      onRender();
+      exState.sortMode = btn.getAttribute('data-ex-sort') || 'popularity';
+      triggerReloadCurrentSection();
     };
   });
+
+  const btnLoadMore = document.getElementById('btn-explore-load-more');
+  if (btnLoadMore) {
+    btnLoadMore.onclick = () => {
+      const sec = btnLoadMore.getAttribute('data-ex-load-more');
+      if (sec && typeof onLoadSectionPage === 'function') {
+        onLoadSectionPage(sec, { append: true, force: false });
+      }
+    };
+  }
+
+  const btnRetrySec = document.getElementById('btn-explore-retry-section');
+  if (btnRetrySec) {
+    btnRetrySec.onclick = () => {
+      const sec = btnRetrySec.getAttribute('data-ex-retry-section');
+      if (sec && typeof onLoadSectionPage === 'function') {
+        onLoadSectionPage(sec, { page: 1, append: false, force: true });
+      }
+    };
+  }
+
+  const sentinel = document.getElementById('ex-load-more-sentinel');
+  if (sentinel && typeof IntersectionObserver !== 'undefined') {
+    const sec = sentinel.getAttribute('data-ex-section-sentinel');
+    const secMeta = exState.sectionMeta?.[sec];
+    if (sec && secMeta?.hasNextPage && !secMeta.loadingMore && typeof onLoadSectionPage === 'function') {
+      activeInfiniteObserver = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((ent) => ent.isIntersecting)) {
+            activeInfiniteObserver?.disconnect();
+            onLoadSectionPage(sec, { append: true, force: false });
+          }
+        },
+        { rootMargin: '320px 0px' }
+      );
+      activeInfiniteObserver.observe(sentinel);
+    }
+  }
 
   document.querySelectorAll('[data-ex-dub-lang]').forEach((btn) => {
     btn.onclick = async () => {
@@ -1567,19 +2544,19 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
       if (nextLang === 'hindi' && !exState.myDubListLoadedLangs.hindi) {
         exState.dubsLoadingMore = true;
         onRender();
-        await loadMyDubListForLanguage(exState, 'hindi', { maxTitles: 100 });
+        await loadMyDubListForLanguage(exState, 'hindi', { includeAdult, maxTitles: 100 });
         exState.dubsLoadingMore = false;
         onRender();
       } else if (nextLang === 'english' && !exState.myDubListLoadedLangs.english) {
         exState.dubsLoadingMore = true;
         onRender();
-        await loadMyDubListForLanguage(exState, 'english', { maxTitles: 50 });
+        await loadMyDubListForLanguage(exState, 'english', { includeAdult, maxTitles: 50 });
         exState.dubsLoadingMore = false;
         onRender();
       } else if (nextLang === 'other' && !exState.myDubListLoadedLangs[exState.dubOtherLang]) {
         exState.dubsLoadingMore = true;
         onRender();
-        await loadMyDubListForLanguage(exState, exState.dubOtherLang, { maxTitles: 50 });
+        await loadMyDubListForLanguage(exState, exState.dubOtherLang, { includeAdult, maxTitles: 50 });
         exState.dubsLoadingMore = false;
         onRender();
       }
@@ -1595,7 +2572,7 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
       if (!exState.myDubListLoadedLangs[otherKey]) {
         exState.dubsLoadingMore = true;
         onRender();
-        await loadMyDubListForLanguage(exState, otherKey, { maxTitles: 50 });
+        await loadMyDubListForLanguage(exState, otherKey, { includeAdult, maxTitles: 50 });
         exState.dubsLoadingMore = false;
         onRender();
       }
@@ -1651,14 +2628,84 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
     };
   });
 
+  const openDetailEntry = async (id) => {
+    const pool = [...exState.seasonal, ...exState.upcoming, ...exState.sequels, ...exState.movies];
+    const localHit = pool.find((item) => item.id === id) || entryDetailCache.get(id) || null;
+    exState.detailSynopsisExpanded = false;
+    exState.detailTrailerState = { id: localHit?.trailer?.id || null, playing: false, unavailable: false };
+    if (localHit) {
+      exState.selectedEntry = localHit;
+      onRender();
+      return;
+    }
+    const fetched = await fetchExploreEntryById(id);
+    if (fetched) {
+      exState.detailTrailerState = { id: fetched.trailer?.id || null, playing: false, unavailable: false };
+      exState.selectedEntry = fetched;
+      onRender();
+    } else if (typeof onOpenAnimeDetail === 'function') {
+      onOpenAnimeDetail(id);
+    }
+  };
+
   document.querySelectorAll('[data-ex-open-detail]').forEach((card) => {
     card.onclick = () => {
       const id = Number(card.getAttribute('data-ex-open-detail'));
-      const pool = [...exState.seasonal, ...exState.upcoming, ...exState.sequels, ...exState.movies];
-      exState.selectedEntry = pool.find((item) => item.id === id) || null;
-      onRender();
+      if (id) openDetailEntry(id);
     };
   });
+
+  document.querySelectorAll('[data-ex-open-related]').forEach((chip) => {
+    chip.onclick = () => {
+      const id = Number(chip.getAttribute('data-ex-open-related'));
+      if (id) openDetailEntry(id);
+    };
+  });
+
+  const btnPlayTrailer = document.getElementById('btn-ex-play-trailer');
+  if (btnPlayTrailer) {
+    btnPlayTrailer.onclick = () => {
+      const vid = btnPlayTrailer.getAttribute('data-ex-play-trailer');
+      if (vid) {
+        exState.detailTrailerState = {
+          id: vid,
+          playing: !exploreTrailerErrorIds.has(vid),
+          unavailable: exploreTrailerErrorIds.has(vid)
+        };
+        onRender();
+      }
+    };
+  }
+
+  const exTrailerIframe = document.getElementById('ex-detail-trailer-iframe');
+  if (exTrailerIframe) {
+    exTrailerIframe.onload = () => {
+      try {
+        const win = exTrailerIframe.contentWindow;
+        if (!win) return;
+        win.postMessage(JSON.stringify({ event: 'listening', id: 'ex-detail-trailer-iframe', channel: 'widget' }), '*');
+        win.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onError'] }), '*');
+      } catch {}
+    };
+  }
+
+  const imgExThumb = document.getElementById('img-ex-trailer-thumb');
+  if (imgExThumb) {
+    imgExThumb.onerror = () => {
+      const fb = imgExThumb.getAttribute('data-fallback');
+      if (fb && imgExThumb.src !== fb) {
+        imgExThumb.src = fb;
+      }
+    };
+  }
+
+  const btnToggleSynopsis = document.getElementById('btn-ex-toggle-synopsis');
+  if (btnToggleSynopsis) {
+    btnToggleSynopsis.onclick = () => {
+      exState.detailSynopsisExpanded = !exState.detailSynopsisExpanded;
+      onRender();
+    };
+  }
 
   document.querySelectorAll('[data-ex-open-anime]').forEach((el) => {
     el.onclick = () => {
@@ -1672,6 +2719,7 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
   if (closeDetail) {
     closeDetail.onclick = () => {
       exState.selectedEntry = null;
+      exState.detailTrailerState = { id: null, playing: false, unavailable: false };
       onRender();
     };
   }
@@ -1681,6 +2729,7 @@ export function bindExploreSectionEvents(exState, { onRender, onLoadData, onLoad
     backdrop.onclick = (ev) => {
       if (ev.target === backdrop) {
         exState.selectedEntry = null;
+        exState.detailTrailerState = { id: null, playing: false, unavailable: false };
         onRender();
       }
     };

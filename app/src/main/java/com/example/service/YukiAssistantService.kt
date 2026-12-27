@@ -64,7 +64,7 @@ class YukiAssistantService(private val context: Context) {
         private const val KEY_SETTINGS_JSON = "yuki_settings_json"
         private const val KEY_CHAT_HISTORY_JSON = "yuki_chat_history_json"
         private const val KEY_PROACTIVE_CHECKED_AT = "yuki_proactive_checked_at"
-        private const val EXPR_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val EXPR_TTL_MS = 7L * 24L * 60L * 60L * 1000L
         private const val PROACTIVE_COOLDOWN_MS = 3L * 60L * 60L * 1000L
         private const val RETRY_BACKOFF_MS = 450L
         private const val MAX_PERSISTED_MESSAGES = 40
@@ -500,7 +500,7 @@ class YukiAssistantService(private val context: Context) {
             .mapNotNull { it.firstOrNull() }
         val onePerCategory = (prioritized + list.groupBy { it.category }.values.mapNotNull { it.firstOrNull() })
             .distinctBy { it.id }
-            .take(12)
+            .take(3)
         onePerCategory.forEach { expr ->
             if (expr.url.isBlank() || expr.url in brokenUrls) return@forEach
             val shouldQueue = synchronized(preloadedIds) { preloadedIds.add(expr.url) }

@@ -437,6 +437,10 @@ private fun VtuberReactionAvatarBox(
     var isFetching by remember { mutableStateOf(true) }
 
     LaunchedEffect(spec.tierKey, spec.mood.key) {
+        val cached = RatingReactionVideoStore.isClipCachedLocally(context, spec.tierKey, spec.mood.key)
+        if (!cached && resolvedMedia != null) {
+            delay(180L)
+        }
         isFetching = true
         val media = RatingReactionVideoStore.resolveAndCacheLocalMedia(
             context = context,

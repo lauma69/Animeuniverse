@@ -11,8 +11,8 @@
 
 const REACTION_MANIFEST_KEY = 'au_rating_reactions_manifest_v2';
 const REACTION_VIDEO_CACHE = 'rating-reaction-video-cache-v1';
-const REACTION_MANIFEST_TTL_MS = 24 * 60 * 60 * 1000; // 24h when non-empty
-const REACTION_EMPTY_TTL_MS = 10 * 1000; // 10s in-memory only if empty/pending
+const REACTION_MANIFEST_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days when non-empty
+const REACTION_EMPTY_TTL_MS = 5 * 60 * 1000; // 5m in-memory only if empty/pending
 const REACTION_BUCKETS = ['Rating_reaction', 'rating_reaction', 'Rating_Reaction', 'rating-reaction'];
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v)$/i;
 const ANIM_IMG_EXT_RE = /\.(gif|webp|apng)$/i;
@@ -399,7 +399,7 @@ export const RatingReactionVideoManager = {
         }
 
         // 2) Single full GET fetch (no Range requests -> prevents repeat chunk egress)
-        const res = await fetch(remoteUrl, { mode: 'cors', credentials: 'omit' });
+        const res = await fetch(remoteUrl, { mode: 'cors', credentials: 'omit', cache: 'force-cache' });
         if (!res.ok) {
           this.failedUrls.add(remoteUrl);
           return null;
@@ -433,6 +433,19 @@ export const RatingReactionVideoManager = {
 
     this.pendingFetchByUrl.set(remoteUrl, job);
     return job;
+  },
+
+  async isClipLocallyCached(remoteUrl) {
+    if (!remoteUrl) return false;
+    if (this.blobUrlByRemoteUrl.has(remoteUrl)) return true;
+    if ('caches' in window) {
+      try {
+        const cache = await caches.open(REACTION_VIDEO_CACHE);
+        const hit = await cache.match(remoteUrl);
+        return Boolean(hit && hit.ok);
+      } catch (_) {}
+    }
+    return false;
   },
 
   async attachStageMedia(stageEl, tierKey, moodKey) {
@@ -480,8 +493,17 @@ export const RatingReactionVideoManager = {
 
     const requestSeq = String(Number(stageEl.dataset.mediaSeq || 0) + 1);
     stageEl.dataset.mediaSeq = requestSeq;
-    frameEl.classList.add('is-loading');
-    setStagePlaceholderStatus(frameEl, 'Caching clip...');
+
+    const alreadyCached = await this.isClipLocallyCached(item.url);
+    if (!stageEl.isConnected || stageEl.dataset.mediaSeq !== requestSeq) return;
+    if (!alreadyCached) {
+      frameEl.classList.add('is-loading');
+      setStagePlaceholderStatus(frameEl, 'Caching clip...');
+      await new Promise((r) => setTimeout(r, 180));
+      if (!stageEl.isConnected || stageEl.dataset.mediaSeq !== requestSeq) return;
+    } else {
+      frameEl.classList.add('is-loading');
+    }
 
     const resolved = await this.ensureLocalBlobUrl(item);
     if (!stageEl.isConnected || stageEl.dataset.mediaSeq !== requestSeq) return;

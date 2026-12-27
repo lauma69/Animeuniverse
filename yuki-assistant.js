@@ -21,7 +21,7 @@ const YUKI_EXPR_CACHE_KEY = 'au_yuki_expressions_cache_v4';
 const YUKI_SETTINGS_LOCAL_KEY = 'au_yuki_settings_local_v1';
 const YUKI_CHAT_HISTORY_KEY = 'au_yuki_chat_history_v1';
 const YUKI_PROACTIVE_TS_KEY = 'au_yuki_proactive_ts_v1';
-const YUKI_EXPR_TTL_MS = 24 * 60 * 60 * 1000;
+const YUKI_EXPR_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const YUKI_PROACTIVE_COOLDOWN_MS = 3 * 60 * 60 * 1000;
 const YUKI_RETRY_BACKOFF_MS = 450;
 const YUKI_EDGE_TIMEOUT_MS = 34000;
@@ -1623,7 +1623,7 @@ function registerNetworkListeners() {
 
 async function warmYukiExpressionCache(expressions, fullWarm = yukiStore.isOpen) {
   if (!Array.isArray(expressions) || !expressions.length || !isBrowserOnline()) return;
-  const maxCount = fullWarm ? 28 : 2;
+  const maxCount = fullWarm ? 4 : 1;
   const targets = expressions
     .filter((e) => e?.url && !String(e.url).startsWith('/assets/') && !yukiStore.brokenExprUrls.has(e.url) && !yukiStore.preloadedExprUrls.has(e.url))
     .slice(0, maxCount);
@@ -1638,7 +1638,7 @@ async function warmYukiExpressionCache(expressions, fullWarm = yukiStore.isOpen)
         try {
           const hit = await cache.match(expr.url);
           if (hit) continue;
-          const resp = await fetchWithTimeout(expr.url, { method: 'GET', mode: 'cors' }, 8000);
+          const resp = await fetchWithTimeout(expr.url, { method: 'GET', mode: 'cors', cache: 'force-cache' }, 8000);
           if (resp && resp.ok) {
             await cache.put(expr.url, resp.clone());
           }

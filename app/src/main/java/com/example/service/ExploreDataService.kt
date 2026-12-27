@@ -6,12 +6,20 @@ import com.example.model.DubLanguage
 import com.example.model.DubReleaseStatus
 import com.example.model.ExploreAnimeEntry
 import com.example.model.ExploreDubEntry
+import com.example.model.ExploreFormatFilter
+import com.example.model.ExploreMovieFilter
 import com.example.model.ExploreNewsArticle
+import com.example.model.ExplorePageInfo
+import com.example.model.ExplorePagedResult
 import com.example.model.ExploreRelatedMedia
+import com.example.model.ExploreSection
+import com.example.model.ExploreSectionFeedState
+import com.example.model.ExploreSortMode
 import com.example.model.ExploreStreamingLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -29,9 +37,9 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Live, zero-fabrication data service for Anime Universe Explore:
- * - AniList GraphQL API for Seasonal Schedules, Upcoming, Verified Sequels (PREQUEL edge),
- *   Movies, Streaming External Links, and verified Voice Actor audio languages.
- * - Anime News Network official RSS feed for real industry news, announcements & dub reports.
+ * - AniList GraphQL API with full pageInfo pagination for Seasonal, Upcoming, Verified Sequels (PREQUEL edge),
+ *   Movies, Trailers, Streaming External Links, Studios, Tags, and verified Voice Actor audio languages.
+ * - Anime News Network & curated Google News official RSS feeds.
  * - Rumours are strictly tagged and never mixed into confirmed releases.
  */
 object ExploreDataService {
@@ -43,30 +51,39 @@ object ExploreDataService {
     private const val KEY_BOOKMARK_NEWS = "bookmark_news_ids"
     private const val KEY_FOLLOW_ALERTS = "follow_alert_anime_ids"
     private const val CACHE_TTL_MS = 15 * 60 * 1000L
+    private const val PAGE_CACHE_TTL_MS = 12 * 60 * 1000L
+    private const val PER_PAGE_LIMIT = 50
+    private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
 
     private val client by lazy {
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
             .build()
     }
 
     private data class CacheEntry<T>(val data: T, val fetchedAtMs: Long)
 
+    data class AniListQueryConfig(
+        val query: String,
+        val variables: JSONObject,
+        val signature: String
+    )
+
     @Volatile
     var cachedSnapshot: com.example.model.ExploreHubSnapshot = com.example.model.ExploreHubSnapshot()
 
-    private val seasonalCache = ConcurrentHashMap<String, CacheEntry<List<ExploreAnimeEntry>>>()
+    val cachedFeedStates = ConcurrentHashMap<ExploreSection, ExploreSectionFeedState>()
+
+    private val pageCache = ConcurrentHashMap<String, CacheEntry<ExplorePagedResult>>()
+    private val entryDetailCache = ConcurrentHashMap<Int, CacheEntry<ExploreAnimeEntry>>()
     private val newsCache = ConcurrentHashMap<String, CacheEntry<List<ExploreNewsArticle>>>()
-    private val upcomingCache = ConcurrentHashMap<String, CacheEntry<List<ExploreAnimeEntry>>>()
-    private val sequelsCache = ConcurrentHashMap<String, CacheEntry<List<ExploreAnimeEntry>>>()
-    private val moviesCache = ConcurrentHashMap<String, CacheEntry<List<ExploreAnimeEntry>>>()
     private val dubVaCache = ConcurrentHashMap<String, CacheEntry<List<ExploreDubEntry>>>()
 
     private val ANILIST_MEDIA_FIELDS = """
         id
         idMal
-        title { romaji english }
+        title { romaji english native }
         coverImage { large extraLarge }
         bannerImage
         description(asHtml: false)
@@ -76,21 +93,24 @@ object ExploreDataService {
         seasonYear
         startDate { year month day }
         episodes
+        duration
         genres
+        tags { name rank isMediaSpoiler }
         isAdult
         popularity
         averageScore
         siteUrl
         countryOfOrigin
-        studios(isMain: true) { nodes { name } }
+        trailer { id site thumbnail }
+        studios { nodes { id name isAnimationStudio } }
         externalLinks { site url type language }
         relations {
           edges {
             relationType
-            node { id title { english romaji } format }
+            node { id title { english romaji } format status startDate { year } }
           }
         }
-        characters(perPage: 2, sort: ROLE) {
+        characters(perPage: 6, sort: ROLE) {
           edges {
             voiceActors { languageV2 }
           }
@@ -114,6 +134,39 @@ object ExploreDataService {
     fun isSafeExternalUrl(raw: String?): Boolean {
         val url = raw?.trim().orEmpty()
         return url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)
+    }
+
+    fun isValidYouTubeTrailerId(raw: String?): Boolean {
+        return raw?.trim()?.let { YOUTUBE_ID_REGEX.matches(it) } == true
+    }
+
+    fun normalizeTrailer(
+        id: String?,
+        site: String?,
+        thumbnail: String?
+    ): Triple<String, String, String>? {
+        val cleanId = id?.trim().orEmpty()
+        val cleanSite = site?.trim()?.lowercase(Locale.US).orEmpty()
+        if (cleanSite != "youtube" || !isValidYouTubeTrailerId(cleanId)) return null
+        val safeThumb = thumbnail?.trim()?.takeIf(::isSafeExternalUrl)
+            ?: "https://i.ytimg.com/vi/$cleanId/hqdefault.jpg"
+        return Triple(cleanId, "youtube", safeThumb)
+    }
+
+    fun mergeUniqueEntries(
+        existing: List<ExploreAnimeEntry>,
+        incoming: List<ExploreAnimeEntry>
+    ): List<ExploreAnimeEntry> {
+        if (existing.isEmpty()) return incoming.distinctBy { it.id }
+        val seen = HashSet<Int>(existing.size + incoming.size)
+        val out = ArrayList<ExploreAnimeEntry>(existing.size + incoming.size)
+        for (item in existing) {
+            if (item.id > 0 && seen.add(item.id)) out.add(item)
+        }
+        for (item in incoming) {
+            if (item.id > 0 && seen.add(item.id)) out.add(item)
+        }
+        return out
     }
 
     suspend fun fetchNews(forceRefresh: Boolean = false): List<ExploreNewsArticle> = withContext(Dispatchers.IO) {
@@ -327,115 +380,294 @@ object ExploreDataService {
         return items.sortedByDescending { it.publishedSortKey }.take(maxItems)
     }
 
+    fun buildSectionQueryConfig(
+        section: ExploreSection,
+        page: Int = 1,
+        season: String = "SPRING",
+        seasonYear: Int = 2026,
+        search: String = "",
+        sortMode: ExploreSortMode = ExploreSortMode.POPULARITY,
+        formatFilter: ExploreFormatFilter = ExploreFormatFilter.ALL,
+        movieFilter: ExploreMovieFilter = ExploreMovieFilter.ALL,
+        includeAdult: Boolean = false
+    ): AniListQueryConfig {
+        val safePage = page.coerceAtLeast(1)
+        val q = search.trim()
+        val sortEnum = when {
+            q.isNotEmpty() && sortMode == ExploreSortMode.POPULARITY -> "SEARCH_MATCH"
+            sortMode == ExploreSortMode.TOP_RATED -> "SCORE_DESC"
+            sortMode == ExploreSortMode.LATEST_ANNOUNCEMENT -> "ID_DESC"
+            sortMode == ExploreSortMode.RELEASE_DATE ->
+                if (section == ExploreSection.UPCOMING || section == ExploreSection.SEQUELS) "POPULARITY_DESC"
+                else "START_DATE_DESC"
+            else -> "POPULARITY_DESC"
+        }
+
+        val varDefs = mutableListOf("\$page: Int", "\$perPage: Int")
+        val mediaArgs = mutableListOf("type: ANIME", "sort: $sortEnum")
+        val vars = JSONObject()
+            .put("page", safePage)
+            .put("perPage", PER_PAGE_LIMIT)
+
+        if (!includeAdult) {
+            varDefs.add("\$isAdult: Boolean")
+            mediaArgs.add("isAdult: \$isAdult")
+            vars.put("isAdult", false)
+        }
+
+        if (q.isNotEmpty()) {
+            varDefs.add("\$search: String")
+            mediaArgs.add("search: \$search")
+            vars.put("search", q)
+        }
+
+        when (section) {
+            ExploreSection.SEASONAL -> {
+                val safeSeason = season.trim().uppercase(Locale.US).ifBlank { "SPRING" }
+                varDefs.add("\$season: MediaSeason")
+                varDefs.add("\$seasonYear: Int")
+                mediaArgs.add("season: \$season")
+                mediaArgs.add("seasonYear: \$seasonYear")
+                vars.put("season", safeSeason)
+                vars.put("seasonYear", seasonYear)
+                appendFormatArg(formatFilter, varDefs, mediaArgs, vars)
+            }
+            ExploreSection.UPCOMING -> {
+                // Strictly genuinely upcoming (never RELEASING)
+                mediaArgs.add("status: NOT_YET_RELEASED")
+                appendFormatArg(formatFilter, varDefs, mediaArgs, vars)
+            }
+            ExploreSection.SEQUELS -> {
+                mediaArgs.add("status_in: [NOT_YET_RELEASED, RELEASING]")
+                mediaArgs.add("format_in: [TV, TV_SHORT, ONA]")
+            }
+            ExploreSection.MOVIES -> {
+                mediaArgs.add("format: MOVIE")
+                when (movieFilter) {
+                    ExploreMovieFilter.UPCOMING -> mediaArgs.add("status: NOT_YET_RELEASED")
+                    ExploreMovieFilter.RELEASED -> mediaArgs.add("status_in: [FINISHED, RELEASING]")
+                    ExploreMovieFilter.YEAR_2027,
+                    ExploreMovieFilter.YEAR_2026,
+                    ExploreMovieFilter.YEAR_2025,
+                    ExploreMovieFilter.YEAR_2024 -> {
+                        val yr = movieFilter.id.toIntOrNull() ?: 2026
+                        mediaArgs.add("startDate_greater: ${yr - 1}1231")
+                        mediaArgs.add("startDate_lesser: ${yr + 1}0101")
+                    }
+                    ExploreMovieFilter.EARLIER -> mediaArgs.add("startDate_lesser: 20240101")
+                    ExploreMovieFilter.ALL -> Unit
+                }
+            }
+            else -> Unit
+        }
+
+        val query = """
+            query (${varDefs.joinToString(", ")}) {
+              Page(page: ${"$"}page, perPage: ${"$"}perPage) {
+                pageInfo { total perPage currentPage lastPage hasNextPage }
+                media(${mediaArgs.joinToString(", ")}) {
+                  $ANILIST_MEDIA_FIELDS
+                }
+              }
+            }
+        """.trimIndent()
+
+        val sig = "${section.id}|${season.uppercase(Locale.US)}|$seasonYear|$q|${sortMode.id}|${formatFilter.id}|${movieFilter.id}|$includeAdult"
+        return AniListQueryConfig(query = query, variables = vars, signature = sig)
+    }
+
+    private fun appendFormatArg(
+        formatFilter: ExploreFormatFilter,
+        varDefs: MutableList<String>,
+        mediaArgs: MutableList<String>,
+        vars: JSONObject
+    ) {
+        when (formatFilter) {
+            ExploreFormatFilter.ALL -> Unit
+            ExploreFormatFilter.OVA -> mediaArgs.add("format_in: [OVA, SPECIAL]")
+            else -> {
+                varDefs.add("\$format: MediaFormat")
+                mediaArgs.add("format: \$format")
+                vars.put("format", formatFilter.id)
+            }
+        }
+    }
+
+    suspend fun fetchSeasonalPage(
+        season: String,
+        year: Int,
+        page: Int = 1,
+        search: String = "",
+        sortMode: ExploreSortMode = ExploreSortMode.POPULARITY,
+        formatFilter: ExploreFormatFilter = ExploreFormatFilter.ALL,
+        includeAdult: Boolean = false,
+        forceRefresh: Boolean = false
+    ): ExplorePagedResult = withContext(Dispatchers.IO) {
+        val cfg = buildSectionQueryConfig(
+            section = ExploreSection.SEASONAL,
+            page = page,
+            season = season,
+            seasonYear = year,
+            search = search,
+            sortMode = sortMode,
+            formatFilter = formatFilter,
+            includeAdult = includeAdult
+        )
+        queryAniListPage(cfg.query, cfg.variables, bypassCache = forceRefresh)
+    }
+
+    suspend fun fetchUpcomingPage(
+        page: Int = 1,
+        search: String = "",
+        sortMode: ExploreSortMode = ExploreSortMode.POPULARITY,
+        formatFilter: ExploreFormatFilter = ExploreFormatFilter.ALL,
+        includeAdult: Boolean = false,
+        forceRefresh: Boolean = false
+    ): ExplorePagedResult = withContext(Dispatchers.IO) {
+        val cfg = buildSectionQueryConfig(
+            section = ExploreSection.UPCOMING,
+            page = page,
+            search = search,
+            sortMode = sortMode,
+            formatFilter = formatFilter,
+            includeAdult = includeAdult
+        )
+        queryAniListPage(cfg.query, cfg.variables, bypassCache = forceRefresh)
+    }
+
+    suspend fun fetchSequelsPage(
+        startApiPage: Int = 1,
+        search: String = "",
+        sortMode: ExploreSortMode = ExploreSortMode.POPULARITY,
+        includeAdult: Boolean = false,
+        forceRefresh: Boolean = false
+    ): ExplorePagedResult = withContext(Dispatchers.IO) {
+        var apiPage = startApiPage.coerceAtLeast(1)
+        var collected = emptyList<ExploreAnimeEntry>()
+        var latestInfo = ExplorePageInfo(total = 0, perPage = PER_PAGE_LIMIT, currentPage = apiPage, lastPage = 1, hasNextPage = false)
+        var lastError: String? = null
+
+        for (step in 0 until 3) {
+            val cfg = buildSectionQueryConfig(
+                section = ExploreSection.SEQUELS,
+                page = apiPage,
+                search = search,
+                sortMode = sortMode,
+                includeAdult = includeAdult
+            )
+            val res = queryAniListPage(cfg.query, cfg.variables, bypassCache = forceRefresh)
+            if (res.errorMessage != null && collected.isEmpty()) {
+                lastError = res.errorMessage
+                break
+            }
+            latestInfo = res.pageInfo
+            val confirmed = res.items.filter { it.isConfirmedSequel }
+            collected = mergeUniqueEntries(collected, confirmed)
+            apiPage += 1
+            if (!res.pageInfo.hasNextPage || collected.size >= 20) break
+        }
+        ExplorePagedResult(
+            items = collected,
+            pageInfo = latestInfo,
+            nextApiPage = apiPage,
+            errorMessage = if (collected.isEmpty()) lastError else null
+        )
+    }
+
+    suspend fun fetchMoviesPage(
+        page: Int = 1,
+        movieFilter: ExploreMovieFilter = ExploreMovieFilter.ALL,
+        search: String = "",
+        sortMode: ExploreSortMode = ExploreSortMode.POPULARITY,
+        includeAdult: Boolean = false,
+        forceRefresh: Boolean = false
+    ): ExplorePagedResult = withContext(Dispatchers.IO) {
+        val cfg = buildSectionQueryConfig(
+            section = ExploreSection.MOVIES,
+            page = page,
+            search = search,
+            sortMode = sortMode,
+            movieFilter = movieFilter,
+            includeAdult = includeAdult
+        )
+        queryAniListPage(cfg.query, cfg.variables, bypassCache = forceRefresh)
+    }
+
+    suspend fun fetchAnimeById(animeId: Int): ExploreAnimeEntry? = withContext(Dispatchers.IO) {
+        if (animeId <= 0) return@withContext null
+        val cached = entryDetailCache[animeId]
+        if (cached != null && System.currentTimeMillis() - cached.fetchedAtMs < PAGE_CACHE_TTL_MS) {
+            return@withContext cached.data
+        }
+        val query = """
+            query (${"$"}id: Int) {
+              Media(id: ${"$"}id, type: ANIME) {
+                $ANILIST_MEDIA_FIELDS
+              }
+            }
+        """.trimIndent()
+        val vars = JSONObject().put("id", animeId)
+        val body = JSONObject().put("query", query).put("variables", vars)
+        val req = Request.Builder()
+            .url(ANILIST_URL)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .header("Accept", "application/json")
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val mediaObj = JSONObject(resp.body?.string().orEmpty())
+                    .optJSONObject("data")
+                    ?.optJSONObject("Media")
+                    ?: return@use null
+                val parsed = parseAniListArray(JSONArray().put(mediaObj)).firstOrNull()
+                if (parsed != null) {
+                    entryDetailCache[animeId] = CacheEntry(parsed, System.currentTimeMillis())
+                }
+                parsed
+            }
+        }.getOrNull()
+    }
+
     suspend fun fetchSeasonal(
         season: String,
         year: Int,
         includeAdult: Boolean = false,
         forceRefresh: Boolean = false
-    ): List<ExploreAnimeEntry> = withContext(Dispatchers.IO) {
-        val key = "${season.uppercase()}_$year:$includeAdult"
-        val cached = seasonalCache[key]
-        if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.fetchedAtMs < CACHE_TTL_MS) {
-            return@withContext cached.data
-        }
-        val query = """
-            query (${"$"}season: MediaSeason, ${"$"}year: Int, ${"$"}isAdult: Boolean) {
-              Page(page: 1, perPage: 50) {
-                media(type: ANIME, season: ${"$"}season, seasonYear: ${"$"}year, isAdult: ${"$"}isAdult, sort: POPULARITY_DESC) {
-                  $ANILIST_MEDIA_FIELDS
-                }
-              }
-            }
-        """.trimIndent()
-        val vars = JSONObject()
-            .put("season", season.uppercase(Locale.US))
-            .put("year", year)
-            .apply { if (!includeAdult) put("isAdult", false) }
-        val result = queryAniListMedia(query, vars)
-        if (result.isNotEmpty()) {
-            seasonalCache[key] = CacheEntry(result, System.currentTimeMillis())
-        }
-        result
-    }
+    ): List<ExploreAnimeEntry> = fetchSeasonalPage(
+        season = season,
+        year = year,
+        page = 1,
+        includeAdult = includeAdult,
+        forceRefresh = forceRefresh
+    ).items
 
     suspend fun fetchUpcoming(
         includeAdult: Boolean = false,
         forceRefresh: Boolean = false
-    ): List<ExploreAnimeEntry> = withContext(Dispatchers.IO) {
-        val key = "upcoming:$includeAdult"
-        val cached = upcomingCache[key]
-        if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.fetchedAtMs < CACHE_TTL_MS) {
-            return@withContext cached.data
-        }
-        val query = """
-            query (${"$"}isAdult: Boolean) {
-              Page(page: 1, perPage: 50) {
-                media(type: ANIME, status: NOT_YET_RELEASED, isAdult: ${"$"}isAdult, sort: POPULARITY_DESC) {
-                  $ANILIST_MEDIA_FIELDS
-                }
-              }
-            }
-        """.trimIndent()
-        val vars = JSONObject().apply { if (!includeAdult) put("isAdult", false) }
-        val result = queryAniListMedia(query, vars)
-        if (result.isNotEmpty()) {
-            upcomingCache[key] = CacheEntry(result, System.currentTimeMillis())
-        }
-        result
-    }
+    ): List<ExploreAnimeEntry> = fetchUpcomingPage(
+        page = 1,
+        includeAdult = includeAdult,
+        forceRefresh = forceRefresh
+    ).items
 
     suspend fun fetchSequels(
         includeAdult: Boolean = false,
         forceRefresh: Boolean = false
-    ): List<ExploreAnimeEntry> = withContext(Dispatchers.IO) {
-        val key = "sequels:$includeAdult"
-        val cached = sequelsCache[key]
-        if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.fetchedAtMs < CACHE_TTL_MS) {
-            return@withContext cached.data
-        }
-        val query = """
-            query (${"$"}isAdult: Boolean) {
-              Page(page: 1, perPage: 50) {
-                media(type: ANIME, status: NOT_YET_RELEASED, format_in: [TV, TV_SHORT, ONA], isAdult: ${"$"}isAdult, sort: POPULARITY_DESC) {
-                  $ANILIST_MEDIA_FIELDS
-                }
-              }
-            }
-        """.trimIndent()
-        val vars = JSONObject().apply { if (!includeAdult) put("isAdult", false) }
-        // Strictly keep ONLY entries with a verified AniList PREQUEL relation (never guess from title alone!)
-        val result = queryAniListMedia(query, vars).filter { it.isConfirmedSequel }
-        if (result.isNotEmpty()) {
-            sequelsCache[key] = CacheEntry(result, System.currentTimeMillis())
-        }
-        result
-    }
+    ): List<ExploreAnimeEntry> = fetchSequelsPage(
+        startApiPage = 1,
+        includeAdult = includeAdult,
+        forceRefresh = forceRefresh
+    ).items
 
     suspend fun fetchMovies(
         includeAdult: Boolean = false,
         forceRefresh: Boolean = false
-    ): List<ExploreAnimeEntry> = withContext(Dispatchers.IO) {
-        val key = "movies:$includeAdult"
-        val cached = moviesCache[key]
-        if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.fetchedAtMs < CACHE_TTL_MS) {
-            return@withContext cached.data
-        }
-        val query = """
-            query (${"$"}isAdult: Boolean) {
-              Page(page: 1, perPage: 50) {
-                media(type: ANIME, format: MOVIE, status_in: [NOT_YET_RELEASED, RELEASING], isAdult: ${"$"}isAdult, sort: POPULARITY_DESC) {
-                  $ANILIST_MEDIA_FIELDS
-                }
-              }
-            }
-        """.trimIndent()
-        val vars = JSONObject().apply { if (!includeAdult) put("isAdult", false) }
-        val result = queryAniListMedia(query, vars)
-        if (result.isNotEmpty()) {
-            moviesCache[key] = CacheEntry(result, System.currentTimeMillis())
-        }
-        result
-    }
+    ): List<ExploreAnimeEntry> = fetchMoviesPage(
+        page = 1,
+        includeAdult = includeAdult,
+        forceRefresh = forceRefresh
+    ).items
 
     /**
      * Builds strictly verified Dub Explorer entries from REAL sources only:
@@ -781,6 +1013,105 @@ object ExploreDataService {
         }
     }
 
+    private suspend fun queryAniListPage(
+        query: String,
+        variables: JSONObject,
+        bypassCache: Boolean = false
+    ): ExplorePagedResult {
+        val cacheKey = "${query}::${variables}"
+        val cached = pageCache[cacheKey]
+        if (!bypassCache && cached != null && System.currentTimeMillis() - cached.fetchedAtMs < PAGE_CACHE_TTL_MS) {
+            return cached.data
+        }
+
+        val reqBody = JSONObject().put("query", query).put("variables", variables).toString()
+        val delays = longArrayOf(900L, 1900L, 3200L)
+        var lastError: String? = null
+        val requestedPage = variables.optInt("page", 1).coerceAtLeast(1)
+
+        for (attempt in 0..delays.size) {
+            val req = Request.Builder()
+                .url(ANILIST_URL)
+                .post(reqBody.toRequestBody("application/json".toMediaType()))
+                .header("Accept", "application/json")
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code >= 500) {
+                        val retrySec = resp.header("Retry-After")?.toLongOrNull() ?: 0L
+                        val waitMs = if (retrySec > 0L) (retrySec * 1000L).coerceAtMost(5000L) else delays.getOrElse(attempt) { 1500L }
+                        if (attempt < delays.size) {
+                            delay(waitMs)
+                            return@use
+                        }
+                        lastError = if (resp.code == 429) {
+                            "AniList rate limit reached. Wait a moment and tap Retry."
+                        } else {
+                            "AniList returned HTTP ${resp.code}."
+                        }
+                        return ExplorePagedResult(
+                            items = emptyList(),
+                            pageInfo = ExplorePageInfo(currentPage = requestedPage, hasNextPage = false),
+                            nextApiPage = requestedPage + 1,
+                            errorMessage = lastError
+                        )
+                    }
+                    if (!resp.isSuccessful) {
+                        return ExplorePagedResult(
+                            items = emptyList(),
+                            pageInfo = ExplorePageInfo(currentPage = requestedPage, hasNextPage = false),
+                            nextApiPage = requestedPage + 1,
+                            errorMessage = "AniList request failed (HTTP ${resp.code})."
+                        )
+                    }
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val pageObj = root.optJSONObject("data")?.optJSONObject("Page")
+                    val arr = pageObj?.optJSONArray("media")
+                    if (arr == null) {
+                        val errMsg = root.optJSONArray("errors")?.optJSONObject(0)?.optString("message")
+                        return ExplorePagedResult(
+                            items = emptyList(),
+                            pageInfo = ExplorePageInfo(currentPage = requestedPage, hasNextPage = false),
+                            nextApiPage = requestedPage + 1,
+                            errorMessage = errMsg?.takeIf { it.isNotBlank() } ?: "Empty response from AniList."
+                        )
+                    }
+                    val items = parseAniListArray(arr)
+                    val infoObj = pageObj.optJSONObject("pageInfo")
+                    val pageInfo = ExplorePageInfo(
+                        total = infoObj?.optInt("total", items.size) ?: items.size,
+                        perPage = infoObj?.optInt("perPage", PER_PAGE_LIMIT) ?: PER_PAGE_LIMIT,
+                        currentPage = infoObj?.optInt("currentPage", requestedPage) ?: requestedPage,
+                        lastPage = infoObj?.optInt("lastPage", 1) ?: 1,
+                        hasNextPage = infoObj?.optBoolean("hasNextPage", false) ?: false
+                    )
+                    val result = ExplorePagedResult(
+                        items = items,
+                        pageInfo = pageInfo,
+                        nextApiPage = pageInfo.currentPage + 1,
+                        errorMessage = null
+                    )
+                    if (pageCache.size > 160) {
+                        pageCache.clear()
+                    }
+                    pageCache[cacheKey] = CacheEntry(result, System.currentTimeMillis())
+                    return result
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "Network error contacting AniList."
+                if (attempt < delays.size) {
+                    delay(delays[attempt])
+                }
+            }
+        }
+        return ExplorePagedResult(
+            items = emptyList(),
+            pageInfo = ExplorePageInfo(currentPage = requestedPage, hasNextPage = false),
+            nextApiPage = requestedPage + 1,
+            errorMessage = lastError ?: "Failed to load Explore catalogue."
+        )
+    }
+
     private fun queryAniListMedia(query: String, variables: JSONObject): List<ExploreAnimeEntry> {
         val body = JSONObject().put("query", query).put("variables", variables)
         val req = Request.Builder()
@@ -798,7 +1129,7 @@ object ExploreDataService {
         }.getOrDefault(emptyList())
     }
 
-    private fun parseAniListArray(arr: JSONArray): List<ExploreAnimeEntry> {
+    fun parseAniListArray(arr: JSONArray): List<ExploreAnimeEntry> {
         val todayLabel = SimpleDateFormat("MMM d, yyyy", Locale.US).format(System.currentTimeMillis())
         val out = mutableListOf<ExploreAnimeEntry>()
         val seen = HashSet<Int>()
@@ -809,8 +1140,11 @@ object ExploreDataService {
 
             val tObj = obj.optJSONObject("title")
             val title = tObj?.optString("english")?.takeIf { it.isNotBlank() && it != "null" }
-                ?: tObj?.optString("romaji").orEmpty().ifBlank { "Anime #$id" }
+                ?: tObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: tObj?.optString("native")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: "Anime #$id"
             val romaji = tObj?.optString("romaji")?.takeIf { it.isNotBlank() && it != "null" }
+            val nativeTitle = tObj?.optString("native")?.takeIf { it.isNotBlank() && it != "null" }
             val cover = obj.optJSONObject("coverImage")?.let {
                 it.optString("extraLarge").takeIf { s -> s.isNotBlank() } ?: it.optString("large")
             }.orEmpty()
@@ -831,9 +1165,50 @@ object ExploreDataService {
                     }
                 }
             }
-            val studio = obj.optJSONObject("studios")?.optJSONArray("nodes")?.optJSONObject(0)?.optString("name")?.takeIf { it.isNotBlank() }
+
+            val tagsArr = obj.optJSONArray("tags")
+            val tags = buildList {
+                if (tagsArr != null) {
+                    val temp = mutableListOf<Pair<String, Int>>()
+                    for (t in 0 until tagsArr.length()) {
+                        val to = tagsArr.optJSONObject(t) ?: continue
+                        if (to.optBoolean("isMediaSpoiler", false)) continue
+                        val tName = to.optString("name").trim()
+                        val rank = to.optInt("rank", 0)
+                        if (tName.isNotBlank()) temp.add(tName to rank)
+                    }
+                    temp.sortedByDescending { it.second }.take(6).forEach { add(it.first) }
+                }
+            }
+
+            val studioNodes = obj.optJSONObject("studios")?.optJSONArray("nodes")
+            val animStudios = mutableListOf<String>()
+            val producerList = mutableListOf<String>()
+            if (studioNodes != null) {
+                for (s in 0 until studioNodes.length()) {
+                    val sn = studioNodes.optJSONObject(s) ?: continue
+                    val name = sn.optString("name").trim()
+                    if (name.isBlank()) continue
+                    if (sn.optBoolean("isAnimationStudio", true)) {
+                        if (!animStudios.contains(name)) animStudios.add(name)
+                    } else {
+                        if (!producerList.contains(name)) producerList.add(name)
+                    }
+                }
+            }
+            val primaryStudio = animStudios.firstOrNull() ?: producerList.firstOrNull()
+
+            val trailerObj = obj.optJSONObject("trailer")
+            val normalizedTrailer = if (trailerObj != null) {
+                normalizeTrailer(
+                    trailerObj.optString("id"),
+                    trailerObj.optString("site"),
+                    trailerObj.optString("thumbnail")
+                )
+            } else null
 
             val extArr = obj.optJSONArray("externalLinks")
+            val subLangs = LinkedHashSet<String>()
             val streams = buildList {
                 if (extArr != null) {
                     for (e in 0 until extArr.length()) {
@@ -841,8 +1216,10 @@ object ExploreDataService {
                         val type = link.optString("type")
                         val url = link.optString("url")
                         val site = link.optString("site")
+                        val lang = link.optString("language").takeIf { it.isNotBlank() && it != "null" }
                         if (type.equals("STREAMING", true) && site.isNotBlank() && isSafeExternalUrl(url)) {
-                            add(ExploreStreamingLink(site, url))
+                            if (lang != null) subLangs.add(lang)
+                            add(ExploreStreamingLink(site, url, lang))
                         }
                     }
                 }
@@ -867,7 +1244,16 @@ object ExploreDataService {
                             if (prequelTitle == null) prequelTitle = nt
                         }
                         if (relType in listOf("PREQUEL", "SEQUEL", "SIDE_STORY", "PARENT", "ALTERNATIVE")) {
-                            add(ExploreRelatedMedia(nid, nt.ifBlank { "Related #$nid" }, relType, node.optString("format").takeIf { it.isNotBlank() }))
+                            add(
+                                ExploreRelatedMedia(
+                                    id = nid,
+                                    title = nt.ifBlank { "Related #$nid" },
+                                    relationType = relType,
+                                    format = node.optString("format").takeIf { it.isNotBlank() && it != "null" },
+                                    status = node.optString("status").takeIf { it.isNotBlank() && it != "null" },
+                                    year = node.optJSONObject("startDate")?.optInt("year", 0)?.takeIf { it > 0 }
+                                )
+                            )
                         }
                     }
                 }
@@ -875,7 +1261,7 @@ object ExploreDataService {
 
             // Audio languages strictly from verified country of origin + verified AniList voiceActors
             val audioSet = LinkedHashSet<String>()
-            val origin = obj.optString("countryOfOrigin", "")
+            val origin = obj.optString("countryOfOrigin", "").takeIf { it.isNotBlank() && it != "null" }
             if (origin.equals("JP", true)) audioSet.add("Japanese")
             val vaEdges = obj.optJSONObject("characters")?.optJSONArray("edges")
             if (vaEdges != null) {
@@ -890,37 +1276,46 @@ object ExploreDataService {
                 }
             }
 
-            out.add(
-                ExploreAnimeEntry(
-                    id = id,
-                    title = title,
-                    titleRomaji = romaji,
-                    coverImage = cover,
-                    bannerImage = banner,
-                    synopsis = stripHtml(obj.optString("description", "")).take(900),
-                    format = obj.optString("format", "TV").ifBlank { "TV" },
-                    status = obj.optString("status", "NOT_YET_RELEASED"),
-                    season = obj.optString("season").takeIf { it.isNotBlank() && it != "null" },
-                    seasonYear = obj.optInt("seasonYear", 0).takeIf { it > 0 } ?: y,
-                    releaseDateLabel = releaseLabel,
-                    releaseSortKey = sortKey,
-                    episodes = obj.optInt("episodes", 0).takeIf { it > 0 },
-                    genres = genres,
-                    studio = studio,
-                    popularity = obj.optInt("popularity", 0),
-                    averageScore = obj.optInt("averageScore", 0).takeIf { it > 0 },
-                    isAdult = obj.optBoolean("isAdult", false),
-                    isConfirmedSequel = hasPrequel,
-                    prequelTitle = prequelTitle,
-                    relatedMedia = related.take(8),
-                    streamingLinks = streams.take(6),
-                    confirmedAudioLanguages = audioSet.toList(),
-                    confirmedSubtitleLanguages = if (streams.isNotEmpty()) listOf("Check streaming platform") else emptyList(),
-                    officialSourceName = "AniList",
-                    officialSourceUrl = obj.optString("siteUrl").takeIf(::isSafeExternalUrl) ?: "https://anilist.co/anime/$id",
-                    lastUpdatedLabel = todayLabel
-                )
+            val parsedEntry = ExploreAnimeEntry(
+                id = id,
+                title = title,
+                titleRomaji = romaji,
+                titleNative = nativeTitle,
+                coverImage = cover,
+                bannerImage = banner,
+                synopsis = stripHtml(obj.optString("description", "")).take(1400),
+                format = obj.optString("format", "TV").ifBlank { "TV" },
+                status = obj.optString("status", "NOT_YET_RELEASED"),
+                season = obj.optString("season").takeIf { it.isNotBlank() && it != "null" },
+                seasonYear = obj.optInt("seasonYear", 0).takeIf { it > 0 } ?: y,
+                releaseDateLabel = releaseLabel,
+                releaseSortKey = sortKey,
+                episodes = obj.optInt("episodes", 0).takeIf { it > 0 },
+                duration = obj.optInt("duration", 0).takeIf { it > 0 },
+                genres = genres,
+                tags = tags,
+                studio = primaryStudio,
+                studios = animStudios.take(4),
+                producers = producerList.take(4),
+                countryOfOrigin = origin,
+                trailerId = normalizedTrailer?.first,
+                trailerSite = normalizedTrailer?.second,
+                trailerThumbnail = normalizedTrailer?.third,
+                popularity = obj.optInt("popularity", 0),
+                averageScore = obj.optInt("averageScore", 0).takeIf { it > 0 },
+                isAdult = obj.optBoolean("isAdult", false),
+                isConfirmedSequel = hasPrequel,
+                prequelTitle = prequelTitle,
+                relatedMedia = related.take(10),
+                streamingLinks = streams.take(8),
+                confirmedAudioLanguages = audioSet.toList(),
+                confirmedSubtitleLanguages = if (subLangs.isNotEmpty()) subLangs.toList() else if (streams.isNotEmpty()) listOf("Check streaming platform") else emptyList(),
+                officialSourceName = "AniList",
+                officialSourceUrl = obj.optString("siteUrl").takeIf(::isSafeExternalUrl) ?: "https://anilist.co/anime/$id",
+                lastUpdatedLabel = todayLabel
             )
+            entryDetailCache[id] = CacheEntry(parsedEntry, System.currentTimeMillis())
+            out.add(parsedEntry)
         }
         return out
     }
