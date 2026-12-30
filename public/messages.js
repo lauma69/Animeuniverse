@@ -10,7 +10,7 @@ import {
   isSafeHttpsUrl,
   makeClientNonce
 } from './messages-service.js?v=2.99.54';
-import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.58';
+import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.59';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';
@@ -169,6 +169,20 @@ export function createMessagesController(bridge) {
     return raw || 'End-to-end encryption is unavailable right now.';
   }
 
+  function formatE2eeError(err) {
+    const raw = String(err?.message || err || '').trim();
+    if (/register_dm_device|upload_dm_prekeys|get_my_dm_devices|get_dm_peer_devices|claim_dm_prekey_bundle|send_dm_message_e2ee|edit_dm_message_e2ee|get_dm_envelopes|dm_devices|dm_prekeys|dm_message_envelopes|dm_key_backups|PGRST202|42883|42P01|schema cache/i.test(raw)) {
+      return 'E2EE database setup is missing. Run supabase/migrations/20261232_dm_e2ee_signal_protocol.sql (after 20261230_direct_messaging_system.sql) in the Supabase SQL Editor.';
+    }
+    if (/yan_e2ee|vodozemac|fetch Wasm|WASM|WebAssembly|magic word|returned HTML/i.test(raw)) {
+      return 'E2EE crypto module (/vendor/vodozemac/yan_e2ee.js and yan_e2ee_bg.wasm) failed to load. Redeploy those files with Content-Type: application/wasm.';
+    }
+    if (/IndexedDB/i.test(raw)) {
+      return 'Browser key storage (IndexedDB) is blocked in this mode. Allow site storage and retry.';
+    }
+    return raw || 'End-to-end encryption is unavailable right now.';
+  }
+
   let rootEl = null;
   let callbacks = {};
   let mounted = false;
@@ -279,6 +293,9 @@ export function createMessagesController(bridge) {
   let emojiStdScrollLeft = 0;
   let emojiCharsScrollLeft = 0;
   let emojiBodyScrollTop = 0;
+  let emojiSpySuppressUntil = 0;
+  let lastDmCaret = null;
+  let dmViewportCleanup = null;
   const emojiFolderItemsMap = new Map(); // folder_key -> items[]
   const emojiFolderLoadingSet = new Set();
   let toastTimer = null;
@@ -579,8 +596,32 @@ export function createMessagesController(bridge) {
     }
   }
 
+  function cleanupDmViewportSync() {
+    if (dmViewportCleanup) {
+      dmViewportCleanup();
+      dmViewportCleanup = null;
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.remove('au-dm-keyboard-open');
+      document.body.classList.remove('au-dm-keyboard-open');
+    }
+    const chatEl = rootEl?.querySelector('#au-msg-chat-pane');
+    if (chatEl) {
+      chatEl.classList.remove('is-kb-open');
+      chatEl.style.top = '';
+      chatEl.style.left = '';
+      chatEl.style.width = '';
+      chatEl.style.height = '';
+      chatEl.style.right = '';
+      chatEl.style.bottom = '';
+      chatEl.style.transform = '';
+    }
+  }
+
   function closeConversation() {
+    cleanupDmViewportSync();
     leaveTypingTopic();
+    lastDmCaret = null;
     state.activeConvId = null;
     state.activeConv = null;
     state.messages = [];
@@ -1291,22 +1332,39 @@ export function createMessagesController(bridge) {
     if (state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
   }
 
+  function isMobileLikeViewport() {
+    return (window.innerWidth || 0) <= 768 || Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+  }
+
   function insertTextAtCursor(token) {
     const inp = rootEl?.querySelector('#au-msg-input');
     if (!inp) return;
-    const start = inp.selectionStart ?? inp.value.length;
-    const end = inp.selectionEnd ?? inp.value.length;
+    const isFocused = document.activeElement === inp;
+    const fallbackPos = typeof lastDmCaret === 'number'
+      ? Math.min(Math.max(0, lastDmCaret), inp.value.length)
+      : inp.value.length;
+    const start = isFocused ? (inp.selectionStart ?? inp.value.length) : fallbackPos;
+    const end = isFocused ? (inp.selectionEnd ?? inp.value.length) : fallbackPos;
     const before = inp.value.slice(0, start);
     const after = inp.value.slice(end);
     const padBefore = before && !/\s$/.test(before) && token.startsWith('[emoji:') ? ' ' : '';
     const padAfter = after && !/^\s/.test(after) && token.startsWith('[emoji:') ? ' ' : '';
     inp.value = `${before}${padBefore}${token}${padAfter}${after}`;
     const nextPos = (before + padBefore + token + padAfter).length;
-    inp.focus();
-    try { inp.setSelectionRange(nextPos, nextPos); } catch (_) {}
+    lastDmCaret = nextPos;
+    // Never force-focus the textarea on mobile while the emoji picker is open,
+    // otherwise the soft keyboard fights the picker and glitches the viewport.
+    if (!(state.pickerOpen && isMobileLikeViewport())) {
+      inp.focus();
+      try { inp.setSelectionRange(nextPos, nextPos); } catch (_) {}
+    }
     if (state.activeConvId) {
-      drafts[state.activeConvId] = inp.value;
-      writeJsonStorage(DRAFTS_KEY, drafts);
+      if (inp.value) memoryDrafts[state.activeConvId] = inp.value;
+      else delete memoryDrafts[state.activeConvId];
+      if (drafts[state.activeConvId]) {
+        delete drafts[state.activeConvId];
+        writeJsonStorage(DRAFTS_KEY, drafts);
+      }
     }
     autoSizeTextarea(inp);
   }
@@ -1894,18 +1952,30 @@ export function createMessagesController(bridge) {
     });
     chatEl.querySelector('#au-msg-picker-btn')?.addEventListener('click', () => {
       state.pickerOpen = !state.pickerOpen;
+      if (state.pickerOpen && isMobileLikeViewport() && inp && document.activeElement === inp) {
+        lastDmCaret = inp.selectionStart ?? inp.value.length;
+        inp.blur();
+      }
       renderPicker();
       if (state.pickerOpen) {
         if (state.pickerTab === 'emoji') ensureEmojiFoldersLoaded();
         else loadGifs();
       }
     });
-    chatEl.querySelector('#au-msg-send-btn')?.addEventListener('click', () => handleSend());
+    chatEl.querySelector('#au-msg-send-btn')?.addEventListener('click', () => {
+      lastDmCaret = null;
+      handleSend();
+    });
 
     if (inp) {
       inp.value = memoryDrafts[state.activeConvId] || drafts[state.activeConvId] || '';
+      lastDmCaret = inp.value.length;
       autoSizeTextarea(inp);
+      const trackCaret = () => {
+        if (document.activeElement === inp) lastDmCaret = inp.selectionStart ?? inp.value.length;
+      };
       inp.addEventListener('input', () => {
+        trackCaret();
         if (state.activeConvId) {
           // Keep drafts in memory only so sensitive message text is never persisted to localStorage
           if (inp.value) memoryDrafts[state.activeConvId] = inp.value;
@@ -1918,9 +1988,12 @@ export function createMessagesController(bridge) {
         autoSizeTextarea(inp);
         if (inp.value.trim()) sendTypingBroadcast();
       });
+      inp.addEventListener('click', trackCaret);
+      inp.addEventListener('keyup', trackCaret);
       inp.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
+          lastDmCaret = null;
           handleSend();
         }
       });
@@ -1934,35 +2007,106 @@ export function createMessagesController(bridge) {
       }, { passive: true });
     }
 
-    // Mobile keyboard header-lock matching exact HTML design
-    if (window.visualViewport) {
-      const updateVv = () => {
-        if (window.innerWidth > 480) {
-          chatEl.style.height = '';
-          chatEl.style.top = '';
-          chatEl.style.transform = '';
-          return;
+    // Proper visualViewport sync for mobile keyboards (prevents status-bar overlap & black void)
+    cleanupDmViewportSync();
+    const vv = window.visualViewport;
+    let baselineHeight = Math.max(window.innerHeight || 0, vv ? vv.height : 0);
+    let lastWidth = window.innerWidth || 0;
+    const vvTimers = [];
+
+    const clearChatVvInline = () => {
+      chatEl.classList.remove('is-kb-open');
+      chatEl.style.top = '';
+      chatEl.style.left = '';
+      chatEl.style.width = '';
+      chatEl.style.height = '';
+      chatEl.style.right = '';
+      chatEl.style.bottom = '';
+      chatEl.style.transform = '';
+      document.documentElement.classList.remove('au-dm-keyboard-open');
+      document.body.classList.remove('au-dm-keyboard-open');
+    };
+
+    const syncDmViewport = () => {
+      if (!mounted || !state.activeConvId || !chatEl.isConnected) {
+        clearChatVvInline();
+        return;
+      }
+      const curW = window.innerWidth || 0;
+      const curH = vv ? vv.height : (window.innerHeight || 0);
+      if (Math.abs(curW - lastWidth) > 40) {
+        lastWidth = curW;
+        baselineHeight = Math.max(window.innerHeight || 0, curH);
+      } else if (curH > baselineHeight) {
+        baselineHeight = curH;
+      }
+      if (curW > 768) {
+        clearChatVvInline();
+        return;
+      }
+      const visualDelta = vv ? (window.innerHeight - vv.height) : 0;
+      const layoutDelta = baselineHeight - curH;
+      const kbOpen = visualDelta > 80 || layoutDelta > 110;
+
+      document.documentElement.classList.toggle('au-dm-keyboard-open', kbOpen);
+      document.body.classList.toggle('au-dm-keyboard-open', kbOpen);
+      chatEl.classList.toggle('is-kb-open', kbOpen);
+
+      if (kbOpen && vv) {
+        const wasNearBottom = scroller
+          ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 140
+          : false;
+        chatEl.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
+        chatEl.style.left = `${Math.max(0, Math.round(vv.offsetLeft))}px`;
+        chatEl.style.width = `${Math.round(vv.width)}px`;
+        chatEl.style.height = `${Math.round(vv.height)}px`;
+        chatEl.style.right = 'auto';
+        chatEl.style.bottom = 'auto';
+        chatEl.style.transform = 'none';
+        if (window.scrollY !== 0 || window.scrollX !== 0) {
+          try { window.scrollTo(0, 0); } catch (_) {}
         }
-        chatEl.style.top = '0px';
-        chatEl.style.transform = state.activeConvId ? 'none' : 'translateX(100%)';
-        chatEl.style.height = `${window.visualViewport.height}px`;
-        if (window.scrollY !== 0) window.scrollTo(0, 0);
-        if (state.activeConvId && scroller) scroller.scrollTop = scroller.scrollHeight;
-      };
-      inp?.addEventListener('focus', () => {
-        window.scrollTo(0, 0);
-        requestAnimationFrame(updateVv);
-        setTimeout(updateVv, 120);
-        setTimeout(updateVv, 300);
-      });
-      inp?.addEventListener('blur', () => {
-        if (window.innerWidth <= 480) {
-          chatEl.style.height = '100%';
-          chatEl.style.transform = state.activeConvId ? 'none' : 'translateX(100%)';
-          window.scrollTo(0, 0);
+        if (wasNearBottom && scroller) {
+          requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
         }
-      });
-    }
+      } else {
+        clearChatVvInline();
+      }
+    };
+
+    const onInpFocus = () => {
+      // On mobile, opening the soft keyboard closes the emoji picker so they never overlap.
+      if (isMobileLikeViewport() && state.pickerOpen) {
+        state.pickerOpen = false;
+        renderPicker();
+      }
+      try { window.scrollTo(0, 0); } catch (_) {}
+      requestAnimationFrame(syncDmViewport);
+      vvTimers.push(setTimeout(syncDmViewport, 120));
+      vvTimers.push(setTimeout(syncDmViewport, 300));
+    };
+
+    const onInpBlur = () => {
+      vvTimers.push(setTimeout(syncDmViewport, 120));
+      vvTimers.push(setTimeout(syncDmViewport, 320));
+    };
+
+    inp?.addEventListener('focus', onInpFocus);
+    inp?.addEventListener('blur', onInpBlur);
+    vv?.addEventListener('resize', syncDmViewport);
+    vv?.addEventListener('scroll', syncDmViewport);
+    window.addEventListener('resize', syncDmViewport);
+
+    dmViewportCleanup = () => {
+      vvTimers.forEach((t) => clearTimeout(t));
+      vvTimers.length = 0;
+      inp?.removeEventListener('focus', onInpFocus);
+      inp?.removeEventListener('blur', onInpBlur);
+      vv?.removeEventListener('resize', syncDmViewport);
+      vv?.removeEventListener('scroll', syncDmViewport);
+      window.removeEventListener('resize', syncDmViewport);
+      clearChatVvInline();
+    };
   }
 
   function autoSizeTextarea(el) {
@@ -2571,10 +2715,59 @@ export function createMessagesController(bridge) {
         charStrip.scrollLeft = emojiCharsScrollLeft;
         charStrip.addEventListener('scroll', () => { emojiCharsScrollLeft = charStrip.scrollLeft; }, { passive: true });
       }
+      const setActiveEmojiChip = (fk, revealInStrip = false) => {
+        if (!fk) return;
+        const folder = folders.find((x) => x.folder_key === fk);
+        if (folder) state.activeEmojiFolder = folder;
+        body.querySelectorAll('[data-jump-folder]').forEach((chip) => {
+          const isMatch = chip.getAttribute('data-jump-folder') === fk;
+          chip.classList.toggle('active', isMatch);
+          if (isMatch && revealInStrip && charStrip) {
+            const cLeft = chip.offsetLeft;
+            const cRight = cLeft + chip.offsetWidth;
+            if (cLeft < charStrip.scrollLeft + 4) {
+              charStrip.scrollTo({ left: Math.max(0, cLeft - 8), behavior: 'smooth' });
+            } else if (cRight > charStrip.scrollLeft + charStrip.clientWidth - 4) {
+              charStrip.scrollTo({ left: Math.max(0, cRight - charStrip.clientWidth + 8), behavior: 'smooth' });
+            }
+          }
+        });
+        body.querySelectorAll('[data-pk-section]').forEach((sec) => {
+          sec.classList.toggle('is-focused', sec.getAttribute('data-pk-section') === fk);
+        });
+      };
+
       const sectionsBox = body.querySelector('#au-msg-pk-sections');
       if (sectionsBox) {
         sectionsBox.scrollTop = emojiBodyScrollTop;
-        sectionsBox.addEventListener('scroll', () => { emojiBodyScrollTop = sectionsBox.scrollTop; }, { passive: true });
+        let spyRaf = 0;
+        sectionsBox.addEventListener('scroll', () => {
+          emojiBodyScrollTop = sectionsBox.scrollTop;
+          if (Date.now() < emojiSpySuppressUntil || spyRaf) return;
+          spyRaf = requestAnimationFrame(() => {
+            spyRaf = 0;
+            if (!sectionsBox.isConnected) return;
+            const secEls = Array.from(sectionsBox.querySelectorAll('[data-pk-section]'));
+            if (!secEls.length) return;
+            const atBottom = sectionsBox.scrollTop + sectionsBox.clientHeight >= sectionsBox.scrollHeight - 6;
+            let matchedKey = secEls[0].getAttribute('data-pk-section');
+            if (atBottom) {
+              matchedKey = secEls[secEls.length - 1].getAttribute('data-pk-section');
+            } else {
+              const probeTop = sectionsBox.getBoundingClientRect().top + 16;
+              for (const sec of secEls) {
+                if (sec.getBoundingClientRect().top <= probeTop) {
+                  matchedKey = sec.getAttribute('data-pk-section');
+                } else {
+                  break;
+                }
+              }
+            }
+            if (matchedKey && matchedKey !== state.activeEmojiFolder?.folder_key) {
+              setActiveEmojiChip(matchedKey, true);
+            }
+          });
+        }, { passive: true });
       }
 
       body.querySelectorAll('[data-jump-folder]').forEach((b) => {
@@ -2582,17 +2775,14 @@ export function createMessagesController(bridge) {
           const fk = b.getAttribute('data-jump-folder');
           const folder = folders.find((x) => x.folder_key === fk);
           if (!folder) return;
-          state.activeEmojiFolder = folder;
-          body.querySelectorAll('[data-jump-folder]').forEach((chip) => {
-            chip.classList.toggle('active', chip.getAttribute('data-jump-folder') === fk);
-          });
-          body.querySelectorAll('[data-pk-section]').forEach((sec) => {
-            sec.classList.toggle('is-focused', sec.getAttribute('data-pk-section') === fk);
-          });
+          setActiveEmojiChip(fk, true);
           const idx = b.getAttribute('data-section-idx');
           const target = body.querySelector(`#au-msg-pk-section-${idx}`);
           if (target && sectionsBox) {
-            const top = Math.max(0, target.offsetTop - sectionsBox.offsetTop);
+            emojiSpySuppressUntil = Date.now() + 700;
+            const boxRect = sectionsBox.getBoundingClientRect();
+            const targetRect = target.getBoundingClientRect();
+            const top = Math.max(0, Math.round(sectionsBox.scrollTop + (targetRect.top - boxRect.top) - 6));
             sectionsBox.scrollTo({ top, behavior: 'smooth' });
             emojiBodyScrollTop = top;
           }
@@ -3299,13 +3489,14 @@ export function createMessagesController(bridge) {
     },
 
     unmount() {
+      cleanupDmViewportSync();
       mounted = false;
       clearPendingUpload();
       leaveTypingTopic();
       if (longPressTimer) clearTimeout(longPressTimer);
       if (typeof document !== 'undefined') {
-        document.documentElement.classList.remove('au-dm-chat-open');
-        document.body.classList.remove('au-dm-chat-open');
+        document.documentElement.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
+        document.body.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
       }
       rootEl = null;
     },
@@ -3321,6 +3512,7 @@ export function createMessagesController(bridge) {
     openDmWithUser,
 
     disconnect() {
+      cleanupDmViewportSync();
       disconnectRealtime();
       if (visibilityBound) {
         document.removeEventListener('visibilitychange', visibilityBound);
@@ -3334,8 +3526,8 @@ export function createMessagesController(bridge) {
       state.totalUnread = 0;
       state.inboxLoadedOnce = false;
       if (typeof document !== 'undefined') {
-        document.documentElement.classList.remove('au-dm-chat-open');
-        document.body.classList.remove('au-dm-chat-open');
+        document.documentElement.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
+        document.body.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
       }
       emitUnread();
     },

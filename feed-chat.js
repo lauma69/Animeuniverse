@@ -224,6 +224,8 @@ export function createFeedChatController(bridge) {
   let emojiStdScrollLeft = 0;
   let emojiCharScrollLeft = 0;
   let emojiSectionsScrollTop = 0;
+  let emojiSpySuppressUntil = 0;
+  let lastChatCaret = null;
   let profileCache = new Map();
   let reelRefCache = new Map(); // reel_id UUID -> canonical feed_reels metadata
   let onOpenReel = null;
@@ -1473,18 +1475,29 @@ export function createFeedChatController(bridge) {
     }
   }
 
+  function isMobileLikeViewport() {
+    return (window.innerWidth || 0) <= 768 || Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+  }
+
   function insertTextAtCursor(insertion) {
     const inp = containerEl?.querySelector('#au-feed-chat-input');
     const cur = inp ? inp.value : state.draft;
-    const start = inp && typeof inp.selectionStart === 'number' ? inp.selectionStart : cur.length;
-    const end = inp && typeof inp.selectionEnd === 'number' ? inp.selectionEnd : start;
+    const isFocused = Boolean(inp && document.activeElement === inp);
+    const fallbackPos = typeof lastChatCaret === 'number'
+      ? Math.min(Math.max(0, lastChatCaret), cur.length)
+      : cur.length;
+    const start = isFocused && typeof inp.selectionStart === 'number' ? inp.selectionStart : fallbackPos;
+    const end = isFocused && typeof inp.selectionEnd === 'number' ? inp.selectionEnd : start;
     const next = `${cur.slice(0, start)}${insertion}${cur.slice(end)}`;
     state.draft = next;
+    const pos = start + insertion.length;
+    lastChatCaret = pos;
     if (inp) {
       inp.value = next;
-      const pos = start + insertion.length;
       autoResizeComposer(inp);
-      focusInputNoScroll(inp, pos, pos);
+      if (!(state.emojiPickerOpen && isMobileLikeViewport())) {
+        focusInputNoScroll(inp, pos, pos);
+      }
     }
     renderComposerMetaStripsInPlace();
   }
@@ -2579,26 +2592,71 @@ export function createFeedChatController(bridge) {
       charStripEl.scrollLeft = emojiCharScrollLeft;
       charStripEl.addEventListener('scroll', () => { emojiCharScrollLeft = charStripEl.scrollLeft; }, { passive: true });
     }
+    const setActiveEmojiGroup = (key, revealInStrip = false) => {
+      if (!key) return;
+      state.activeEmojiGroupKey = key;
+      containerEl.querySelectorAll('[data-emoji-group-jump]').forEach((c) => {
+        const isMatch = c.getAttribute('data-emoji-group-jump') === key;
+        c.classList.toggle('active', isMatch);
+        if (isMatch && revealInStrip && charStripEl) {
+          const cLeft = c.offsetLeft;
+          const cRight = cLeft + c.offsetWidth;
+          if (cLeft < charStripEl.scrollLeft + 4) {
+            charStripEl.scrollTo({ left: Math.max(0, cLeft - 8), behavior: 'smooth' });
+          } else if (cRight > charStripEl.scrollLeft + charStripEl.clientWidth - 4) {
+            charStripEl.scrollTo({ left: Math.max(0, cRight - charStripEl.clientWidth + 8), behavior: 'smooth' });
+          }
+        }
+      });
+      containerEl.querySelectorAll('[data-emoji-section]').forEach((sec) => {
+        sec.classList.toggle('is-focused', sec.getAttribute('data-emoji-section') === key);
+      });
+    };
+
     const emojiSecsEl = containerEl.querySelector('#au-chat-emoji-sections');
     if (emojiSecsEl) {
       emojiSecsEl.scrollTop = emojiSectionsScrollTop;
-      emojiSecsEl.addEventListener('scroll', () => { emojiSectionsScrollTop = emojiSecsEl.scrollTop; }, { passive: true });
+      let spyRaf = 0;
+      emojiSecsEl.addEventListener('scroll', () => {
+        emojiSectionsScrollTop = emojiSecsEl.scrollTop;
+        if (Date.now() < emojiSpySuppressUntil || spyRaf) return;
+        spyRaf = requestAnimationFrame(() => {
+          spyRaf = 0;
+          if (!emojiSecsEl.isConnected) return;
+          const secEls = Array.from(emojiSecsEl.querySelectorAll('[data-emoji-section]:not([data-emoji-section="__top__"])'));
+          if (!secEls.length) return;
+          const atBottom = emojiSecsEl.scrollTop + emojiSecsEl.clientHeight >= emojiSecsEl.scrollHeight - 6;
+          let matchedKey = secEls[0].getAttribute('data-emoji-section');
+          if (atBottom) {
+            matchedKey = secEls[secEls.length - 1].getAttribute('data-emoji-section');
+          } else {
+            const probeTop = emojiSecsEl.getBoundingClientRect().top + 16;
+            for (const sec of secEls) {
+              if (sec.getBoundingClientRect().top <= probeTop) {
+                matchedKey = sec.getAttribute('data-emoji-section');
+              } else {
+                break;
+              }
+            }
+          }
+          if (matchedKey && matchedKey !== state.activeEmojiGroupKey) {
+            setActiveEmojiGroup(matchedKey, true);
+          }
+        });
+      }, { passive: true });
     }
 
     containerEl.querySelectorAll('[data-emoji-group-jump]').forEach((btn) => {
       btn.onclick = () => {
         const key = btn.getAttribute('data-emoji-group-jump');
         const idx = btn.getAttribute('data-emoji-sec-idx');
-        state.activeEmojiGroupKey = key;
-        containerEl.querySelectorAll('[data-emoji-group-jump]').forEach((c) => {
-          c.classList.toggle('active', c.getAttribute('data-emoji-group-jump') === key);
-        });
-        containerEl.querySelectorAll('[data-emoji-section]').forEach((sec) => {
-          sec.classList.toggle('is-focused', sec.getAttribute('data-emoji-section') === key);
-        });
+        setActiveEmojiGroup(key, true);
         const target = containerEl.querySelector(`#au-chat-emoji-sec-${idx}`);
         if (target && emojiSecsEl) {
-          const top = Math.max(0, target.offsetTop - emojiSecsEl.offsetTop);
+          emojiSpySuppressUntil = Date.now() + 700;
+          const boxRect = emojiSecsEl.getBoundingClientRect();
+          const targetRect = target.getBoundingClientRect();
+          const top = Math.max(0, Math.round(emojiSecsEl.scrollTop + (targetRect.top - boxRect.top) - 6));
           emojiSecsEl.scrollTo({ top, behavior: 'smooth' });
           emojiSectionsScrollTop = top;
         }
@@ -2631,6 +2689,13 @@ export function createFeedChatController(bridge) {
           render();
         } else if (act === 'toggle-emoji') {
           state.emojiPickerOpen = !state.emojiPickerOpen;
+          if (state.emojiPickerOpen && isMobileLikeViewport()) {
+            const curInp = containerEl?.querySelector('#au-feed-chat-input');
+            if (curInp && document.activeElement === curInp) {
+              lastChatCaret = curInp.selectionStart ?? curInp.value.length;
+              curInp.blur();
+            }
+          }
           if (state.emojiPickerOpen && bridge.EmojiCacheManager?.ensureMetadata) {
             bridge.EmojiCacheManager.ensureMetadata(false).then(() => {
               if (state.active && state.emojiPickerOpen) render();
@@ -2799,6 +2864,12 @@ export function createFeedChatController(bridge) {
 
     const onFocusIn = (e) => {
       if (e.target && e.target.id === 'au-feed-chat-input') {
+        if (isMobileLikeViewport() && state.emojiPickerOpen) {
+          state.emojiPickerOpen = false;
+          const tray = containerEl?.querySelector('.au-chat-emoji-tray');
+          if (tray) tray.remove();
+          containerEl?.querySelector('[data-chat-action="toggle-emoji"]')?.classList.remove('active');
+        }
         suppressAutoLoad(500);
         syncViewport();
         timers.push(setTimeout(syncViewport, 120));

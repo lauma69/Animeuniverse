@@ -1537,22 +1537,22 @@
 
 /* Uniform crisp emoji sizes inside General Chat messages */
 .au-chat-shell .custom-emoji-slot {
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
-  min-height: 22px;
-  vertical-align: -5px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  vertical-align: -6px;
   background: transparent;
 }
 .au-chat-shell .custom-emoji-slot.size-solo {
-  width: 56px;
-  height: 56px;
-  min-width: 56px;
-  min-height: 56px;
+  width: 62px;
+  height: 62px;
+  min-width: 62px;
+  min-height: 62px;
   vertical-align: middle;
 }
 .au-chat-shell .c-solo-unicode-emoji {
-  font-size: 38px;
+  font-size: 42px;
 }
 
 [data-theme="light"] .au-chat-bubble {
@@ -2205,8 +2205,8 @@
   z-index: 30;
   display: flex;
   flex-direction: column;
-  height: 350px;
-  max-height: 56dvh;
+  height: min(350px, 56dvh, calc(100dvh - 150px));
+  max-height: calc(100dvh - 150px);
   border-radius: 20px;
   background: #0D1017;
   border: 1px solid rgba(255, 255, 255, 0.09);
@@ -2310,13 +2310,13 @@
 }
 
 .au-chat-std-btn {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
+  width: 37px;
+  height: 37px;
+  min-width: 37px;
   border-radius: 9px;
   border: 1px solid transparent;
   background: rgba(255, 255, 255, 0.03);
-  font-size: 19px;
+  font-size: 21px;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -2352,9 +2352,9 @@
 }
 
 .au-chat-char-chip {
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
+  width: 39px;
+  height: 39px;
+  min-width: 39px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -2382,10 +2382,10 @@
 
 .au-chat-char-chip .custom-emoji-slot,
 .au-chat-char-chip .custom-emoji-slot.size-chip {
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  min-height: 24px;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
   margin: 0;
   background: transparent;
 }
@@ -2440,15 +2440,15 @@
 
 .au-chat-custom-emoji-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(38px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(42px, 1fr));
   gap: 6px;
   align-items: center;
   justify-items: center;
 }
 
 .au-chat-custom-tile {
-  width: 38px;
-  height: 38px;
+  width: 42px;
+  height: 42px;
   border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.06);
   background: rgba(255, 255, 255, 0.035);
@@ -2475,10 +2475,10 @@
 
 .au-chat-custom-tile .custom-emoji-slot,
 .au-chat-custom-tile .custom-emoji-slot.size-pk {
-  width: 26px;
-  height: 26px;
-  min-width: 26px;
-  min-height: 26px;
+  width: 29px;
+  height: 29px;
+  min-width: 29px;
+  min-height: 29px;
   margin: 0;
   border-radius: 6px;
   background: transparent;
@@ -3132,4 +3132,9 @@ body.au-chat-keyboard-open .midnight-bottom-dock-wrap {
 
 .au-feed-root.is-chat-keyboard-open .au-chat-composer-wrap {
   padding-bottom: 8px;
+}
+
+.au-feed-root.is-chat-keyboard-open .au-chat-emoji-tray {
+  height: min(220px, 44dvh, calc(100dvh - 160px));
+  max-height: min(220px, 44dvh);
 }
