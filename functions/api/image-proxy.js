@@ -35,7 +35,10 @@ const ALLOWED_IMAGE_HOST_SUFFIXES = [
   'qq.com',
   'doubanio.com',
   'ytimg.com',
-  'ggpht.com'
+  'ggpht.com',
+  'nekos.best',
+  'giphy.com',
+  'tenor.com'
 ];
 
 function isAllowedImageHost(hostname) {

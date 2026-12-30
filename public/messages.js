@@ -288,6 +288,7 @@ export function createMessagesController(bridge) {
   let emojiSpySuppressUntil = 0;
   let lastDmCaret = null;
   let dmViewportCleanup = null;
+  let dmViewportSyncTrigger = null;
   let pendingReadBroadcast = null;
   let emojiMsgHydratePromise = null;
   const emojiFolderItemsMap = new Map(); // folder_key -> items[]
@@ -824,13 +825,15 @@ export function createMessagesController(bridge) {
       dmViewportCleanup();
       dmViewportCleanup = null;
     }
+    dmViewportSyncTrigger = null;
     if (typeof document !== 'undefined') {
       document.documentElement.classList.remove('au-dm-keyboard-open');
       document.body.classList.remove('au-dm-keyboard-open');
     }
     const chatEl = rootEl?.querySelector('#au-msg-chat-pane');
     if (chatEl) {
-      chatEl.classList.remove('is-kb-open');
+      chatEl.classList.remove('is-kb-open', 'is-gif-picker-open', 'is-gif-searching');
+      chatEl.style.removeProperty('--au-dm-vvh');
       chatEl.style.top = '';
       chatEl.style.left = '';
       chatEl.style.width = '';
@@ -1908,7 +1911,84 @@ export function createMessagesController(bridge) {
   }
 
   let serverGifConfigured = null;
-  let serverGifProvider = 'giphy';
+  let serverGifProvider = 'nekos.best';
+
+  const NEKOS_CATEGORY_MAP = {
+    trending: 'smile',
+    anime: 'happy',
+    happy: 'happy',
+    laugh: 'laugh',
+    love: 'hug',
+    sad: 'cry',
+    cry: 'cry',
+    angry: 'angry',
+    shock: 'shocked',
+    smug: 'smug',
+    sleepy: 'sleep',
+    blush: 'blush',
+    hype: 'dance',
+    wave: 'wave'
+  };
+
+  async function fetchNekosBestDirect(typedQuery, category) {
+    const cleanQ = String(typedQuery || '').trim();
+    const mapRows = (rows, fallbackTitle) =>
+      (Array.isArray(rows) ? rows : [])
+        .map((r, idx) => {
+          const url = String(r?.url || '').trim();
+          const id = url.split('/').pop()?.replace(/\.[^.]+$/, '') || `nk_${idx}`;
+          return {
+            id,
+            url,
+            preview: url,
+            title: String(r?.anime_name || fallbackTitle || 'Anime GIF').trim()
+          };
+        })
+        .filter((g) => g.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
+
+    if (cleanQ) {
+      const sResp = await fetch(`https://nekos.best/api/v2/search?query=${encodeURIComponent(cleanQ)}&type=2&amount=20`);
+      if (sResp.ok) {
+        const sData = await sResp.json().catch(() => ({}));
+        const found = mapRows(sData?.results, cleanQ);
+        if (found.length) return found;
+      }
+    }
+    const cat = NEKOS_CATEGORY_MAP[String(category || '').toLowerCase()] || 'happy';
+    const cResp = await fetch(`https://nekos.best/api/v2/${encodeURIComponent(cat)}?amount=20`);
+    if (!cResp.ok) throw new Error(`Anime GIFs error (${cResp.status})`);
+    const cData = await cResp.json().catch(() => ({}));
+    return mapRows(cData?.results, cat);
+  }
+
+  async function fetchGifSearchEdgeFallback(payload) {
+    const endpoints = [];
+    try {
+      const origin = String(window.location?.origin || '');
+      const proto = String(window.location?.protocol || '');
+      if (origin && origin !== 'null' && (proto === 'http:' || proto === 'https:')) {
+        endpoints.push(`${origin}/api/gif-search`);
+      }
+    } catch (_) {}
+    const prod = 'https://animeuniverse.pages.dev/api/gif-search';
+    if (!endpoints.includes(prod)) endpoints.push(prod);
+
+    for (const url of endpoints) {
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json().catch(() => null);
+        if (data && Array.isArray(data.items) && data.items.length > 0) {
+          return data;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
 
   async function loadGifs({ forceRecheck = false } = {}) {
     if (state.gifCategory === 'favorites') {
@@ -1927,7 +2007,8 @@ export function createMessagesController(bridge) {
     }
 
     const catObj = GIF_CATEGORIES.find((c) => c.id === state.gifCategory);
-    const q = state.gifQuery.trim() || catObj?.q || '';
+    const typedQuery = state.gifQuery.trim();
+    const q = typedQuery || catObj?.q || '';
 
     state.gifKeyPrompt = false;
     state.gifLoading = true;
@@ -1935,51 +2016,70 @@ export function createMessagesController(bridge) {
     if (forceRecheck) serverGifConfigured = null;
     renderPickerBody();
 
-    if (typeof bridge.supabaseRequest !== 'function') {
-      state.gifItems = [];
-      state.gifLoading = false;
-      state.gifError = 'Live GIFs are unavailable right now.';
-      renderPickerBody();
-      return;
-    }
-
     try {
-      const res = await bridge.supabaseRequest('/functions/v1/gif-search', 'POST', {
-        q,
-        category: state.gifCategory,
-        limit: 24
-      });
-      if (res && res.configured === false) {
-        serverGifConfigured = false;
-        state.gifItems = [];
-        state.gifKeyPrompt = true;
-        state.gifError = '';
-      } else if (res && Array.isArray(res.items)) {
-        serverGifConfigured = true;
-        if (res.provider) serverGifProvider = String(res.provider).toLowerCase();
-        state.gifItems = res.items.filter((g) => g?.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
-        if (!state.gifItems.length) state.gifError = res.error || 'No GIFs found.';
-      } else {
-        state.gifItems = [];
-        state.gifError = res?.error || 'Could not load GIFs.';
+      let resolvedItems = null;
+      let resolvedProvider = 'nekos.best';
+
+      // 1. Prefer Supabase Edge Function gif-search (when deployed + key configured)
+      if (serverGifConfigured !== false && typeof bridge.supabaseRequest === 'function') {
+        try {
+          const res = await bridge.supabaseRequest('/functions/v1/gif-search', 'POST', {
+            q,
+            category: state.gifCategory,
+            limit: 24
+          });
+          if (res && res.configured === false) {
+            serverGifConfigured = false;
+          } else if (res && Array.isArray(res.items) && res.items.length > 0) {
+            serverGifConfigured = true;
+            resolvedProvider = String(res.provider || 'giphy').toLowerCase();
+            resolvedItems = res.items.filter((g) => g?.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
+          }
+        } catch (err) {
+          const st = Number(err?.status || 0);
+          if (st === 404 || /not found|requested function/i.test(String(err?.message || ''))) {
+            serverGifConfigured = false;
+          }
+        }
       }
+
+      // 2. Fallback to Cloudflare /api/gif-search (uses CF secret or nekos.best anime GIFs)
+      if (!resolvedItems || !resolvedItems.length) {
+        const edgeRes = await fetchGifSearchEdgeFallback({
+          q,
+          typedQuery,
+          category: state.gifCategory,
+          limit: 24
+        });
+        if (edgeRes && Array.isArray(edgeRes.items) && edgeRes.items.length > 0) {
+          resolvedProvider = String(edgeRes.provider || 'nekos.best').toLowerCase();
+          resolvedItems = edgeRes.items.filter((g) => g?.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
+        }
+      }
+
+      // 3. Direct browser fallback to nekos.best v2 (zero API key required)
+      if (!resolvedItems || !resolvedItems.length) {
+        resolvedProvider = 'nekos.best';
+        resolvedItems = await fetchNekosBestDirect(typedQuery, state.gifCategory);
+      }
+
+      serverGifProvider = resolvedProvider;
+      state.gifItems = resolvedItems || [];
+      if (!state.gifItems.length) state.gifError = 'No GIFs found.';
     } catch (err) {
       state.gifItems = [];
-      const status = Number(err?.status || 0);
-      const rawMsg = String(err?.message || '').trim();
-      if (status === 404 || /not found|requested function/i.test(rawMsg)) {
-        state.gifError = 'Live GIFs service (gif-search Edge Function) is not deployed in Supabase yet.';
-      } else if (err?.data && typeof err.data === 'object' && err.data.error) {
-        state.gifError = String(err.data.error);
-      } else {
-        state.gifError = rawMsg || 'Could not load GIFs.';
-      }
+      state.gifError = err?.message || 'Could not load GIFs.';
     } finally {
       state.gifLoading = false;
       if (state.pickerOpen && state.pickerTab === 'gif') renderPickerBody();
       const foot = rootEl?.querySelector('.au-msg-gif-foot span:first-child');
       if (foot) {
-        foot.textContent = serverGifProvider === 'tenor' ? 'Powered by Tenor' : 'Powered by GIPHY';
+        foot.textContent =
+          serverGifProvider === 'giphy'
+            ? 'Powered by GIPHY'
+            : serverGifProvider === 'tenor'
+              ? 'Powered by Tenor'
+              : 'Anime GIFs · nekos.best';
       }
     }
   }
@@ -2793,6 +2893,7 @@ export function createMessagesController(bridge) {
 
     const clearChatVvInline = () => {
       chatEl.classList.remove('is-kb-open');
+      chatEl.style.removeProperty('--au-dm-vvh');
       chatEl.style.top = '';
       chatEl.style.left = '';
       chatEl.style.width = '';
@@ -2829,6 +2930,10 @@ export function createMessagesController(bridge) {
       document.body.classList.toggle('au-dm-keyboard-open', kbOpen);
       chatEl.classList.toggle('is-kb-open', kbOpen);
 
+      if (kbOpen) {
+        chatEl.style.setProperty('--au-dm-vvh', `${Math.round(curH)}px`);
+      }
+
       if (kbOpen && vv) {
         const wasNearBottom = scroller
           ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 140
@@ -2846,10 +2951,19 @@ export function createMessagesController(bridge) {
         if (wasNearBottom && scroller) {
           requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
         }
-      } else {
+      } else if (!kbOpen) {
         clearChatVvInline();
       }
     };
+
+    const scheduleViewportSync = () => {
+      try { window.scrollTo(0, 0); } catch (_) {}
+      requestAnimationFrame(syncDmViewport);
+      vvTimers.push(setTimeout(syncDmViewport, 120));
+      vvTimers.push(setTimeout(syncDmViewport, 300));
+    };
+
+    dmViewportSyncTrigger = scheduleViewportSync;
 
     const onInpFocus = () => {
       // On mobile, opening the soft keyboard closes the emoji picker so they never overlap.
@@ -2857,10 +2971,7 @@ export function createMessagesController(bridge) {
         state.pickerOpen = false;
         renderPicker();
       }
-      try { window.scrollTo(0, 0); } catch (_) {}
-      requestAnimationFrame(syncDmViewport);
-      vvTimers.push(setTimeout(syncDmViewport, 120));
-      vvTimers.push(setTimeout(syncDmViewport, 300));
+      scheduleViewportSync();
     };
 
     const onInpBlur = () => {
@@ -2877,6 +2988,7 @@ export function createMessagesController(bridge) {
     dmViewportCleanup = () => {
       vvTimers.forEach((t) => clearTimeout(t));
       vvTimers.length = 0;
+      dmViewportSyncTrigger = null;
       inp?.removeEventListener('focus', onInpFocus);
       inp?.removeEventListener('blur', onInpBlur);
       vv?.removeEventListener('resize', syncDmViewport);
@@ -3132,7 +3244,11 @@ export function createMessagesController(bridge) {
         }
       } else if (m.message_type === 'gif' && isSafeHttpsUrl(m.media_path)) {
         bubbleCls += ' gif-bubble';
-        innerHtml = `<img src="${esc(m.media_path)}" alt="GIF" data-lightbox-src="${esc(m.media_path)}" loading="lazy" />`;
+        const gifProxy = buildImageProxyUrl(m.media_path);
+        const gifErr = gifProxy && gifProxy !== m.media_path
+          ? `if(!this.dataset.proxyTried){this.dataset.proxyTried='1';this.src='${esc(gifProxy)}';}`
+          : '';
+        innerHtml = `<img src="${esc(m.media_path)}" alt="GIF" data-lightbox-src="${esc(m.media_path)}" loading="lazy" ${gifErr ? `onerror="${gifErr}"` : ''} />`;
       } else if (m.message_type === 'anime' || parseAnimeCardMarker(m.content)) {
         const ac = parseAnimeCardMarker(m.content);
         const a = ac || m.anime || {};
@@ -3379,8 +3495,14 @@ export function createMessagesController(bridge) {
   // -------------------------------------------------------------------------
   function renderPicker() {
     const slot = rootEl?.querySelector('#au-msg-picker-slot');
+    const chatEl = rootEl?.querySelector('#au-msg-chat-pane');
     const toggleBtn = rootEl?.querySelector('#au-msg-picker-btn');
+    const isGifOpen = Boolean(state.pickerOpen && state.pickerTab === 'gif');
     if (toggleBtn) toggleBtn.classList.toggle('on', state.pickerOpen);
+    if (chatEl) {
+      chatEl.classList.toggle('is-gif-picker-open', isGifOpen);
+      if (!isGifOpen) chatEl.classList.remove('is-gif-searching');
+    }
     if (!slot) return;
     const prevCats = slot.querySelector('.au-msg-gif-cats');
     if (prevCats) gifCatsScrollLeft = prevCats.scrollLeft;
@@ -3389,7 +3511,7 @@ export function createMessagesController(bridge) {
       return;
     }
     slot.innerHTML = `
-      <div class="au-msg-picker" role="dialog" aria-label="Emoji and GIF picker">
+      <div class="au-msg-picker ${state.pickerTab === 'gif' ? 'is-gif-mode' : ''}" role="dialog" aria-label="Emoji and GIF picker">
         <div class="au-msg-pk-tabs">
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'emoji' ? 'active' : ''}" data-pk-tab="emoji">Emoji</button>
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'gif' ? 'active' : ''}" data-pk-tab="gif">GIFs</button>
@@ -3407,7 +3529,7 @@ export function createMessagesController(bridge) {
           </div>
         ` : ''}
         <div class="au-msg-pk-body" id="au-msg-pk-body"></div>
-        ${state.pickerTab === 'gif' ? `<div class="au-msg-gif-foot"><span>${serverGifProvider === 'tenor' ? 'Powered by Tenor' : 'Powered by GIPHY'}</span><span id="au-msg-gif-foot-count">${gifFavs.length} saved</span></div>` : ''}
+        ${state.pickerTab === 'gif' ? `<div class="au-msg-gif-foot"><span>${serverGifProvider === 'giphy' ? 'Powered by GIPHY' : serverGifProvider === 'tenor' ? 'Powered by Tenor' : 'Anime GIFs · nekos.best'}</span><span id="au-msg-gif-foot-count">${gifFavs.length} saved</span></div>` : ''}
       </div>
     `;
 
@@ -3450,6 +3572,21 @@ export function createMessagesController(bridge) {
     });
     const gifInp = slot.querySelector('#au-msg-gif-search-inp');
     if (gifInp) {
+      gifInp.addEventListener('focus', () => {
+        if (chatEl && isMobileLikeViewport()) {
+          chatEl.classList.add('is-gif-searching');
+        }
+        dmViewportSyncTrigger?.();
+      });
+      gifInp.addEventListener('blur', () => {
+        setTimeout(() => {
+          if (!chatEl || !state.pickerOpen || state.pickerTab !== 'gif') return;
+          if (document.activeElement !== gifInp && !chatEl.classList.contains('is-kb-open')) {
+            chatEl.classList.remove('is-gif-searching');
+          }
+          dmViewportSyncTrigger?.();
+        }, 160);
+      });
       gifInp.addEventListener('input', () => {
         state.gifQuery = gifInp.value;
         if (gifSearchTimer) clearTimeout(gifSearchTimer);
@@ -3669,9 +3806,13 @@ export function createMessagesController(bridge) {
       <div class="au-msg-gif-grid">
         ${state.gifItems.map((g) => {
           const isFav = gifFavs.some((f) => f.id === g.id);
+          const prox = buildImageProxyUrl(g.preview);
+          const onErr = prox && prox !== g.preview
+            ? `if(!this.dataset.proxyTried){this.dataset.proxyTried='1';this.src='${esc(prox)}';}`
+            : '';
           return `
             <div class="au-msg-gif-tile" data-send-gif="${esc(g.id)}">
-              <img src="${esc(g.preview)}" alt="${esc(g.title)}" loading="lazy" />
+              <img src="${esc(g.preview)}" alt="${esc(g.title)}" loading="lazy" ${onErr ? `onerror="${onErr}"` : ''} />
               <button type="button" class="au-msg-gif-fav ${isFav ? 'on' : ''}" data-fav-gif="${esc(g.id)}" aria-label="Favorite GIF">${isFav ? '★' : '☆'}</button>
             </div>
           `;

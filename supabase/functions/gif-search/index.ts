@@ -50,14 +50,6 @@ serve(async (req: Request) => {
       ""
     ).trim();
 
-    if (!giphyKey && !tenorKey) {
-      return jsonResponse({
-        configured: false,
-        provider: "giphy",
-        items: [],
-      });
-    }
-
     let query = "";
     let category = "";
     let limit = 24;
@@ -75,6 +67,39 @@ serve(async (req: Request) => {
       category = String(body?.category ?? "").trim().toLowerCase();
       limit = Number(body?.limit ?? 24) || 24;
       offset = Number(body?.offset ?? 0) || 0;
+    }
+
+    if (!giphyKey && !tenorKey) {
+      const nekosMap: Record<string, string> = {
+        trending: "smile", anime: "happy", happy: "happy", laugh: "laugh", love: "hug",
+        sad: "cry", cry: "cry", angry: "angry", shock: "shocked", smug: "smug",
+        sleepy: "sleep", blush: "blush", hype: "dance", hyped: "dance", wave: "wave",
+      };
+      const amount = Math.max(1, Math.min(20, Math.floor(limit)));
+      let rows: Array<Record<string, unknown>> = [];
+      if (query) {
+        const sResp = await fetch(`https://nekos.best/api/v2/search?query=${encodeURIComponent(query)}&type=2&amount=${amount}`);
+        if (sResp.ok) {
+          const sData = await sResp.json().catch(() => ({}));
+          rows = Array.isArray(sData?.results) ? sData.results : [];
+        }
+      }
+      if (!rows.length) {
+        const cat = nekosMap[category] || "happy";
+        const cResp = await fetch(`https://nekos.best/api/v2/${encodeURIComponent(cat)}?amount=${amount}`);
+        if (cResp.ok) {
+          const cData = await cResp.json().catch(() => ({}));
+          rows = Array.isArray(cData?.results) ? cData.results : [];
+        }
+      }
+      const items = rows
+        .map((r, idx) => {
+          const url = String(r?.url ?? "").trim();
+          const id = url.split("/").pop()?.replace(/\.[^.]+$/, "") || `nk_${idx}`;
+          return { id, url, preview: url, title: String(r?.anime_name ?? "Anime GIF").trim() };
+        })
+        .filter((i) => i.id && isSafeHttpsUrl(i.url));
+      return jsonResponse({ configured: true, provider: "nekos.best", items });
     }
 
     const clampedLimit = Math.max(1, Math.min(40, Math.floor(limit)));

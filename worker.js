@@ -4,6 +4,7 @@
  */
 
 import { onRequestGet as reelsDiscoverGet, onRequestPost as reelsDiscoverPost } from './functions/api/reels-discover.js';
+import { onRequestGet as gifSearchGet, onRequestPost as gifSearchPost } from './functions/api/gif-search.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -272,7 +273,10 @@ const ALLOWED_IMAGE_HOST_SUFFIXES = [
   'qq.com',
   'doubanio.com',
   'ytimg.com',
-  'ggpht.com'
+  'ggpht.com',
+  'nekos.best',
+  'giphy.com',
+  'tenor.com'
 ];
 
 function isAllowedImageHost(hostname) {
@@ -347,6 +351,16 @@ async function handleReelsDiscover(request) {
   return reelsDiscoverPost({ request });
 }
 
+async function handleGifSearch(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  if (request.method === 'GET') {
+    return gifSearchGet({ request, env });
+  }
+  return gifSearchPost({ request, env });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -361,6 +375,9 @@ export default {
     }
     if (url.pathname === '/api/reels-discover') {
       return handleReelsDiscover(request);
+    }
+    if (url.pathname === '/api/gif-search') {
+      return handleGifSearch(request, env);
     }
     if (env && env.ASSETS) {
       const assetResp = await env.ASSETS.fetch(request);
