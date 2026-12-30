@@ -4,21 +4,14 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.98.5';
-import { createFeedChatController } from './feed-chat.js?v=2.99.50';
-import { createMessagesController } from './messages.js?v=2.99.50';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.51';
+import { createFeedChatController } from './feed-chat.js?v=2.99.52';
+import { createMessagesController } from './messages.js?v=2.99.51';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
 export function createUnifiedFeed(bridge) {
-  let activeSubTab = (() => {
-    try {
-      const saved = sessionStorage.getItem(SUBTAB_STORAGE_KEY);
-      return saved === 'chat' ? 'chat' : 'reels';
-    } catch (_) {
-      return 'reels';
-    }
-  })();
+  let activeSubTab = 'chat';
 
   let mountedRoot = null;
   let shareDraftReel = null;
@@ -158,6 +151,7 @@ export function createUnifiedFeed(bridge) {
           chatCtrl.unmount();
           dmCtrl.mount(chatPane, {
             targetConversationId: opts.targetConversationId || null,
+            getGeneralUnreadCount: () => generalUnreadCount,
             onOpenGeneral: () => switchSubTab('chat', { chatView: 'general', preserveScroll: true }),
             onOpenReels: () => switchSubTab('reels', {}),
             onUnreadChange: updateDmUnread
@@ -385,8 +379,9 @@ export function createUnifiedFeed(bridge) {
     },
 
     prepareRefreshOnMount() {
-      pendingRefreshOnMount = true;
-      saveSubTab('reels');
+      pendingRefreshOnMount = false;
+      chatViewMode = 'inbox';
+      saveSubTab('chat');
     },
 
     refreshReels({ switchToReels = true } = {}) {

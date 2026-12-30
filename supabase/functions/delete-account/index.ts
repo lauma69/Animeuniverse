@@ -109,25 +109,30 @@ serve(async (req: Request) => {
       });
     }
 
-    // 5. Delete all user files in Supabase Storage bucket "avatars" under `<userId>/`
+    // 5. Delete all user files in Supabase Storage buckets ("avatars" and "profile-pictures") under `<userId>/`
     let deletedStorageFiles = 0;
-    const { data: avatarFiles } = await adminClient.storage.from("avatars").list(userId, {
-      limit: 100,
-      offset: 0,
-    });
-    if (avatarFiles && avatarFiles.length > 0) {
-      const pathsToRemove = avatarFiles
-        .filter((f) => f.name && f.name !== ".emptyFolderPlaceholder")
-        .map((f) => `${userId}/${f.name}`);
-      if (pathsToRemove.length > 0) {
-        const { error: removeError } = await adminClient.storage
-          .from("avatars")
-          .remove(pathsToRemove);
-        if (!removeError) {
-          deletedStorageFiles = pathsToRemove.length;
+    for (const bucketName of ["avatars", "profile-pictures"]) {
+      const { data: bucketFiles } = await adminClient.storage.from(bucketName).list(userId, {
+        limit: 100,
+        offset: 0,
+      });
+      if (bucketFiles && bucketFiles.length > 0) {
+        const pathsToRemove = bucketFiles
+          .filter((f) => f.name && f.name !== ".emptyFolderPlaceholder")
+          .map((f) => `${userId}/${f.name}`);
+        if (pathsToRemove.length > 0) {
+          const { error: removeError } = await adminClient.storage
+            .from(bucketName)
+            .remove(pathsToRemove);
+          if (!removeError) {
+            deletedStorageFiles += pathsToRemove.length;
+          }
         }
       }
     }
+
+    // Remove user's custom PFP metadata rows
+    await adminClient.from("user_pfps").delete().eq("user_id", userId);
 
     // 6. Delete user-owned rows across all personal & community tables (preserving shared `public.anime` catalog)
     const { data: userCollections } = await adminClient

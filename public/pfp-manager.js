@@ -1,0 +1,954 @@
+// ============================================================================
+// ANIME UNIVERSE — Custom Profile Picture (PFP) Manager
+// - Strict validation: JPG / JPEG / PNG / WebP, max 5 MB original + magic bytes
+// - Orientation-safe interactive editor: pan/crop, zoom, rotate, circular preview
+// - Browser Canvas optimization: 512x512 WebP targeting ~50-150 KB (no distortion)
+// - Single Supabase bucket: `profile-pictures/<user_uuid>/pfp_<unique_id>.webp`
+// - Max 3 saved PFPs via `manage-pfp` Edge Function + `public.user_pfps`
+// - Zero mock data, zero service-role key, in-memory history cache per user
+// ============================================================================
+
+export const PFP_BUCKET = 'profile-pictures';
+export const PFP_MAX_ORIGINAL_BYTES = 5 * 1024 * 1024; // 5 MB
+export const PFP_OUTPUT_SIZE = 512;
+export const PFP_TARGET_MAX_BYTES = 150 * 1024; // 150 KB target ceiling
+export const PFP_HARD_UPLOAD_MAX_BYTES = 512 * 1024; // 512 KB server cap
+export const PFP_MAX_SAVED = 3;
+
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+const ALLOWED_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function isSafeHttpsUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || clean === 'null') return false;
+  try {
+    const parsed = new URL(clean);
+    return parsed.protocol === 'https:';
+  } catch (_) {
+    return false;
+  }
+}
+
+export function formatBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function generateUniqueId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+  }
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `${Date.now().toString(36)}${rand}`;
+}
+
+async function detectImageMagicFormat(file) {
+  try {
+    const buf = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    if (buf.byteLength < 12) return null;
+    // JPEG: FF D8 FF
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+    // WebP: RIFF....WEBP
+    if (
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function validatePfpFile(file) {
+  if (!file) {
+    return { ok: false, error: 'Please choose an image file.' };
+  }
+  if (!file.size || file.size <= 0) {
+    return { ok: false, error: 'The selected file is empty.' };
+  }
+  if (file.size > PFP_MAX_ORIGINAL_BYTES) {
+    return {
+      ok: false,
+      error: `Image is too large (${formatBytes(file.size)}). Maximum allowed size is 5 MB.`
+    };
+  }
+  const mime = String(file.type || '').toLowerCase();
+  const hasAllowedMime = ALLOWED_MIME_TYPES.has(mime);
+  const hasAllowedExt = ALLOWED_EXTENSIONS.test(String(file.name || ''));
+  if (!hasAllowedMime && !hasAllowedExt) {
+    return {
+      ok: false,
+      error: 'Unsupported file format. Please choose a JPG, JPEG, PNG, or WebP image.'
+    };
+  }
+  const magicFormat = await detectImageMagicFormat(file);
+  if (!magicFormat) {
+    return {
+      ok: false,
+      error: 'The file could not be verified as a valid JPG, PNG, or WebP image.'
+    };
+  }
+  return { ok: true, format: magicFormat };
+}
+
+async function decodeImageWithOrientation(file) {
+  // Prefer createImageBitmap with EXIF orientation support
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      return {
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        dispose: () => {
+          try { bitmap.close(); } catch (_) {}
+        }
+      };
+    } catch (_) {
+      // Fallback below for older WebViews
+    }
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode the selected image.'));
+      el.src = objectUrl;
+    });
+    return {
+      source: img,
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      dispose: () => {
+        try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+      }
+    };
+  } catch (err) {
+    URL.revokeObjectURL(objectUrl);
+    throw err;
+  }
+}
+
+function getRotatedBounds(imgW, imgH, rotationDeg) {
+  const norm = ((rotationDeg % 360) + 360) % 360;
+  if (norm === 90 || norm === 270) {
+    return { width: imgH, height: imgW };
+  }
+  return { width: imgW, height: imgH };
+}
+
+function computeBaseCoverScale(rotW, rotH, viewportSize) {
+  return Math.max(viewportSize / Math.max(1, rotW), viewportSize / Math.max(1, rotH));
+}
+
+function clampOffsets(offsetX, offsetY, rotW, rotH, totalScale, viewportSize) {
+  const maxX = Math.max(0, (rotW * totalScale - viewportSize) / 2);
+  const maxY = Math.max(0, (rotH * totalScale - viewportSize) / 2);
+  return {
+    x: Math.max(-maxX, Math.min(maxX, offsetX)),
+    y: Math.max(-maxY, Math.min(maxY, offsetY))
+  };
+}
+
+function drawTransformedImage(ctx, decoded, viewportSize, { zoom, rotationDeg, offsetX, offsetY }) {
+  const { width: rotW, height: rotH } = getRotatedBounds(decoded.width, decoded.height, rotationDeg);
+  const baseScale = computeBaseCoverScale(rotW, rotH, viewportSize);
+  const totalScale = baseScale * zoom;
+  const clamped = clampOffsets(offsetX, offsetY, rotW, rotH, totalScale, viewportSize);
+
+  ctx.save();
+  ctx.clearRect(0, 0, viewportSize, viewportSize);
+  ctx.fillStyle = '#0B0D14';
+  ctx.fillRect(0, 0, viewportSize, viewportSize);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  ctx.translate(viewportSize / 2 + clamped.x, viewportSize / 2 + clamped.y);
+  ctx.rotate((rotationDeg * Math.PI) / 180);
+  ctx.scale(totalScale, totalScale);
+  ctx.drawImage(decoded.source, -decoded.width / 2, -decoded.height / 2, decoded.width, decoded.height);
+  ctx.restore();
+
+  return clamped;
+}
+
+function canvasToBlobPromise(canvas, type, quality) {
+  return new Promise((resolve, reject) => {
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) reject(new Error('Failed to encode image.'));
+          else resolve(blob);
+        },
+        type,
+        quality
+      );
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function renderOptimizedWebP(decoded, editorViewportSize, transform) {
+  const canvas = document.createElement('canvas');
+  canvas.width = PFP_OUTPUT_SIZE;
+  canvas.height = PFP_OUTPUT_SIZE;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    throw new Error('Image processing is not supported on this device.');
+  }
+
+  const ratio = PFP_OUTPUT_SIZE / Math.max(1, editorViewportSize);
+  drawTransformedImage(ctx, decoded, PFP_OUTPUT_SIZE, {
+    zoom: transform.zoom,
+    rotationDeg: transform.rotationDeg,
+    offsetX: transform.offsetX * ratio,
+    offsetY: transform.offsetY * ratio
+  });
+
+  // Adaptive quality compression targeting ~50-150 KB while preserving crispness
+  const qualities = [0.86, 0.78, 0.70, 0.62, 0.54, 0.46, 0.38, 0.30];
+  let bestBlob = null;
+
+  for (const q of qualities) {
+    const blob = await canvasToBlobPromise(canvas, 'image/webp', q);
+    if (!blob || blob.type !== 'image/webp') {
+      throw new Error('Your browser does not support WebP compression. Please try Chrome, Edge, Firefox, or Safari 16+.');
+    }
+    bestBlob = blob;
+    if (blob.size <= PFP_TARGET_MAX_BYTES) {
+      break;
+    }
+  }
+
+  if (!bestBlob || bestBlob.size <= 0) {
+    throw new Error('Image compression failed. Please try a different image.');
+  }
+  if (bestBlob.size > PFP_HARD_UPLOAD_MAX_BYTES) {
+    throw new Error(
+      `Compressed image is still too large (${formatBytes(bestBlob.size)}). Please try a simpler or smaller image.`
+    );
+  }
+  return bestBlob;
+}
+
+export function createPfpManager(bridge) {
+  // In-memory cache scoped per userId to avoid redundant DB queries
+  let cache = {
+    userId: null,
+    history: [],
+    current: null,
+    loadedAt: 0,
+    loading: false,
+    error: ''
+  };
+
+  let editorCleanup = null;
+  let activeBusy = false;
+
+  const esc = (s) =>
+    typeof bridge.escapeHtml === 'function'
+      ? bridge.escapeHtml(String(s ?? ''))
+      : String(s ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+
+  function getSession() {
+    return bridge.getSession?.() || null;
+  }
+
+  function ensureUserCacheFresh() {
+    const uid = getSession()?.userId || null;
+    if (cache.userId !== uid) {
+      cache = {
+        userId: uid,
+        history: [],
+        current: null,
+        loadedAt: 0,
+        loading: false,
+        error: ''
+      };
+    }
+  }
+
+  function getState() {
+    ensureUserCacheFresh();
+    return {
+      history: cache.history,
+      current: cache.current,
+      loading: cache.loading,
+      busy: activeBusy,
+      error: cache.error,
+      maxSaved: PFP_MAX_SAVED
+    };
+  }
+
+  async function callManagePfp(payload) {
+    const session = getSession();
+    if (!session?.accessToken) {
+      throw new Error('Please sign in to manage custom profile pictures.');
+    }
+    if (typeof bridge.refreshSessionTokenIfNeeded === 'function') {
+      await bridge.refreshSessionTokenIfNeeded(false);
+    }
+    const freshSession = getSession();
+    const token = freshSession?.accessToken;
+    if (!token) throw new Error('Your session has expired. Please sign in again.');
+
+    const baseUrl = String(bridge.getVaultBaseUrl?.() || '').replace(/\/+$/, '');
+    const apiKey = bridge.getVaultPublicKey?.() || '';
+    if (!baseUrl) throw new Error('Cloud configuration is missing.');
+
+    const resp = await fetch(`${baseUrl}/functions/v1/manage-pfp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: apiKey,
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || `Profile picture request failed (${resp.status}).`);
+    }
+    return data;
+  }
+
+  async function uploadWebpToStorage(storagePath, blob) {
+    if (typeof bridge.refreshSessionTokenIfNeeded === 'function') {
+      await bridge.refreshSessionTokenIfNeeded(false);
+    }
+    const session = getSession();
+    const token = session?.accessToken;
+    if (!token) throw new Error('Please sign in to upload a profile picture.');
+
+    const baseUrl = String(bridge.getVaultBaseUrl?.() || '').replace(/\/+$/, '');
+    const apiKey = bridge.getVaultPublicKey?.() || '';
+    const uploadUrl = `${baseUrl}/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
+
+    const resp = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'image/webp',
+        'x-upsert': 'false',
+        'cache-control': '31536000'
+      },
+      body: blob
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.json().catch(() => ({}));
+      const msg = errBody?.message || errBody?.error || `Upload failed (${resp.status}).`;
+      throw new Error(msg);
+    }
+  }
+
+  async function tryCleanupOrphanStorageObject(storagePath) {
+    try {
+      const session = getSession();
+      const token = session?.accessToken;
+      if (!token) return;
+      const baseUrl = String(bridge.getVaultBaseUrl?.() || '').replace(/\/+$/, '');
+      const apiKey = bridge.getVaultPublicKey?.() || '';
+      await fetch(`${baseUrl}/storage/v1/object/${PFP_BUCKET}/${storagePath}`, {
+        method: 'DELETE',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${token}`
+        }
+      });
+    } catch (_) {}
+  }
+
+  function applyServerResult(data, shouldNotifyProfile = false) {
+    const uid = getSession()?.userId || null;
+    const history = Array.isArray(data?.history) ? data.history : [];
+    const current = data?.current || history.find((r) => r.is_current) || null;
+    cache = {
+      userId: uid,
+      history,
+      current,
+      loadedAt: Date.now(),
+      loading: false,
+      error: ''
+    };
+    if (shouldNotifyProfile) {
+      const nextUrl =
+        data?.profile_avatar_url !== undefined
+          ? data.profile_avatar_url || null
+          : current?.public_url || null;
+      bridge.onAvatarUrlChanged?.(nextUrl, { history, current });
+    }
+    bridge.onStateChange?.();
+  }
+
+  async function loadHistory({ force = false } = {}) {
+    ensureUserCacheFresh();
+    const uid = getSession()?.userId;
+    if (!uid) return [];
+    if (!force && cache.loadedAt > 0 && Date.now() - cache.loadedAt < CACHE_TTL_MS) {
+      return cache.history;
+    }
+    if (cache.loading) return cache.history;
+
+    cache.loading = true;
+    cache.error = '';
+    bridge.onStateChange?.();
+    try {
+      const data = await callManagePfp({ action: 'list' });
+      applyServerResult(data, false);
+      return cache.history;
+    } catch (err) {
+      cache.loading = false;
+      cache.error = String(err?.message || 'Could not load saved profile pictures.');
+      bridge.onStateChange?.();
+      return cache.history;
+    }
+  }
+
+  async function restorePfp(pfpId) {
+    if (!pfpId || activeBusy) return;
+    activeBusy = true;
+    cache.error = '';
+    bridge.onStateChange?.();
+    try {
+      const data = await callManagePfp({ action: 'restore', pfp_id: pfpId });
+      applyServerResult(data, true);
+      bridge.showToast?.('Profile picture restored!');
+    } catch (err) {
+      cache.error = String(err?.message || 'Could not restore profile picture.');
+      bridge.showToast?.(cache.error, true);
+    } finally {
+      activeBusy = false;
+      bridge.onStateChange?.();
+    }
+  }
+
+  async function deletePfp(pfpId) {
+    if (!pfpId || activeBusy) return;
+    const item = cache.history.find((r) => r.id === pfpId);
+    const label = item?.is_current
+      ? 'Delete your current profile picture? Your avatar will fall back to your previous saved picture or royal portrait.'
+      : 'Delete this saved profile picture permanently?';
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(label)) {
+      return;
+    }
+
+    activeBusy = true;
+    cache.error = '';
+    bridge.onStateChange?.();
+    try {
+      const data = await callManagePfp({ action: 'delete', pfp_id: pfpId });
+      applyServerResult(data, true);
+      bridge.showToast?.(
+        item?.is_current ? 'Current picture removed.' : 'Saved profile picture deleted.'
+      );
+    } catch (err) {
+      cache.error = String(err?.message || 'Could not delete profile picture.');
+      bridge.showToast?.(cache.error, true);
+    } finally {
+      activeBusy = false;
+      bridge.onStateChange?.();
+    }
+  }
+
+  function closeEditor() {
+    if (typeof editorCleanup === 'function') {
+      editorCleanup();
+      editorCleanup = null;
+    }
+  }
+
+  async function openEditorForFile(file) {
+    const session = getSession();
+    if (!session?.userId) {
+      bridge.showToast?.('Please sign in to upload a custom profile picture.', true);
+      return;
+    }
+
+    const validation = await validatePfpFile(file);
+    if (!validation.ok) {
+      bridge.showToast?.(validation.error, true);
+      return;
+    }
+
+    let decoded;
+    try {
+      decoded = await decodeImageWithOrientation(file);
+    } catch (err) {
+      bridge.showToast?.(String(err?.message || 'Could not read the selected image.'), true);
+      return;
+    }
+
+    if (!decoded.width || !decoded.height) {
+      decoded.dispose();
+      bridge.showToast?.('Invalid image dimensions.', true);
+      return;
+    }
+
+    closeEditor();
+
+    const VIEWPORT_PX = 280;
+    const editorState = {
+      zoom: 1,
+      rotationDeg: 0,
+      offsetX: 0,
+      offsetY: 0,
+      saving: false,
+      error: ''
+    };
+
+    const overlay = document.createElement('div');
+    overlay.className = 'pfp-editor-backdrop';
+    overlay.id = 'pfp-editor-backdrop';
+    overlay.innerHTML = `
+      <div class="pfp-editor-sheet" role="dialog" aria-modal="true" aria-labelledby="pfp-editor-title">
+        <div class="pfp-editor-header">
+          <div>
+            <div class="micro-label" style="color:var(--accent-primary);">ADJUST PORTRAIT</div>
+            <h3 class="serif-heading" id="pfp-editor-title" style="font-size:22px;margin:2px 0 0;">Edit Profile Picture</h3>
+          </div>
+          <button type="button" class="hub-close" id="pfp-editor-close" aria-label="Cancel">✕</button>
+        </div>
+
+        <div class="pfp-editor-stage-wrap">
+          <div class="pfp-editor-stage" id="pfp-editor-stage" style="width:${VIEWPORT_PX}px;height:${VIEWPORT_PX}px;">
+            <canvas id="pfp-editor-canvas" width="${VIEWPORT_PX}" height="${VIEWPORT_PX}"></canvas>
+            <div class="pfp-editor-circle-mask" aria-hidden="true"></div>
+          </div>
+          <div class="pfp-editor-preview-col">
+            <span class="pfp-editor-preview-label">Preview</span>
+            <canvas id="pfp-editor-preview" class="pfp-editor-preview-circle" width="96" height="96"></canvas>
+            <span class="pfp-editor-meta">${decoded.width}×${decoded.height}<br/>${esc(formatBytes(file.size))}</span>
+          </div>
+        </div>
+
+        <div class="pfp-editor-controls">
+          <div class="pfp-editor-zoom-row">
+            <button type="button" class="pfp-icon-btn" id="pfp-zoom-out" aria-label="Zoom out">−</button>
+            <input type="range" id="pfp-zoom-slider" min="1" max="3" step="0.01" value="1" aria-label="Zoom" />
+            <button type="button" class="pfp-icon-btn" id="pfp-zoom-in" aria-label="Zoom in">+</button>
+            <span class="pfp-editor-zoom-val tabular-num" id="pfp-zoom-val">1.0×</span>
+          </div>
+          <div class="pfp-editor-btn-row">
+            <button type="button" class="pfp-chip-btn" id="pfp-rotate-left">↺ Rotate Left</button>
+            <button type="button" class="pfp-chip-btn" id="pfp-rotate-right">↻ Rotate Right</button>
+            <button type="button" class="pfp-chip-btn" id="pfp-reset">Reset</button>
+          </div>
+          <div class="pfp-editor-hint">Drag to reposition • Converted to 512×512 WebP (target 50–150 KB)</div>
+        </div>
+
+        <div class="pfp-editor-error" id="pfp-editor-error" style="display:none;"></div>
+
+        <div class="pfp-editor-actions">
+          <button type="button" class="btn-secondary" id="pfp-editor-cancel">Cancel</button>
+          <button type="button" class="btn-primary" id="pfp-editor-confirm">Save Picture</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const canvas = overlay.querySelector('#pfp-editor-canvas');
+    const previewCanvas = overlay.querySelector('#pfp-editor-preview');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const pCtx = previewCanvas.getContext('2d', { alpha: false });
+    const zoomSlider = overlay.querySelector('#pfp-zoom-slider');
+    const zoomVal = overlay.querySelector('#pfp-zoom-val');
+    const errEl = overlay.querySelector('#pfp-editor-error');
+    const confirmBtn = overlay.querySelector('#pfp-editor-confirm');
+    const cancelBtn = overlay.querySelector('#pfp-editor-cancel');
+    const closeBtn = overlay.querySelector('#pfp-editor-close');
+    const stage = overlay.querySelector('#pfp-editor-stage');
+
+    const renderFrame = () => {
+      const clamped = drawTransformedImage(ctx, decoded, VIEWPORT_PX, editorState);
+      editorState.offsetX = clamped.x;
+      editorState.offsetY = clamped.y;
+
+      pCtx.clearRect(0, 0, 96, 96);
+      pCtx.imageSmoothingEnabled = true;
+      pCtx.imageSmoothingQuality = 'high';
+      pCtx.drawImage(canvas, 0, 0, VIEWPORT_PX, VIEWPORT_PX, 0, 0, 96, 96);
+
+      if (zoomVal) zoomVal.textContent = `${editorState.zoom.toFixed(1)}×`;
+      if (zoomSlider && Math.abs(Number(zoomSlider.value) - editorState.zoom) > 0.005) {
+        zoomSlider.value = String(editorState.zoom);
+      }
+    };
+
+    const setError = (msg) => {
+      editorState.error = String(msg || '');
+      if (errEl) {
+        errEl.textContent = editorState.error;
+        errEl.style.display = editorState.error ? 'block' : 'none';
+      }
+    };
+
+    const setSaving = (saving, label = 'Save Picture') => {
+      editorState.saving = saving;
+      activeBusy = saving;
+      confirmBtn.disabled = saving;
+      cancelBtn.disabled = saving;
+      closeBtn.disabled = saving;
+      confirmBtn.textContent = label;
+    };
+
+    // Pointer drag & two-finger pinch zoom
+    const pointers = new Map();
+    let lastPinchDist = null;
+    let lastPanCenter = null;
+
+    const getPointerMetrics = () => {
+      const pts = Array.from(pointers.values());
+      if (pts.length === 1) {
+        return { cx: pts[0].x, cy: pts[0].y, dist: 0 };
+      }
+      if (pts.length >= 2) {
+        const dx = pts[1].x - pts[0].x;
+        const dy = pts[1].y - pts[0].y;
+        return {
+          cx: (pts[0].x + pts[1].x) / 2,
+          cy: (pts[0].y + pts[1].y) / 2,
+          dist: Math.hypot(dx, dy)
+        };
+      }
+      return null;
+    };
+
+    const onPointerDown = (ev) => {
+      if (editorState.saving) return;
+      stage.setPointerCapture?.(ev.pointerId);
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      const m = getPointerMetrics();
+      if (m) {
+        lastPanCenter = { x: m.cx, y: m.cy };
+        lastPinchDist = m.dist || null;
+      }
+      stage.classList.add('is-dragging');
+    };
+
+    const onPointerMove = (ev) => {
+      if (!pointers.has(ev.pointerId) || editorState.saving) return;
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      const m = getPointerMetrics();
+      if (!m) return;
+      if (lastPanCenter) {
+        editorState.offsetX += m.cx - lastPanCenter.x;
+        editorState.offsetY += m.cy - lastPanCenter.y;
+      }
+      if (m.dist > 0 && lastPinchDist && lastPinchDist > 0) {
+        const scaleFactor = m.dist / lastPinchDist;
+        editorState.zoom = Math.max(1, Math.min(3, editorState.zoom * scaleFactor));
+      }
+      lastPanCenter = { x: m.cx, y: m.cy };
+      lastPinchDist = m.dist || null;
+      renderFrame();
+    };
+
+    const onPointerUp = (ev) => {
+      pointers.delete(ev.pointerId);
+      const m = getPointerMetrics();
+      if (m) {
+        lastPanCenter = { x: m.cx, y: m.cy };
+        lastPinchDist = m.dist || null;
+      } else {
+        lastPanCenter = null;
+        lastPinchDist = null;
+        stage.classList.remove('is-dragging');
+      }
+    };
+
+    const onWheel = (ev) => {
+      if (editorState.saving) return;
+      ev.preventDefault();
+      const delta = -ev.deltaY * 0.0015;
+      editorState.zoom = Math.max(1, Math.min(3, editorState.zoom + delta));
+      renderFrame();
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape' && !editorState.saving) {
+        closeEditor();
+      }
+    };
+
+    stage.addEventListener('pointerdown', onPointerDown);
+    stage.addEventListener('pointermove', onPointerMove);
+    stage.addEventListener('pointerup', onPointerUp);
+    stage.addEventListener('pointercancel', onPointerUp);
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    window.addEventListener('keydown', onKeyDown);
+
+    zoomSlider.addEventListener('input', () => {
+      editorState.zoom = Math.max(1, Math.min(3, Number(zoomSlider.value) || 1));
+      renderFrame();
+    });
+    overlay.querySelector('#pfp-zoom-out').addEventListener('click', () => {
+      editorState.zoom = Math.max(1, Number((editorState.zoom - 0.15).toFixed(2)));
+      renderFrame();
+    });
+    overlay.querySelector('#pfp-zoom-in').addEventListener('click', () => {
+      editorState.zoom = Math.min(3, Number((editorState.zoom + 0.15).toFixed(2)));
+      renderFrame();
+    });
+    overlay.querySelector('#pfp-rotate-left').addEventListener('click', () => {
+      editorState.rotationDeg = (editorState.rotationDeg - 90 + 360) % 360;
+      editorState.offsetX = 0;
+      editorState.offsetY = 0;
+      renderFrame();
+    });
+    overlay.querySelector('#pfp-rotate-right').addEventListener('click', () => {
+      editorState.rotationDeg = (editorState.rotationDeg + 90) % 360;
+      editorState.offsetX = 0;
+      editorState.offsetY = 0;
+      renderFrame();
+    });
+    overlay.querySelector('#pfp-reset').addEventListener('click', () => {
+      editorState.zoom = 1;
+      editorState.rotationDeg = 0;
+      editorState.offsetX = 0;
+      editorState.offsetY = 0;
+      renderFrame();
+    });
+
+    const handleCancel = () => {
+      if (!editorState.saving) closeEditor();
+    };
+    cancelBtn.addEventListener('click', handleCancel);
+    closeBtn.addEventListener('click', handleCancel);
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay) handleCancel();
+    });
+
+    confirmBtn.addEventListener('click', async () => {
+      if (editorState.saving) return;
+      setError('');
+      setSaving(true, 'Compressing...');
+
+      let uploadedPath = '';
+      try {
+        // 1. Compress in browser to 512x512 WebP (~50-150 KB)
+        const webpBlob = await renderOptimizedWebP(decoded, VIEWPORT_PX, editorState);
+
+        // 2. Upload optimized WebP under authenticated user UUID
+        const uid = getSession()?.userId;
+        if (!uid) throw new Error('Your session ended. Please sign in again.');
+        uploadedPath = `${uid}/pfp_${generateUniqueId()}.webp`;
+
+        setSaving(true, 'Uploading...');
+        await uploadWebpToStorage(uploadedPath, webpBlob);
+
+        // 3. Commit atomically via Edge Function (validates WebP, rotates oldest if > 3, updates profile)
+        setSaving(true, 'Saving...');
+        const data = await callManagePfp({
+          action: 'commit',
+          storage_path: uploadedPath
+        });
+        uploadedPath = ''; // committed — do not clean up!
+        applyServerResult(data, true);
+        setSaving(false, 'Save Picture');
+        closeEditor();
+        bridge.showToast?.(`Profile picture updated! (${formatBytes(webpBlob.size)} WebP)`);
+      } catch (err) {
+        if (uploadedPath) {
+          await tryCleanupOrphanStorageObject(uploadedPath);
+        }
+        setSaving(false, 'Save Picture');
+        setError(String(err?.message || 'Failed to upload profile picture.'));
+      }
+    });
+
+    editorCleanup = () => {
+      window.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+      decoded.dispose();
+    };
+
+    renderFrame();
+  }
+
+  function renderSectionHtml() {
+    ensureUserCacheFresh();
+    const session = getSession();
+    if (!session?.userId) {
+      return `
+        <div class="pfp-section">
+          <div class="pfp-section-head">
+            <div class="micro-label" style="color:var(--accent-primary);">CUSTOM PROFILE PICTURE</div>
+          </div>
+          <div class="pfp-guest-note">Sign in to upload, crop, and save up to ${PFP_MAX_SAVED} custom profile pictures.</div>
+        </div>
+      `;
+    }
+
+    const items = cache.history.slice(0, PFP_MAX_SAVED);
+    const hasRoom = items.length < PFP_MAX_SAVED;
+    return `
+      <div class="pfp-section">
+        <div class="pfp-section-head">
+          <div>
+            <div class="micro-label" style="color:var(--accent-primary);">CUSTOM PROFILE PICTURE</div>
+            <div class="pfp-section-sub">${items.length}/${PFP_MAX_SAVED} saved • 512×512 WebP${hasRoom ? '' : ' • Oldest replaced on upload'}</div>
+          </div>
+          <button
+            type="button"
+            class="pfp-upload-btn"
+            id="btn-pfp-upload"
+            ${activeBusy ? 'disabled' : ''}
+          >
+            ${activeBusy ? 'Working…' : '＋ Upload'}
+          </button>
+          <input
+            type="file"
+            id="inp-pfp-file"
+            accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            style="display:none;"
+          />
+        </div>
+
+        ${cache.error ? `<div class="pfp-inline-error">${esc(cache.error)}</div>` : ''}
+
+        ${
+          cache.loading && items.length === 0
+            ? `<div class="pfp-empty-note">Loading saved pictures…</div>`
+            : items.length === 0
+            ? `<div class="pfp-empty-note">No custom pictures yet. JPG, PNG, or WebP up to 5 MB.</div>`
+            : `
+              <div class="pfp-history-grid">
+                ${items
+                  .map((item, idx) => {
+                    const url = isSafeHttpsUrl(item.public_url) ? item.public_url : '';
+                    const activeProfileUrl = bridge.getCurrentAvatarUrl?.() || null;
+                    const isCurrent = Boolean(item.is_current && (!activeProfileUrl ? false : activeProfileUrl === url));
+                    const hasActiveCustom = items.some(
+                      (x) => x.is_current && activeProfileUrl && x.public_url === activeProfileUrl
+                    );
+                    const slotLabel = isCurrent
+                      ? 'Current'
+                      : hasActiveCustom
+                      ? `Previous ${idx}`
+                      : `Saved ${idx + 1}`;
+                    return `
+                      <div class="pfp-history-card ${isCurrent ? 'is-current' : ''}">
+                        <div class="pfp-history-ring">
+                          ${
+                            url
+                              ? `<img src="${esc(url)}" alt="${esc(slotLabel)}" loading="lazy" />`
+                              : `<span class="pfp-history-missing">?</span>`
+                          }
+                          ${isCurrent ? `<span class="pfp-current-badge">✓</span>` : ''}
+                        </div>
+                        <div class="pfp-history-label">${esc(slotLabel)}</div>
+                        <div class="pfp-history-actions">
+                          ${
+                            isCurrent
+                              ? `<span class="pfp-active-tag">Active</span>`
+                              : `<button type="button" class="pfp-mini-btn restore" data-pfp-restore="${esc(item.id)}" ${activeBusy ? 'disabled' : ''}>Restore</button>`
+                          }
+                          <button
+                            type="button"
+                            class="pfp-mini-btn danger"
+                            data-pfp-delete="${esc(item.id)}"
+                            title="Delete picture"
+                            ${activeBusy ? 'disabled' : ''}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            `
+        }
+      </div>
+    `;
+  }
+
+  function bindSectionEvents(rootEl = document) {
+    const uploadBtn = rootEl.querySelector('#btn-pfp-upload');
+    const fileInput = rootEl.querySelector('#inp-pfp-file');
+    if (uploadBtn && fileInput) {
+      uploadBtn.onclick = () => {
+        if (activeBusy) return;
+        fileInput.value = '';
+        fileInput.click();
+      };
+      fileInput.onchange = async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        await openEditorForFile(file);
+      };
+    }
+
+    rootEl.querySelectorAll('[data-pfp-restore]').forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.getAttribute('data-pfp-restore');
+        if (id) restorePfp(id);
+      };
+    });
+
+    rootEl.querySelectorAll('[data-pfp-delete]').forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.getAttribute('data-pfp-delete');
+        if (id) deletePfp(id);
+      };
+    });
+  }
+
+  function invalidateCache() {
+    cache = {
+      userId: null,
+      history: [],
+      current: null,
+      loadedAt: 0,
+      loading: false,
+      error: ''
+    };
+  }
+
+  return {
+    getState,
+    loadHistory,
+    openEditorForFile,
+    closeEditor,
+    restorePfp,
+    deletePfp,
+    renderSectionHtml,
+    bindSectionEvents,
+    invalidateCache
+  };
+}

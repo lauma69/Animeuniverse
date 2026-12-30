@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.50';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.52';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const EMOJI_FOLDER_CACHE_NAME = 'au-emoji-folder-cache-v1';
 const REACTION_VIDEO_CACHE_NAME = 'rating-reaction-video-cache-v1';
@@ -8,6 +8,7 @@ const STATIC_ASSETS = [
   '/styles.css',
   '/feed.css',
   '/messages.css',
+  '/pfp-manager.css',
   '/assets-bundle.js',
   '/tauri-api-app.js',
   '/useAndroidBack.js',
@@ -24,6 +25,7 @@ const STATIC_ASSETS = [
   '/feed-chat.js',
   '/messages-service.js',
   '/messages.js',
+  '/pfp-manager.js',
   '/manifest.json',
   '/icon-192.png',
   '/icon-512.png',

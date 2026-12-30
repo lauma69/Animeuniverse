@@ -17,7 +17,7 @@ const GIF_RECENTS_KEY = 'au_dm_gif_recents_v1';
 const GIF_FAVS_KEY = 'au_dm_gif_favs_v1';
 const BOOKMARKS_KEY = 'au_dm_bookmarks_v1';
 
-const QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👍'];
+const QUICK_REACTIONS = ['🔥', '❤️', '😂', '😭', '✅', '👏'];
 const UNICODE_EMOJIS = [
   '😀', '😂', '🥹', '😍', '🤩', '😎', '😭', '😤', '🤯', '🤔', '😏', '😌', '🥰', '😴', '😇', '🙃',
   '🔥', '✨', '⭐', '💫', '❤️', '🧡', '💛', '💜', '🖤', '💯', '👏', '🙌', '👍', '👎', '🤝', '🫡',
@@ -1428,10 +1428,7 @@ export function createMessagesController(bridge) {
           <h1>Messages</h1>
           <div class="au-msg-caps"><b>${state.totalUnread}</b> unread · ${activeCount} chats</div>
         </div>
-        <div class="au-msg-top-actions">
-          <button type="button" class="au-msg-icon-btn" id="au-msg-privacy-btn" title="Privacy &amp; message settings" aria-label="Privacy settings">${ICONS.gear}</button>
-          <button type="button" class="au-msg-icon-btn" id="au-msg-new-btn" title="New message" aria-label="New message">${ICONS.plus}</button>
-        </div>
+        <button type="button" class="au-msg-icon-btn" id="au-msg-new-btn" title="New message" aria-label="New message">${ICONS.plus}</button>
       </div>
 
       <label class="au-msg-search" aria-label="Search messages">
@@ -1440,14 +1437,18 @@ export function createMessagesController(bridge) {
       </label>
 
       <div class="au-msg-hero-row">
-        <button type="button" class="au-msg-hero-general" id="au-msg-open-general">
+        <button type="button" class="au-msg-hero-general" id="au-msg-open-general" aria-label="Open General community chat">
           <span class="au-msg-hero-hash">#</span>
           <span class="au-msg-hero-general-body">
             <b>General</b>
-            <small>Community Feed Chat</small>
+            <small>Community chat</small>
           </span>
+          ${(() => {
+            const genUnread = typeof callbacks.getGeneralUnreadCount === 'function' ? Number(callbacks.getGeneralUnreadCount() || 0) : 0;
+            return genUnread > 0 ? `<span class="au-msg-c-badge">${genUnread > 99 ? '99+' : genUnread}</span>` : '';
+          })()}
         </button>
-        <button type="button" class="au-msg-hero-reels" id="au-msg-open-reels">
+        <button type="button" class="au-msg-hero-reels" id="au-msg-open-reels" aria-label="Open Reels">
           ${ICONS.reels}
           <span>Reels</span>
         </button>
@@ -1455,14 +1456,10 @@ export function createMessagesController(bridge) {
 
       <div class="au-msg-label-row">
         <h2>${headText}</h2>
-        <div class="au-msg-label-pills">
-          <button type="button" class="au-msg-req-pill ${state.tab === 'recent' ? 'active' : ''}" data-inbox-tab="recent">Recent</button>
-          <button type="button" class="au-msg-req-pill ${state.tab === 'requests' ? 'active' : ''}" data-inbox-tab="requests">
-            <span>Requests</span>
-            ${reqCount > 0 ? `<span class="au-msg-req-pill-badge">${reqCount}</span>` : ''}
-          </button>
-          <button type="button" class="au-msg-req-pill ${state.tab === 'archived' ? 'active' : ''}" data-inbox-tab="archived">Archived</button>
-        </div>
+        <button type="button" class="au-msg-req-pill ${state.tab === 'requests' ? 'active' : ''}" id="au-msg-req-toggle">
+          <span>${state.tab === 'requests' ? 'Back' : 'Requests'}</span>
+          ${reqCount > 0 ? `<span class="au-msg-req-pill-badge">${reqCount}</span>` : ''}
+        </button>
       </div>
 
       <div class="au-msg-conv-list">${listHtml}</div>
@@ -1472,21 +1469,15 @@ export function createMessagesController(bridge) {
       if (!uid()) { showLocalToast('Sign in to send messages.'); return; }
       openNewMessageSheet();
     });
-    pane.querySelector('#au-msg-privacy-btn')?.addEventListener('click', () => {
-      if (!uid()) { showLocalToast('Sign in to edit privacy settings.'); return; }
-      openPrivacySheet();
-    });
     pane.querySelector('#au-msg-open-general')?.addEventListener('click', () => {
       if (typeof callbacks.onOpenGeneral === 'function') callbacks.onOpenGeneral();
     });
     pane.querySelector('#au-msg-open-reels')?.addEventListener('click', () => {
       if (typeof callbacks.onOpenReels === 'function') callbacks.onOpenReels();
     });
-    pane.querySelectorAll('[data-inbox-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.tab = btn.getAttribute('data-inbox-tab') || 'recent';
-        loadInbox(false);
-      });
+    pane.querySelector('#au-msg-req-toggle')?.addEventListener('click', () => {
+      state.tab = state.tab === 'requests' ? 'recent' : 'requests';
+      loadInbox(false);
     });
     pane.querySelectorAll('[data-open-conv]').forEach((el) => {
       el.addEventListener('click', () => openConversationById(el.getAttribute('data-open-conv')));
@@ -1523,9 +1514,8 @@ export function createMessagesController(bridge) {
         <div class="au-msg-composer">
           <div class="au-msg-input-wrap">
             <input type="file" id="au-msg-file-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
-            <button type="button" class="au-msg-tool-btn" id="au-msg-attach-btn" title="Send image" aria-label="Attach image">${ICONS.image}</button>
-            <textarea id="au-msg-input" rows="1" placeholder="Message…" maxlength="2000"></textarea>
-            <button type="button" class="au-msg-tool-btn ${state.pickerOpen ? 'on' : ''}" id="au-msg-picker-btn" title="Emojis &amp; GIFs" aria-label="Open emoji and GIF picker">${ICONS.smile}</button>
+            <textarea id="au-msg-input" rows="1" placeholder="Message..." maxlength="2000"></textarea>
+            <button type="button" class="au-msg-tool-btn ${state.pickerOpen ? 'on' : ''}" id="au-msg-picker-btn" title="Emoji &amp; GIFs" aria-label="Emoji and GIFs">${ICONS.smile}</button>
           </div>
           <button type="button" class="au-msg-send-btn" id="au-msg-send-btn" aria-label="Send message">${ICONS.send}</button>
         </div>
@@ -1587,6 +1577,36 @@ export function createMessagesController(bridge) {
         }
       }, { passive: true });
     }
+
+    // Mobile keyboard header-lock matching exact HTML design
+    if (window.visualViewport) {
+      const updateVv = () => {
+        if (window.innerWidth > 480) {
+          chatEl.style.height = '';
+          chatEl.style.top = '';
+          chatEl.style.transform = '';
+          return;
+        }
+        chatEl.style.top = '0px';
+        chatEl.style.transform = state.activeConvId ? 'none' : 'translateX(100%)';
+        chatEl.style.height = `${window.visualViewport.height}px`;
+        if (window.scrollY !== 0) window.scrollTo(0, 0);
+        if (state.activeConvId && scroller) scroller.scrollTop = scroller.scrollHeight;
+      };
+      inp?.addEventListener('focus', () => {
+        window.scrollTo(0, 0);
+        requestAnimationFrame(updateVv);
+        setTimeout(updateVv, 120);
+        setTimeout(updateVv, 300);
+      });
+      inp?.addEventListener('blur', () => {
+        if (window.innerWidth <= 480) {
+          chatEl.style.height = '100%';
+          chatEl.style.transform = state.activeConvId ? 'none' : 'translateX(100%)';
+          window.scrollTo(0, 0);
+        }
+      });
+    }
   }
 
   function autoSizeTextarea(el) {
@@ -1611,9 +1631,8 @@ export function createMessagesController(bridge) {
         <div class="au-msg-status ${statusClass}">${esc(statusText)}</div>
       </div>
       <div class="au-msg-head-btns">
-        <button type="button" class="au-msg-icon-btn ${state.chatSearchOpen ? 'on' : ''}" id="au-msg-search-toggle" title="Search conversation" aria-label="Search conversation">${ICONS.search}</button>
-        <button type="button" class="au-msg-icon-btn ${muted ? 'on' : ''}" id="au-msg-mute-toggle" title="${muted ? 'Unmute' : 'Mute'}" aria-label="${muted ? 'Unmute conversation' : 'Mute conversation'}">${muted ? ICONS.bellOff : ICONS.bell}</button>
-        <button type="button" class="au-msg-icon-btn" id="au-msg-opts-btn" title="Conversation options" aria-label="More options">${ICONS.more}</button>
+        <button type="button" class="au-msg-icon-btn ${state.chatSearchOpen ? 'on' : ''}" id="au-msg-search-toggle" title="Search &amp; Filter" aria-label="Search messages">${ICONS.search}</button>
+        <button type="button" class="au-msg-icon-btn" id="au-msg-opts-btn" title="More options" aria-label="More options">${ICONS.more}</button>
       </div>
     `;
 
@@ -1623,17 +1642,6 @@ export function createMessagesController(bridge) {
       state.filterPopOpen = false;
       renderChatHeader();
       renderChatSearchBar();
-    });
-    head.querySelector('#au-msg-mute-toggle')?.addEventListener('click', async () => {
-      const nextMuted = !muted;
-      try {
-        await svc.updateParticipantState({ conversationId: state.activeConvId, muteMinutes: nextMuted ? -1 : 0 });
-        state.activeConv.muted_until = nextMuted ? new Date(Date.now() + 100 * 365 * 86400_000).toISOString() : null;
-        renderChatHeader();
-        showLocalToast(nextMuted ? 'Notifications muted' : 'Notifications unmuted');
-      } catch (err) {
-        showLocalToast(err?.message || 'Could not update mute state.');
-      }
     });
     head.querySelector('#au-msg-opts-btn')?.addEventListener('click', () => openChatOptionsSheet());
   }
@@ -2025,6 +2033,7 @@ export function createMessagesController(bridge) {
         <div class="au-msg-pk-tabs">
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'emoji' ? 'active' : ''}" data-pk-tab="emoji">Emoji</button>
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'gif' ? 'active' : ''}" data-pk-tab="gif">GIFs</button>
+          <button type="button" class="au-msg-pk-tab" id="au-msg-pk-photo-btn" title="Send photo">Photo</button>
           ${state.pickerTab === 'gif' ? `<button type="button" class="au-msg-pk-gear" id="au-msg-gif-key-btn" title="GIPHY API key" aria-label="Configure GIPHY API key">${ICONS.gear}</button>` : ''}
           <button type="button" class="au-msg-pk-close" id="au-msg-pk-close" aria-label="Close picker">&times;</button>
         </div>
@@ -2044,6 +2053,11 @@ export function createMessagesController(bridge) {
       </div>
     `;
 
+    slot.querySelector('#au-msg-pk-photo-btn')?.addEventListener('click', () => {
+      state.pickerOpen = false;
+      renderPicker();
+      rootEl?.querySelector('#au-msg-file-input')?.click();
+    });
     slot.querySelectorAll('[data-pk-tab]').forEach((b) => {
       b.addEventListener('click', () => {
         state.pickerTab = b.getAttribute('data-pk-tab');

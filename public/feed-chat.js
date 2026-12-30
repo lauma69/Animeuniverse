@@ -1707,6 +1707,9 @@ export function createFeedChatController(bridge) {
       const effectiveAvatarKey = isOwn
         ? normalizeAvatarKey(cached?.avatar_key || ownProf?.avatarKey || m.avatar_key, m.avatar_url, m.avatar_frame)
         : normalizeAvatarKey(cached?.avatar_key || m.avatar_key, m.avatar_url, m.avatar_frame);
+      const effectiveAvatarUrl = isOwn
+        ? (ownProf?.avatarUrl ?? cached?.avatar_url ?? m.avatar_url ?? '')
+        : (cached?.avatar_url ?? m.avatar_url ?? '');
       const effectiveUsername = isOwn
         ? (cached?.username || ownProf?.username || m.username || 'You')
         : (cached?.username || m.username || 'Member');
@@ -1720,7 +1723,7 @@ export function createFeedChatController(bridge) {
       // Render framed avatar on BOTH own & other ungrouped messages (Live Chat parity)
       const avatarHtml = isGrouped
         ? `<div class="au-chat-avatar-spacer"></div>`
-        : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, m.avatar_url || '')}</div>`;
+        : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>`;
 
       const resolvedReel = resolveMessageReelView(m);
       const hasReelCard = Boolean(resolvedReel);
@@ -2853,17 +2856,22 @@ export function createFeedChatController(bridge) {
         patch.commentDecorationId !== undefined
           ? normDecId(patch.commentDecorationId)
           : (existing.comment_decoration_id ?? normDecId(bridge.getProfile()?.commentDecorationId));
+      const nextUrl =
+        patch.avatarUrl !== undefined
+          ? (patch.avatarUrl || null)
+          : (existing.avatar_url ?? bridge.getProfile()?.avatarUrl ?? null);
       const nextName = patch.username || existing.username || bridge.getProfile()?.username || 'You';
       profileCache.set(uid, {
         ...existing,
         username: nextName,
         avatar_key: nextKey,
+        avatar_url: nextUrl,
         comment_decoration_id: nextDec
       });
       state.messages = state.messages.map((m) => {
         let next = m;
         if (m.user_id === uid) {
-          next = { ...next, username: nextName, avatar_key: nextKey, comment_decoration_id: nextDec };
+          next = { ...next, username: nextName, avatar_key: nextKey, avatar_url: nextUrl, comment_decoration_id: nextDec };
         }
         if (next.reply_to && (next.reply_to.authorUserId === uid || next.reply_to.author_user_id === uid)) {
           next = {

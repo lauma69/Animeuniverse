@@ -3,7 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.50';
+import { createUnifiedFeed } from './feed.js?v=2.99.52';
+import { createPfpManager, isSafeHttpsUrl } from './pfp-manager.js?v=2.99.52';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -956,7 +957,7 @@ const SVG_ICONS = {
   home: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>`,
   explore: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z"/></svg>`,
   library: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z"/></svg>`,
-  feed: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-8 12.5v-9l6 4.5-6 4.5z"/></svg>`,
+  feed: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`,
   community: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>`,
   profile: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>`,
   search: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>`,
@@ -1257,6 +1258,7 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
       userId: null,
       username: defaultUsername,
       avatarKey: 'avatar_1',
+      avatarUrl: null,
       commentDecorationId: null,
       xp: 0,
       bio: '',
@@ -1268,10 +1270,12 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
   try {
     const parsed = JSON.parse(localStorage.getItem(key) || '{}') || {};
     const roleVal = String(parsed.role || (parsed.isAdmin ? 'admin' : (isGuest ? 'guest' : 'member'))).toLowerCase();
+    const rawSavedUrl = parsed.avatarUrl || parsed.avatar_url || '';
     return {
       userId: sessionObj ? sessionObj.userId : guestId,
       username: parsed.username || defaultUsername,
       avatarKey: parsed.avatarKey || 'avatar_1',
+      avatarUrl: isSafeHttpsUrl(rawSavedUrl) ? rawSavedUrl : null,
       commentDecorationId: normalizeCommentDecorationId(parsed.commentDecorationId || parsed.comment_decoration_id),
       xp: Number(parsed.xp || 0),
       bio: parsed.bio || '',
@@ -1284,6 +1288,7 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
       userId: sessionObj ? sessionObj.userId : guestId,
       username: defaultUsername,
       avatarKey: 'avatar_1',
+      avatarUrl: null,
       commentDecorationId: null,
       xp: 0,
       bio: '',
@@ -3083,7 +3088,13 @@ function getAvatarPreset(avatarKey, avatarUrl = '') {
     typeof window !== 'undefined' && window.ANIME_UNIVERSE_ASSETS && window.ANIME_UNIVERSE_ASSETS[found.key]
       ? window.ANIME_UNIVERSE_ASSETS[found.key]
       : found.img;
-  return { ...found, img: embedded };
+  const safeCustomUrl = isSafeHttpsUrl(avatarUrl) ? String(avatarUrl).trim() : '';
+  return {
+    ...found,
+    img: safeCustomUrl || embedded,
+    fallbackImg: embedded,
+    isCustom: Boolean(safeCustomUrl)
+  };
 }
 
 function getAvatarImgUrl(avatarKey, avatarUrl = '') {
@@ -3099,11 +3110,15 @@ function renderAvatarCircle(avatarKey, username = 'A', sizePx = 28, avatarUrl = 
   const initial = String(username || 'A').trim().charAt(0).toUpperCase() || 'A';
   const frameSize = Math.round(sizePx * 1.38);
   const frameMargin = frame ? Math.max(2, Math.round(sizePx * 0.14)) : 0;
+  const imgOnError = av.isCustom
+    ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
+    : AVATAR_IMG_ONERROR;
+  const fallbackAttr = av.isCustom ? ` data-fallback-src="${escapeHtml(av.fallbackImg)}"` : '';
   return `
     <div class="avatar-framed-wrap${frame ? ' has-frame' : ''}" style="position:relative;width:${sizePx}px;height:${sizePx}px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;overflow:visible;${frameMargin ? `margin:${frameMargin}px;` : ''}">
       <div style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;border:${frame ? '1px solid rgba(255,255,255,0.18)' : '1.5px solid rgba(255,255,255,0.32)'};background:linear-gradient(135deg,${av.c1},${av.c2});display:inline-flex;align-items:center;justify-content:center;">
         <span style="position:absolute;color:#FFF;font-size:${Math.max(10, Math.round(sizePx * 0.44))}px;font-weight:700;pointer-events:none;">${escapeHtml(initial)}</span>
-        <img src="${av.img}" alt="" onerror="${AVATAR_IMG_ONERROR}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;" />
+        <img src="${escapeHtml(av.img)}"${fallbackAttr} alt="" onerror="${imgOnError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;" />
       </div>
       ${
         frame
@@ -5159,6 +5174,7 @@ async function loadCloudData(silent = false) {
         userId: activeUserId,
         username: isPlaceholderOrEmailName(loadedName) ? 'Member' : loadedName,
         avatarKey: normalizeAvatarCompositeKey(p.avatar_key, p.avatar_url, p.avatar_frame),
+        avatarUrl: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
         commentDecorationId: normalizeCommentDecorationId(p.comment_decoration_id),
         xp: Math.max(0, Number(p.xp || 0)),
         bio: p.bio || '',
@@ -5682,13 +5698,14 @@ async function loadCommunityReviews({ force = false } = {}) {
         profMap[p.id] = {
           username: p.username || 'Member',
           avatar_key: resolvedComposite,
+          avatar_url: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
           comment_decoration_id: resolvedDec
         };
         if (typeof DiscussionRealtimeManager !== 'undefined' && p.id) {
           DiscussionRealtimeManager.profileCache.set(p.id, {
             username: p.username || 'Member',
             avatar_key: resolvedComposite,
-            avatar_url: p.avatar_url || null,
+            avatar_url: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
             comment_decoration_id: resolvedDec
           });
         }
@@ -5712,6 +5729,7 @@ async function loadCommunityReviews({ force = false } = {}) {
       const prof = profMap[r.user_id] || {
         username: r.user_id === state.session?.userId ? state.profile.username : 'Member',
         avatar_key: r.user_id === state.session?.userId ? state.profile.avatarKey : 'avatar_1',
+        avatar_url: r.user_id === state.session?.userId ? (state.profile.avatarUrl || null) : null,
         comment_decoration_id: null
       };
       const animeGenres = Array.isArray(anime.genres) ? anime.genres : [];
@@ -5721,6 +5739,7 @@ async function loadCommunityReviews({ force = false } = {}) {
         user_id: r.user_id,
         username: prof.username,
         avatar_key: prof.avatar_key,
+        avatar_url: prof.avatar_url || null,
         comment_decoration_id: normalizeCommentDecorationId(r.comment_decoration_id),
         anime_id: Number(r.anime_id),
         anime_title:
@@ -6458,8 +6477,11 @@ async function renderCommunityTemplateToPngBlob(grp) {
     const resolvedAvKey = isOwnRev
       ? (state.profile.avatarKey || cachedP?.avatar_key || r.avatar_key || 'avatar_1')
       : (cachedP?.avatar_key || r.avatar_key || 'avatar_1');
-    const avatarPreset = getAvatarPreset(resolvedAvKey, r.avatar_url || '');
-    const framePreset = getAvatarFramePreset(resolvedAvKey, r.avatar_url || '');
+    const resolvedAvUrl = isOwnRev
+      ? (state.profile.avatarUrl || cachedP?.avatar_url || r.avatar_url || '')
+      : (cachedP?.avatar_url || r.avatar_url || '');
+    const avatarPreset = getAvatarPreset(resolvedAvKey, resolvedAvUrl);
+    const framePreset = getAvatarFramePreset(resolvedAvKey, resolvedAvUrl);
     return {
       username: r.username || 'Member',
       avatarPreset,
@@ -14522,6 +14544,9 @@ const DiscussionRealtimeManager = {
         ...m,
         username: resolvedUsername,
         avatar_key: resolvedAvatarKey,
+        avatar_url: isOwn
+          ? (state.profile?.avatarUrl ?? cached?.avatar_url ?? m.avatar_url ?? null)
+          : (cached?.avatar_url ?? m.avatar_url ?? null),
         comment_decoration_id: resolvedDecorationId,
         replyTo: nextReplyTo
       };
@@ -14534,7 +14559,7 @@ const DiscussionRealtimeManager = {
       const own = {
         username: state.profile?.username || state.session.username || 'Member',
         avatar_key: state.profile?.avatarKey || 'avatar_1',
-        avatar_url: null,
+        avatar_url: state.profile?.avatarUrl || null,
         comment_decoration_id: normalizeCommentDecorationId(state.profile?.commentDecorationId)
       };
       this.profileCache.set(userId, own);
@@ -14658,6 +14683,7 @@ const DiscussionRealtimeManager = {
                     ...updatedMsg,
                     username: nextUsername,
                     avatar_key: nextAvatarKey,
+                    avatar_url: isSafeHttpsUrl(rec.avatar_url) ? rec.avatar_url : null,
                     comment_decoration_id: nextCommentDec
                   };
                 }
@@ -14680,6 +14706,7 @@ const DiscussionRealtimeManager = {
                 if (r && r.user_id === rec.id) {
                   r.username = nextUsername;
                   r.avatar_key = nextAvatarKey;
+                  r.avatar_url = isSafeHttpsUrl(rec.avatar_url) ? rec.avatar_url : null;
                   r.comment_decoration_id = nextCommentDec;
                   changed = true;
                 }
@@ -16555,9 +16582,13 @@ async function removeFromVault(animeId) {
 // ============================================================================
 
 function renderObsidianTopBar({ title, accentTitleTail = null, subtitle, leftActionHtml = '', actionsHtml = '' }) {
-  const av = getAvatarPreset(state.profile.avatarKey);
+  const av = getAvatarPreset(state.profile.avatarKey, state.profile.avatarUrl || '');
   const frame = getAvatarFramePreset(state.profile.avatarKey);
   const initial = String(state.profile.username || 'A').trim().charAt(0).toUpperCase() || 'A';
+  const topbarOnErr = av.isCustom
+    ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
+    : AVATAR_IMG_ONERROR;
+  const topbarFallbackAttr = av.isCustom ? ` data-fallback-src="${escapeHtml(av.fallbackImg)}"` : '';
   return `
     <header class="obsidian-topbar">
       <div class="topbar-left">
@@ -16576,7 +16607,7 @@ function renderObsidianTopBar({ title, accentTitleTail = null, subtitle, leftAct
         <button class="profile-avatar-btn${frame ? ' has-frame' : ''}" data-nav="profile" title="Open Profile">
           <span class="profile-avatar-inner" style="background:linear-gradient(135deg,${av.c1},${av.c2});">
             <span style="position:absolute;color:#FFF;font-size:15px;font-weight:700;pointer-events:none;">${escapeHtml(initial)}</span>
-            <img src="${av.img}" alt="" onerror="${AVATAR_IMG_ONERROR}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />
+            <img src="${escapeHtml(av.img)}"${topbarFallbackAttr} alt="" onerror="${topbarOnErr}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />
           </span>
           ${
             frame
@@ -18064,9 +18095,12 @@ function renderCommunityScreen() {
                     const resolvedAvKey = isOwnRev
                       ? (state.profile.avatarKey || cachedP?.avatar_key || r.avatar_key || 'avatar_1')
                       : (cachedP?.avatar_key || r.avatar_key || 'avatar_1');
+                    const resolvedAvUrl = isOwnRev
+                      ? (state.profile.avatarUrl || cachedP?.avatar_url || r.avatar_url || '')
+                      : (cachedP?.avatar_url || r.avatar_url || '');
                     const hasFrame = Boolean(getAvatarFramePreset(resolvedAvKey));
                     return `<div style="margin-left:${idx === 0 ? '0' : hasFrame ? '2px' : '-6px'};${hasFrame ? '' : 'border:1.5px solid var(--card-bg);border-radius:999px;'}display:inline-flex;overflow:visible;">
-                      ${renderAvatarCircle(resolvedAvKey, r.username, 28)}
+                      ${renderAvatarCircle(resolvedAvKey, r.username, 28, resolvedAvUrl)}
                     </div>`;
                   })
                   .join('');
@@ -18273,9 +18307,13 @@ function renderProfileScreen() {
       ? `★ ${rating10ToStars(libStats.meanRating10).toFixed(1)}`
       : '—';
   const favorites = state.vault.filter((v) => v.isFavorite);
-  const avPreset = getAvatarPreset(state.profile.avatarKey);
+  const avPreset = getAvatarPreset(state.profile.avatarKey, state.profile.avatarUrl || '');
   const activeFrame = getAvatarFramePreset(state.profile.avatarKey);
   const avatarImg = avPreset.img;
+  const profileImgOnErr = avPreset.isCustom
+    ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
+    : AVATAR_IMG_ONERROR;
+  const profileFallbackAttr = avPreset.isCustom ? ` data-fallback-src="${escapeHtml(avPreset.fallbackImg)}"` : '';
   const framesUnlocked = userXp >= AVATAR_FRAME_UNLOCK_XP;
 
   return `
@@ -18289,7 +18327,7 @@ function renderProfileScreen() {
       <div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 0 18px;">
         <div id="btn-open-avatar-modal" style="position:relative;width:108px;height:108px;cursor:pointer;overflow:visible;display:flex;align-items:center;justify-content:center;${activeFrame ? 'margin:16px 0;' : ''}" title="Tap to change portrait">
           <div style="width:104px;height:104px;border-radius:50%;padding:3px;background:linear-gradient(135deg,${avPreset.c1},${avPreset.c2});box-shadow:0 12px 32px var(--accent-soft);">
-            <img src="${avatarImg}" alt="" onerror="${AVATAR_IMG_ONERROR}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;border:2.5px solid var(--bg-main);display:block;" />
+            <img src="${escapeHtml(avatarImg)}"${profileFallbackAttr} alt="" onerror="${profileImgOnErr}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;border:2.5px solid var(--bg-main);display:block;" />
           </div>
           ${
             activeFrame
@@ -18352,7 +18390,7 @@ function renderProfileScreen() {
                     state.profile.avatarKey,
                     state.profile.username || 'A',
                     40,
-                    '',
+                    state.profile.avatarUrl || '',
                     activeFrame ? activeFrame.key : 'frame_1'
                   )}
                 </div>
@@ -18771,7 +18809,7 @@ function renderSettingsScreen() {
                             class="settings-customization-row"
                           >
                             <div style="display:flex;align-items:center;gap:12px;min-width:0;">
-                              ${renderAvatarCircle(state.profile.avatarKey, state.profile.username || 'A', 36, '', sFrame ? sFrame.key : 'frame_1')}
+                              ${renderAvatarCircle(state.profile.avatarKey, state.profile.username || 'A', 36, state.profile.avatarUrl || '', sFrame ? sFrame.key : 'frame_1')}
                               <div style="min-width:0;text-align:left;">
                                 <div style="font-size:14px;font-weight:700;color:var(--text-primary);">Avatar Frames</div>
                                 <div style="font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -18857,6 +18895,7 @@ function renderSettingsScreen() {
                         ${state.showChangePasswordForm ? 'Cancel Password Change' : 'Change Password'}
                       </button>
                       <button type="button" class="btn-secondary" id="btn-signout">Sign Out</button>
+                      <button type="button" class="btn-secondary" id="btn-delete-account" style="color:#F87171;border-color:rgba(248,113,113,0.38);">Delete Account</button>
                     </div>
 
                     ${
@@ -19583,6 +19622,9 @@ function renderAnimeDiscussionSection(anime, options = {}) {
                   const effectiveAvatarKey = isMine
                     ? (state.profile.avatarKey || cachedProfile?.avatar_key || c.avatar_key || 'avatar_1')
                     : (cachedProfile?.avatar_key || c.avatar_key || 'avatar_1');
+                  const effectiveAvatarUrl = isMine
+                    ? (state.profile.avatarUrl || cachedProfile?.avatar_url || c.avatar_url || '')
+                    : (cachedProfile?.avatar_url || c.avatar_url || '');
                   const effectiveUsername = isMine
                     ? (state.profile.username || cachedProfile?.username || c.username || 'Member')
                     : (cachedProfile?.username || c.username || 'Member');
@@ -19605,7 +19647,7 @@ function renderAnimeDiscussionSection(anime, options = {}) {
                         data-ctx-name="${escapeHtml(effectiveUsername)}"
                         data-ctx-owner="${isMine ? '1' : '0'}"
                       >
-                        <div class="c-msg-avatar-wrap">${renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32)}</div>
+                        <div class="c-msg-avatar-wrap">${renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>
                         <div class="c-bubble-wrap">
                           ${
                             !isMine
@@ -21187,15 +21229,19 @@ function renderModals() {
   }
 
   if (state.showAvatarModal) {
+    const hasCustomActive = isSafeHttpsUrl(state.profile.avatarUrl);
     return `
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal-sheet" onclick="event.stopPropagation()">
-          <div class="micro-label" style="color:var(--accent-primary);text-align:center;">ROYAL PORTRAITS</div>
+          <div class="micro-label" style="color:var(--accent-primary);text-align:center;">PROFILE PORTRAIT</div>
           <h3 class="serif-heading" style="font-size:24px;text-align:center;">Choose Your Avatar</h3>
+          ${getPfpManagerInstance().renderSectionHtml()}
+          <div class="pfp-modal-divider"></div>
+          <div class="micro-label" style="color:var(--text-muted);text-align:center;margin-top:2px;">ROYAL PORTRAITS</div>
           <div class="round-avatar-carousel">
             ${BUILT_IN_AVATARS.map(
               (av) => {
-                const isSelectedBase = normalizeAvatarKey(state.profile.avatarKey) === av.key;
+                const isSelectedBase = !hasCustomActive && normalizeAvatarKey(state.profile.avatarKey) === av.key;
                 return `
               <div class="avatar-carousel-item ${isSelectedBase ? 'selected' : ''}" data-pick-avatar="${av.key}">
                 <div class="avatar-ring-wrap" style="background:linear-gradient(135deg,${av.c1},${av.c2});">
@@ -21252,7 +21298,7 @@ function renderModals() {
                   state.profile.avatarKey,
                   state.profile.username || 'A',
                   42,
-                  '',
+                  state.profile.avatarUrl || '',
                   activeFrame ? activeFrame.key : 'frame_1'
                 )}
                 <div style="min-width:0;text-align:left;">
@@ -21290,7 +21336,7 @@ function renderModals() {
   }
 
   if (state.showAvatarFramesModal) {
-    const avPreset = getAvatarPreset(state.profile.avatarKey);
+    const avPreset = getAvatarPreset(state.profile.avatarKey, state.profile.avatarUrl || '');
     const activeFrameKey = extractAvatarFrameKey(state.profile.avatarKey);
     const previewFrameKey =
       state.avatarFramePreviewKey !== undefined ? state.avatarFramePreviewKey : activeFrameKey;
@@ -21298,6 +21344,10 @@ function renderModals() {
     const previewFrame = getAvatarFramePreset(previewFrameKey);
     const userXp = getUserXp();
     const framesUnlocked = userXp >= AVATAR_FRAME_UNLOCK_XP;
+    const frImgOnErr = avPreset.isCustom
+      ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
+      : AVATAR_IMG_ONERROR;
+    const frFallbackAttr = avPreset.isCustom ? ` data-fallback-src="${escapeHtml(avPreset.fallbackImg)}"` : '';
 
     return `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -21313,7 +21363,7 @@ function renderModals() {
           </div>
 
           <div class="avatar-frames-hero-preview" id="avatar-frames-hero-preview-box">
-            ${renderAvatarCircle(previewCompositeKey, state.profile.username || 'A', 84)}
+            ${renderAvatarCircle(previewCompositeKey, state.profile.username || 'A', 84, state.profile.avatarUrl || '')}
             <div style="text-align:center;">
               <div style="font-size:14px;font-weight:700;color:var(--text-primary);" id="avatar-frames-preview-title">
                 ${previewFrame ? escapeHtml(previewFrame.name) : 'No Frame Equipped'}
@@ -21331,7 +21381,7 @@ function renderModals() {
             >
               <div class="avatar-frame-preview-stage">
                 <div class="avatar-frame-preview-circle" style="background:linear-gradient(135deg,${avPreset.c1},${avPreset.c2});">
-                  <img src="${avPreset.img}" alt="" onerror="${AVATAR_IMG_ONERROR}" />
+                  <img src="${escapeHtml(avPreset.img)}"${frFallbackAttr} alt="" onerror="${frImgOnErr}" />
                 </div>
                 ${!activeFrameKey ? `<div class="avatar-frame-check-badge">✓</div>` : ''}
               </div>
@@ -21403,7 +21453,7 @@ function renderModals() {
             <div class="comment-dec-preview-lanes">
               <div class="comment-dec-preview-lane">
                 <div class="c-msg mine ${previewPalette ? 'has-dec-msg' : ''}" ${previewPalette ? `style="${previewPalette.cssVars}"` : ''} style="margin:0;">
-                  <div class="c-msg-avatar-wrap">${renderAvatarCircle(state.profile.avatarKey, displayName, 30)}</div>
+                  <div class="c-msg-avatar-wrap">${renderAvatarCircle(state.profile.avatarKey, displayName, 30, state.profile.avatarUrl || '')}</div>
                   <div class="c-bubble-wrap">
                     <div class="c-user mine">
                       <span class="c-time">Just now</span>
@@ -21422,7 +21472,7 @@ function renderModals() {
 
               <div class="comment-dec-preview-lane">
                 <div class="c-msg ${previewPalette ? 'has-dec-msg' : ''}" ${previewPalette ? `style="${previewPalette.cssVars}"` : ''} style="margin:0;">
-                  <div class="c-msg-avatar-wrap">${renderAvatarCircle(state.profile.avatarKey, displayName, 30)}</div>
+                  <div class="c-msg-avatar-wrap">${renderAvatarCircle(state.profile.avatarKey, displayName, 30, state.profile.avatarUrl || '')}</div>
                   <div class="c-bubble-wrap">
                     <div class="c-user">
                       <span>${escapeHtml(displayName)}</span>
@@ -21637,6 +21687,9 @@ function renderModals() {
                                 const revAvatarKey = isMyRev
                                   ? (state.profile.avatarKey || cachedRevProf?.avatar_key || rev.avatar_key || 'avatar_1')
                                   : (cachedRevProf?.avatar_key || rev.avatar_key || 'avatar_1');
+                                const revAvatarUrl = isMyRev
+                                  ? (state.profile.avatarUrl || cachedRevProf?.avatar_url || rev.avatar_url || '')
+                                  : (cachedRevProf?.avatar_url || rev.avatar_url || '');
                                 const revDisplayName = isMyRev
                                   ? (state.profile.username || cachedRevProf?.username || rev.username || 'Member')
                                   : (cachedRevProf?.username || rev.username || 'Member');
@@ -21666,7 +21719,7 @@ function renderModals() {
                                     }
                                     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
                                       <div style="display:flex;align-items:center;gap:10px;min-width:0;overflow:visible;">
-                                        ${renderAvatarCircle(revAvatarKey, revDisplayName, 34)}
+                                        ${renderAvatarCircle(revAvatarKey, revDisplayName, 34, revAvatarUrl)}
                                         <div style="min-width:0;">
                                           <div style="font-size:14px;font-weight:600;color:${revPalette ? 'var(--dec-cloud-accent-text)' : 'var(--text-primary)'};">${escapeHtml(revDisplayName)}</div>
                                           <div style="font-size:11.5px;color:${revPalette ? 'var(--dec-cloud-subtext)' : 'var(--text-muted)'};">${escapeHtml(formatReviewDate(rev.updated_at))}</div>
@@ -21958,6 +22011,76 @@ function renderModals() {
 // ROOT RENDER & EVENT BINDING
 // ============================================================================
 
+let pfpManagerInstance = null;
+function syncOwnAvatarAcrossViewsGlobal(compositeKey, avatarUrl = undefined) {
+  const myId = state.session?.userId;
+  if (!myId) return;
+  const resolvedUrl =
+    avatarUrl !== undefined
+      ? (isSafeHttpsUrl(avatarUrl) ? avatarUrl : null)
+      : (isSafeHttpsUrl(state.profile?.avatarUrl) ? state.profile.avatarUrl : null);
+  if (Array.isArray(state.communityReviews)) {
+    state.communityReviews.forEach((r) => {
+      if (r && r.user_id === myId) {
+        r.avatar_key = compositeKey;
+        r.avatar_url = resolvedUrl;
+      }
+    });
+  }
+  if (Array.isArray(state.discussion?.comments)) {
+    state.discussion.comments.forEach((c) => {
+      if (c && c.user_id === myId) {
+        c.avatar_key = compositeKey;
+        c.avatar_url = resolvedUrl;
+      }
+    });
+  }
+  if (typeof DiscussionRealtimeManager !== 'undefined') {
+    const existing = DiscussionRealtimeManager.profileCache.get(myId) || {};
+    DiscussionRealtimeManager.profileCache.set(myId, {
+      ...existing,
+      username: state.profile?.username || state.session?.username || 'Member',
+      avatar_key: compositeKey,
+      avatar_url: resolvedUrl,
+      comment_decoration_id: normalizeCommentDecorationId(state.profile?.commentDecorationId ?? existing.comment_decoration_id)
+    });
+  }
+  if (unifiedFeedInstance?.syncOwnCustomization) {
+    unifiedFeedInstance.syncOwnCustomization({
+      userId: myId,
+      username: state.profile?.username || state.session?.username || 'Member',
+      avatarKey: compositeKey,
+      avatarUrl: resolvedUrl,
+      commentDecorationId: state.profile?.commentDecorationId ?? null
+    });
+  }
+}
+
+function getPfpManagerInstance() {
+  if (!pfpManagerInstance) {
+    pfpManagerInstance = createPfpManager({
+      getSession: () => state.session,
+      getCurrentAvatarUrl: () => state.profile?.avatarUrl || null,
+      getVaultBaseUrl,
+      getVaultPublicKey,
+      refreshSessionTokenIfNeeded,
+      escapeHtml,
+      showToast,
+      onStateChange: () => {
+        if (state.showAvatarModal) renderApp();
+      },
+      onAvatarUrlChanged: (nextUrl) => {
+        const cleanUrl = isSafeHttpsUrl(nextUrl) ? nextUrl : null;
+        state.profile.avatarUrl = cleanUrl;
+        syncOwnAvatarAcrossViewsGlobal(state.profile.avatarKey || 'avatar_1', cleanUrl);
+        saveProfileCache();
+        renderApp();
+      }
+    });
+  }
+  return pfpManagerInstance;
+}
+
 let unifiedFeedInstance = null;
 function getUnifiedFeedInstance() {
   if (!unifiedFeedInstance) {
@@ -22227,7 +22350,7 @@ function renderApp() {
   const sidebarTabs = [
     { id: 'home', title: 'Home', icon: SVG_ICONS.home },
     { id: 'discover', title: 'Explore', icon: SVG_ICONS.explore },
-    { id: 'feed', title: 'Feed', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount, showRedDot: hasFeedTagUnseen },
+    { id: 'feed', title: 'Chat', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount, showRedDot: hasFeedTagUnseen },
     { id: 'mylist', title: 'Library', icon: SVG_ICONS.library },
     { id: 'community', title: 'Community', icon: SVG_ICONS.community, showRedDot: hasCommunityUnseen },
     { id: 'profile', title: 'Profile', icon: SVG_ICONS.profile }
@@ -22236,7 +22359,7 @@ function renderApp() {
   const bottomDockTabs = [
     { id: 'home', title: 'Home', icon: SVG_ICONS.home },
     { id: 'discover', title: 'Explore', icon: SVG_ICONS.explore },
-    { id: 'feed', title: 'Feed', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount, showRedDot: hasFeedTagUnseen },
+    { id: 'feed', title: 'Chat', icon: SVG_ICONS.feed, feedUnread: feedUnreadCount, showRedDot: hasFeedTagUnseen },
     { id: 'mylist', title: 'Library', icon: SVG_ICONS.library },
     { id: 'community', title: 'Community', icon: SVG_ICONS.community, showRedDot: hasCommunityUnseen }
   ];
@@ -23135,17 +23258,14 @@ function bindAppEvents() {
       const wasAlreadyOnFeed = state.tab === 'feed';
       state.settingsCategory = null;
       state.tab = target;
-      if (target === 'feed' && !wasAlreadyOnFeed) {
-        getUnifiedFeedInstance().prepareRefreshOnMount();
+      if (target === 'feed') {
+        getUnifiedFeedInstance().openMessages();
       }
       if (target !== 'detail' && !state.communityCommentsAnimeId) {
         DiscussionRealtimeManager.disconnect();
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
       renderApp();
-      if (target === 'feed' && wasAlreadyOnFeed) {
-        getUnifiedFeedInstance().refreshReels({ switchToReels: true });
-      }
       if (target === 'community') {
         EmojiCacheManager.ensureMetadata(false);
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
@@ -25045,7 +25165,18 @@ function bindAppEvents() {
 
   // Profile & Settings events
   const openAv = document.getElementById('btn-open-avatar-modal');
-  if (openAv) openAv.onclick = () => { state.showAvatarModal = true; renderApp(); };
+  if (openAv) {
+    openAv.onclick = () => {
+      state.showAvatarModal = true;
+      renderApp();
+      if (state.session?.userId) {
+        getPfpManagerInstance().loadHistory({ force: false });
+      }
+    };
+  }
+  if (state.showAvatarModal) {
+    getPfpManagerInstance().bindSectionEvents(document);
+  }
   const openCustomProf = document.getElementById('btn-open-custom-profile');
   if (openCustomProf) openCustomProf.onclick = () => { state.showCustomProfileModal = true; renderApp(); };
   if (typeof tasteInfiniteCleanup === 'function') {
@@ -25441,9 +25572,70 @@ function bindAppEvents() {
   const btnSignout = document.getElementById('btn-signout');
   if (btnSignout) {
     btnSignout.onclick = () => {
+      getPfpManagerInstance().invalidateCache();
       saveSession(null);
       state.tab = 'home';
       renderApp();
+    };
+  }
+  const btnDeleteAccount = document.getElementById('btn-delete-account');
+  if (btnDeleteAccount) {
+    btnDeleteAccount.onclick = async () => {
+      if (!state.session?.userId) return;
+      const confirmed = window.confirm(
+        'Permanently delete your Anime Universe account?\n\nAll saved data, watchlist entries, comments, and custom profile pictures will be removed. This cannot be undone.'
+      );
+      if (!confirmed) return;
+      const typed = window.prompt('Type DELETE to confirm permanent account deletion:');
+      if (String(typed || '').trim().toUpperCase() !== 'DELETE') {
+        showToast('Account deletion cancelled.');
+        return;
+      }
+      btnDeleteAccount.disabled = true;
+      btnDeleteAccount.textContent = 'Deleting...';
+      try {
+        await refreshSessionTokenIfNeeded(false);
+        const token = state.session?.accessToken;
+        const baseUrl = String(getVaultBaseUrl() || '').replace(/\/+$/, '');
+        const apiKey = getVaultPublicKey();
+        let deleted = false;
+        // Primary: privileged Edge Function (deletes Storage files, user_pfps, rows, and Auth user)
+        if (token && baseUrl) {
+          const fnResp = await fetch(`${baseUrl}/functions/v1/delete-account`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: apiKey,
+              Authorization: `Bearer ${token}`
+            }
+          });
+          if (fnResp.ok) {
+            deleted = true;
+          }
+        }
+        // Fallback: SECURITY DEFINER RPC (also cleans profile-pictures & user_pfps)
+        if (!deleted) {
+          await supabaseRequest('/rest/v1/rpc/delete_my_account', 'POST', {});
+          deleted = true;
+        }
+        if (deleted) {
+          getPfpManagerInstance().invalidateCache();
+          const uid = state.session.userId;
+          try {
+            Object.keys(localStorage).forEach((k) => {
+              if (k.includes(uid)) localStorage.removeItem(k);
+            });
+          } catch (_) {}
+          saveSession(null);
+          state.tab = 'home';
+          showToast('Your account and profile pictures have been permanently deleted.');
+          renderApp();
+        }
+      } catch (err) {
+        btnDeleteAccount.disabled = false;
+        btnDeleteAccount.textContent = 'Delete Account';
+        showToast(err?.message || 'Failed to delete account. Please try again.', true);
+      }
     };
   }
 
@@ -26616,37 +26808,8 @@ function bindAppEvents() {
     };
   }
 
-  const syncOwnAvatarAcrossViews = (compositeKey) => {
-    const myId = state.session?.userId;
-    if (!myId) return;
-    if (Array.isArray(state.communityReviews)) {
-      state.communityReviews.forEach((r) => {
-        if (r && r.user_id === myId) r.avatar_key = compositeKey;
-      });
-    }
-    if (Array.isArray(state.discussion?.comments)) {
-      state.discussion.comments.forEach((c) => {
-        if (c && c.user_id === myId) c.avatar_key = compositeKey;
-      });
-    }
-    if (typeof DiscussionRealtimeManager !== 'undefined') {
-      const existing = DiscussionRealtimeManager.profileCache.get(myId) || {};
-      DiscussionRealtimeManager.profileCache.set(myId, {
-        ...existing,
-        username: state.profile?.username || state.session?.username || 'Member',
-        avatar_key: compositeKey,
-        avatar_url: null,
-        comment_decoration_id: normalizeCommentDecorationId(state.profile?.commentDecorationId ?? existing.comment_decoration_id)
-      });
-    }
-    if (unifiedFeedInstance?.syncOwnCustomization) {
-      unifiedFeedInstance.syncOwnCustomization({
-        userId: myId,
-        username: state.profile?.username || state.session?.username || 'Member',
-        avatarKey: compositeKey,
-        commentDecorationId: state.profile?.commentDecorationId ?? null
-      });
-    }
+  const syncOwnAvatarAcrossViews = (compositeKey, avatarUrl = undefined) => {
+    syncOwnAvatarAcrossViewsGlobal(compositeKey, avatarUrl);
   };
 
   const syncOwnCommentDecorationAcrossViews = (decorationId) => {
@@ -26710,7 +26873,8 @@ function bindAppEvents() {
       const currentFrame = extractAvatarFrameKey(state.profile.avatarKey);
       const nextComposite = composeAvatarKey(baseKey, currentFrame);
       state.profile.avatarKey = nextComposite;
-      syncOwnAvatarAcrossViews(nextComposite);
+      state.profile.avatarUrl = null;
+      syncOwnAvatarAcrossViews(nextComposite, null);
       saveProfileCache();
       renderApp();
       if (state.session) {
@@ -26798,13 +26962,11 @@ function bindAppEvents() {
           try {
             await supabaseRequest(`/rest/v1/profiles?id=eq.${uid}`, 'PATCH', {
               avatar_key: nextComposite,
-              avatar_frame: targetFrame || null,
-              avatar_url: null
+              avatar_frame: targetFrame || null
             });
           } catch (_) {
             await supabaseRequest(`/rest/v1/profiles?id=eq.${uid}`, 'PATCH', {
-              avatar_key: nextComposite,
-              avatar_url: null
+              avatar_key: nextComposite
             }).catch(() => {});
           }
         }

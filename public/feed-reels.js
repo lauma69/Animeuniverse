@@ -2887,17 +2887,13 @@ export function createFeedReelsController(bridge) {
     const badgeText = unread > 99 ? '99+' : String(unread);
     const hasTagDot = Boolean(typeof hasFeedTagUnreadCallback === 'function' && hasFeedTagUnreadCallback());
     return `
-      <nav class="au-reel-bottom-nav-wrap" aria-label="Anime Universe feed switcher">
-        <div class="au-reel-bottom-nav-pill" role="tablist" aria-label="Feed views">
-          <button type="button" class="au-reel-bottom-nav-btn active" role="tab" aria-selected="true" data-reel-subtab="reels">
-            <span>Reels</span>
-          </button>
-          <button type="button" class="au-reel-bottom-nav-btn" role="tab" aria-selected="false" data-reel-subtab="chat">
-            <span>Chat</span>
-            <span class="au-feed-unread-pill" data-feed-chat-badge ${unread > 0 ? '' : 'hidden'}>${badgeText}</span>
-            ${hasTagDot ? '<span class="feed-chat-tag-red-dot" data-feed-tag-dot="1" aria-label="You were tagged in Feed Chat"></span>' : ''}
-          </button>
-        </div>
+      <nav class="au-reel-bottom-nav-wrap" aria-label="Return to Messages">
+        <button type="button" class="au-reel-bottom-nav-btn" data-reel-subtab="chat" style="display:inline-flex;align-items:center;gap:7px;padding:8px 16px;border-radius:99px;background:rgba(14,17,24,0.86);border:1px solid rgba(212,175,55,0.35);color:#F2D47B;backdrop-filter:blur(10px);font-weight:600;font-size:13px;">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          <span>Messages</span>
+          <span class="au-feed-unread-pill" data-feed-chat-badge ${unread > 0 ? '' : 'hidden'}>${badgeText}</span>
+          ${hasTagDot ? '<span class="feed-chat-tag-red-dot" data-feed-tag-dot="1" aria-label="You were tagged in Chat"></span>' : ''}
+        </button>
       </nav>
     `;
   }
