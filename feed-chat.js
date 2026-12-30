@@ -1308,8 +1308,19 @@ export function createFeedChatController(bridge) {
       .slice(0, 8);
   }
 
+  function syncComposerMetaVisibility() {
+    const metaEl = containerEl?.querySelector('#au-feed-composer-meta');
+    if (!metaEl) return;
+    const mentionCheck = typeof bridge.validateContentMentions === 'function'
+      ? bridge.validateContentMentions(state.draft, state.taggedUsers.length)
+      : { ok: true, totalMentions: state.taggedUsers.length };
+    const show = Boolean(state.mentionState.active || state.taggedUsers.length > 0 || !mentionCheck.ok);
+    metaEl.classList.toggle('is-active', show);
+  }
+
   function renderMentionDropdownInPlace() {
     const box = containerEl?.querySelector('#au-feed-mention-dropdown');
+    syncComposerMetaVisibility();
     if (!box) return;
     const users = state.mentionState.users || [];
     if (!state.mentionState.active || users.length === 0) {
@@ -1374,6 +1385,7 @@ export function createFeedChatController(bridge) {
       emojiPrevSlot.innerHTML = bridge.renderComposerEmojiPreviewHtml(state.draft);
       hydrateEmojis();
     }
+    syncComposerMetaVisibility();
   }
 
   function applySelectedMention(userObj) {
@@ -2029,13 +2041,19 @@ export function createFeedChatController(bridge) {
         : '';
 
     suppressAutoLoad(450);
+    const showMetaRow = Boolean(state.mentionState.active || state.taggedUsers.length > 0 || !mentionCheck.ok);
     containerEl.innerHTML = `
       <div class="au-chat-shell">
         <div class="au-chat-header">
           <div class="au-chat-header-left">
             ${onBackToMessages ? `<button type="button" class="au-chat-back-pill" data-chat-action="back-to-messages" title="Back to Messages &amp; DMs" aria-label="Back to Messages &amp; DMs"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg><span>Messages</span></button>` : ''}
-            <h3 class="au-chat-room-title">General</h3>
-            <span class="au-chat-conn-pill ${connClass}">${connText}</span>
+            <div class="au-chat-room-meta">
+              <div class="au-chat-room-title-row">
+                <h3 class="au-chat-room-title">General</h3>
+                <span class="au-chat-conn-pill ${connClass}"><i class="au-chat-conn-dot" aria-hidden="true"></i>${connText}</span>
+              </div>
+              <span class="au-chat-room-sub">Community live chat</span>
+            </div>
           </div>
           <div class="au-chat-header-right">
             ${
@@ -2069,13 +2087,15 @@ export function createFeedChatController(bridge) {
                 <div id="au-feed-tag-chips-slot">${renderTagChipsHtml()}</div>
                 <div id="au-feed-composer-emoji-preview-slot">${composerPreviewHtml}</div>
                 ${renderEmojiTrayHtml()}
-                <div class="au-chat-composer-meta">
+                <div id="au-feed-composer-meta" class="au-chat-composer-meta ${showMetaRow ? 'is-active' : ''}">
                   <span class="au-chat-mention-hint">Type @ to tag members</span>
                   <span id="au-feed-mention-counter" class="tag-count-pill ${mentionCheck.ok ? '' : 'over-limit'}">${mentionCheck.totalMentions}/${maxTags} tagged</span>
                 </div>
                 <div class="au-chat-composer-row">
-                  <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Custom & standard emojis">☺</button>
-                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to ${esc(state.replyTo.senderName)}...` : 'Message Feed Chat... (use @ to tag)'}">${esc(state.draft)}</textarea>
+                  <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Custom & standard emojis">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M8.5 14.5s1.4 2 3.5 2 3.5-2 3.5-2"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.5"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.5"/></svg>
+                  </button>
+                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to ${esc(state.replyTo.senderName)}…` : 'Message General…'}">${esc(state.draft)}</textarea>
                   <button type="button" class="au-chat-send-btn" id="au-feed-chat-send" aria-label="Send message" title="Send (Enter)">
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                   </button>

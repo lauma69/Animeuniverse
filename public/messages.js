@@ -260,6 +260,7 @@ export function createMessagesController(bridge) {
   let chatSearchTimer = null;
   let userSearchTimer = null;
   let gifSearchTimer = null;
+  let gifCatsScrollLeft = 0;
   let toastTimer = null;
   let longPressTimer = null;
   let visibilityBound = null;
@@ -548,8 +549,13 @@ export function createMessagesController(bridge) {
 
   function syncOverlayLayer() {
     const appEl = rootEl?.querySelector('.au-msg-app');
+    const dmOpen = Boolean(mounted && state.activeConvId);
     if (appEl) {
       appEl.classList.toggle('has-overlay', Boolean(state.activeConvId || state.sheet));
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('au-dm-chat-open', dmOpen);
+      document.body.classList.toggle('au-dm-chat-open', dmOpen);
     }
   }
 
@@ -1334,6 +1340,8 @@ export function createMessagesController(bridge) {
       gifFavs = [gif, ...gifFavs].slice(0, 40);
     }
     writeJsonStorage(GIF_FAVS_KEY, gifFavs);
+    const savedEl = rootEl?.querySelector('#au-msg-gif-foot-count');
+    if (savedEl) savedEl.textContent = `${gifFavs.length} saved`;
     renderPickerBody();
   }
 
@@ -2338,6 +2346,8 @@ export function createMessagesController(bridge) {
     const toggleBtn = rootEl?.querySelector('#au-msg-picker-btn');
     if (toggleBtn) toggleBtn.classList.toggle('on', state.pickerOpen);
     if (!slot) return;
+    const prevCats = slot.querySelector('.au-msg-gif-cats');
+    if (prevCats) gifCatsScrollLeft = prevCats.scrollLeft;
     if (!state.pickerOpen) {
       slot.innerHTML = '';
       return;
@@ -2363,9 +2373,17 @@ export function createMessagesController(bridge) {
           </div>
         ` : ''}
         <div class="au-msg-pk-body" id="au-msg-pk-body"></div>
-        ${state.pickerTab === 'gif' ? `<div class="au-msg-gif-foot"><span>Powered by GIPHY</span><span>${gifFavs.length} saved</span></div>` : ''}
+        ${state.pickerTab === 'gif' ? `<div class="au-msg-gif-foot"><span>Powered by GIPHY</span><span id="au-msg-gif-foot-count">${gifFavs.length} saved</span></div>` : ''}
       </div>
     `;
+
+    const catsEl = slot.querySelector('.au-msg-gif-cats');
+    if (catsEl) {
+      catsEl.scrollLeft = gifCatsScrollLeft;
+      catsEl.addEventListener('scroll', () => {
+        gifCatsScrollLeft = catsEl.scrollLeft;
+      }, { passive: true });
+    }
 
     slot.querySelector('#au-msg-pk-photo-btn')?.addEventListener('click', () => {
       state.pickerOpen = false;
@@ -2391,9 +2409,16 @@ export function createMessagesController(bridge) {
     });
     slot.querySelectorAll('[data-gif-cat]').forEach((b) => {
       b.addEventListener('click', () => {
-        state.gifCategory = b.getAttribute('data-gif-cat');
+        const nextCat = b.getAttribute('data-gif-cat');
+        state.gifCategory = nextCat;
         state.gifQuery = '';
-        renderPicker();
+        state.gifKeyPrompt = false;
+        const inp = slot.querySelector('#au-msg-gif-search-inp');
+        if (inp) inp.value = '';
+        slot.querySelectorAll('[data-gif-cat]').forEach((btn) => {
+          btn.classList.toggle('active', btn.getAttribute('data-gif-cat') === nextCat);
+        });
+        if (catsEl) gifCatsScrollLeft = catsEl.scrollLeft;
         loadGifs();
       });
     });
@@ -3104,6 +3129,10 @@ export function createMessagesController(bridge) {
       clearPendingUpload();
       leaveTypingTopic();
       if (longPressTimer) clearTimeout(longPressTimer);
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.remove('au-dm-chat-open');
+        document.body.classList.remove('au-dm-chat-open');
+      }
       rootEl = null;
     },
 
@@ -3130,6 +3159,10 @@ export function createMessagesController(bridge) {
       state.requests = [];
       state.totalUnread = 0;
       state.inboxLoadedOnce = false;
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.remove('au-dm-chat-open');
+        document.body.classList.remove('au-dm-chat-open');
+      }
       emitUnread();
     },
 
