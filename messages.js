@@ -20,9 +20,10 @@ const BOOKMARKS_KEY = 'au_dm_bookmarks_v1';
 
 const QUICK_REACTIONS = ['🔥', '❤️', '😂', '😭', '✅', '👏'];
 const UNICODE_EMOJIS = [
-  '😀', '😂', '🥹', '😍', '🤩', '😎', '😭', '😤', '🤯', '🤔', '😏', '😌', '🥰', '😴', '😇', '🙃',
+  '😀', '😂', '🥹', '😍', '🤩', '😎', '😭', '😪', '😤', '🤯', '🤔', '😏', '😌', '🥰', '😴', '😇', '🙃',
   '🔥', '✨', '⭐', '💫', '❤️', '🧡', '💛', '💜', '🖤', '💯', '👏', '🙌', '👍', '👎', '🤝', '🫡',
-  '👀', '🎬', '🎵', '🎧', '⚔️', '🌸', '🌙', '⚡', '🍿', '🎉', '💀', '🙏', '🫶', '☕', '🍵', '🎮'
+  '👀', '🎬', '🎵', '🎧', '⚔️', '🌸', '🌙', '⚡', '🍿', '🎉', '💀', '🙏', '🫶', '☕', '🍵', '🎮',
+  '🏳️‍🌈', '🏳️', '🏴', '⬛', '⬜', '🔴', '🟡', '🟢', '🔵', '🟣', '🔶', '💎', '👑', '🚀', '✅', '❌'
 ];
 
 const GIF_CATEGORIES = [
@@ -261,6 +262,11 @@ export function createMessagesController(bridge) {
   let userSearchTimer = null;
   let gifSearchTimer = null;
   let gifCatsScrollLeft = 0;
+  let emojiStdScrollLeft = 0;
+  let emojiCharsScrollLeft = 0;
+  let emojiBodyScrollTop = 0;
+  const emojiFolderItemsMap = new Map(); // folder_key -> items[]
+  const emojiFolderLoadingSet = new Set();
   let toastTimer = null;
   let longPressTimer = null;
   let visibilityBound = null;
@@ -1212,8 +1218,28 @@ export function createMessagesController(bridge) {
   // -------------------------------------------------------------------------
   // EMOJI CHARACTER FOLDERS & LIVE GIF PICKER
   // -------------------------------------------------------------------------
+  function formatFolderLabel(folder, idx) {
+    const raw = String(folder?.storage_prefix || folder?.rep_path || '').trim();
+    const parts = raw.split('/').map((s) => s.trim()).filter(Boolean);
+    let candidate = '';
+    if (parts.length >= 2) {
+      const parent = parts[parts.length - 2];
+      if (parent && parent.toLowerCase() !== 'emoji' && parent.toLowerCase() !== 'emojis') {
+        candidate = parent;
+      }
+    }
+    if (!candidate) return `Set ${idx + 1}`;
+    try { candidate = decodeURIComponent(candidate); } catch (_) {}
+    const cleaned = candidate.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleaned) return `Set ${idx + 1}`;
+    return cleaned.replace(/\b\w/g, (c) => c.toUpperCase()).slice(0, 24);
+  }
+
   async function ensureEmojiFoldersLoaded() {
-    if (state.emojiFolders.length > 0 || state.emojiFoldersLoading) return;
+    if (state.emojiFolders.length > 0 || state.emojiFoldersLoading) {
+      if (state.emojiFolders.length > 0) loadAllEmojiFolderItems();
+      return;
+    }
     state.emojiFoldersLoading = true;
     renderPickerBody();
     try {
@@ -1222,23 +1248,33 @@ export function createMessagesController(bridge) {
       state.emojiFolders = [];
     } finally {
       state.emojiFoldersLoading = false;
-      if (state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
+      if (state.pickerOpen && state.pickerTab === 'emoji') {
+        renderPickerBody();
+        if (state.emojiFolders.length > 0) loadAllEmojiFolderItems();
+      }
     }
   }
 
-  async function openEmojiFolder(folder) {
-    state.activeEmojiFolder = folder;
-    state.activeEmojiItems = [];
-    state.activeEmojiItemsLoading = true;
-    renderPickerBody();
-    try {
-      state.activeEmojiItems = await svc.loadEmojiFolderItems(folder, false);
-    } catch (_) {
-      state.activeEmojiItems = [];
-    } finally {
-      state.activeEmojiItemsLoading = false;
-      if (state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
-    }
+  async function loadAllEmojiFolderItems() {
+    const missing = (state.emojiFolders || []).filter(
+      (f) => f?.folder_key && !emojiFolderItemsMap.has(f.folder_key) && !emojiFolderLoadingSet.has(f.folder_key)
+    );
+    if (!missing.length) return;
+    missing.forEach((f) => emojiFolderLoadingSet.add(f.folder_key));
+    if (state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
+    await Promise.allSettled(
+      missing.map(async (folder) => {
+        try {
+          const items = await svc.loadEmojiFolderItems(folder, false);
+          emojiFolderItemsMap.set(folder.folder_key, Array.isArray(items) ? items : []);
+        } catch (_) {
+          emojiFolderItemsMap.set(folder.folder_key, []);
+        } finally {
+          emojiFolderLoadingSet.delete(folder.folder_key);
+        }
+      })
+    );
+    if (state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
   }
 
   function insertTextAtCursor(token) {
@@ -2438,52 +2474,127 @@ export function createMessagesController(bridge) {
     if (!body) return;
 
     if (state.pickerTab === 'emoji') {
-      let topHtml = '';
-      if (state.activeEmojiFolder) {
-        // Inside a selected folder: show back arrow + all emojis in that folder (NO character names!)
-        topHtml = `
-          <div class="au-msg-char-bar">
-            <button type="button" class="au-msg-char-back" id="au-msg-char-back">← Back</button>
+      const prevStd = body.querySelector('.au-msg-std-row');
+      if (prevStd) emojiStdScrollLeft = prevStd.scrollLeft;
+      const prevChars = body.querySelector('.au-msg-char-strip');
+      if (prevChars) emojiCharsScrollLeft = prevChars.scrollLeft;
+      const prevSections = body.querySelector('.au-msg-pk-sections');
+      if (prevSections) emojiBodyScrollTop = prevSections.scrollTop;
+
+      const folders = Array.isArray(state.emojiFolders) ? state.emojiFolders : [];
+      const activeKey = state.activeEmojiFolder?.folder_key || (folders[0]?.folder_key ?? null);
+
+      const stdRowHtml = `
+        <div class="au-msg-pk-fixed-group">
+          <div class="au-msg-pk-label">Standard Emojis</div>
+          <div class="au-msg-std-row" role="list" aria-label="Standard emojis">
+            ${UNICODE_EMOJIS.map((e) => `<button type="button" class="au-msg-std-btn" data-pick-unicode="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}
           </div>
-          ${state.activeEmojiItemsLoading
-            ? `<div class="au-msg-empty-box" style="padding:18px;">Loading…</div>`
-            : state.activeEmojiItems.length
-              ? `<div class="au-msg-char-grid">${state.activeEmojiItems.map((em) => `<button type="button" class="au-msg-char-tile" data-pick-emoji="${esc(em.id)}" aria-label="Insert emoji"><img src="${esc(em.url)}" alt="" loading="lazy" /></button>`).join('')}</div>`
-              : `<div class="au-msg-empty-box" style="padding:18px;">No emojis in this collection.</div>`
-          }
-        `;
+        </div>
+      `;
+
+      const charStripHtml = folders.length > 0 ? `
+        <div class="au-msg-pk-fixed-group">
+          <div class="au-msg-pk-label">Character Sets</div>
+          <div class="au-msg-char-strip" role="tablist" aria-label="Character sets">
+            ${folders.map((f, idx) => {
+              const label = formatFolderLabel(f, idx);
+              const isSelected = activeKey === f.folder_key;
+              return `<button type="button" class="au-msg-char-chip ${isSelected ? 'active' : ''}" data-jump-folder="${esc(f.folder_key)}" data-section-idx="${idx}" title="${esc(label)}" aria-label="Jump to ${esc(label)}"><img src="${esc(f.url)}" alt="${esc(label)}" loading="lazy" /></button>`;
+            }).join('')}
+          </div>
+        </div>
+      ` : '';
+
+      let sectionsHtml = '';
+      if (state.emojiFoldersLoading && folders.length === 0) {
+        sectionsHtml = `<div class="au-msg-empty-box" style="padding:18px;">Loading custom emoji sets…</div>`;
+      } else if (folders.length === 0) {
+        sectionsHtml = `<div class="au-msg-empty-box" style="padding:16px;">No custom emoji sets found yet.</div>`;
       } else {
-        // Folder gallery: strictly 1 representative image per folder, NO names, NO labels, NO counts!
-        if (state.emojiFoldersLoading) {
-          topHtml = `<div class="au-msg-empty-box" style="padding:14px;">Loading collections…</div>`;
-        } else if (state.emojiFolders.length > 0) {
-          topHtml = `
-            <div class="au-msg-char-grid">
-              ${state.emojiFolders.map((f) => `<button type="button" class="au-msg-char-tile" data-open-folder="${esc(f.folder_key)}" aria-label="Open emoji collection"><img src="${esc(f.url)}" alt="" loading="lazy" /></button>`).join('')}
-            </div>
+        sectionsHtml = folders.map((f, idx) => {
+          const label = formatFolderLabel(f, idx);
+          const items = emojiFolderItemsMap.get(f.folder_key);
+          const loading = emojiFolderLoadingSet.has(f.folder_key) || !items;
+          const isSelected = activeKey === f.folder_key;
+          return `
+            <section class="au-msg-pk-section ${isSelected ? 'is-focused' : ''}" data-pk-section="${esc(f.folder_key)}" id="au-msg-pk-section-${idx}">
+              <div class="au-msg-pk-section-head">
+                <span class="au-msg-pk-label">${esc(label)}</span>
+              </div>
+              ${loading
+                ? `<div class="au-msg-pk-section-loading">Loading…</div>`
+                : items.length > 0
+                  ? `<div class="au-msg-custom-grid">${items.map((em) => `<button type="button" class="au-msg-custom-tile" data-pick-emoji="${esc(em.id)}" aria-label="Insert emoji"><img src="${esc(em.url)}" alt="" loading="lazy" /></button>`).join('')}</div>`
+                  : `<div class="au-msg-pk-section-loading">Empty set</div>`
+              }
+            </section>
           `;
-        }
+        }).join('');
       }
 
-      body.innerHTML = `${topHtml}<div class="au-msg-emoji-grid">${UNICODE_EMOJIS.map((e) => `<button type="button" data-pick-unicode="${esc(e)}">${esc(e)}</button>`).join('')}</div>`;
-      body.querySelector('#au-msg-char-back')?.addEventListener('click', () => {
-        state.activeEmojiFolder = null;
-        renderPickerBody();
-      });
-      body.querySelectorAll('[data-open-folder]').forEach((b) => {
+      body.classList.add('is-emoji-mode');
+      body.innerHTML = `
+        <div class="au-msg-emoji-layout">
+          ${stdRowHtml}
+          ${charStripHtml}
+          <div class="au-msg-pk-sections" id="au-msg-pk-sections">
+            ${sectionsHtml}
+          </div>
+        </div>
+      `;
+
+      const stdRow = body.querySelector('.au-msg-std-row');
+      if (stdRow) {
+        stdRow.scrollLeft = emojiStdScrollLeft;
+        stdRow.addEventListener('scroll', () => { emojiStdScrollLeft = stdRow.scrollLeft; }, { passive: true });
+      }
+      const charStrip = body.querySelector('.au-msg-char-strip');
+      if (charStrip) {
+        charStrip.scrollLeft = emojiCharsScrollLeft;
+        charStrip.addEventListener('scroll', () => { emojiCharsScrollLeft = charStrip.scrollLeft; }, { passive: true });
+      }
+      const sectionsBox = body.querySelector('#au-msg-pk-sections');
+      if (sectionsBox) {
+        sectionsBox.scrollTop = emojiBodyScrollTop;
+        sectionsBox.addEventListener('scroll', () => { emojiBodyScrollTop = sectionsBox.scrollTop; }, { passive: true });
+      }
+
+      body.querySelectorAll('[data-jump-folder]').forEach((b) => {
         b.addEventListener('click', () => {
-          const folder = state.emojiFolders.find((f) => f.folder_key === b.getAttribute('data-open-folder'));
-          if (folder) openEmojiFolder(folder);
+          const fk = b.getAttribute('data-jump-folder');
+          const folder = folders.find((x) => x.folder_key === fk);
+          if (!folder) return;
+          state.activeEmojiFolder = folder;
+          body.querySelectorAll('[data-jump-folder]').forEach((chip) => {
+            chip.classList.toggle('active', chip.getAttribute('data-jump-folder') === fk);
+          });
+          body.querySelectorAll('[data-pk-section]').forEach((sec) => {
+            sec.classList.toggle('is-focused', sec.getAttribute('data-pk-section') === fk);
+          });
+          const idx = b.getAttribute('data-section-idx');
+          const target = body.querySelector(`#au-msg-pk-section-${idx}`);
+          if (target && sectionsBox) {
+            const top = Math.max(0, target.offsetTop - sectionsBox.offsetTop);
+            sectionsBox.scrollTo({ top, behavior: 'smooth' });
+            emojiBodyScrollTop = top;
+          }
+          if (!emojiFolderItemsMap.has(fk)) loadAllEmojiFolderItems();
         });
       });
       body.querySelectorAll('[data-pick-emoji]').forEach((b) => {
-        b.addEventListener('click', () => insertTextAtCursor(`[emoji:${b.getAttribute('data-pick-emoji')}]`));
+        b.addEventListener('click', () => {
+          insertTextAtCursor(`[emoji:${b.getAttribute('data-pick-emoji')}]`);
+        });
       });
       body.querySelectorAll('[data-pick-unicode]').forEach((b) => {
-        b.addEventListener('click', () => insertTextAtCursor(b.getAttribute('data-pick-unicode')));
+        b.addEventListener('click', () => {
+          insertTextAtCursor(b.getAttribute('data-pick-unicode'));
+        });
       });
       return;
     }
+    body.classList.remove('is-emoji-mode');
 
     // GIF Tab
     if (state.gifKeyPrompt) {

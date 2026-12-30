@@ -113,9 +113,10 @@ export function resolveMessageReelView(msg) {
 
 const QUICK_REACTIONS = ['❤️', '😂', '🔥', '😮', '👏', '🎬'];
 const STANDARD_EMOJIS = [
-  '😀', '😂', '🥹', '😍', '🤩', '😎', '😭', '😤', '🤯', '🤔',
-  '🔥', '✨', '⭐', '💫', '❤️', '🖤', '💜', '💯', '👏', '🙌',
-  '👀', '🎬', '🎵', '🎧', '⚔️', '🌸', '🌙', '⚡', '🍿', '🫡'
+  '😀', '😂', '🥹', '😍', '🤩', '😎', '😭', '😪', '😤', '🤯', '🤔', '😏', '😌', '🥰', '😴',
+  '🔥', '✨', '⭐', '💫', '❤️', '🧡', '💛', '💜', '🖤', '💯', '👏', '🙌', '👍', '👎', '🫡',
+  '👀', '🎬', '🎵', '🎧', '⚔️', '🌸', '🌙', '⚡', '🍿', '🎉', '💀', '🙏', '🫶', '🎮',
+  '🏳️‍🌈', '🏳️', '🏴', '⬛', '⬜', '🔴', '🟡', '🟢', '🔵', '🟣', '💎', '👑', '✅', '❌'
 ];
 
 function makeNonce() {
@@ -194,6 +195,7 @@ export function createFeedChatController(bridge) {
     editingDraft: '',
     emojiPickerOpen: false,
     emojiMode: 'community', // 'community' | 'standard'
+    activeEmojiGroupKey: null,
     contextMenu: null, // { messageId, x, y }
     reportTargetId: null,
     reportReason: '',
@@ -219,6 +221,9 @@ export function createFeedChatController(bridge) {
   let wsHeartbeat = null;
   let wsReconnectTimer = null;
   let wsRefCounter = 1;
+  let emojiStdScrollLeft = 0;
+  let emojiCharScrollLeft = 0;
+  let emojiSectionsScrollTop = 0;
   let profileCache = new Map();
   let reelRefCache = new Map(); // reel_id UUID -> canonical feed_reels metadata
   let onOpenReel = null;
@@ -1502,61 +1507,113 @@ export function createFeedChatController(bridge) {
     `;
   }
 
+  function classifyCustomEmojis(allCustom) {
+    const groupsMap = new Map();
+    for (const em of allCustom || []) {
+      if (!em || !em.id) continue;
+      const rawPath = String(em.storage_path || '').trim();
+      const parts = rawPath.split('/').map((s) => s.trim()).filter(Boolean);
+      let folderRaw = '';
+      if (parts.length >= 2) {
+        const parent = parts[parts.length - 2];
+        if (parent && !['emoji', 'emojis', 'community_emojis', 'community-emojis'].includes(parent.toLowerCase())) {
+          folderRaw = parent;
+        }
+      }
+      const key = folderRaw ? folderRaw.toLowerCase() : '__general__';
+      let label = 'Custom Emojis';
+      if (folderRaw) {
+        try { label = decodeURIComponent(folderRaw); } catch (_) { label = folderRaw; }
+        label = label.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+        label = label ? label.replace(/\b\w/g, (c) => c.toUpperCase()).slice(0, 24) : 'Custom Set';
+      }
+      if (!groupsMap.has(key)) {
+        groupsMap.set(key, { key, label, items: [], repId: em.id });
+      }
+      groupsMap.get(key).items.push(em);
+    }
+    const list = Array.from(groupsMap.values());
+    list.sort((a, b) => {
+      if (a.key === '__general__') return 1;
+      if (b.key === '__general__') return -1;
+      return a.label.localeCompare(b.label);
+    });
+    return list;
+  }
+
   function renderEmojiTrayHtml() {
     if (!state.emojiPickerOpen) return '';
     const mgr = bridge.EmojiCacheManager;
     const allCustom = mgr && typeof mgr.getAllEmojis === 'function' ? mgr.getAllEmojis() : [];
     const topCustom = mgr && typeof mgr.getTopEmojis === 'function' ? mgr.getTopEmojis(8) : [];
+    const groups = classifyCustomEmojis(allCustom);
+    const activeKey = state.activeEmojiGroupKey && groups.some((g) => g.key === state.activeEmojiGroupKey)
+      ? state.activeEmojiGroupKey
+      : (groups[0]?.key || null);
 
     return `
       <div class="au-chat-emoji-tray" role="dialog" aria-label="Emoji picker">
         <div class="au-chat-emoji-tray-head">
-          <div class="au-chat-emoji-mode-tabs">
-            <button type="button" class="au-chat-emoji-mode-btn ${state.emojiMode === 'community' ? 'active' : ''}" data-emoji-mode="community">
-              Community (${allCustom.length})
-            </button>
-            <button type="button" class="au-chat-emoji-mode-btn ${state.emojiMode === 'standard' ? 'active' : ''}" data-emoji-mode="standard">
-              Standard
-            </button>
-          </div>
+          <span class="au-chat-emoji-title">Emojis</span>
           <span class="au-chat-emoji-hint">Tap to insert</span>
+          <button type="button" class="au-chat-emoji-close" data-chat-action="toggle-emoji" aria-label="Close emoji picker">&times;</button>
         </div>
-        ${
-          state.emojiMode === 'community'
-            ? (allCustom.length === 0
-                ? `<div class="au-chat-emoji-empty">Loading community emojis…</div>`
-                : `
-                  ${topCustom.length > 0 ? `
-                    <div class="emoji-top-bar au-chat-emoji-topbar">
-                      ${topCustom
-                        .map(
-                          (em) => `
-                            <button type="button" class="emoji-btn" data-insert-custom-emoji="${esc(em.id)}" title=":${esc(em.id)}:">
-                              ${bridge.renderCustomEmojiSlotHtml(em.id, { lazy: false, sizeClass: 'size-lg' })}
-                            </button>
-                          `
-                        )
-                        .join('')}
-                    </div>
-                  ` : ''}
-                  <div class="emoji-grid au-chat-custom-emoji-grid">
-                    ${allCustom
-                      .map(
-                        (em) => `
-                          <button type="button" class="emoji-btn" data-insert-custom-emoji="${esc(em.id)}" title=":${esc(em.id)}:">
-                            ${bridge.renderCustomEmojiSlotHtml(em.id, { lazy: true, sizeClass: 'size-lg' })}
-                          </button>
-                        `
-                      )
-                      .join('')}
-                  </div>
-                `)
+
+        <div class="au-chat-emoji-fixed-group">
+          <span class="au-chat-emoji-label">Standard Emojis</span>
+          <div class="au-chat-std-row" id="au-chat-std-row" role="list" aria-label="Standard emojis">
+            ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-std-btn" data-insert-emoji="${esc(em)}" aria-label="${esc(em)}">${esc(em)}</button>`).join('')}
+          </div>
+        </div>
+
+        ${groups.length > 0 ? `
+          <div class="au-chat-emoji-fixed-group">
+            <span class="au-chat-emoji-label">Character Sets</span>
+            <div class="au-chat-char-strip" id="au-chat-char-strip" role="tablist" aria-label="Character sets">
+              ${groups.map((g, idx) => `
+                <button type="button" class="au-chat-char-chip ${activeKey === g.key ? 'active' : ''}" data-emoji-group-jump="${esc(g.key)}" data-emoji-sec-idx="${idx}" title="${esc(g.label)}" aria-label="Jump to ${esc(g.label)}">
+                  ${bridge.renderCustomEmojiSlotHtml(g.repId, { lazy: false, sizeClass: 'size-chip' })}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="au-chat-emoji-sections" id="au-chat-emoji-sections">
+          ${allCustom.length === 0
+            ? `<div class="au-chat-emoji-empty">Loading custom emojis…</div>`
             : `
-              <div class="au-chat-standard-emoji-grid">
-                ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-emoji-btn" data-insert-emoji="${em}">${em}</button>`).join('')}
-              </div>
+              ${topCustom.length > 0 ? `
+                <section class="au-chat-emoji-section" data-emoji-section="__top__">
+                  <div class="au-chat-emoji-section-head">
+                    <span class="au-chat-emoji-label">Frequent</span>
+                  </div>
+                  <div class="au-chat-custom-emoji-grid">
+                    ${topCustom.map((em) => `
+                      <button type="button" class="au-chat-custom-tile" data-insert-custom-emoji="${esc(em.id)}" title=":${esc(em.id)}:">
+                        ${bridge.renderCustomEmojiSlotHtml(em.id, { lazy: false, sizeClass: 'size-pk' })}
+                      </button>
+                    `).join('')}
+                  </div>
+                </section>
+              ` : ''}
+              ${groups.map((g, idx) => `
+                <section class="au-chat-emoji-section ${activeKey === g.key ? 'is-focused' : ''}" data-emoji-section="${esc(g.key)}" id="au-chat-emoji-sec-${idx}">
+                  <div class="au-chat-emoji-section-head">
+                    <span class="au-chat-emoji-label">${esc(g.label)}</span>
+                  </div>
+                  <div class="au-chat-custom-emoji-grid">
+                    ${g.items.map((em) => `
+                      <button type="button" class="au-chat-custom-tile" data-insert-custom-emoji="${esc(em.id)}" title=":${esc(em.id)}:">
+                        ${bridge.renderCustomEmojiSlotHtml(em.id, { lazy: true, sizeClass: 'size-pk' })}
+                      </button>
+                    `).join('')}
+                  </div>
+                </section>
+              `).join('')}
             `
-        }
+          }
+        </div>
       </div>
     `;
   }
@@ -2040,25 +2097,32 @@ export function createFeedChatController(bridge) {
         ? bridge.renderComposerEmojiPreviewHtml(state.draft)
         : '';
 
+    const prevStdRow = containerEl.querySelector('#au-chat-std-row');
+    if (prevStdRow) emojiStdScrollLeft = prevStdRow.scrollLeft;
+    const prevCharStrip = containerEl.querySelector('#au-chat-char-strip');
+    if (prevCharStrip) emojiCharScrollLeft = prevCharStrip.scrollLeft;
+    const prevEmojiSecs = containerEl.querySelector('#au-chat-emoji-sections');
+    if (prevEmojiSecs) emojiSectionsScrollTop = prevEmojiSecs.scrollTop;
+
     suppressAutoLoad(450);
     const showMetaRow = Boolean(state.mentionState.active || state.taggedUsers.length > 0 || !mentionCheck.ok);
+    const statusCls = state.offline ? 'off' : state.wsStatus === 'connected' ? '' : 'syncing';
+    const statusLabel = state.offline ? 'Offline · reconnecting' : state.wsStatus === 'connected' ? 'Live · Community chat' : 'Reconnecting…';
     containerEl.innerHTML = `
       <div class="au-chat-shell">
         <div class="au-chat-header">
-          <div class="au-chat-header-left">
-            ${onBackToMessages ? `<button type="button" class="au-chat-back-pill" data-chat-action="back-to-messages" title="Back to Messages &amp; DMs" aria-label="Back to Messages &amp; DMs"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg><span>Messages</span></button>` : ''}
-            <div class="au-chat-room-meta">
-              <div class="au-chat-room-title-row">
-                <h3 class="au-chat-room-title">General</h3>
-                <span class="au-chat-conn-pill ${connClass}"><i class="au-chat-conn-dot" aria-hidden="true"></i>${connText}</span>
-              </div>
-              <span class="au-chat-room-sub">Community live chat</span>
-            </div>
+          ${onBackToMessages ? `<button type="button" class="au-chat-dm-icon-btn" data-chat-action="back-to-messages" title="Back to Messages" aria-label="Back to Messages"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>` : ''}
+          <div class="au-chat-room-avatar" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </div>
-          <div class="au-chat-header-right">
+          <div class="au-chat-who">
+            <div class="au-chat-room-title">General</div>
+            <div class="au-chat-room-status ${statusCls}">${statusLabel}</div>
+          </div>
+          <div class="au-chat-head-btns">
             ${
               uid
-                ? `<button type="button" class="au-chat-icon-btn" data-chat-action="open-blocked" title="Blocked users" aria-label="Manage blocked users">
+                ? `<button type="button" class="au-chat-dm-icon-btn" data-chat-action="open-blocked" title="Blocked users" aria-label="Manage blocked users">
                      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>
                    </button>`
                 : ''
@@ -2092,12 +2156,14 @@ export function createFeedChatController(bridge) {
                   <span id="au-feed-mention-counter" class="tag-count-pill ${mentionCheck.ok ? '' : 'over-limit'}">${mentionCheck.totalMentions}/${maxTags} tagged</span>
                 </div>
                 <div class="au-chat-composer-row">
-                  <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Custom & standard emojis">
-                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M8.5 14.5s1.4 2 3.5 2 3.5-2 3.5-2"/><line x1="9" y1="9.5" x2="9.01" y2="9.5" stroke-width="2.5"/><line x1="15" y1="9.5" x2="15.01" y2="9.5" stroke-width="2.5"/></svg>
-                  </button>
-                  <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to ${esc(state.replyTo.senderName)}…` : 'Message General…'}">${esc(state.draft)}</textarea>
+                  <div class="au-chat-input-pill">
+                    <textarea id="au-feed-chat-input" class="au-chat-input" rows="1" maxlength="2000" placeholder="${state.replyTo ? `Reply to ${esc(state.replyTo.senderName)}…` : 'Message General…'}">${esc(state.draft)}</textarea>
+                    <button type="button" class="au-chat-composer-icon ${state.emojiPickerOpen ? 'active' : ''}" data-chat-action="toggle-emoji" aria-label="Toggle emoji picker" title="Emojis">
+                      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+                    </button>
+                  </div>
                   <button type="button" class="au-chat-send-btn" id="au-feed-chat-send" aria-label="Send message" title="Send (Enter)">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                   </button>
                 </div>
               </div>
@@ -2503,12 +2569,39 @@ export function createFeedChatController(bridge) {
 
     bindTagChipRemoveButtons();
 
-    containerEl.querySelectorAll('[data-emoji-mode]').forEach((btn) => {
+    const stdRowEl = containerEl.querySelector('#au-chat-std-row');
+    if (stdRowEl) {
+      stdRowEl.scrollLeft = emojiStdScrollLeft;
+      stdRowEl.addEventListener('scroll', () => { emojiStdScrollLeft = stdRowEl.scrollLeft; }, { passive: true });
+    }
+    const charStripEl = containerEl.querySelector('#au-chat-char-strip');
+    if (charStripEl) {
+      charStripEl.scrollLeft = emojiCharScrollLeft;
+      charStripEl.addEventListener('scroll', () => { emojiCharScrollLeft = charStripEl.scrollLeft; }, { passive: true });
+    }
+    const emojiSecsEl = containerEl.querySelector('#au-chat-emoji-sections');
+    if (emojiSecsEl) {
+      emojiSecsEl.scrollTop = emojiSectionsScrollTop;
+      emojiSecsEl.addEventListener('scroll', () => { emojiSectionsScrollTop = emojiSecsEl.scrollTop; }, { passive: true });
+    }
+
+    containerEl.querySelectorAll('[data-emoji-group-jump]').forEach((btn) => {
       btn.onclick = () => {
-        const mode = btn.getAttribute('data-emoji-mode') === 'standard' ? 'standard' : 'community';
-        if (state.emojiMode === mode) return;
-        state.emojiMode = mode;
-        render();
+        const key = btn.getAttribute('data-emoji-group-jump');
+        const idx = btn.getAttribute('data-emoji-sec-idx');
+        state.activeEmojiGroupKey = key;
+        containerEl.querySelectorAll('[data-emoji-group-jump]').forEach((c) => {
+          c.classList.toggle('active', c.getAttribute('data-emoji-group-jump') === key);
+        });
+        containerEl.querySelectorAll('[data-emoji-section]').forEach((sec) => {
+          sec.classList.toggle('is-focused', sec.getAttribute('data-emoji-section') === key);
+        });
+        const target = containerEl.querySelector(`#au-chat-emoji-sec-${idx}`);
+        if (target && emojiSecsEl) {
+          const top = Math.max(0, target.offsetTop - emojiSecsEl.offsetTop);
+          emojiSecsEl.scrollTo({ top, behavior: 'smooth' });
+          emojiSectionsScrollTop = top;
+        }
       };
     });
 
