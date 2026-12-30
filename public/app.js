@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.59';
-import { createPfpManager, isSafeHttpsUrl } from './pfp-manager.js?v=2.99.52';
+import { createUnifiedFeed } from './feed.js?v=2.99.63';
+import { createPfpManager, isSafeHttpsUrl } from './pfp-manager.js?v=2.99.61';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -22,6 +22,7 @@ import {
   isCommunityBotModalOpen
 } from './community-bot.js?v=2.98.5';
 import {
+  askYukiInChat,
   bindYukiCommunityFab,
   bindYukiSettingsEvents,
   closeYukiModal,
@@ -35,7 +36,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.46';
+} from './yuki-assistant.js?v=2.99.63';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -5489,6 +5490,9 @@ function isFeedChatNotificationRow(row) {
   const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
   const screen = String(row.target_screen || row.targetScreen || meta.screen || meta.target_screen || '').trim().toLowerCase();
   const subtab = String(row.target_subtab || row.subtab || meta.subtab || '').trim().toLowerCase();
+  const kind = String(row.kind || meta.kind || '').trim().toLowerCase();
+  const hasConv = Boolean(row.conversation_id || meta.conversation_id || meta.conversationId);
+  if (hasConv || subtab === 'dm' || kind === 'dm_message' || kind === 'dm_request') return false;
   return screen === 'feed' || subtab === 'chat';
 }
 
@@ -14123,7 +14127,8 @@ function extractFirstStickerCode(text) {
 }
 
 function formatPlainPreviewWithEmojis(text) {
-  return String(text || '').replace(EMOJI_TOKEN_REGEX, (_, id) => `:${id}:`);
+  const cleaned = String(text || '').replace(/^\[yuki_reply:[^\]]*\]\s*/i, 'Yuki: ');
+  return cleaned.replace(EMOJI_TOKEN_REGEX, (_, id) => `:${id}:`);
 }
 
 function renderQuotedPreviewContentHtml(previewText, stickerCode = null) {
@@ -15923,9 +15928,9 @@ async function fetchAuthoritativeUnreadSnapshot() {
   }
   const fetchModernUnread = async () => {
     const queries = [
-      `/rest/v1/notifications?select=id,legacy_notification_id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
-      `/rest/v1/notifications?select=id,dedupe_key,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
-      `/rest/v1/notifications?select=id,title,message,type,metadata&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`
+      `/rest/v1/notifications?select=id,legacy_notification_id,dedupe_key,title,message,type,metadata,created_at&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
+      `/rest/v1/notifications?select=id,dedupe_key,title,message,type,metadata,created_at&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`,
+      `/rest/v1/notifications?select=id,title,message,type,metadata,created_at&user_id=eq.${encodeURIComponent(uid)}&is_read=eq.false&order=created_at.desc&limit=150`
     ];
     for (const q of queries) {
       try {
@@ -15986,9 +15991,12 @@ async function fetchAuthoritativeUnreadSnapshot() {
       if (!id) return;
       const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
       const targetScreen = String(meta.screen || meta.target_screen || '').trim().toLowerCase();
-      const subtab = String(meta.subtab || '').trim().toLowerCase();
+      const conversationId = meta.conversation_id || meta.conversationId || null;
+      const kind = String(meta.kind || '').trim().toLowerCase();
+      const subtab = String(meta.subtab || (conversationId || kind === 'dm_message' || kind === 'dm_request' ? 'dm' : '')).trim().toLowerCase();
+      const isDmRow = Boolean(conversationId) || subtab === 'dm' || kind === 'dm_message' || kind === 'dm_request';
       unreadIds.add(id);
-      if (targetScreen === 'feed' || subtab === 'chat') {
+      if (!isDmRow && (targetScreen === 'feed' || subtab === 'chat')) {
         unreadFeedTagIds.add(id);
       }
       rowsById.set(id, {
@@ -15997,8 +16005,11 @@ async function fetchAuthoritativeUnreadSnapshot() {
         title: row?.title || 'Anime Universe • Notification',
         body: row?.message || '',
         animeId: meta.anime_id ? Number(meta.anime_id) : null,
-        targetScreen: targetScreen || (subtab === 'chat' ? 'feed' : ''),
+        targetScreen: targetScreen || (subtab === 'chat' || isDmRow ? 'feed' : ''),
         subtab,
+        conversationId,
+        kind,
+        createdAt: row?.created_at || '',
         messageId: meta.message_id || null,
         commentId: meta.comment_id || meta.message_id || null,
         threadId: meta.thread_id || meta.parent_id || null,
@@ -16050,12 +16061,30 @@ async function refreshUnreadNotificationCount() {
     state.notifications.unreadCount = NotificationSyncState.unreadCount;
     syncFeedTagUnreadFromSnapshot(snap);
     if (typeof NativeNotificationBridge !== 'undefined') {
-      const newlyDetectedIds = [];
+      if (!NativeNotificationBridge.knownUnreadSignatures) {
+        NativeNotificationBridge.knownUnreadSignatures = new Map();
+      }
+      const newlyDetectedEntries = [];
       snap.unreadIds.forEach((nid) => {
-        if (!isInitialSync && prevKnownIds && !prevKnownIds.has(nid)) {
-          newlyDetectedIds.push(nid);
+        const rowMeta = snap.rowsById ? snap.rowsById.get(nid) : null;
+        const sig = `${rowMeta?.messageId || rowMeta?.createdAt || ''}||${rowMeta?.body || ''}`;
+        const prevSig = NativeNotificationBridge.knownUnreadSignatures.get(nid);
+        const isNewRow = Boolean(prevKnownIds && !prevKnownIds.has(nid));
+        const isUpdatedCoalesced = Boolean(
+          rowMeta &&
+          !rowMeta.isLegacy &&
+          (rowMeta.conversationId || rowMeta.kind === 'dm_message' || rowMeta.subtab === 'dm') &&
+          prevSig &&
+          prevSig !== sig
+        );
+        if (!isInitialSync && (isNewRow || isUpdatedCoalesced)) {
+          const alertKey = isUpdatedCoalesced
+            ? `${nid}:${rowMeta?.messageId || rowMeta?.createdAt || Date.now()}`
+            : nid;
+          newlyDetectedEntries.push({ nid, alertKey, rowMeta });
         }
         NativeNotificationBridge.knownUnreadIds.add(nid);
+        NativeNotificationBridge.knownUnreadSignatures.set(nid, sig);
       });
       NativeNotificationBridge.hasPrimedUnread = true;
       if (isInitialSync && Array.isArray(snap.skippedBridgedModernIds) && snap.skippedBridgedModernIds.length > 0) {
@@ -16064,14 +16093,16 @@ async function refreshUnreadNotificationCount() {
       if (isInitialSync && snap.unreadIds.size > 0) {
         NativeNotificationBridge.markSeenInNative(Array.from(snap.unreadIds));
       }
-      if (newlyDetectedIds.length > 0) {
+      if (newlyDetectedEntries.length > 0) {
         // Alert only modern `notifications` rows (legacy `user_notifications` rows are mirrored
         // into `notifications` with sender name and message, preventing duplicate "Community Alert" popups).
-        const batch = newlyDetectedIds.slice(0, 5).reverse();
-        for (const nid of batch) {
-          const rowMeta = snap.rowsById ? snap.rowsById.get(nid) : null;
-          if (rowMeta?.isLegacy) continue;
-          NativeNotificationBridge.alertNewlyDetectedUnread(nid, summary, rowMeta);
+        const batch = newlyDetectedEntries.slice(0, 5).reverse();
+        for (const entry of batch) {
+          if (entry.rowMeta?.isLegacy) continue;
+          NativeNotificationBridge.alertNewlyDetectedUnread(entry.alertKey, summary, {
+            ...(entry.rowMeta || {}),
+            rawId: entry.nid
+          });
         }
       }
     }
@@ -16171,6 +16202,9 @@ async function markAnimeDiscussionSeen(animeId) {
 function normalizeModernNotificationRow(row) {
   const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
   const legId = extractLegacyNotificationId(row);
+  const convId = meta.conversation_id || meta.conversationId || null;
+  const kind = String(meta.kind || '').trim().toLowerCase();
+  const subtab = String(meta.subtab || (convId || kind === 'dm_message' || kind === 'dm_request' ? 'dm' : '')).trim().toLowerCase();
   return {
     id: String(row.id),
     modern_id: String(row.id),
@@ -16191,8 +16225,10 @@ function normalizeModernNotificationRow(row) {
     anime_cover_image: meta.anime_cover_image || '',
     comment_id: meta.comment_id || meta.message_id || null,
     message_id: meta.message_id || null,
-    target_screen: String(meta.screen || meta.target_screen || '').trim().toLowerCase(),
-    target_subtab: String(meta.subtab || '').trim().toLowerCase(),
+    target_screen: String(meta.screen || meta.target_screen || (convId || subtab === 'dm' ? 'feed' : '')).trim().toLowerCase(),
+    target_subtab: subtab,
+    conversation_id: convId,
+    kind,
     thread_id: meta.thread_id || meta.parent_id || null,
     reply_id: meta.reply_id || null,
     metadata: meta
@@ -18407,7 +18443,7 @@ function renderProfileScreen() {
             </div>
             <div class="avatar-frames-trigger-right">
               <span class="avatar-frames-status-pill ${framesUnlocked ? 'unlocked' : 'locked'}">
-                ${framesUnlocked ? '★ UNLOCKED' : `🔒 ${userXp} / ${CUSTOMIZATION_UNLOCK_XP} XP`}
+                ${framesUnlocked ? '★ UNLOCKED' : `${userXp} / ${CUSTOMIZATION_UNLOCK_XP} XP`}
               </span>
               <span style="color:var(--accent-primary);font-size:20px;line-height:1;">›</span>
             </div>
@@ -18798,7 +18834,7 @@ function renderSettingsScreen() {
                             </div>
                           </div>
                           <span class="avatar-frames-status-pill ${sUnlocked ? 'unlocked' : 'locked'}">
-                            ${sUnlocked ? '★ UNLOCKED' : `🔒 ${sXp}/${CUSTOMIZATION_UNLOCK_XP} XP`}
+                            ${sUnlocked ? '★ UNLOCKED' : `${sXp}/${CUSTOMIZATION_UNLOCK_XP} XP`}
                           </span>
                         </div>
 
@@ -19158,6 +19194,15 @@ function renderAnimeDetailScreen() {
               <span class="rating-badge" style="color:var(--accent-primary);">${escapeHtml(formatTag)}</span>
               <span class="rating-badge" style="color:var(--text-secondary);">${escapeHtml(statusTag)}${a.seasonYear ? ` • ${a.seasonYear}` : ''}</span>
               ${stars > 0 ? `<span class="rating-badge">★ ${stars.toFixed(1)}</span>` : a.averageScore ? `<span class="rating-badge">★ ${(a.averageScore / 20).toFixed(1)}</span>` : ''}
+              ${(() => {
+                const heroTrailer = normalizeAniListTrailer(a.trailer) || getCachedDetailTrailer(a.animeId);
+                const tPlaying = state.detailTrailer && Number(state.detailTrailer.animeId) === Number(a.animeId) && Boolean(state.detailTrailer.playing);
+                if (!heroTrailer || !isValidYouTubeVideoId(heroTrailer.id)) return '';
+                if (tPlaying) {
+                  return `<button type="button" class="detail-hero-trailer-btn is-playing" id="btn-detail-close-trailer-hero" aria-label="Hide trailer"><span class="detail-hero-trailer-icon" aria-hidden="true">✕</span><span>Trailer</span></button>`;
+                }
+                return `<button type="button" class="detail-hero-trailer-btn" id="btn-detail-play-trailer" data-fallback-thumb="${escapeHtml(heroTrailer.fallbackThumbnail || '')}" aria-label="Play Official Trailer for ${escapeHtml(title)}"><svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7z"/></svg><span>Trailer</span></button>`;
+              })()}
               ${sentiment ? `<span class="sentiment-pill solid ${sentiment.key}">${sentiment.fullLabel}</span>` : ''}
             </div>
           </div>
@@ -19406,29 +19451,25 @@ function renderDetailTrailerSection(anime) {
       ? state.detailTrailer
       : { animeId: Number(anime.animeId), playing: false, unavailable: false, thumbStage: 0 };
 
+  if (!tState.playing) return '';
+
   const isUnavailable = Boolean(tState.unavailable || detailTrailerEmbedErrorIds.has(trailer.id));
-  const isPlaying = Boolean(tState.playing) && !isUnavailable;
   const watchUrl = `https://www.youtube.com/watch?v=${trailer.id}`;
   const originParam =
     typeof window !== 'undefined' && /^https?:\/\//i.test(window.location?.origin || '')
       ? `&origin=${encodeURIComponent(window.location.origin)}`
       : '';
   const embedUrl = `https://www.youtube.com/embed/${trailer.id}?autoplay=1&playsinline=1&rel=0&modestbranding=1&fs=1&enablejsapi=1${originParam}`;
-
-  const stage = Number(tState.thumbStage || 0);
-  const thumbSrc =
-    stage === 0
-      ? trailer.thumbnail || trailer.fallbackThumbnail
-      : stage === 1 && trailer.fallbackThumbnail !== trailer.thumbnail
-      ? trailer.fallbackThumbnail
-      : '';
-
   const title = resolveTitle(anime);
 
   return `
-    <section class="app-card detail-trailer-card" aria-label="Official Trailer">
+    <section class="app-card detail-trailer-card is-compact-open" aria-label="Official Trailer">
       <div class="detail-trailer-head">
         <h2 class="detail-trailer-heading">Official Trailer</h2>
+        <div class="detail-trailer-head-actions">
+          <a class="detail-trailer-yt-link" href="${escapeHtml(watchUrl)}" target="_blank" rel="noopener noreferrer">YouTube ↗</a>
+          <button type="button" class="detail-trailer-close-btn" id="btn-detail-close-trailer" aria-label="Close trailer">✕</button>
+        </div>
       </div>
       ${
         isUnavailable
@@ -19445,8 +19486,7 @@ function renderDetailTrailerSection(anime) {
               </a>
             </div>
           `
-          : isPlaying
-          ? `
+          : `
             <div class="detail-trailer-player-wrap" id="detail-trailer-player-wrap">
               <iframe
                 id="detail-trailer-iframe"
@@ -19460,26 +19500,6 @@ function renderDetailTrailerSection(anime) {
                 allowfullscreen
               ></iframe>
             </div>
-          `
-          : `
-            <button
-              type="button"
-              class="detail-trailer-poster-btn"
-              id="btn-detail-play-trailer"
-              data-fallback-thumb="${escapeHtml(trailer.fallbackThumbnail)}"
-              aria-label="Play Official Trailer for ${escapeHtml(title)}"
-            >
-              ${
-                thumbSrc
-                  ? `<img class="detail-trailer-thumb" id="img-detail-trailer-thumb" src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(title)} Official Trailer thumbnail" loading="lazy" />`
-                  : `<div class="detail-trailer-thumb-fallback" aria-hidden="true"></div>`
-              }
-              <span class="detail-trailer-overlay">
-                <span class="detail-trailer-play-btn" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
-                </span>
-              </span>
-            </button>
           `
       }
     </section>
@@ -20864,7 +20884,7 @@ function renderContextMenuOverlay() {
   const title = resolveTitle(item);
   const onHome = isAnimeOnHome(item);
   const menuW = 248;
-  const menuH = 264;
+  const menuH = 308;
   const safeX = Math.max(12, Math.min(Number(x || 20), (window.innerWidth || 1024) - menuW - 12));
   const safeY = Math.max(12, Math.min(Number(y || 20), (window.innerHeight || 768) - menuH - 12));
 
@@ -20884,6 +20904,9 @@ function renderContextMenuOverlay() {
                  <span>＋</span><span>Add to Home</span>
                </button>`
         }
+        <button type="button" class="anime-context-item accent" data-ctx-action="share_chat" data-ctx-anime-id="${animeId}">
+          <span>↗</span><span>Send to Chat / DM</span>
+        </button>
         <button type="button" class="anime-context-item" data-ctx-action="view_details" data-ctx-anime-id="${animeId}">
           <span>ⓘ</span><span>View Anime Details</span>
         </button>
@@ -21274,7 +21297,7 @@ function renderModals() {
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h3 class="serif-heading" style="font-size:24px;margin:0;">Custom Profile</h3>
               <span class="avatar-frames-status-pill ${isUnlocked ? 'unlocked' : 'locked'}">
-                ${isUnlocked ? `★ UNLOCKED` : `🔒 ${userXp} / ${CUSTOMIZATION_UNLOCK_XP} XP`}
+                ${isUnlocked ? `★ UNLOCKED` : `${userXp} / ${CUSTOMIZATION_UNLOCK_XP} XP`}
               </span>
             </div>
             <button type="button" class="hub-close" id="btn-close-modal" aria-label="Close">✕</button>
@@ -21356,7 +21379,7 @@ function renderModals() {
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h3 class="serif-heading" style="font-size:24px;margin:0;">Avatar Frames</h3>
               <span class="avatar-frames-status-pill ${framesUnlocked ? 'unlocked' : 'locked'}">
-                ${framesUnlocked ? `★ ${userXp} XP • UNLOCKED` : `🔒 ${userXp} / ${AVATAR_FRAME_UNLOCK_XP} XP`}
+                ${framesUnlocked ? `★ ${userXp} XP • UNLOCKED` : `${userXp} / ${AVATAR_FRAME_UNLOCK_XP} XP`}
               </span>
             </div>
             <button type="button" class="hub-close" id="btn-close-modal" aria-label="Close">✕</button>
@@ -21405,7 +21428,6 @@ function renderModals() {
                     </div>
                     <img class="avatar-frame-overlay" src="${fr.img}" alt="${escapeHtml(fr.name)}" onerror="${AVATAR_IMG_ONERROR}" style="width:82px;height:82px;" />
                     ${isEquipped ? `<div class="avatar-frame-check-badge">✓</div>` : ''}
-                    ${!framesUnlocked ? `<div class="avatar-frame-lock-badge" aria-label="Locked">🔒</div>` : ''}
                   </div>
                   <span class="avatar-frame-tile-name">${escapeHtml(fr.name)}</span>
                 </button>
@@ -21443,7 +21465,7 @@ function renderModals() {
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <h3 class="serif-heading" style="font-size:24px;margin:0;">Comment Decorations</h3>
               <span class="avatar-frames-status-pill ${isUnlocked ? 'unlocked' : 'locked'}">
-                ${isUnlocked ? `★ UNLOCKED` : `🔒 ${userXp} / ${CUSTOMIZATION_UNLOCK_XP} XP`}
+                ${isUnlocked ? `★ UNLOCKED` : `${userXp} / ${CUSTOMIZATION_UNLOCK_XP} XP`}
               </span>
             </div>
             <button type="button" class="hub-close" id="btn-close-modal" aria-label="Close">✕</button>
@@ -21525,7 +21547,7 @@ function renderModals() {
                       ? 'Use None'
                       : isUnlocked
                       ? 'Equip'
-                      : `🔒 ${CUSTOMIZATION_UNLOCK_XP} XP`
+                      : `${CUSTOMIZATION_UNLOCK_XP} XP`
                   }
                 </button>
               </div>
@@ -21562,7 +21584,6 @@ function renderModals() {
                 >
                   <div class="comment-dec-card-art">
                     <img src="${dec.img}" alt="${escapeHtml(dec.name)}" loading="lazy" decoding="async" />
-                    ${!isUnlocked ? `<span class="comment-dec-lock-corner" aria-label="Locked">🔒</span>` : ''}
                   </div>
                   <div class="comment-dec-card-meta">
                     <div style="min-width:0;">
@@ -21958,9 +21979,11 @@ function renderModals() {
     const cm = state.discussion.contextMenu;
     const isTemplateOnly = cm.type === 'comm_template';
     const canShareTemplate = cm.type === 'comm_template' || cm.type === 'comm_note';
+    const canShareToChat = Number(cm.animeId) > 0;
     const itemCount =
       (isTemplateOnly ? 0 : 1) +
       (canShareTemplate ? 1 : 0) +
+      (canShareToChat ? 1 : 0) +
       (cm.isOwner && !isTemplateOnly ? 2 : 0);
     const menuH = Math.max(52, itemCount * 46 + 12);
     const dockEl = document.querySelector('#anime-discussion-section .chat-composer-dock');
@@ -21975,6 +21998,15 @@ function renderModals() {
             ? `
               <button type="button" class="discussion-ctx-item" id="ctx-btn-reply">
                 <span>↩ Reply to ${escapeHtml(cm.username)}</span>
+              </button>
+            `
+            : ''
+        }
+        ${
+          canShareToChat
+            ? `
+              <button type="button" class="discussion-ctx-item" id="ctx-btn-share-to-chat">
+                <span>↗ Send to Chat / DM</span>
               </button>
             `
             : ''
@@ -22121,6 +22153,8 @@ function getUnifiedFeedInstance() {
       renderCommentDecorationBubbleHtml,
       renderCompactReplyQuoteHtml,
       resolveAuthorEffectiveDecorationId,
+      askYukiInChat,
+      notifyOsAlert: (payload) => NativeNotificationBridge.dispatchAlert(payload),
       hasFeedTagUnread: () => Math.max(0, Number(state.notifications.unreadFeedTagCount || 0)) > 0,
       onSubTabChange: () => {
         if (appRouterBridge) syncRouteFromAppRender(appRouterBridge);
@@ -22145,6 +22179,21 @@ function getUnifiedFeedInstance() {
         clearFeedTagUnreadState();
         updateCommunityRedDotsInPlace();
         refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
+      },
+      onOpenAnimeDetail: (aid) => {
+        const numericId = Number(aid);
+        if (Number.isFinite(numericId) && numericId > 0) {
+          openAnimeDetail(numericId);
+        }
+      },
+      onJumpToFeedChat: (mode) => {
+        const feed = getUnifiedFeedInstance();
+        state.tab = 'feed';
+        renderApp();
+        setTimeout(() => {
+          if (mode === 'general') feed.openChat({ focusComposer: true });
+          else feed.openMessages();
+        }, 80);
       }
     });
   }
@@ -22312,7 +22361,11 @@ function renderApp() {
           const b = state.inAppNotifBanner;
           state.inAppNotifBanner = null;
           bannerNode.remove();
-          if (b?.animeId) {
+          if (b?.conversationId || b?.kind === 'dm_message' || b?.kind === 'dm_request' || b?.subtab === 'dm') {
+            const rawNid = String(b.rawId || b.id || '').split(':')[0];
+            if (/^[0-9a-f-]{36}$/i.test(rawNid)) markNotificationRead(rawNid).catch(() => {});
+            openDirectMessageNotification(b.conversationId || null);
+          } else if (b?.animeId) {
             openCommunityHubForAnime(b.animeId, {
               tab: 'discussion',
               fallbackTitle: b.animeTitle || '',
@@ -22325,7 +22378,8 @@ function renderApp() {
               } : null
             });
           } else if (b?.targetScreen === 'feed') {
-            if (b.id) markNotificationRead(b.id).catch(() => {});
+            const rawNid = String(b.rawId || b.id || '').split(':')[0];
+            if (/^[0-9a-f-]{36}$/i.test(rawNid)) markNotificationRead(rawNid).catch(() => {});
             openFeedChatNotification(b.messageId || b.commentId || null);
           } else {
             state.tab = 'community';
@@ -23476,6 +23530,13 @@ function bindAppEvents() {
       } else if (action === 'add_home') {
         if (item) await addToHome(item);
         else renderApp();
+      } else if (action === 'share_chat') {
+        renderApp();
+        if (item) {
+          getUnifiedFeedInstance().openShareAnime(item);
+        } else {
+          showToast('Anime details unavailable to share.', true);
+        }
       } else if (action === 'view_details') {
         openAnimeDetail(aid);
       } else if (action === 'view_library') {
@@ -24783,7 +24844,11 @@ function bindAppEvents() {
     inAppBanner.onclick = () => {
       const b = state.inAppNotifBanner;
       state.inAppNotifBanner = null;
-      if (b?.animeId) {
+      if (b?.conversationId || b?.kind === 'dm_message' || b?.kind === 'dm_request' || b?.subtab === 'dm') {
+        const rawNid = String(b.rawId || b.id || '').split(':')[0];
+        if (/^[0-9a-f-]{36}$/i.test(rawNid)) markNotificationRead(rawNid).catch(() => {});
+        openDirectMessageNotification(b.conversationId || null);
+      } else if (b?.animeId) {
         openCommunityHubForAnime(b.animeId, {
           tab: 'discussion',
           fallbackTitle: b.animeTitle || '',
@@ -24796,7 +24861,8 @@ function bindAppEvents() {
           } : null
         });
       } else if (b?.targetScreen === 'feed') {
-        if (b.id) markNotificationRead(b.id).catch(() => {});
+        const rawNid = String(b.rawId || b.id || '').split(':')[0];
+        if (/^[0-9a-f-]{36}$/i.test(rawNid)) markNotificationRead(rawNid).catch(() => {});
         openFeedChatNotification(b.messageId || b.commentId || null);
       } else {
         state.tab = 'community';
@@ -26016,6 +26082,19 @@ function bindAppEvents() {
       renderApp();
     };
   }
+  const closeDetailTrailer = () => {
+    if (!state.detailAnime) return;
+    state.detailTrailer = {
+      ...(state.detailTrailer || {}),
+      animeId: Number(state.detailAnime.animeId),
+      playing: false
+    };
+    renderApp();
+  };
+  const btnDetailCloseTrailer = document.getElementById('btn-detail-close-trailer');
+  if (btnDetailCloseTrailer) btnDetailCloseTrailer.onclick = closeDetailTrailer;
+  const btnDetailCloseTrailerHero = document.getElementById('btn-detail-close-trailer-hero');
+  if (btnDetailCloseTrailerHero) btnDetailCloseTrailerHero.onclick = closeDetailTrailer;
   const imgDetailTrailerThumb = document.getElementById('img-detail-trailer-thumb');
   if (imgDetailTrailerThumb && state.detailAnime) {
     const handleThumbFailure = () => {
@@ -26616,6 +26695,35 @@ function bindAppEvents() {
         startReplyToCommunityMember(cm.userId, cm.username, cm.avatarKey);
       } else {
         openReplyForTarget(cm.commentId, cm.userId, cm.username);
+      }
+    };
+  }
+  const ctxBtnShareToChat = document.getElementById('ctx-btn-share-to-chat');
+  if (ctxBtnShareToChat && state.discussion.contextMenu) {
+    ctxBtnShareToChat.onclick = () => {
+      const cm = state.discussion.contextMenu;
+      state.discussion.contextMenu = null;
+      renderApp();
+      const aid = Number(cm.animeId);
+      if (Number.isFinite(aid) && aid > 0) {
+        const local = findAnimeByIdAnywhere(aid);
+        const grp = resolveCommunityTemplateGroupForAnime(aid, {
+          preferredUserId: cm.type === 'comm_note' ? cm.userId : ''
+        });
+        const lead = grp?.lead_review || null;
+        const animeObj = {
+          animeId: aid,
+          title: local ? resolveTitle(local) : (grp?.anime_title || lead?.anime_title || `Anime #${aid}`),
+          coverImage: local?.coverImage || grp?.anime_cover_image || lead?.anime_cover_image || '',
+          format: local?.format || lead?.format || 'TV',
+          totalEpisodes: local?.totalEpisodes || local?.episodes || null,
+          score: local?.rating10
+            ? (Number(local.rating10) / 2).toFixed(1)
+            : (local?.averageScore ? (Number(local.averageScore) / 20).toFixed(1) : (grp?.avg_rating_10 ? (Number(grp.avg_rating_10) / 2).toFixed(1) : ''))
+        };
+        getUnifiedFeedInstance().openShareAnime(animeObj);
+      } else {
+        showToast('Anime details unavailable to share.', true);
       }
     };
   }
@@ -28489,7 +28597,7 @@ const NativeNotificationBridge = {
     const conversationId = clickData.conversation_id || clickData.conversationId || clickData.metadata?.conversation_id || null;
     const notifKind = String(clickData.kind || clickData.metadata?.kind || '').trim().toLowerCase();
 
-    if (conversationId || notifKind === 'dm_message' || notifKind === 'dm_request') {
+    if (conversationId || subtab === 'dm' || notifKind === 'dm_message' || notifKind === 'dm_request') {
       openDirectMessageNotification(conversationId);
     } else if (aid > 0) {
       await openCommunityHubForAnime(aid, {
@@ -28837,15 +28945,27 @@ const NativeNotificationBridge = {
     if (!payload || typeof payload !== 'object') return false;
     const targetScreen = String(payload.targetScreen || payload.screen || '').trim().toLowerCase();
     const subtab = String(payload.subtab || '').trim().toLowerCase();
-    const isFeedAlert = targetScreen === 'feed' || subtab === 'chat';
+    const targetConvId = payload.conversationId || payload.conversation_id || null;
+    const notifKind = String(payload.kind || '').trim().toLowerCase();
+    const isDmAlert = Boolean(targetConvId) || subtab === 'dm' || notifKind === 'dm_message' || notifKind === 'dm_request';
+    const isFeedAlert = targetScreen === 'feed' || subtab === 'chat' || isDmAlert;
     if (isFeedAlert) {
       if (state.tab !== 'feed') return false;
       try {
         const feedInst = typeof getUnifiedFeedInstance === 'function' ? getUnifiedFeedInstance() : null;
+        if (feedInst && typeof feedInst.getActiveChatContext === 'function') {
+          const ctx = feedInst.getActiveChatContext();
+          if (ctx.subtab !== 'chat') return false;
+          if (isDmAlert) {
+            return ctx.chatView === 'inbox' && (!targetConvId || String(ctx.conversationId || '') === String(targetConvId));
+          }
+          return ctx.chatView === 'general';
+        }
         if (feedInst && typeof feedInst.getActiveSubTab === 'function') {
-          return feedInst.getActiveSubTab() === 'chat';
+          return !isDmAlert && feedInst.getActiveSubTab() === 'chat';
         }
       } catch (_) {}
+      if (isDmAlert) return false;
       const chatPane = typeof document !== 'undefined' ? document.getElementById('au-feed-pane-chat') : null;
       return Boolean(chatPane && chatPane.classList.contains('is-active'));
     }
@@ -28898,8 +29018,9 @@ const NativeNotificationBridge = {
       if (aliasIds.length > 0) {
         this.markSeenInNative(aliasIds);
       }
-      if (nid && typeof markNotificationRead === 'function') {
-        markNotificationRead(nid).catch(() => {});
+      const rawNotifId = String(payload?.rawId || nid || '').split(':')[0];
+      if (/^[0-9a-f-]{36}$/i.test(rawNotifId) && typeof markNotificationRead === 'function') {
+        markNotificationRead(rawNotifId).catch(() => {});
       }
       return;
     }
@@ -28923,6 +29044,9 @@ const NativeNotificationBridge = {
       explicitTest: Boolean(payload?.explicitTest),
       type: payload.type || 'message',
       targetScreen: payload.targetScreen || '',
+      subtab: payload.subtab || '',
+      conversationId: payload.conversationId || null,
+      kind: payload.kind || '',
       messageId: payload.messageId || null,
       animeId: payload.animeId || null,
       animeTitle: payload.animeTitle || '',
@@ -28938,9 +29062,13 @@ const NativeNotificationBridge = {
 
   async alertNewlyDetectedUnread(notifId, summary, rowMeta = null) {
     if (!notifId || this.alertedIds.has(notifId)) return;
+    const subtab = String(rowMeta?.subtab || '').toLowerCase();
+    const kind = String(rowMeta?.kind || '').toLowerCase();
+    const isDmAlert = Boolean(rowMeta?.conversationId) || subtab === 'dm' || kind === 'dm_message' || kind === 'dm_request';
     const isFeedAlert =
+      isDmAlert ||
       String(rowMeta?.targetScreen || '').toLowerCase() === 'feed' ||
-      String(rowMeta?.subtab || '').toLowerCase() === 'chat';
+      subtab === 'chat';
     const rawList = Array.isArray(summary?.anime) ? summary.anime : [];
     const matchingAnime =
       !isFeedAlert && rowMeta?.animeId
@@ -28953,7 +29081,9 @@ const NativeNotificationBridge = {
     const sender = rowMeta?.senderName || top?.latest_sender_username || 'Community Member';
     const title =
       (rowMeta?.title && String(rowMeta.title).trim()) ||
-      (isFeedAlert
+      (isDmAlert
+        ? `${sender}`
+        : isFeedAlert
         ? `${sender} ${actionWord} in Feed Chat`
         : top?.anime_title
         ? `${sender} ${actionWord} • ${top.anime_title}`
@@ -28962,12 +29092,23 @@ const NativeNotificationBridge = {
     const body = rawBody
       ? formatPlainPreviewWithEmojis(rawBody).slice(0, 140)
       : 'Open Anime Universe to view your new notification.';
+    const aliasIds = [];
+    if (isDmAlert && rowMeta?.messageId) {
+      aliasIds.push(`dm_msg_${rowMeta.messageId}`, `dm_notif_msg_${rowMeta.messageId}`);
+    } else if (!isDmAlert && isFeedAlert && rowMeta?.messageId) {
+      aliasIds.push(`feed_msg_${rowMeta.messageId}`);
+    }
     await this.dispatchAlert({
       id: notifId,
+      rawId: rowMeta?.rawId || rowMeta?.id || '',
+      aliasIds,
       title,
       body,
       type: ntype,
       targetScreen: isFeedAlert ? 'feed' : (rowMeta?.targetScreen || ''),
+      subtab: isDmAlert ? 'dm' : (isFeedAlert ? 'chat' : (rowMeta?.subtab || '')),
+      conversationId: rowMeta?.conversationId || null,
+      kind: rowMeta?.kind || '',
       messageId: rowMeta?.messageId || null,
       senderName: sender,
       senderAvatar: rowMeta?.senderAvatar || top?.latest_sender_avatar_key || 'avatar_1',
@@ -29015,6 +29156,8 @@ if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
         type: d.type || 'message',
         targetScreen: d.targetScreen || d.target_screen || d.screen || '',
         subtab: d.subtab || '',
+        conversationId: d.conversationId || d.conversation_id || null,
+        kind: d.kind || '',
         animeId: d.animeId || d.anime_id || null,
         commentId: d.commentId || d.comment_id || null,
         threadId: d.threadId || d.thread_id || null,
@@ -29139,7 +29282,19 @@ const NotificationRealtimeManager = {
                 isLegacyBridgedModernRow(rec) ||
                 Boolean(bridgedLegId && NativeNotificationBridge.knownUnreadIds.has(bridgedLegId));
               const normalized = normalizeModernNotificationRow(rec);
-              const aliasIds = [String(rec.id || '').trim(), bridgedLegId].filter(Boolean);
+              const isDmRow = Boolean(normalized.conversation_id) || normalized.target_subtab === 'dm' || normalized.kind === 'dm_message' || normalized.kind === 'dm_request';
+              const msgAlias = isDmRow && normalized.message_id
+                ? `dm_msg_${normalized.message_id}`
+                : (!isDmRow && isFeedChatNotificationRow(normalized) && normalized.message_id ? `feed_msg_${normalized.message_id}` : '');
+              const dmNotifAlias = isDmRow && normalized.message_id ? `dm_notif_msg_${normalized.message_id}` : '';
+              const aliasIds = [String(rec.id || '').trim(), bridgedLegId, msgAlias, dmNotifAlias].filter(Boolean);
+              if (!NativeNotificationBridge.knownUnreadSignatures) {
+                NativeNotificationBridge.knownUnreadSignatures = new Map();
+              }
+              NativeNotificationBridge.knownUnreadSignatures.set(
+                String(rec.id || '').trim(),
+                `${normalized.message_id || normalized.created_at || ''}||${normalized.message || ''}`
+              );
               if (!isBridged) {
                 const outcome = NotificationSyncState.onRealtimeInsert(
                   { id: normalized.id, recipient_user_id: uid, is_read: normalized.is_read },
@@ -29164,11 +29319,15 @@ const NotificationRealtimeManager = {
               if (!normalized.is_read) {
                 NativeNotificationBridge.dispatchAlert({
                   id: normalized.id,
+                  rawId: normalized.id,
                   aliasIds,
                   title: normalized.title,
                   body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
                   type: normalized.type,
-                  targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' ? 'feed' : ''),
+                  targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' || isDmRow ? 'feed' : ''),
+                  subtab: normalized.target_subtab || (isDmRow ? 'dm' : ''),
+                  conversationId: normalized.conversation_id || null,
+                  kind: normalized.kind || '',
                   messageId: normalized.message_id || normalized.comment_id || null,
                   senderName: normalized.sender_username,
                   senderAvatar: normalized.sender_avatar_key,
@@ -29185,13 +29344,15 @@ const NotificationRealtimeManager = {
                 uid
               );
               const updatedId = String(rec.id || '').trim();
+              const normalized = normalizeModernNotificationRow(rec);
               const newIsRead = Boolean(rec.is_read);
               const newReadAt = rec.read_at || null;
+              const isDmRow = Boolean(normalized.conversation_id) || normalized.target_subtab === 'dm' || normalized.kind === 'dm_message' || normalized.kind === 'dm_request';
               if (updatedId) {
                 if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
                 if (newIsRead) {
                   state.notifications.unreadFeedTagIds.delete(updatedId);
-                } else if (isFeedChatNotificationRow(normalizeModernNotificationRow(rec))) {
+                } else if (isFeedChatNotificationRow(normalized)) {
                   state.notifications.unreadFeedTagIds.add(updatedId);
                 }
                 state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
@@ -29201,13 +29362,64 @@ const NotificationRealtimeManager = {
                 state.notifications.items = state.notifications.items.map((n) => {
                   if (String(n.id) === updatedId) {
                     changedItem = true;
-                    return { ...n, is_read: newIsRead, read_at: newReadAt || n.read_at || null };
+                    return {
+                      ...n,
+                      title: normalized.title || n.title,
+                      message: normalized.message || n.message,
+                      preview_text: normalized.preview_text || n.preview_text,
+                      created_at: normalized.created_at || n.created_at,
+                      sender_username: normalized.sender_username || n.sender_username,
+                      sender_avatar_key: normalized.sender_avatar_key || n.sender_avatar_key,
+                      message_id: normalized.message_id || n.message_id,
+                      conversation_id: normalized.conversation_id || n.conversation_id,
+                      target_screen: normalized.target_screen || n.target_screen,
+                      target_subtab: normalized.target_subtab || n.target_subtab,
+                      kind: normalized.kind || n.kind,
+                      metadata: normalized.metadata || n.metadata,
+                      is_read: newIsRead,
+                      read_at: newReadAt || n.read_at || null
+                    };
                   }
                   return n;
                 });
                 if (changedItem && (state.tab === 'notifications' || (state.tab === 'community' && state.communityViewTab === 'tagged'))) {
                   renderApp();
                 }
+              }
+              if (!NativeNotificationBridge.knownUnreadSignatures) {
+                NativeNotificationBridge.knownUnreadSignatures = new Map();
+              }
+              const nextSig = `${normalized.message_id || normalized.created_at || ''}||${normalized.message || ''}`;
+              const prevSig = NativeNotificationBridge.knownUnreadSignatures.get(updatedId);
+              const oldMetadataChanged = oldRec
+                ? (oldRec.is_read === true || rec.created_at !== oldRec.created_at || rec.message !== oldRec.message || JSON.stringify(rec.metadata || {}) !== JSON.stringify(oldRec.metadata || {}))
+                : (!prevSig || prevSig !== nextSig);
+              if (updatedId && !newIsRead && (oldMetadataChanged || prevSig !== nextSig)) {
+                NativeNotificationBridge.knownUnreadSignatures.set(updatedId, nextSig);
+                const msgToken = normalized.message_id || rec.created_at || String(Date.now());
+                const perMsgAlertId = `${updatedId}:${msgToken}`;
+                const aliasIds = isDmRow && normalized.message_id
+                  ? [`dm_msg_${normalized.message_id}`, `dm_notif_msg_${normalized.message_id}`]
+                  : (!isDmRow && isFeedChatNotificationRow(normalized) && normalized.message_id ? [`feed_msg_${normalized.message_id}`] : []);
+                NativeNotificationBridge.dispatchAlert({
+                  id: perMsgAlertId,
+                  rawId: updatedId,
+                  aliasIds,
+                  title: normalized.title,
+                  body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
+                  type: normalized.type,
+                  targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' || isDmRow ? 'feed' : ''),
+                  subtab: normalized.target_subtab || (isDmRow ? 'dm' : ''),
+                  conversationId: normalized.conversation_id || null,
+                  kind: normalized.kind || '',
+                  messageId: normalized.message_id || normalized.comment_id || null,
+                  senderName: normalized.sender_username,
+                  senderAvatar: normalized.sender_avatar_key,
+                  animeId: normalized.anime_id,
+                  commentId: normalized.comment_id,
+                  threadId: normalized.thread_id,
+                  replyId: normalized.reply_id
+                });
               }
               state.notifications.unreadCount = outcome.unreadCount;
               if (outcome.unreadCount === 0) {

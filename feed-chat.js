@@ -13,9 +13,48 @@
 //   (desktop right-click + mobile 450ms long-press), reel cards & notifications
 // ============================================================================
 
-import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.73.0';
+import { isValidYouTubeId, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.63';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const YUKI_MENTION_RE = /(?:^|[^A-Za-z0-9_])@yuki(?![A-Za-z0-9_])/i;
+const YUKI_DEFAULT_AVATAR = '/assets/aistudio/here_c80bf7f0.png';
+
+function safeYukiAvatarSrc(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return YUKI_DEFAULT_AVATAR;
+  if (s.startsWith('/assets/')) return s;
+  if (/^https:\/\/[^\s<>"']+$/i.test(s)) return s;
+  return YUKI_DEFAULT_AVATAR;
+}
+
+function encodeYukiReplyMarker({ askedBy = 'Member', emotion = 'smug', expr = '', text = '' } = {}) {
+  const cleanUser = String(askedBy || 'Member').replace(/[|\[\]\r\n]+/g, ' ').trim().slice(0, 40) || 'Member';
+  const cleanEmotion = String(emotion || 'smug').replace(/[|\[\]\r\n]+/g, '').trim().slice(0, 24) || 'smug';
+  const cleanExpr = safeYukiAvatarSrc(expr);
+  const header = `[yuki_reply:${cleanUser}|${cleanEmotion}|${cleanExpr}]`;
+  const maxBodyLen = Math.max(80, 1980 - header.length);
+  const cleanBody = String(text || '').trim().slice(0, maxBodyLen);
+  return `${header}${cleanBody}`;
+}
+
+function parseYukiReplyMarker(rawText) {
+  const s = String(rawText || '').trim();
+  const m = s.match(/^\[yuki_reply:([^|\]]*)\|([^|\]]*)\|([^\]]*)\]\s*([\s\S]*)$/i);
+  if (!m) return null;
+  const body = String(m[4] || '').trim();
+  if (!body) return null;
+  return {
+    askedBy: String(m[1] || 'Member').trim(),
+    emotion: String(m[2] || 'smug').trim(),
+    expr: safeYukiAvatarSrc(m[3]),
+    text: body
+  };
+}
+
+function stripYukiReplyMarkerForPreview(rawText) {
+  const parsed = parseYukiReplyMarker(rawText);
+  return parsed ? `Yuki: ${parsed.text}` : String(rawText || '');
+}
 
 export function isValidUuid(val) {
   return UUID_RE.test(String(val || '').trim());
@@ -195,7 +234,7 @@ export function createFeedChatController(bridge) {
     editingDraft: '',
     emojiPickerOpen: false,
     emojiMode: 'community', // 'community' | 'standard'
-    activeEmojiGroupKey: null,
+    activeEmojiGroupKey: '__standard__',
     contextMenu: null, // { messageId, x, y }
     reportTargetId: null,
     reportReason: '',
@@ -213,7 +252,9 @@ export function createFeedChatController(bridge) {
     firstUnreadMessageId: null,
     pendingJumpMessageId: null,
     highlightMessageId: null,
-    suppressNextClick: false
+    suppressNextClick: false,
+    yukiThinking: false,
+    yukiThinkingFor: ''
   };
 
   let containerEl = null;
@@ -221,7 +262,7 @@ export function createFeedChatController(bridge) {
   let wsHeartbeat = null;
   let wsReconnectTimer = null;
   let wsRefCounter = 1;
-  let emojiStdScrollLeft = 0;
+
   let emojiCharScrollLeft = 0;
   let emojiSectionsScrollTop = 0;
   let emojiSpySuppressUntil = 0;
@@ -829,25 +870,58 @@ export function createFeedChatController(bridge) {
       } else {
         state.messages.push(hydrated);
         if (rec.user_id !== uid) {
+          const ownProfile = bridge.getProfile?.();
+          const ownName = String(ownProfile?.username || '').trim().toLowerCase();
+          const parsedYuki = parseYukiReplyMarker(hydrated.content);
+          const inlineMentionsMe = Boolean(
+            ownName &&
+            !parsedYuki &&
+            typeof hydrated.content === 'string' &&
+            new RegExp(`(?:^|[^A-Za-z0-9_])${ownName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_])`, 'i').test(hydrated.content.replace(/@/g, '')) &&
+            typeof bridge.extractMentionTokens === 'function' &&
+            bridge.extractMentionTokens(hydrated.content).some((t) => t.normalized === ownName)
+          );
           const mentionsMe =
-            Array.isArray(hydrated.mentions) &&
-            hydrated.mentions.some((m) => String(m?.mentioned_user_id || m?.user_id || '') === String(uid));
+            (Array.isArray(hydrated.mentions) &&
+              hydrated.mentions.some((m) => String(m?.mentioned_user_id || m?.user_id || '') === String(uid))) ||
+            inlineMentionsMe;
           const repliesToMe =
             String(rec.reply_to?.authorUserId || rec.reply_to?.author_user_id || '') === String(uid);
+          const shouldAlertUser = !state.active || !state.isNearBottom || document.hidden || !document.hasFocus();
           if (!state.active) {
             state.unreadCount = Math.min(99, state.unreadCount + 1);
             notifyUnread();
-            if ((mentionsMe || repliesToMe) && typeof bridge.onFeedChatMentionOrReply === 'function') {
-              bridge.onFeedChatMentionOrReply(hydrated);
-            }
           } else if (!state.isNearBottom) {
             state.unseenWhileScrolledUp += 1;
             if (!state.firstUnreadMessageId) state.firstUnreadMessageId = rec.id;
-            if ((mentionsMe || repliesToMe) && typeof bridge.onFeedChatMentionOrReply === 'function') {
-              bridge.onFeedChatMentionOrReply(hydrated);
-            }
           } else {
             scheduleMarkRead();
+          }
+          if (mentionsMe || repliesToMe) {
+            if (shouldAlertUser && typeof bridge.onFeedChatMentionOrReply === 'function') {
+              bridge.onFeedChatMentionOrReply(hydrated);
+            }
+            if (typeof bridge.notifyOsAlert === 'function') {
+              const senderLabel = parsedYuki ? 'Yuki' : (hydrated.username || 'Community Member');
+              const cleanBody = stripYukiReplyMarkerForPreview(hydrated.content || '');
+              const plainBody = typeof bridge.formatPlainPreviewWithEmojis === 'function'
+                ? bridge.formatPlainPreviewWithEmojis(cleanBody)
+                : cleanBody;
+              bridge.notifyOsAlert({
+                id: `feed_msg_${rec.id}`,
+                aliasIds: [`feed_msg_${rec.id}`],
+                title: repliesToMe
+                  ? `${senderLabel} replied to you in General`
+                  : `${senderLabel} tagged you in General`,
+                body: (plainBody || (hydrated.shared_reel ? `Shared a reel: ${hydrated.shared_reel.title || 'Anime Reel'}` : 'Tagged you in General Chat')).slice(0, 140),
+                type: repliesToMe ? 'reply' : 'mention',
+                targetScreen: 'feed',
+                subtab: 'chat',
+                messageId: rec.id,
+                senderName: senderLabel,
+                senderAvatar: hydrated.avatar_key || 'avatar_1'
+              });
+            }
           }
         }
       }
@@ -917,7 +991,7 @@ export function createFeedChatController(bridge) {
     } catch (_) {}
   }
 
-  async function sendMessage({ text = '', sharedReel = null, replyTo = null, taggedUsers = [], retryTempId = null } = {}) {
+  async function sendMessage({ text = '', sharedReel = null, replyTo = null, taggedUsers = [], retryTempId = null, isYukiAutoReply = false } = {}) {
     const uid = currentUserId();
     if (!uid) {
       bridge.showToast('Sign in to send messages in Feed Chat.', true);
@@ -930,8 +1004,10 @@ export function createFeedChatController(bridge) {
       return false;
     }
 
-    const validTags = Array.isArray(taggedUsers) ? taggedUsers.filter((u) => u && u.id) : [];
-    if (typeof bridge.validateContentMentions === 'function') {
+    const validTags = Array.isArray(taggedUsers)
+      ? taggedUsers.filter((u) => u && u.id && u.id !== '__yuki__' && !u.isYuki)
+      : [];
+    if (!isYukiAutoReply && typeof bridge.validateContentMentions === 'function') {
       const check = bridge.validateContentMentions(cleanText, validTags.length);
       if (!check.ok) {
         bridge.showToast(check.error || `Maximum ${bridge.MAX_MENTIONS_PER_CONTENT || 5} tags allowed.`, true);
@@ -1049,6 +1125,7 @@ export function createFeedChatController(bridge) {
           throw rpcErr;
         }
       }
+      let confirmedMessage = null;
       const confirmed = res?.message;
       if (confirmed?.id) {
         const idx = state.messages.findIndex((m) => m.id === tempId || m.id === confirmed.id);
@@ -1072,12 +1149,13 @@ export function createFeedChatController(bridge) {
           seen.add(m.id);
           return true;
         });
+        confirmedMessage = normalized;
       }
       if (state.active) {
         renderMessagesListInPlace();
         scrollToBottom(true);
       }
-      return true;
+      return confirmedMessage || true;
     } catch (err) {
       const idx = state.messages.findIndex((m) => m.id === tempId);
       if (idx >= 0) {
@@ -1286,6 +1364,15 @@ export function createFeedChatController(bridge) {
     const q = String(query || '').trim().toLowerCase();
     const selfId = currentUserId() || '';
     const map = new Map();
+    if (!q || 'yuki'.includes(q)) {
+      map.set('__yuki__', {
+        id: '__yuki__',
+        username: 'yuki',
+        avatar_key: 'yuki_bot',
+        avatar_url: YUKI_DEFAULT_AVATAR,
+        isYuki: true
+      });
+    }
     for (const m of state.messages || []) {
       if (m?.user_id && m.user_id !== selfId && m.username && !state.blockedSet.has(m.user_id)) {
         map.set(m.user_id, {
@@ -1304,15 +1391,17 @@ export function createFeedChatController(bridge) {
         });
       }
     });
-    return Array.from(map.values())
+    const yukiOpt = map.get('__yuki__') || null;
+    map.delete('__yuki__');
+    const rest = Array.from(map.values())
       .filter((u) => !q || u.username.toLowerCase().includes(q))
       .sort((a, b) => {
         const aStarts = q && a.username.toLowerCase().startsWith(q) ? 0 : 1;
         const bStarts = q && b.username.toLowerCase().startsWith(q) ? 0 : 1;
         if (aStarts !== bStarts) return aStarts - bStarts;
         return a.username.localeCompare(b.username);
-      })
-      .slice(0, 8);
+      });
+    return (yukiOpt ? [yukiOpt, ...rest] : rest).slice(0, 8);
   }
 
   function syncComposerMetaVisibility() {
@@ -1345,14 +1434,16 @@ export function createFeedChatController(bridge) {
         (u, idx) => `
           <button
             type="button"
-            class="m-opt ${idx === selIdx ? 'is-selected' : ''}"
+            class="m-opt ${u.isYuki ? 'is-yuki' : ''} ${idx === selIdx ? 'is-selected' : ''}"
             data-feed-pick-mention-id="${esc(u.id)}"
             data-feed-pick-mention-name="${esc(u.username)}"
             data-feed-pick-mention-avatar="${esc(u.avatar_key || 'avatar_1')}"
           >
-            ${bridge.renderAvatarCircle(normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame), u.username, 28)}
-            <span class="m-name">${esc(u.username)}</span>
-            <span class="m-tag-hint">@Tag</span>
+            ${u.isYuki
+              ? `<img class="au-yuki-chat-avatar" src="${YUKI_DEFAULT_AVATAR}" alt="Yuki" style="width:28px;height:28px;" />`
+              : bridge.renderAvatarCircle(normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame), u.username, 28)}
+            <span class="m-name">${u.isYuki ? 'Yuki (@yuki)' : esc(u.username)}</span>
+            <span class="m-tag-hint">${u.isYuki ? 'Ask AI' : '@Tag'}</span>
           </button>
         `
       )
@@ -1361,10 +1452,12 @@ export function createFeedChatController(bridge) {
       const pick = (e) => {
         e.preventDefault();
         e.stopPropagation();
+        const pickId = btn.getAttribute('data-feed-pick-mention-id');
         applySelectedMention({
-          id: btn.getAttribute('data-feed-pick-mention-id'),
+          id: pickId,
           username: btn.getAttribute('data-feed-pick-mention-name'),
-          avatar_key: btn.getAttribute('data-feed-pick-mention-avatar') || 'avatar_1'
+          avatar_key: btn.getAttribute('data-feed-pick-mention-avatar') || 'avatar_1',
+          isYuki: pickId === '__yuki__'
         });
       };
       btn.onpointerdown = pick;
@@ -1401,6 +1494,33 @@ export function createFeedChatController(bridge) {
     const raw = inp ? inp.value : state.draft;
     const start = state.mentionState.start;
     const end = state.mentionState.end;
+
+    if (userObj.id === '__yuki__' || userObj.isYuki) {
+      let nextText = raw;
+      let nextCursor = raw.length;
+      if (start >= 0 && end >= start) {
+        const before = raw.slice(0, start);
+        const after = raw.slice(end).replace(/^\s+/, '');
+        const token = '@yuki ';
+        nextText = `${before}${token}${after}`;
+        nextCursor = before.length + token.length;
+      } else {
+        const pad = raw && !/\s$/.test(raw) ? ' ' : '';
+        nextText = `${raw}${pad}@yuki `;
+        nextCursor = nextText.length;
+      }
+      state.draft = nextText;
+      if (inp) inp.value = nextText;
+      state.mentionState = { active: false, query: '', start: -1, end: -1, users: [], selectedIdx: 0 };
+      renderMentionDropdownInPlace();
+      renderComposerMetaStripsInPlace();
+      if (inp) {
+        autoResizeComposer(inp);
+        focusInputNoScroll(inp, nextCursor, nextCursor);
+      }
+      return;
+    }
+
     let nextText = raw;
     let nextCursor = raw.length;
     if (start >= 0 && end >= start && typeof bridge.stripMentionTrigger === 'function') {
@@ -1458,13 +1578,25 @@ export function createFeedChatController(bridge) {
           if (seq !== mentionSearchSeq || !state.mentionState.active) return;
           const selfId = currentUserId();
           const merged = new Map();
+          const qLower = String(active.query || '').trim().toLowerCase();
+          if (!qLower || 'yuki'.includes(qLower)) {
+            merged.set('__yuki__', {
+              id: '__yuki__',
+              username: 'yuki',
+              avatar_key: 'yuki_bot',
+              avatar_url: YUKI_DEFAULT_AVATAR,
+              isYuki: true
+            });
+          }
           for (const u of [...(remoteRows || []), ...localMatches]) {
             const uid = u.id || u.user_id;
             if (uid && uid !== selfId && !state.blockedSet.has(uid) && !merged.has(uid)) {
               merged.set(uid, {
                 id: uid,
                 username: u.username,
-                avatar_key: normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame)
+                avatar_key: u.isYuki ? 'yuki_bot' : normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame),
+                avatar_url: u.avatar_url || '',
+                isYuki: Boolean(u.isYuki || uid === '__yuki__')
               });
             }
           }
@@ -1560,9 +1692,11 @@ export function createFeedChatController(bridge) {
     const allCustom = mgr && typeof mgr.getAllEmojis === 'function' ? mgr.getAllEmojis() : [];
     const topCustom = mgr && typeof mgr.getTopEmojis === 'function' ? mgr.getTopEmojis(8) : [];
     const groups = classifyCustomEmojis(allCustom);
-    const activeKey = state.activeEmojiGroupKey && groups.some((g) => g.key === state.activeEmojiGroupKey)
-      ? state.activeEmojiGroupKey
-      : (groups[0]?.key || null);
+    const activeKey = state.activeEmojiGroupKey === '__standard__'
+      ? '__standard__'
+      : (state.activeEmojiGroupKey && groups.some((g) => g.key === state.activeEmojiGroupKey)
+        ? state.activeEmojiGroupKey
+        : '__standard__');
 
     return `
       <div class="au-chat-emoji-tray" role="dialog" aria-label="Emoji picker">
@@ -1573,26 +1707,26 @@ export function createFeedChatController(bridge) {
         </div>
 
         <div class="au-chat-emoji-fixed-group">
-          <span class="au-chat-emoji-label">Standard Emojis</span>
-          <div class="au-chat-std-row" id="au-chat-std-row" role="list" aria-label="Standard emojis">
-            ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-std-btn" data-insert-emoji="${esc(em)}" aria-label="${esc(em)}">${esc(em)}</button>`).join('')}
+          <span class="au-chat-emoji-label">Emoji Sets</span>
+          <div class="au-chat-char-strip" id="au-chat-char-strip" role="tablist" aria-label="Emoji sets">
+            <button type="button" class="au-chat-char-chip is-std ${activeKey === '__standard__' ? 'active' : ''}" data-emoji-group-jump="__standard__" data-emoji-sec-idx="std" title="Standard Emojis" aria-label="Jump to Standard Emojis">😀</button>
+            ${groups.map((g, idx) => `
+              <button type="button" class="au-chat-char-chip ${activeKey === g.key ? 'active' : ''}" data-emoji-group-jump="${esc(g.key)}" data-emoji-sec-idx="${idx}" title="${esc(g.label)}" aria-label="Jump to ${esc(g.label)}">
+                ${bridge.renderCustomEmojiSlotHtml(g.repId, { lazy: false, sizeClass: 'size-chip' })}
+              </button>
+            `).join('')}
           </div>
         </div>
 
-        ${groups.length > 0 ? `
-          <div class="au-chat-emoji-fixed-group">
-            <span class="au-chat-emoji-label">Character Sets</span>
-            <div class="au-chat-char-strip" id="au-chat-char-strip" role="tablist" aria-label="Character sets">
-              ${groups.map((g, idx) => `
-                <button type="button" class="au-chat-char-chip ${activeKey === g.key ? 'active' : ''}" data-emoji-group-jump="${esc(g.key)}" data-emoji-sec-idx="${idx}" title="${esc(g.label)}" aria-label="Jump to ${esc(g.label)}">
-                  ${bridge.renderCustomEmojiSlotHtml(g.repId, { lazy: false, sizeClass: 'size-chip' })}
-                </button>
-              `).join('')}
-            </div>
-          </div>
-        ` : ''}
-
         <div class="au-chat-emoji-sections" id="au-chat-emoji-sections">
+          <section class="au-chat-emoji-section ${activeKey === '__standard__' ? 'is-focused' : ''}" data-emoji-section="__standard__" id="au-chat-emoji-sec-std">
+            <div class="au-chat-emoji-section-head">
+              <span class="au-chat-emoji-label">Standard Emojis</span>
+            </div>
+            <div class="au-chat-std-grid" role="list" aria-label="Standard emojis">
+              ${STANDARD_EMOJIS.map((em) => `<button type="button" class="au-chat-std-btn" data-insert-emoji="${esc(em)}" aria-label="${esc(em)}">${esc(em)}</button>`).join('')}
+            </div>
+          </section>
           ${allCustom.length === 0
             ? `<div class="au-chat-emoji-empty">Loading custom emojis…</div>`
             : `
@@ -1677,6 +1811,61 @@ export function createFeedChatController(bridge) {
           <div class="au-chat-reel-title">${esc(reel.title || 'Anime Reel')}</div>
           <div class="au-chat-reel-creator">${esc(reel.channel_title || 'Creator')}</div>
         </div>
+      </button>
+    `;
+  }
+
+  function sanitizeAnimeField(v, max = 90) {
+    return String(v ?? '').replace(/[|\[\]\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  }
+
+  function encodeAnimeCardMarker(anime) {
+    if (!anime) return '';
+    const id = Number(anime.animeId || anime.id || 0);
+    if (!Number.isFinite(id) || id <= 0) return '';
+    const title = sanitizeAnimeField(anime.title || anime.titleEnglish || anime.titleRomaji || 'Anime', 90);
+    const fmt = sanitizeAnimeField(anime.format || '', 24);
+    const eps = anime.totalEpisodes || anime.episodes ? String(Number(anime.totalEpisodes || anime.episodes)) : '';
+    const score = anime.score ? String(anime.score).slice(0, 6) : '';
+    const rawCover = String(anime.coverImage || anime.cover || '').trim();
+    const cover = /^https:\/\//i.test(rawCover) ? rawCover : '';
+    return `[anime_card:${id}|${title}|${fmt}|${eps}|${score}|${cover}]`;
+  }
+
+  function parseAnimeCardMarker(rawText) {
+    const s = String(rawText || '').trim();
+    const m = s.match(/^\[anime_card:(\d+)\|([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]$/i);
+    if (!m) return null;
+    const id = Number(m[1]);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    const cover = /^https:\/\//i.test(m[6].trim()) ? m[6].trim() : '';
+    return {
+      id,
+      animeId: id,
+      title: m[2].trim() || 'Anime',
+      format: m[3].trim(),
+      episodes: m[4].trim(),
+      score: m[5].trim(),
+      coverImage: cover
+    };
+  }
+
+  function renderSharedAnimeCardHtml(ac) {
+    if (!ac || !ac.id) return '';
+    const metaParts = [
+      ac.format ? esc(String(ac.format).replace(/_/g, ' ')) : '',
+      ac.episodes ? `${esc(ac.episodes)} ep` : '',
+      ac.score ? `★ ${esc(ac.score)}` : ''
+    ].filter(Boolean).join(' · ');
+    return `
+      <button type="button" class="au-chat-anime-card" data-chat-open-anime="${ac.id}" aria-label="Open anime: ${esc(ac.title)}">
+        ${ac.coverImage ? `<img class="au-chat-anime-cover" src="${esc(ac.coverImage)}" alt="" loading="lazy" />` : `<div class="au-chat-anime-cover is-empty">★</div>`}
+        <div class="au-chat-anime-meta">
+          <span class="au-chat-anime-kicker">Anime</span>
+          <span class="au-chat-anime-title">${esc(ac.title)}</span>
+          ${metaParts ? `<span class="au-chat-anime-sub">${metaParts}</span>` : ''}
+        </div>
+        <span class="au-chat-anime-open">Open</span>
       </button>
     `;
   }
@@ -1775,13 +1964,17 @@ export function createFeedChatController(bridge) {
       }
 
       const ts = new Date(m.created_at).getTime() || 0;
-      const isOwn = Boolean(uid && m.user_id === uid);
-      const isGrouped = prevAuthor === m.user_id && Math.abs(ts - prevTs) < 5 * 60 * 1000;
-      prevAuthor = m.user_id;
-      prevTs = ts;
-
       const isDeleted = Boolean(m.deleted_at);
       const isEditing = state.editingMessageId === m.id;
+      const resolvedReel = resolveMessageReelView(m);
+      const hasReelCard = Boolean(resolvedReel);
+      const yukiReply = !isDeleted && !isEditing && !hasReelCard ? parseYukiReplyMarker(m.content) : null;
+      const isOwn = Boolean(uid && m.user_id === uid && !yukiReply);
+      const effectiveGroupAuthor = yukiReply ? '__yuki__' : m.user_id;
+      const isGrouped = prevAuthor === effectiveGroupAuthor && Math.abs(ts - prevTs) < 5 * 60 * 1000;
+      prevAuthor = effectiveGroupAuthor;
+      prevTs = ts;
+
       const isHighlighted = state.highlightMessageId && String(m.id) === String(state.highlightMessageId);
       const reactions = Array.isArray(m.reactions) ? m.reactions : [];
 
@@ -1793,33 +1986,36 @@ export function createFeedChatController(bridge) {
       const effectiveAvatarUrl = isOwn
         ? (ownProf?.avatarUrl ?? cached?.avatar_url ?? m.avatar_url ?? '')
         : (cached?.avatar_url ?? m.avatar_url ?? '');
-      const effectiveUsername = isOwn
+      const effectiveUsername = yukiReply
+        ? 'Yuki'
+        : isOwn
         ? (cached?.username || ownProf?.username || m.username || 'You')
         : (cached?.username || m.username || 'Member');
 
-      const decId = resolveEffectiveDecorationId(m.user_id, m.comment_decoration_id);
+      const decId = yukiReply ? null : resolveEffectiveDecorationId(m.user_id, m.comment_decoration_id);
       const activePalette =
-        !isDeleted && displayMode !== 'CLASSIC' && decId && typeof bridge.deriveCommentDecorationCloudPalette === 'function'
+        !isDeleted && !yukiReply && displayMode !== 'CLASSIC' && decId && typeof bridge.deriveCommentDecorationCloudPalette === 'function'
           ? bridge.deriveCommentDecorationCloudPalette(decId)
           : null;
 
       // Render framed avatar on BOTH own & other ungrouped messages (Live Chat parity)
-      const canDmAuthor = Boolean(onMessageUser && !isOwn && m.user_id && !isDeleted);
+      const canDmAuthor = Boolean(onMessageUser && !isOwn && !yukiReply && m.user_id && !isDeleted);
       const avatarHtml = isGrouped
         ? `<div class="au-chat-avatar-spacer"></div>`
-        : canDmAuthor
-          ? `<button type="button" class="au-chat-avatar-col au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message or interact with ${esc(effectiveUsername)}" aria-label="Options for ${esc(effectiveUsername)}">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</button>`
-          : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>`;
+        : yukiReply
+          ? `<div class="au-chat-avatar-col"><img class="au-yuki-chat-avatar" src="${esc(yukiReply.expr)}" alt="Yuki" /></div>`
+          : canDmAuthor
+            ? `<button type="button" class="au-chat-avatar-col au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message or interact with ${esc(effectiveUsername)}" aria-label="Options for ${esc(effectiveUsername)}">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</button>`
+            : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>`;
 
-      const resolvedReel = resolveMessageReelView(m);
-      const hasReelCard = Boolean(resolvedReel);
+      const sharedAnime = !isDeleted && !isEditing && !hasReelCard && !yukiReply ? parseAnimeCardMarker(m.content) : null;
 
       const soloEid =
-        !isDeleted && !isEditing && !hasReelCard && typeof bridge.extractSoloEmojiId === 'function'
+        !isDeleted && !isEditing && !hasReelCard && !sharedAnime && !yukiReply && typeof bridge.extractSoloEmojiId === 'function'
           ? bridge.extractSoloEmojiId(m.content)
           : null;
       const isUnicodeSolo =
-        !isDeleted && !isEditing && !hasReelCard && !soloEid && typeof bridge.isSoloUnicodeEmoji === 'function'
+        !isDeleted && !isEditing && !hasReelCard && !sharedAnime && !yukiReply && !soloEid && typeof bridge.isSoloUnicodeEmoji === 'function'
           ? bridge.isSoloUnicodeEmoji(m.content)
           : false;
       const isSoloSticker = Boolean(soloEid || isUnicodeSolo);
@@ -1834,7 +2030,7 @@ export function createFeedChatController(bridge) {
       `;
 
       const mentionsRowHtml =
-        !isDeleted && Array.isArray(m.mentions) && m.mentions.length > 0 && typeof bridge.renderMentionsDisplayHtml === 'function'
+        !isDeleted && !yukiReply && Array.isArray(m.mentions) && m.mentions.length > 0 && typeof bridge.renderMentionsDisplayHtml === 'function'
           ? bridge.renderMentionsDisplayHtml(m.mentions)
           : '';
 
@@ -1890,6 +2086,14 @@ export function createFeedChatController(bridge) {
             ${statusMetaHtml}
           </div>
         `;
+      } else if (sharedAnime) {
+        bubbleBlockHtml = `
+          <div class="au-chat-reel-only-wrap ${isOwn ? 'is-own' : ''}" data-msg-bubble="${esc(m.id)}">
+            ${renderReplyQuoteForMessage(m, uid, true)}
+            ${renderSharedAnimeCardHtml(sharedAnime)}
+            ${statusMetaHtml}
+          </div>
+        `;
       } else if (soloEid) {
         bubbleBlockHtml = `
           <div class="au-chat-solo-wrap ${isOwn ? 'is-own' : ''}" data-msg-bubble="${esc(m.id)}">
@@ -1903,6 +2107,17 @@ export function createFeedChatController(bridge) {
           <div class="au-chat-solo-wrap ${isOwn ? 'is-own' : ''}" data-msg-bubble="${esc(m.id)}">
             ${renderReplyQuoteForMessage(m, uid, true)}
             <div class="c-solo-unicode-emoji">${esc(String(m.content || '').trim())}</div>
+            ${statusMetaHtml}
+          </div>
+        `;
+      } else if (yukiReply) {
+        const renderedYukiContent = typeof bridge.renderMentionHighlightedHtml === 'function'
+          ? bridge.renderMentionHighlightedHtml(yukiReply.text)
+          : esc(yukiReply.text);
+        bubbleBlockHtml = `
+          <div class="au-chat-bubble is-other is-yuki-reply" data-msg-bubble="${esc(m.id)}">
+            ${renderReplyQuoteForMessage(m, uid, false)}
+            <div class="au-chat-text c-bubble-body-text">${renderedYukiContent}</div>
             ${statusMetaHtml}
           </div>
         `;
@@ -1941,20 +2156,37 @@ export function createFeedChatController(bridge) {
 
       const rowPaletteClass = activePalette && !isSoloSticker && !isReelOnly ? 'has-dec-msg' : '';
       const rowPaletteStyle = activePalette && !isSoloSticker && !isReelOnly ? `style="${activePalette.cssVars}"` : '';
+      const senderHeaderHtml = isGrouped
+        ? ''
+        : yukiReply
+          ? `<div class="au-chat-sender-name c-user au-yuki-chat-sender-row"><span>Yuki</span><span class="au-yuki-chat-badge">AI</span>${yukiReply.askedBy ? `<span class="au-yuki-asked-by">to @${esc(yukiReply.askedBy)}</span>` : ''}</div>`
+          : canDmAuthor
+            ? `<button type="button" class="au-chat-sender-name c-user au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message ${esc(effectiveUsername)}">${esc(effectiveUsername)}</button>`
+            : `<div class="au-chat-sender-name c-user">${esc(effectiveUsername)}</div>`;
 
       html += `
         <div class="au-chat-row ${isOwn ? 'is-own' : 'is-other'} ${isGrouped ? 'is-grouped' : ''} ${rowPaletteClass} ${isHighlighted ? 'au-chat-msg-highlight' : ''}" ${rowPaletteStyle} data-msg-id="${esc(m.id)}">
           ${avatarHtml}
           <div class="au-chat-bubble-col">
-            ${!isGrouped ? (canDmAuthor
-              ? `<button type="button" class="au-chat-sender-name c-user au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message ${esc(effectiveUsername)}">${esc(effectiveUsername)}</button>`
-              : `<div class="au-chat-sender-name c-user">${esc(effectiveUsername)}</div>`) : ''}
+            ${senderHeaderHtml}
             <div class="au-chat-bubble-line">
               ${bubbleBlockHtml}
               ${quickHoverActions}
             </div>
             ${mentionsRowHtml}
             ${reactionsHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    if (state.yukiThinking) {
+      html += `
+        <div class="au-yuki-thinking-row">
+          <img class="au-yuki-chat-avatar" src="${YUKI_DEFAULT_AVATAR}" alt="Yuki" style="width:24px;height:24px;" />
+          <div class="au-yuki-thinking-pill">
+            <span class="au-yuki-thinking-dots"><i></i><i></i><i></i></span>
+            <span>Yuki is thinking…</span>
           </div>
         </div>
       `;
@@ -1968,6 +2200,7 @@ export function createFeedChatController(bridge) {
     const msg = state.messages.find((m) => m.id === state.contextMenu.messageId);
     if (!msg || msg.deleted_at) return '';
     const uid = currentUserId();
+    const isYukiMsg = Boolean(parseYukiReplyMarker(msg.content));
     const isOwn = Boolean(uid && msg.user_id === uid);
     const canDelete = isOwn || isAdmin();
     const menuWidth = 220;
@@ -1981,14 +2214,15 @@ export function createFeedChatController(bridge) {
             <button type="button" class="au-chat-ctx-react-btn" data-react-msg="${esc(msg.id)}" data-react-emoji="${esc(em)}">${em}</button>
           `).join('')}
         </div>
-        ${!isOwn && msg.user_id && onMessageUser ? `<button type="button" class="au-chat-ctx-item is-accent" data-ctx-action="dm" data-msg-target="${esc(msg.id)}">Message ${esc(msg.username || 'user')}</button>` : ''}
+        ${!isOwn && !isYukiMsg && msg.user_id && onMessageUser ? `<button type="button" class="au-chat-ctx-item is-accent" data-ctx-action="dm" data-msg-target="${esc(msg.id)}">Message ${esc(msg.username || 'user')}</button>` : ''}
         <button type="button" class="au-chat-ctx-item" data-ctx-action="reply" data-msg-target="${esc(msg.id)}">Reply</button>
-        ${!isOwn && msg.user_id ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="tag" data-msg-target="${esc(msg.id)}">@ Tag ${esc(msg.username || 'user')}</button>` : ''}
+        ${!isOwn && !isYukiMsg && msg.user_id ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="tag" data-msg-target="${esc(msg.id)}">@ Tag ${esc(msg.username || 'user')}</button>` : ''}
+        ${isYukiMsg ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="tag-yuki" data-msg-target="${esc(msg.id)}">Ask @yuki</button>` : ''}
         ${msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="copy" data-msg-target="${esc(msg.id)}">Copy text</button>` : ''}
-        ${isOwn && msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="edit" data-msg-target="${esc(msg.id)}">Edit message</button>` : ''}
+        ${isOwn && !isYukiMsg && msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="edit" data-msg-target="${esc(msg.id)}">Edit message</button>` : ''}
         ${canDelete ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="delete" data-msg-target="${esc(msg.id)}">Delete message</button>` : ''}
-        ${!isOwn ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="report" data-msg-target="${esc(msg.id)}">Report spam</button>` : ''}
-        ${!isOwn ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="block" data-msg-target="${esc(msg.id)}">Block ${esc(msg.username || 'user')}</button>` : ''}
+        ${!isOwn && !isYukiMsg ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="report" data-msg-target="${esc(msg.id)}">Report spam</button>` : ''}
+        ${!isOwn && !isYukiMsg ? `<button type="button" class="au-chat-ctx-item is-danger" data-ctx-action="block" data-msg-target="${esc(msg.id)}">Block ${esc(msg.username || 'user')}</button>` : ''}
       </div>
     `;
   }
@@ -2110,8 +2344,6 @@ export function createFeedChatController(bridge) {
         ? bridge.renderComposerEmojiPreviewHtml(state.draft)
         : '';
 
-    const prevStdRow = containerEl.querySelector('#au-chat-std-row');
-    if (prevStdRow) emojiStdScrollLeft = prevStdRow.scrollLeft;
     const prevCharStrip = containerEl.querySelector('#au-chat-char-strip');
     if (prevCharStrip) emojiCharScrollLeft = prevCharStrip.scrollLeft;
     const prevEmojiSecs = containerEl.querySelector('#au-chat-emoji-sections');
@@ -2231,16 +2463,21 @@ export function createFeedChatController(bridge) {
   function setReplyTargetFromMsg(msg) {
     if (!msg) return;
     const rawBody = String(msg.content || '');
-    const sCode = typeof bridge.extractFirstStickerCode === 'function'
-      ? bridge.extractFirstStickerCode(rawBody)
+    const parsedYuki = parseYukiReplyMarker(rawBody);
+    const bodyForPreview = parsedYuki ? parsedYuki.text : rawBody;
+    const sCode = !parsedYuki && typeof bridge.extractFirstStickerCode === 'function'
+      ? bridge.extractFirstStickerCode(bodyForPreview)
       : null;
+    const sharedAnime = !parsedYuki ? parseAnimeCardMarker(bodyForPreview) : null;
     state.replyTo = {
       messageId: msg.id,
       authorUserId: msg.user_id || null,
-      senderName: msg.username || 'Member',
-      previewText: rawBody ? rawBody.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message'),
+      senderName: parsedYuki ? 'Yuki' : (msg.username || 'Member'),
+      previewText: sharedAnime
+        ? `★ ${sharedAnime.title}`
+        : (bodyForPreview ? bodyForPreview.slice(0, 120) : (msg.shared_reel ? `Shared reel: ${msg.shared_reel.title}` : 'Message')),
       stickerCode: sCode,
-      decorationId: resolveEffectiveDecorationId(msg.user_id, msg.comment_decoration_id),
+      decorationId: parsedYuki ? null : resolveEffectiveDecorationId(msg.user_id, msg.comment_decoration_id),
       hasReel: Boolean(msg.shared_reel)
     };
     render();
@@ -2252,6 +2489,10 @@ export function createFeedChatController(bridge) {
     if (!cleanName) return;
     if (!currentUserId()) {
       bridge.showToast('Sign in to tag or reply to members.', true);
+      return;
+    }
+    if (cleanName.toLowerCase() === 'yuki' || uid === '__yuki__') {
+      insertTextAtCursor(state.draft && !/\s$/.test(state.draft) ? ' @yuki ' : '@yuki ');
       return;
     }
     let resolvedUser = uid ? { id: uid, username: cleanName, avatar_key: avatarKey || 'avatar_1' } : null;
@@ -2325,6 +2566,16 @@ export function createFeedChatController(bridge) {
           from_shared_chat: true
         };
         if (typeof onOpenReel === 'function') onOpenReel(reelMeta);
+      };
+    });
+
+    containerEl.querySelectorAll('[data-chat-open-anime]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const aid = Number(btn.getAttribute('data-chat-open-anime') || 0);
+        if (aid > 0 && typeof bridge.onOpenAnimeDetail === 'function') {
+          bridge.onOpenAnimeDetail(aid);
+        }
       };
     });
 
@@ -2515,9 +2766,53 @@ export function createFeedChatController(bridge) {
     const inputEl = containerEl.querySelector('#au-feed-chat-input');
     const sendBtn = containerEl.querySelector('#au-feed-chat-send');
 
+    const triggerYukiGeneralReply = async (promptText, senderName) => {
+      if (typeof bridge.askYukiInChat !== 'function') return;
+      state.yukiThinking = true;
+      state.yukiThinkingFor = senderName || 'Member';
+      if (state.active) {
+        renderMessagesListInPlace();
+        scrollToBottom(true);
+      }
+      try {
+        const history = (state.messages || [])
+          .filter((m) => m && !m.deleted_at && !m._failed && m.content)
+          .slice(-11, -1)
+          .map((m) => {
+            const yr = parseYukiReplyMarker(m.content);
+            if (yr) return { role: 'model', text: yr.text };
+            return { role: 'user', text: `${m.username || 'Member'}: ${String(m.content).slice(0, 400)}` };
+          });
+        const ans = await bridge.askYukiInChat({
+          prompt: promptText,
+          history,
+          senderName: senderName || 'Member',
+          channelType: 'general'
+        });
+        state.yukiThinking = false;
+        state.yukiThinkingFor = '';
+        if (ans?.text) {
+          const encoded = encodeYukiReplyMarker({
+            askedBy: senderName || 'Member',
+            emotion: ans.emotion || 'smug',
+            expr: ans.expressionUrl || YUKI_DEFAULT_AVATAR,
+            text: ans.text
+          });
+          await sendMessage({ text: encoded, taggedUsers: [], isYukiAutoReply: true });
+        } else if (state.active) {
+          renderMessagesListInPlace();
+        }
+      } catch (_) {
+        state.yukiThinking = false;
+        state.yukiThinkingFor = '';
+        if (state.active) renderMessagesListInPlace();
+      }
+    };
+
     const doSend = async () => {
       const text = String(inputEl?.value ?? state.draft ?? '').trim();
       if (!text) return;
+      const shouldAskYuki = YUKI_MENTION_RE.test(text) && !parseYukiReplyMarker(text);
       const replyPayload = state.replyTo ? { ...state.replyTo } : null;
       const tagsPayload = [...state.taggedUsers];
       state.draft = '';
@@ -2531,7 +2826,12 @@ export function createFeedChatController(bridge) {
       }
       render();
       focusInputNoScroll(containerEl?.querySelector('#au-feed-chat-input'));
-      await sendMessage({ text, replyTo: replyPayload, taggedUsers: tagsPayload });
+      const sentOk = await sendMessage({ text, replyTo: replyPayload, taggedUsers: tagsPayload });
+      if (sentOk && shouldAskYuki) {
+        const myProf = bridge.getProfile?.();
+        const myName = myProf?.username || sentOk?.username || 'Member';
+        triggerYukiGeneralReply(text, myName);
+      }
     };
 
     if (inputEl) {
@@ -2582,11 +2882,6 @@ export function createFeedChatController(bridge) {
 
     bindTagChipRemoveButtons();
 
-    const stdRowEl = containerEl.querySelector('#au-chat-std-row');
-    if (stdRowEl) {
-      stdRowEl.scrollLeft = emojiStdScrollLeft;
-      stdRowEl.addEventListener('scroll', () => { emojiStdScrollLeft = stdRowEl.scrollLeft; }, { passive: true });
-    }
     const charStripEl = containerEl.querySelector('#au-chat-char-strip');
     if (charStripEl) {
       charStripEl.scrollLeft = emojiCharScrollLeft;
@@ -2746,10 +3041,15 @@ export function createFeedChatController(bridge) {
         } else if (act === 'tag') {
           render();
           addMentionTagToComposer(msg.user_id, msg.username || 'Member', msg.avatar_key || 'avatar_1');
+        } else if (act === 'tag-yuki') {
+          render();
+          addMentionTagToComposer('__yuki__', 'yuki', 'yuki_bot');
         } else if (act === 'copy') {
+          const parsedYuki = parseYukiReplyMarker(msg.content || '');
+          const rawCopy = parsedYuki ? parsedYuki.text : (msg.content || '');
           const plain = typeof bridge.formatPlainPreviewWithEmojis === 'function'
-            ? bridge.formatPlainPreviewWithEmojis(msg.content || '')
-            : (msg.content || '');
+            ? bridge.formatPlainPreviewWithEmojis(rawCopy)
+            : rawCopy;
           navigator.clipboard?.writeText?.(plain).then(() => bridge.showToast('Message copied.')).catch(() => {});
           render();
         } else if (act === 'edit') {
@@ -3111,6 +3411,14 @@ export function createFeedChatController(bridge) {
         unavailable: false
       };
       return sendMessage({ text: '', sharedReel });
+    },
+    async shareAnimeToChat(anime) {
+      const marker = encodeAnimeCardMarker(anime);
+      if (!marker) {
+        bridge.showToast('Unable to share this anime.', true);
+        return false;
+      }
+      return sendMessage({ text: marker });
     },
     initBackgroundUnread(cb) {
       if (cb) onUnreadChange = cb;

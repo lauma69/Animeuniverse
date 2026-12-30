@@ -9,7 +9,7 @@ import {
   isSafeHttpUrl,
   isSafeHttpsUrl,
   makeClientNonce
-} from './messages-service.js?v=2.99.54';
+} from './messages-service.js?v=2.99.60';
 import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.59';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
@@ -78,7 +78,6 @@ const ICONS = {
   link: `<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
   anime: `<svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`,
   user: `<svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
-  lock: `<svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`,
   shield: `<svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><polyline points="9 12 11 14 15 10"/></svg>`
 };
 
@@ -263,6 +262,10 @@ export function createMessagesController(bridge) {
     lightboxUrl: '',
     toastText: '',
 
+    // Yuki & Mention Autocomplete
+    yukiTypingConvId: null,
+    dmMention: { open: false, query: '', matches: [], selectedIdx: 0, start: -1, end: -1 },
+
     // Realtime & timers
     unreadInitialized: false
   };
@@ -290,12 +293,14 @@ export function createMessagesController(bridge) {
   let userSearchTimer = null;
   let gifSearchTimer = null;
   let gifCatsScrollLeft = 0;
-  let emojiStdScrollLeft = 0;
+  let activeEmojiSectionKey = '__standard__';
   let emojiCharsScrollLeft = 0;
   let emojiBodyScrollTop = 0;
   let emojiSpySuppressUntil = 0;
   let lastDmCaret = null;
   let dmViewportCleanup = null;
+  let pendingReadBroadcast = null;
+  let emojiMsgHydratePromise = null;
   const emojiFolderItemsMap = new Map(); // folder_key -> items[]
   const emojiFolderLoadingSet = new Set();
   let toastTimer = null;
@@ -346,6 +351,104 @@ export function createMessagesController(bridge) {
     return `<div class="au-msg-avatar" style="width:${size}px;height:${size}px;">${imgHtml}${dot}</div>`;
   }
 
+  function sanitizeCardField(v, max = 90) {
+    return String(v ?? '').replace(/[|\[\]\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  }
+
+  function encodeAnimeCardMarker(anime) {
+    if (!anime) return '';
+    const id = Number(anime.animeId || anime.id || 0);
+    if (!Number.isFinite(id) || id <= 0) return '';
+    const title = sanitizeCardField(anime.title || anime.titleEnglish || anime.titleRomaji || 'Anime', 90);
+    const fmt = sanitizeCardField(anime.format || '', 24);
+    const eps = anime.totalEpisodes || anime.episodes ? String(Number(anime.totalEpisodes || anime.episodes)) : '';
+    const score = anime.score ? String(anime.score).slice(0, 6) : '';
+    const rawCover = String(anime.coverImage || anime.cover || '').trim();
+    const cover = isSafeHttpsUrl(rawCover) ? rawCover : '';
+    return `[anime_card:${id}|${title}|${fmt}|${eps}|${score}|${cover}]`;
+  }
+
+  function parseAnimeCardMarker(rawText) {
+    const s = String(rawText || '').trim();
+    const m = s.match(/^\[anime_card:(\d+)\|([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]$/i);
+    if (!m) return null;
+    const id = Number(m[1]);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    const cover = isSafeHttpsUrl(m[6]) ? m[6].trim() : '';
+    return {
+      id,
+      animeId: id,
+      title: m[2].trim() || 'Anime',
+      format: m[3].trim(),
+      episodes: m[4].trim(),
+      score: m[5].trim(),
+      coverImage: cover
+    };
+  }
+
+  function encodeReelCardMarker(reel) {
+    if (!reel) return '';
+    const ytId = String(reel.youtube_id || '').trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(ytId)) return '';
+    const title = sanitizeCardField(reel.title || 'Anime Reel', 90);
+    const channel = sanitizeCardField(reel.channel_title || 'Creator', 60);
+    const cat = sanitizeCardField(reel.content_type || reel.category || 'anime_edit', 30);
+    return `[reel_card:${ytId}|${title}|${channel}|${cat}]`;
+  }
+
+  function parseReelCardMarker(rawText) {
+    const s = String(rawText || '').trim();
+    const m = s.match(/^\[reel_card:([A-Za-z0-9_-]{11})\|([^|\]]*)\|([^|\]]*)\|([^\]]*)\]$/i);
+    if (!m) return null;
+    const ytId = m[1];
+    return {
+      youtube_id: ytId,
+      title: m[2].trim() || 'Anime Reel',
+      channel_title: m[3].trim() || 'Creator',
+      content_type: m[4].trim() || 'anime_edit',
+      thumbnail_url: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+      is_vertical: true,
+      source: 'youtube'
+    };
+  }
+
+  const YUKI_MENTION_TRIGGER_RE = /(?:^|[\s(])@yuki(?=$|[\s.,!?:;)])/i;
+  const YUKI_DEFAULT_AVATAR = '/assets/yuki-neutral.png';
+  let yukiReplyInFlightKey = '';
+
+  function safeYukiAvatarSrc(url) {
+    const raw = String(url || '').trim();
+    if (!raw) return YUKI_DEFAULT_AVATAR;
+    if (raw.startsWith('/assets/yuki-')) return raw;
+    if (isSafeHttpsUrl(raw)) return raw;
+    return YUKI_DEFAULT_AVATAR;
+  }
+
+  function encodeYukiReplyMarker({ askedBy = 'Member', emotion = 'happy', exprUrl = YUKI_DEFAULT_AVATAR, text = '' }) {
+    const cleanAsked = sanitizeCardField(askedBy || 'Member', 48) || 'Member';
+    const cleanEmo = sanitizeCardField(emotion || 'happy', 24) || 'happy';
+    const cleanUrl = sanitizeCardField(safeYukiAvatarSrc(exprUrl), 180) || YUKI_DEFAULT_AVATAR;
+    const cleanBody = String(text || '').trim();
+    return `[yuki_reply:${cleanAsked}|${cleanEmo}|${cleanUrl}]${cleanBody}`;
+  }
+
+  function parseYukiReplyMarker(rawText) {
+    const s = String(rawText || '').trim();
+    const m = s.match(/^\[yuki_reply:([^|\]]*)\|([^|\]]*)\|([^\]]*)\]([\s\S]*)$/i);
+    if (!m) return null;
+    const askedBy = String(m[1] || '').trim() || 'Member';
+    const emotion = String(m[2] || '').trim() || 'happy';
+    const exprUrl = safeYukiAvatarSrc(m[3]);
+    const text = String(m[4] || '').trim();
+    if (!text) return null;
+    return { askedBy, emotion, exprUrl, text };
+  }
+
+  function stripYukiReplyMarkerForPreview(rawText) {
+    const yr = parseYukiReplyMarker(rawText);
+    return yr ? `Yuki: ${yr.text}` : String(rawText || '');
+  }
+
   function previewTextForMessage(msg) {
     if (!msg) return 'Start a conversation';
     if (msg.deleted || msg.deleted_at) return 'Message unsent';
@@ -353,14 +456,29 @@ export function createMessagesController(bridge) {
       if (msg._decryptFailed) return 'Encrypted message (unable to decrypt)';
       const rawEnc = String(msg.content || '').trim();
       if (!rawEnc) return 'Encrypted message';
+      const yrEnc = parseYukiReplyMarker(rawEnc);
+      if (yrEnc) return `Yuki: ${yrEnc.text.replace(/\[emoji:[^\]]+\]/g, '✨')}`;
+      const ac = parseAnimeCardMarker(rawEnc);
+      if (ac) return `★ ${ac.title}`;
+      const rc = parseReelCardMarker(rawEnc);
+      if (rc) return `▶ Reel: ${rc.title}`;
       if (/^\[emoji:[^\]]+\]$/.test(rawEnc)) return 'Sticker';
       return rawEnc.replace(/\[emoji:[^\]]+\]/g, '✨');
     }
     if (msg.message_type === 'image') return msg.content ? `📷 ${msg.content}` : '📷 Photo';
     if (msg.message_type === 'gif') return 'GIF';
-    if (msg.message_type === 'anime') return '★ Shared an anime';
+    if (msg.message_type === 'anime') {
+      const ac = parseAnimeCardMarker(msg.content);
+      return ac ? `★ ${ac.title}` : '★ Shared an anime';
+    }
     const raw = String(msg.content || '').trim();
     if (!raw) return 'New message';
+    const yr = parseYukiReplyMarker(raw);
+    if (yr) return `Yuki: ${yr.text.replace(/\[emoji:[^\]]+\]/g, '✨')}`;
+    const ac = parseAnimeCardMarker(raw);
+    if (ac) return `★ ${ac.title}`;
+    const rc = parseReelCardMarker(raw);
+    if (rc) return `▶ Reel: ${rc.title}`;
     if (/^\[emoji:[^\]]+\]$/.test(raw)) return 'Sticker';
     return raw.replace(/\[emoji:[^\]]+\]/g, '✨');
   }
@@ -389,7 +507,7 @@ export function createMessagesController(bridge) {
       const url = svc.resolveEmojiUrl(eid);
       const cls = soloMatch ? 'au-msg-inline-emoji solo' : 'au-msg-inline-emoji';
       if (url && isSafeHttpsUrl(url)) {
-        return `<img class="${cls}" src="${esc(url)}" data-dm-emoji="${esc(eid)}" alt="emoji" loading="lazy" />`;
+        return `<img class="${cls}" src="${esc(url)}" data-dm-emoji="${esc(eid)}" alt="emoji" loading="eager" decoding="async" />`;
       }
       return `<span class="au-msg-inline-emoji ${soloMatch ? 'solo' : ''}" data-dm-emoji-slot="${esc(eid)}">✨</span>`;
     });
@@ -405,17 +523,40 @@ export function createMessagesController(bridge) {
     }
   }
 
-  function maybeShowBrowserNotification({ title, body, convId, msgId }) {
-    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  function maybeShowBrowserNotification({ title, body, convId, msgId, senderName, senderAvatar }) {
     if (msgId && seenNotifIds.has(msgId)) return;
-    if (document.visibilityState === 'visible' && state.activeConvId === convId && mounted) return;
-    const conv = state.conversations.find((c) => c.id === convId);
+    const isFocusedInSameDm =
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'visible' &&
+      (typeof document.hasFocus !== 'function' || document.hasFocus()) &&
+      state.activeConvId === convId &&
+      mounted;
+    if (isFocusedInSameDm) return;
+    const conv = state.conversations.find((c) => c.id === convId) || state.requests.find((c) => c.id === convId);
     if (conv && isMutedNow(conv.muted_until)) return;
     if (msgId) seenNotifIds.add(msgId);
     if (seenNotifIds.size > 200) {
       const first = seenNotifIds.values().next().value;
       if (first) seenNotifIds.delete(first);
     }
+    if (typeof bridge.notifyOsAlert === 'function') {
+      bridge.notifyOsAlert({
+        id: msgId ? `dm_msg_${msgId}` : `dm_conv_${convId}_${Date.now()}`,
+        aliasIds: msgId ? [String(msgId), `dm_notif_msg_${msgId}`] : [],
+        title: title || 'New message',
+        body: body || 'Open Anime Universe to read.',
+        type: 'message',
+        targetScreen: 'feed',
+        subtab: 'dm',
+        conversationId: convId || null,
+        kind: 'dm_message',
+        messageId: msgId || null,
+        senderName: senderName || title || 'Member',
+        senderAvatar: senderAvatar || conv?.peer?.avatar_key || 'avatar_1'
+      });
+      return;
+    }
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     try {
       const n = new Notification(title || 'Anime Universe', {
         body: body || 'New message',
@@ -527,14 +668,9 @@ export function createMessagesController(bridge) {
     }
 
     joinTypingTopic(convObj.id);
+    ensureMessageEmojiUrlsLoaded();
     await loadMessagesPage({ reset: true });
-    // Hydrate emoji folder metadata lazily so custom emoji tokens resolve
-    if (state.emojiFolders.length === 0) {
-      svc.loadEmojiCharacterFolders(false).then((folders) => {
-        state.emojiFolders = folders;
-        if (mounted && state.activeConvId === convObj.id) hydrateCustomEmojiSlots();
-      }).catch(() => {});
-    }
+    hydrateCustomEmojiSlots();
   }
 
   async function openConversationById(convId) {
@@ -730,9 +866,10 @@ export function createMessagesController(bridge) {
           renderMessagesList();
           scrollToBottom(false);
         }
-        // Mark read if active & unfiltered & active status
+        // Mark read immediately (instant WS broadcast + persistent DB RPC)
         if (!state.chatSearchQuery && !state.mediaFilter && list.length > 0 && state.activeConv?.status === 'active') {
           const latest = list[list.length - 1];
+          sendReadBroadcast(convId, latest.id, latest.created_at);
           svc.markRead(convId, latest.id).then(() => {
             const c = state.conversations.find((x) => x.id === convId);
             if (c) {
@@ -892,6 +1029,7 @@ export function createMessagesController(bridge) {
 
   function hydrateCustomEmojiSlots() {
     if (!rootEl) return;
+    let remaining = 0;
     rootEl.querySelectorAll('[data-dm-emoji-slot]').forEach((node) => {
       const eid = node.getAttribute('data-dm-emoji-slot');
       const url = svc.resolveEmojiUrl(eid);
@@ -900,11 +1038,262 @@ export function createMessagesController(bridge) {
         img.className = node.className;
         img.src = url;
         img.alt = 'emoji';
-        img.loading = 'lazy';
+        img.loading = 'eager';
+        img.decoding = 'async';
         img.setAttribute('data-dm-emoji', eid);
         node.replaceWith(img);
+      } else {
+        remaining += 1;
       }
     });
+    if (remaining > 0 && !emojiMsgHydratePromise) {
+      ensureMessageEmojiUrlsLoaded();
+    }
+  }
+
+  function ensureMessageEmojiUrlsLoaded() {
+    svc.hydrateEmojiCachesFromStorage?.();
+    if (emojiMsgHydratePromise) return emojiMsgHydratePromise;
+    emojiMsgHydratePromise = (async () => {
+      try {
+        if (bridge.EmojiCacheManager?.ensureMetadata) {
+          await bridge.EmojiCacheManager.ensureMetadata(false).catch(() => {});
+          if (mounted) hydrateCustomEmojiSlots();
+        }
+        const stillMissing = !rootEl || rootEl.querySelectorAll('[data-dm-emoji-slot]').length > 0;
+        if (stillMissing || state.emojiFolders.length === 0) {
+          if (state.emojiFolders.length === 0) {
+            state.emojiFolders = await svc.loadEmojiCharacterFolders(false).catch(() => []);
+          }
+          if (state.emojiFolders.length > 0) {
+            await loadAllEmojiFolderItems({ silent: true });
+          }
+        }
+      } finally {
+        emojiMsgHydratePromise = null;
+        if (mounted) {
+          rootEl?.querySelectorAll('[data-dm-emoji-slot]').forEach((node) => {
+            const eid = node.getAttribute('data-dm-emoji-slot');
+            const url = svc.resolveEmojiUrl(eid);
+            if (url && isSafeHttpsUrl(url)) {
+              const img = document.createElement('img');
+              img.className = node.className;
+              img.src = url;
+              img.alt = 'emoji';
+              img.loading = 'eager';
+              img.decoding = 'async';
+              img.setAttribute('data-dm-emoji', eid);
+              node.replaceWith(img);
+            }
+          });
+        }
+      }
+    })();
+    return emojiMsgHydratePromise;
+  }
+
+  function hideDmMentionDropdown() {
+    state.dmMention = { open: false, query: '', matches: [], selectedIdx: 0, start: -1, end: -1 };
+    const dd = rootEl?.querySelector('#au-msg-mention-dropdown');
+    if (dd) {
+      dd.classList.remove('open');
+      dd.innerHTML = '';
+    }
+  }
+
+  function detectDmMentionQuery(inp) {
+    if (!inp) return null;
+    const val = String(inp.value || '');
+    const pos = Number.isFinite(inp.selectionStart) ? inp.selectionStart : val.length;
+    const before = val.slice(0, pos);
+    const m = before.match(/(?:^|[\s(])@([a-zA-Z0-9_.-]{0,24})$/);
+    if (!m) return null;
+    const q = String(m[1] || '');
+    const start = pos - q.length - 1;
+    return { query: q, start, end: pos };
+  }
+
+  function buildDmMentionMatches(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const out = [];
+    if (!q || 'yuki'.startsWith(q) || 'yukiai'.includes(q) || 'ai'.startsWith(q)) {
+      out.push({
+        id: '__yuki__',
+        username: 'yuki',
+        isYuki: true,
+        tagHint: 'Ask AI',
+        avatarUrl: YUKI_DEFAULT_AVATAR
+      });
+    }
+    const peer = state.activeConv?.peer;
+    if (peer?.username) {
+      const pName = String(peer.username).trim();
+      if (!q || pName.toLowerCase().includes(q)) {
+        out.push({
+          id: peer.id,
+          username: pName,
+          isYuki: false,
+          tagHint: 'In chat',
+          avatarKey: peer.avatar_key || 'avatar_1',
+          avatarUrl: peer.avatar_url || ''
+        });
+      }
+    }
+    return out;
+  }
+
+  function renderDmMentionDropdown() {
+    const dd = rootEl?.querySelector('#au-msg-mention-dropdown');
+    if (!dd) return;
+    const dm = state.dmMention;
+    if (!dm?.open || !Array.isArray(dm.matches) || dm.matches.length === 0) {
+      dd.classList.remove('open');
+      dd.innerHTML = '';
+      return;
+    }
+    const safeIdx = Math.max(0, Math.min(dm.selectedIdx || 0, dm.matches.length - 1));
+    dd.innerHTML = dm.matches.map((u, idx) => {
+      const avHtml = u.isYuki
+        ? `<img class="m-yuki-av" src="${esc(YUKI_DEFAULT_AVATAR)}" alt="Yuki" />`
+        : (typeof bridge.renderAvatarCircle === 'function'
+          ? bridge.renderAvatarCircle(u.avatarKey || 'avatar_1', u.username, 24, u.avatarUrl || '')
+          : `<span class="m-yuki-av" style="display:grid;place-items:center;font-size:11px;font-weight:700;">${esc(u.username.slice(0, 1).toUpperCase())}</span>`);
+      return `
+        <button type="button" class="au-msg-mention-opt ${idx === safeIdx ? 'is-selected' : ''} ${u.isYuki ? 'is-yuki' : ''}" data-dm-mention-idx="${idx}" role="option" aria-selected="${idx === safeIdx ? 'true' : 'false'}">
+          ${avHtml}
+          <span class="m-name">@${esc(u.username)}</span>
+          <span class="m-tag-hint">${esc(u.tagHint || '')}</span>
+        </button>
+      `;
+    }).join('');
+    dd.classList.add('open');
+
+    dd.querySelectorAll('[data-dm-mention-idx]').forEach((btn) => {
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        const idx = Number(btn.getAttribute('data-dm-mention-idx'));
+        applyDmMentionSelection(idx);
+      });
+    });
+  }
+
+  function refreshDmMentionDropdown(inp) {
+    if (!inp || state.editingMsg) {
+      hideDmMentionDropdown();
+      return;
+    }
+    const detected = detectDmMentionQuery(inp);
+    if (!detected) {
+      hideDmMentionDropdown();
+      return;
+    }
+    const matches = buildDmMentionMatches(detected.query);
+    if (!matches.length) {
+      hideDmMentionDropdown();
+      return;
+    }
+    state.dmMention = {
+      open: true,
+      query: detected.query,
+      matches,
+      selectedIdx: Math.min(state.dmMention?.selectedIdx || 0, matches.length - 1),
+      start: detected.start,
+      end: detected.end
+    };
+    renderDmMentionDropdown();
+  }
+
+  function applyDmMentionSelection(idx = state.dmMention?.selectedIdx || 0) {
+    const inp = rootEl?.querySelector('#au-msg-input');
+    const dm = state.dmMention;
+    const item = dm?.matches?.[idx];
+    if (!inp || !item) {
+      hideDmMentionDropdown();
+      return;
+    }
+    const val = String(inp.value || '');
+    const before = val.slice(0, Math.max(0, dm.start));
+    const after = val.slice(Math.max(0, dm.end));
+    const insert = `@${item.username} `;
+    inp.value = `${before}${insert}${after.replace(/^\s+/, '')}`;
+    const caret = before.length + insert.length;
+    try {
+      inp.focus();
+      inp.setSelectionRange(caret, caret);
+      lastDmCaret = caret;
+    } catch (_) {}
+    if (state.activeConvId) {
+      memoryDrafts[state.activeConvId] = inp.value;
+    }
+    autoSizeTextarea(inp);
+    hideDmMentionDropdown();
+  }
+
+  function buildDmYukiHistory(convId) {
+    const myId = uid();
+    const peerName = getPeerDisplayName(state.activeConv?.peer);
+    const myName = bridge.getProfile?.()?.username || profileCache.get(myId)?.username || 'You';
+    return (state.messages || [])
+      .filter((m) => m.conversation_id === convId && !m.deleted_at && !m._decryptFailed && m.content)
+      .slice(-10)
+      .map((m) => {
+        const yr = parseYukiReplyMarker(m.content);
+        if (yr) return { sender: 'Yuki', text: yr.text };
+        const ac = parseAnimeCardMarker(m.content);
+        if (ac) return { sender: m.sender_id === myId ? myName : peerName, text: `[Shared anime: ${ac.title}]` };
+        const rc = parseReelCardMarker(m.content);
+        if (rc) return { sender: m.sender_id === myId ? myName : peerName, text: `[Shared reel: ${rc.title}]` };
+        return {
+          sender: m.sender_id === myId ? myName : peerName,
+          text: String(m.content || '').slice(0, 220)
+        };
+      })
+      .filter((x) => x.text);
+  }
+
+  async function triggerYukiDmReply({ convId, prompt, history = [], peer = null }) {
+    if (!convId || !prompt || typeof bridge.askYukiInChat !== 'function') return;
+    const key = `${convId}:${prompt}`;
+    if (yukiReplyInFlightKey === key) return;
+    yukiReplyInFlightKey = key;
+    state.yukiTypingConvId = convId;
+    if (mounted && state.activeConvId === convId) {
+      renderMessagesList();
+      scrollToBottom(true);
+    }
+    try {
+      const senderName = bridge.getProfile?.()?.username || profileCache.get(uid())?.username || 'You';
+      const peerName = getPeerDisplayName(peer);
+      const res = await bridge.askYukiInChat({
+        prompt,
+        history,
+        senderName,
+        channelType: 'dm',
+        peerName
+      });
+      if (state.yukiTypingConvId === convId) state.yukiTypingConvId = null;
+      const body = String(res?.text || '').trim();
+      if (!body) {
+        if (mounted && state.activeConvId === convId) renderMessagesList();
+        return;
+      }
+      const wire = encodeYukiReplyMarker({
+        askedBy: senderName,
+        emotion: res?.emotion || 'happy',
+        exprUrl: res?.expressionUrl || YUKI_DEFAULT_AVATAR,
+        text: body
+      });
+      await dispatchSend({
+        conversationId: convId,
+        messageType: 'text',
+        content: wire
+      });
+    } catch (_) {
+      if (state.yukiTypingConvId === convId) state.yukiTypingConvId = null;
+      if (mounted && state.activeConvId === convId) renderMessagesList();
+    } finally {
+      if (yukiReplyInFlightKey === key) yukiReplyInFlightKey = '';
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -916,6 +1305,7 @@ export function createMessagesController(bridge) {
 
     const inp = rootEl?.querySelector('#au-msg-input');
     const text = String(inp?.value || '').trim();
+    hideDmMentionDropdown();
 
     // Edit mode
     if (state.editingMsg) {
@@ -1000,12 +1390,17 @@ export function createMessagesController(bridge) {
     delete memoryDrafts[convId];
     writeJsonStorage(DRAFTS_KEY, drafts);
     autoSizeTextarea(inp);
+    const prevHistory = buildDmYukiHistory(convId);
+    const activePeer = state.activeConv?.peer || null;
     const isSoloCustom = /^\[emoji:[a-z0-9_.-]{1,80}\]$/i.test(text);
-    await dispatchSend({
+    const sentOk = await dispatchSend({
       conversationId: convId,
       messageType: isSoloCustom ? 'emoji' : 'text',
       content: text
     });
+    if (sentOk && YUKI_MENTION_TRIGGER_RE.test(text) && !parseYukiReplyMarker(text) && typeof bridge.askYukiInChat === 'function') {
+      triggerYukiDmReply({ convId, prompt: text, history: prevHistory, peer: activePeer });
+    }
   }
 
   async function dispatchSend({ conversationId, messageType = 'text', content = '', mediaPath = null, animeId = null, existingNonce = null }) {
@@ -1118,7 +1513,9 @@ export function createMessagesController(bridge) {
           resolveVisibleMediaUrls();
         }
         loadInbox(true);
+        return true;
       }
+      return false;
     } catch (err) {
       const idx = state.messages.findIndex((m) => m._nonce === nonce || m.id === tempId);
       if (idx >= 0) {
@@ -1127,6 +1524,7 @@ export function createMessagesController(bridge) {
       }
       if (mounted) renderMessagesList();
       showLocalToast(isTextLike ? formatE2eeError(err) : (err?.message || 'Message failed to send.'));
+      return false;
     }
   }
 
@@ -1310,18 +1708,34 @@ export function createMessagesController(bridge) {
     }
   }
 
-  async function loadAllEmojiFolderItems() {
+  async function loadAllEmojiFolderItems({ silent = false } = {}) {
     const missing = (state.emojiFolders || []).filter(
       (f) => f?.folder_key && !emojiFolderItemsMap.has(f.folder_key) && !emojiFolderLoadingSet.has(f.folder_key)
     );
     if (!missing.length) return;
     missing.forEach((f) => emojiFolderLoadingSet.add(f.folder_key));
-    if (state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
+    if (!silent && state.pickerOpen && state.pickerTab === 'emoji') renderPickerBody();
     await Promise.allSettled(
       missing.map(async (folder) => {
         try {
           const items = await svc.loadEmojiFolderItems(folder, false);
           emojiFolderItemsMap.set(folder.folder_key, Array.isArray(items) ? items : []);
+          if (mounted) {
+            rootEl?.querySelectorAll('[data-dm-emoji-slot]').forEach((node) => {
+              const eid = node.getAttribute('data-dm-emoji-slot');
+              const url = svc.resolveEmojiUrl(eid);
+              if (url && isSafeHttpsUrl(url)) {
+                const img = document.createElement('img');
+                img.className = node.className;
+                img.src = url;
+                img.alt = 'emoji';
+                img.loading = 'eager';
+                img.decoding = 'async';
+                img.setAttribute('data-dm-emoji', eid);
+                node.replaceWith(img);
+              }
+            });
+          }
         } catch (_) {
           emojiFolderItemsMap.set(folder.folder_key, []);
         } finally {
@@ -1486,6 +1900,47 @@ export function createMessagesController(bridge) {
     } catch (_) {}
   }
 
+  function sendReadBroadcast(convId, messageId = null, readAtIso = null) {
+    if (!convId || !uid()) return;
+    if (state.privacy && state.privacy.show_read_receipts === false) return;
+    const payload = {
+      user_id: uid(),
+      conv_id: convId,
+      last_read_message_id: messageId || null,
+      last_read_at: readAtIso || new Date().toISOString()
+    };
+    const topic = `realtime:dm_typing:${convId}`;
+    if (!ws || ws.readyState !== 1 || wsJoinedTypingTopic !== topic) {
+      pendingReadBroadcast = payload;
+      return;
+    }
+    pendingReadBroadcast = null;
+    try {
+      ws.send(JSON.stringify({
+        topic,
+        event: 'broadcast',
+        payload: { event: 'read', payload },
+        ref: String(wsRef++)
+      }));
+    } catch (_) {}
+  }
+
+  function updateReadTicksInPlace() {
+    if (!rootEl) return;
+    const peerReadMs = state.peerLastReadAt ? new Date(state.peerLastReadAt).getTime() : 0;
+    if (!peerReadMs) return;
+    rootEl.querySelectorAll('[data-tick-msg]').forEach((el) => {
+      const ts = Number(el.getAttribute('data-tick-ts') || 0);
+      if (ts > 0 && ts <= peerReadMs) {
+        if (!el.classList.contains('au-msg-read-mark')) {
+          el.className = 'au-msg-read-mark';
+          el.title = 'Seen';
+          el.textContent = '✓✓';
+        }
+      }
+    });
+  }
+
   function joinTypingTopic(convId) {
     if (!convId || !ws || ws.readyState !== 1) return;
     const topic = `realtime:dm_typing:${convId}`;
@@ -1502,6 +1957,11 @@ export function createMessagesController(bridge) {
         },
         ref: String(wsRef++)
       }));
+      if (pendingReadBroadcast && pendingReadBroadcast.conv_id === convId) {
+        const queued = pendingReadBroadcast;
+        pendingReadBroadcast = null;
+        setTimeout(() => sendReadBroadcast(queued.conv_id, queued.last_read_message_id, queued.last_read_at), 120);
+      }
     } catch (_) {}
   }
 
@@ -1599,6 +2059,23 @@ export function createMessagesController(bridge) {
             return;
           }
 
+          // Instant ephemeral read-receipt broadcast (bypasses dm_participant_state RLS lag)
+          if (pkt?.event === 'broadcast' && pkt?.payload?.event === 'read') {
+            const p = pkt.payload.payload || {};
+            if (p.conv_id === state.activeConvId && p.user_id && p.user_id !== uid()) {
+              if (state.privacy?.show_read_receipts !== false) {
+                const nextMs = p.last_read_at ? new Date(p.last_read_at).getTime() : Date.now();
+                const prevMs = state.peerLastReadAt ? new Date(state.peerLastReadAt).getTime() : 0;
+                if (nextMs >= prevMs) {
+                  state.peerLastReadId = p.last_read_message_id || state.peerLastReadId;
+                  state.peerLastReadAt = p.last_read_at || new Date(nextMs).toISOString();
+                  if (mounted) updateReadTicksInPlace();
+                }
+              }
+            }
+            return;
+          }
+
           if (pkt?.event !== 'postgres_changes' || !pkt?.payload?.data) return;
           const data = pkt.payload.data;
           const table = data.table;
@@ -1647,7 +2124,15 @@ export function createMessagesController(bridge) {
               renderChatHeader();
               renderTypingBubble();
             }
+            if (state.privacy?.show_read_receipts !== false) {
+              const msgMs = rec.created_at ? new Date(rec.created_at).getTime() : Date.now();
+              const prevMs = state.peerLastReadAt ? new Date(state.peerLastReadAt).getTime() : 0;
+              if (msgMs > prevMs) {
+                state.peerLastReadAt = rec.created_at || new Date(msgMs).toISOString();
+              }
+            }
             if (state.activeConv?.status === 'active') {
+              sendReadBroadcast(rec.conversation_id, rec.id, rec.created_at);
               svc.markRead(rec.conversation_id, rec.id).catch(() => {});
             }
           }
@@ -1678,13 +2163,18 @@ export function createMessagesController(bridge) {
     }
 
     if (evType === 'INSERT' && rec.sender_id !== myId) {
+      const conv = state.conversations.find((c) => c.id === rec.conversation_id) || state.requests.find((c) => c.id === rec.conversation_id);
+      const knownPeer = conv?.peer || profileCache.get(rec.sender_id) || null;
       const isEnc = Number(rec.encryption_version || 0) >= 1;
-      const peerName = isEnc ? 'New encrypted message' : (profileCache.get(rec.sender_id)?.username || 'New message');
+      const resolvedName = (knownPeer && getPeerDisplayName(knownPeer)) || '';
+      const senderLabel = resolvedName && resolvedName !== 'Member' ? resolvedName : 'New message';
       maybeShowBrowserNotification({
-        title: peerName,
-        body: isEnc ? 'Open Anime Universe to read.' : previewTextForMessage(rec),
+        title: senderLabel,
+        body: isEnc ? 'Encrypted message' : previewTextForMessage(rec),
         convId: rec.conversation_id,
-        msgId: rec.id
+        msgId: rec.id,
+        senderName: resolvedName || 'Member',
+        senderAvatar: knownPeer?.avatar_key || 'avatar_1'
       });
     }
     loadInbox(true);
@@ -1727,9 +2217,13 @@ export function createMessagesController(bridge) {
     if (rec.user_id && rec.user_id !== uid()) {
       // Only honor peer read receipt when privacy allows
       if (state.privacy?.show_read_receipts === false) return;
-      state.peerLastReadId = rec.last_read_message_id || state.peerLastReadId;
-      state.peerLastReadAt = rec.last_read_at || state.peerLastReadAt;
-      if (mounted) renderMessagesList();
+      const nextMs = rec.last_read_at ? new Date(rec.last_read_at).getTime() : 0;
+      const prevMs = state.peerLastReadAt ? new Date(state.peerLastReadAt).getTime() : 0;
+      if (nextMs >= prevMs) {
+        state.peerLastReadId = rec.last_read_message_id || state.peerLastReadId;
+        state.peerLastReadAt = rec.last_read_at || state.peerLastReadAt;
+        if (mounted) updateReadTicksInPlace();
+      }
     }
   }
 
@@ -1919,12 +2413,12 @@ export function createMessagesController(bridge) {
       <div id="au-msg-req-banner-slot"></div>
       <div class="au-msg-messages" id="au-msg-messages" role="log" aria-live="polite"></div>
       <div class="au-msg-composer-wrap">
+        <div id="au-msg-mention-dropdown" class="au-msg-mention-dropdown" role="listbox" aria-label="Mention"></div>
         <div id="au-msg-picker-slot"></div>
         <div id="au-msg-composer-bar-slot"></div>
         <div class="au-msg-composer">
           <div class="au-msg-input-wrap">
-            <input type="file" id="au-msg-file-input" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
-            <textarea id="au-msg-input" rows="1" placeholder="Message..." maxlength="2000"></textarea>
+            <textarea id="au-msg-input" rows="1" placeholder="Message... (type @yuki for AI)" maxlength="2000"></textarea>
             <button type="button" class="au-msg-tool-btn ${state.pickerOpen ? 'on' : ''}" id="au-msg-picker-btn" title="Emoji &amp; GIFs" aria-label="Emoji and GIFs">${ICONS.smile}</button>
           </div>
           <button type="button" class="au-msg-send-btn" id="au-msg-send-btn" aria-label="Send message">${ICONS.send}</button>
@@ -1939,19 +2433,13 @@ export function createMessagesController(bridge) {
     renderMessagesList();
     renderComposerBar();
     renderPicker();
+    hideDmMentionDropdown();
 
     const inp = chatEl.querySelector('#au-msg-input');
-    const fileInp = chatEl.querySelector('#au-msg-file-input');
     const scroller = chatEl.querySelector('#au-msg-messages');
-
-    chatEl.querySelector('#au-msg-attach-btn')?.addEventListener('click', () => fileInp?.click());
-    fileInp?.addEventListener('change', () => {
-      const f = fileInp.files?.[0];
-      fileInp.value = '';
-      if (f) handleFileSelected(f);
-    });
     chatEl.querySelector('#au-msg-picker-btn')?.addEventListener('click', () => {
       state.pickerOpen = !state.pickerOpen;
+      if (state.pickerOpen) hideDmMentionDropdown();
       if (state.pickerOpen && isMobileLikeViewport() && inp && document.activeElement === inp) {
         lastDmCaret = inp.selectionStart ?? inp.value.length;
         inp.blur();
@@ -1986,11 +2474,43 @@ export function createMessagesController(bridge) {
           }
         }
         autoSizeTextarea(inp);
+        refreshDmMentionDropdown(inp);
         if (inp.value.trim()) sendTypingBroadcast();
       });
-      inp.addEventListener('click', trackCaret);
-      inp.addEventListener('keyup', trackCaret);
+      inp.addEventListener('click', () => {
+        trackCaret();
+        refreshDmMentionDropdown(inp);
+      });
+      inp.addEventListener('keyup', (e) => {
+        trackCaret();
+        if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Escape' || e.key === 'Enter' || e.key === 'Tab') return;
+        refreshDmMentionDropdown(inp);
+      });
       inp.addEventListener('keydown', (e) => {
+        if (state.dmMention?.open && state.dmMention.matches?.length > 0) {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            state.dmMention.selectedIdx = (state.dmMention.selectedIdx + 1) % state.dmMention.matches.length;
+            renderDmMentionDropdown();
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            state.dmMention.selectedIdx = (state.dmMention.selectedIdx - 1 + state.dmMention.matches.length) % state.dmMention.matches.length;
+            renderDmMentionDropdown();
+            return;
+          }
+          if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+            e.preventDefault();
+            applyDmMentionSelection(state.dmMention.selectedIdx);
+            return;
+          }
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            hideDmMentionDropdown();
+            return;
+          }
+        }
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
           lastDmCaret = null;
@@ -2123,14 +2643,6 @@ export function createMessagesController(bridge) {
     const statusClass = state.peerTyping ? 'typing' : peer.presence?.is_online ? '' : 'off';
     const statusText = state.peerTyping ? 'typing…' : formatLastSeen(peer.presence);
 
-    const e2eeWarn = Boolean(peer.id && e2eeWarnings.has(peer.id));
-    const e2eeSt = e2ee.getStatus();
-    const lockTitle = e2eeWarn
-      ? 'Security code changed — tap to verify'
-      : e2eeSt.status === 'ready'
-        ? 'End-to-end encrypted — tap to verify security code'
-        : 'Encryption settings & devices';
-
     head.innerHTML = `
       <button type="button" class="au-msg-icon-btn" id="au-msg-back-btn" aria-label="Back to messages">${ICONS.back}</button>
       ${renderAvatarHtml(peer, 40, true)}
@@ -2139,14 +2651,12 @@ export function createMessagesController(bridge) {
         <div class="au-msg-status ${statusClass}">${esc(statusText)}</div>
       </div>
       <div class="au-msg-head-btns">
-        <button type="button" class="au-msg-icon-btn ${e2eeWarn ? 'on' : ''}" id="au-msg-e2ee-btn" title="${esc(lockTitle)}" aria-label="${esc(lockTitle)}" style="color:${e2eeWarn ? '#ff9f43' : e2eeSt.status === 'ready' ? 'var(--m-gold, #d4af37)' : 'inherit'};">${ICONS.lock}</button>
         <button type="button" class="au-msg-icon-btn ${state.chatSearchOpen ? 'on' : ''}" id="au-msg-search-toggle" title="Search &amp; Filter" aria-label="Search messages">${ICONS.search}</button>
         <button type="button" class="au-msg-icon-btn" id="au-msg-opts-btn" title="More options" aria-label="More options">${ICONS.more}</button>
       </div>
     `;
 
     head.querySelector('#au-msg-back-btn')?.addEventListener('click', () => closeConversation());
-    head.querySelector('#au-msg-e2ee-btn')?.addEventListener('click', () => openSafetyNumberSheet());
     head.querySelector('#au-msg-search-toggle')?.addEventListener('click', () => {
       state.chatSearchOpen = !state.chatSearchOpen;
       state.filterPopOpen = false;
@@ -2341,6 +2851,7 @@ export function createMessagesController(bridge) {
       prevTs = ts;
 
       const isDeleted = Boolean(m.deleted_at);
+      const yukiReply = !isDeleted && !m._decryptFailed && m.message_type === 'text' ? parseYukiReplyMarker(m.content) : null;
       const replyHtml = m.reply_to && !isDeleted
         ? `<div class="au-msg-reply-quote" data-jump-msg="${esc(m.reply_to.id)}">↩ ${esc(m.reply_to.sender_id === myId ? 'You' : getPeerDisplayName(state.activeConv?.peer))}: ${esc(m.reply_to.deleted ? 'Message unsent' : previewTextForMessage(m.reply_to))}</div>`
         : '';
@@ -2353,6 +2864,8 @@ export function createMessagesController(bridge) {
       } else if (m._decryptFailed) {
         bubbleCls += ' deleted';
         innerHtml = `${esc(m._decryptError || 'Encrypted message — unavailable on this device.')}`;
+      } else if (yukiReply) {
+        innerHtml = formatRichContentHtml(yukiReply.text).html;
       } else if (m.message_type === 'image') {
         bubbleCls += ' img-bubble';
         const src = mediaUrlMap.get(m.media_path) || '';
@@ -2363,9 +2876,42 @@ export function createMessagesController(bridge) {
       } else if (m.message_type === 'gif' && isSafeHttpsUrl(m.media_path)) {
         bubbleCls += ' gif-bubble';
         innerHtml = `<img src="${esc(m.media_path)}" alt="GIF" data-lightbox-src="${esc(m.media_path)}" loading="lazy" />`;
-      } else if (m.message_type === 'anime' && m.anime) {
-        const a = m.anime;
-        innerHtml = `<div><b>★ ${esc(a.title || 'Anime')}</b>${a.format ? ` · ${esc(a.format)}` : ''}${a.episodes ? ` · ${esc(a.episodes)} eps` : ''}${m.content ? `<div style="margin-top:4px;">${formatRichContentHtml(m.content).html}</div>` : ''}</div>`;
+      } else if (m.message_type === 'anime' || parseAnimeCardMarker(m.content)) {
+        const ac = parseAnimeCardMarker(m.content);
+        const a = ac || m.anime || {};
+        const aid = Number(a.animeId || a.id || m.anime_id || 0);
+        const metaParts = [
+          a.format ? esc(String(a.format).replace(/_/g, ' ')) : '',
+          a.episodes ? `${esc(a.episodes)} ep` : '',
+          a.score ? `★ ${esc(a.score)}` : ''
+        ].filter(Boolean).join(' · ');
+        bubbleCls += ' card-bubble';
+        innerHtml = `
+          <button type="button" class="au-msg-anime-card" ${aid > 0 ? `data-dm-open-anime="${aid}"` : 'disabled'}>
+            ${a.coverImage && isSafeHttpsUrl(a.coverImage) ? `<img class="au-msg-anime-cover" src="${esc(a.coverImage)}" alt="" loading="lazy" />` : `<div class="au-msg-anime-cover is-empty">★</div>`}
+            <div class="au-msg-anime-meta">
+              <span class="au-msg-anime-kicker">Anime</span>
+              <span class="au-msg-anime-title">${esc(a.title || 'Anime')}</span>
+              ${metaParts ? `<span class="au-msg-anime-sub">${metaParts}</span>` : ''}
+            </div>
+            <span class="au-msg-anime-open">Open</span>
+          </button>
+        `;
+      } else if (parseReelCardMarker(m.content)) {
+        const rc = parseReelCardMarker(m.content);
+        bubbleCls += ' card-bubble';
+        innerHtml = `
+          <button type="button" class="au-msg-reel-card" data-dm-open-reel="${esc(rc.youtube_id)}" data-dm-reel-title="${esc(rc.title)}" data-dm-reel-channel="${esc(rc.channel_title)}" data-dm-reel-cat="${esc(rc.content_type)}">
+            <img class="au-msg-reel-thumb" src="${esc(rc.thumbnail_url)}" alt="" loading="lazy" />
+            <div class="au-msg-reel-scrim"></div>
+            <span class="au-msg-reel-badge">▶ Reel</span>
+            <span class="au-msg-reel-play" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg></span>
+            <div class="au-msg-reel-info">
+              <span class="au-msg-reel-title">${esc(rc.title)}</span>
+              <span class="au-msg-reel-creator">${esc(rc.channel_title)}</span>
+            </div>
+          </button>
+        `;
       } else {
         const formatted = formatRichContentHtml(m.content);
         if (formatted.isSoloCustomEmoji) bubbleCls += ' solo-emoji';
@@ -2378,25 +2924,30 @@ export function createMessagesController(bridge) {
         : '';
 
       const isSeen = isMe && !m._pending && !m._failed && peerReadMs > 0 && ts <= peerReadMs;
-      const encBadge = Number(m.encryption_version || 0) >= 1
-        ? `<span title="End-to-end encrypted" style="opacity:0.75;">🔒</span>`
-        : (!isDeleted && (m.message_type === 'text' || m.message_type === 'emoji')
-          ? `<span title="Historical unencrypted message" style="opacity:0.55;">unencrypted</span>`
-          : '');
+      const tickHtml = isMe && !m._pending && !m._failed && !yukiReply
+        ? (isSeen
+          ? `<span class="au-msg-read-mark" data-tick-msg="${esc(m.id)}" data-tick-ts="${ts}" title="Seen">✓✓</span>`
+          : `<span data-tick-msg="${esc(m.id)}" data-tick-ts="${ts}">✓</span>`)
+        : '';
       const metaHtml = `
         <div class="au-msg-time-row">
           ${m.pinned_at && !isDeleted ? `<span title="Pinned">📌</span>` : ''}
-          ${encBadge}
-          ${m.edited_at && !isDeleted ? `<span>edited</span>` : ''}
+          ${m.edited_at && !isDeleted && !yukiReply ? `<span>edited</span>` : ''}
           <span>${esc(formatClock(m.created_at))}</span>
           ${isMe && m._pending ? `<span>Sending…</span>` : ''}
           ${isMe && m._failed ? `<button type="button" class="au-msg-retry-btn" data-retry-msg="${esc(m.id)}">Failed · Retry</button>` : ''}
-          ${isSeen ? `<span class="au-msg-read-mark" title="Seen">✓✓</span>` : isMe && !m._pending && !m._failed ? `<span>✓</span>` : ''}
+          ${tickHtml}
         </div>
       `;
 
+      const rowSideCls = yukiReply ? 'them yuki-reply' : `${isMe ? 'me' : 'them'} ${grouped ? 'grouped' : ''}`;
+      const yukiHeadHtml = yukiReply
+        ? `<div class="au-msg-yuki-head"><img class="au-msg-yuki-avatar" src="${esc(yukiReply.exprUrl)}" alt="Yuki" /><span class="au-msg-yuki-name">Yuki</span><span class="au-msg-yuki-badge">AI</span><span class="au-msg-yuki-asked">· to @${esc(yukiReply.askedBy)}</span></div>`
+        : '';
+
       html += `
-        <div class="au-msg-row ${isMe ? 'me' : 'them'} ${grouped ? 'grouped' : ''} ${m._pending ? 'pending' : ''} ${m._failed ? 'failed' : ''}" data-msg-id="${esc(m.id)}">
+        <div class="au-msg-row ${rowSideCls} ${m._pending ? 'pending' : ''} ${m._failed ? 'failed' : ''}" data-msg-id="${esc(m.id)}">
+          ${yukiHeadHtml}
           ${replyHtml}
           <div class="au-msg-bubble-wrap">
             <div class="${bubbleCls}" data-bubble-msg="${esc(m.id)}">${innerHtml}</div>
@@ -2410,6 +2961,9 @@ export function createMessagesController(bridge) {
 
     if (state.peerTyping) {
       html += `<div class="au-msg-row them" id="au-msg-typing-row"><div class="au-msg-bubble typing"><span></span><span></span><span></span></div></div>`;
+    }
+    if (state.yukiTypingConvId === state.activeConvId) {
+      html += `<div class="au-msg-row them yuki-reply" id="au-msg-yuki-typing-row"><div class="au-msg-yuki-head"><img class="au-msg-yuki-avatar" src="${esc(YUKI_DEFAULT_AVATAR)}" alt="Yuki" /><span class="au-msg-yuki-name">Yuki</span><span class="au-msg-yuki-badge">AI</span></div><div class="au-msg-bubble yuki-thinking"><span>Yuki is thinking</span><span class="au-msg-yuki-dots"><span></span><span></span><span></span></span></div></div>`;
     }
 
     scroller.innerHTML = html;
@@ -2429,6 +2983,33 @@ export function createMessagesController(bridge) {
           state.lightboxUrl = src;
           renderLightbox();
         }
+      });
+    });
+    scroller.querySelectorAll('[data-dm-open-anime]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const aid = Number(btn.getAttribute('data-dm-open-anime') || 0);
+        if (aid > 0) bridge.onOpenAnimeDetail?.(aid);
+      });
+    });
+    scroller.querySelectorAll('[data-dm-open-reel]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const ytId = btn.getAttribute('data-dm-open-reel') || '';
+        if (!ytId) return;
+        const reelMeta = {
+          youtube_id: ytId,
+          embed_url: `https://www.youtube.com/embed/${ytId}`,
+          title: btn.getAttribute('data-dm-reel-title') || 'Shared Anime Reel',
+          channel_title: btn.getAttribute('data-dm-reel-channel') || 'Creator',
+          thumbnail_url: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+          content_type: btn.getAttribute('data-dm-reel-cat') || 'anime_edit',
+          category: btn.getAttribute('data-dm-reel-cat') || 'anime_edit',
+          is_vertical: true,
+          source: 'youtube',
+          from_shared_chat: true
+        };
+        callbacks.onOpenReel?.(reelMeta);
       });
     });
     scroller.querySelectorAll('[data-retry-msg]').forEach((btn) => {
@@ -2455,6 +3036,7 @@ export function createMessagesController(bridge) {
       bub.addEventListener('touchend', () => { if (longPressTimer) clearTimeout(longPressTimer); });
       bub.addEventListener('touchmove', () => { if (longPressTimer) clearTimeout(longPressTimer); });
     });
+    hydrateCustomEmojiSlots();
   }
 
   function renderTypingBubble() {
@@ -2554,7 +3136,6 @@ export function createMessagesController(bridge) {
         <div class="au-msg-pk-tabs">
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'emoji' ? 'active' : ''}" data-pk-tab="emoji">Emoji</button>
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'gif' ? 'active' : ''}" data-pk-tab="gif">GIFs</button>
-          <button type="button" class="au-msg-pk-tab" id="au-msg-pk-photo-btn" title="Send photo">Photo</button>
           ${state.pickerTab === 'gif' ? `<button type="button" class="au-msg-pk-gear" id="au-msg-gif-key-btn" title="GIPHY API key" aria-label="Configure GIPHY API key">${ICONS.gear}</button>` : ''}
           <button type="button" class="au-msg-pk-close" id="au-msg-pk-close" aria-label="Close picker">&times;</button>
         </div>
@@ -2582,15 +3163,11 @@ export function createMessagesController(bridge) {
       }, { passive: true });
     }
 
-    slot.querySelector('#au-msg-pk-photo-btn')?.addEventListener('click', () => {
-      state.pickerOpen = false;
-      renderPicker();
-      rootEl?.querySelector('#au-msg-file-input')?.click();
-    });
     slot.querySelectorAll('[data-pk-tab]').forEach((b) => {
       b.addEventListener('click', () => {
         state.pickerTab = b.getAttribute('data-pk-tab');
         state.activeEmojiFolder = null;
+        activeEmojiSectionKey = '__standard__';
         renderPicker();
         if (state.pickerTab === 'emoji') ensureEmojiFoldersLoaded();
         else loadGifs();
@@ -2635,29 +3212,25 @@ export function createMessagesController(bridge) {
     if (!body) return;
 
     if (state.pickerTab === 'emoji') {
-      const prevStd = body.querySelector('.au-msg-std-row');
-      if (prevStd) emojiStdScrollLeft = prevStd.scrollLeft;
       const prevChars = body.querySelector('.au-msg-char-strip');
       if (prevChars) emojiCharsScrollLeft = prevChars.scrollLeft;
       const prevSections = body.querySelector('.au-msg-pk-sections');
       if (prevSections) emojiBodyScrollTop = prevSections.scrollTop;
 
       const folders = Array.isArray(state.emojiFolders) ? state.emojiFolders : [];
-      const activeKey = state.activeEmojiFolder?.folder_key || (folders[0]?.folder_key ?? null);
+      const validCustomKey = state.activeEmojiFolder?.folder_key && folders.some((f) => f.folder_key === state.activeEmojiFolder.folder_key)
+        ? state.activeEmojiFolder.folder_key
+        : null;
+      const activeKey = activeEmojiSectionKey === '__standard__'
+        ? '__standard__'
+        : (validCustomKey || '__standard__');
+      activeEmojiSectionKey = activeKey;
 
-      const stdRowHtml = `
+      const charStripHtml = `
         <div class="au-msg-pk-fixed-group">
-          <div class="au-msg-pk-label">Standard Emojis</div>
-          <div class="au-msg-std-row" role="list" aria-label="Standard emojis">
-            ${UNICODE_EMOJIS.map((e) => `<button type="button" class="au-msg-std-btn" data-pick-unicode="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}
-          </div>
-        </div>
-      `;
-
-      const charStripHtml = folders.length > 0 ? `
-        <div class="au-msg-pk-fixed-group">
-          <div class="au-msg-pk-label">Character Sets</div>
-          <div class="au-msg-char-strip" role="tablist" aria-label="Character sets">
+          <div class="au-msg-pk-label">Emoji Sets</div>
+          <div class="au-msg-char-strip" role="tablist" aria-label="Emoji sets">
+            <button type="button" class="au-msg-char-chip is-std ${activeKey === '__standard__' ? 'active' : ''}" data-jump-folder="__standard__" data-section-idx="std" title="Standard Emojis" aria-label="Jump to Standard Emojis">😀</button>
             ${folders.map((f, idx) => {
               const label = formatFolderLabel(f, idx);
               const isSelected = activeKey === f.folder_key;
@@ -2665,15 +3238,24 @@ export function createMessagesController(bridge) {
             }).join('')}
           </div>
         </div>
-      ` : '';
+      `;
 
-      let sectionsHtml = '';
+      const stdSectionHtml = `
+        <section class="au-msg-pk-section ${activeKey === '__standard__' ? 'is-focused' : ''}" data-pk-section="__standard__" id="au-msg-pk-section-std">
+          <div class="au-msg-pk-section-head">
+            <span class="au-msg-pk-label">Standard Emojis</span>
+          </div>
+          <div class="au-msg-std-grid" role="list" aria-label="Standard emojis">
+            ${UNICODE_EMOJIS.map((e) => `<button type="button" class="au-msg-std-btn" data-pick-unicode="${esc(e)}" aria-label="${esc(e)}">${esc(e)}</button>`).join('')}
+          </div>
+        </section>
+      `;
+
+      let customSectionsHtml = '';
       if (state.emojiFoldersLoading && folders.length === 0) {
-        sectionsHtml = `<div class="au-msg-empty-box" style="padding:18px;">Loading custom emoji sets…</div>`;
-      } else if (folders.length === 0) {
-        sectionsHtml = `<div class="au-msg-empty-box" style="padding:16px;">No custom emoji sets found yet.</div>`;
-      } else {
-        sectionsHtml = folders.map((f, idx) => {
+        customSectionsHtml = `<div class="au-msg-empty-box" style="padding:14px;">Loading custom emoji sets…</div>`;
+      } else if (folders.length > 0) {
+        customSectionsHtml = folders.map((f, idx) => {
           const label = formatFolderLabel(f, idx);
           const items = emojiFolderItemsMap.get(f.folder_key);
           const loading = emojiFolderLoadingSet.has(f.folder_key) || !items;
@@ -2697,19 +3279,14 @@ export function createMessagesController(bridge) {
       body.classList.add('is-emoji-mode');
       body.innerHTML = `
         <div class="au-msg-emoji-layout">
-          ${stdRowHtml}
           ${charStripHtml}
           <div class="au-msg-pk-sections" id="au-msg-pk-sections">
-            ${sectionsHtml}
+            ${stdSectionHtml}
+            ${customSectionsHtml}
           </div>
         </div>
       `;
 
-      const stdRow = body.querySelector('.au-msg-std-row');
-      if (stdRow) {
-        stdRow.scrollLeft = emojiStdScrollLeft;
-        stdRow.addEventListener('scroll', () => { emojiStdScrollLeft = stdRow.scrollLeft; }, { passive: true });
-      }
       const charStrip = body.querySelector('.au-msg-char-strip');
       if (charStrip) {
         charStrip.scrollLeft = emojiCharsScrollLeft;
@@ -2717,8 +3294,13 @@ export function createMessagesController(bridge) {
       }
       const setActiveEmojiChip = (fk, revealInStrip = false) => {
         if (!fk) return;
-        const folder = folders.find((x) => x.folder_key === fk);
-        if (folder) state.activeEmojiFolder = folder;
+        activeEmojiSectionKey = fk;
+        if (fk === '__standard__') {
+          state.activeEmojiFolder = null;
+        } else {
+          const folder = folders.find((x) => x.folder_key === fk);
+          if (folder) state.activeEmojiFolder = folder;
+        }
         body.querySelectorAll('[data-jump-folder]').forEach((chip) => {
           const isMatch = chip.getAttribute('data-jump-folder') === fk;
           chip.classList.toggle('active', isMatch);
@@ -2763,7 +3345,7 @@ export function createMessagesController(bridge) {
                 }
               }
             }
-            if (matchedKey && matchedKey !== state.activeEmojiFolder?.folder_key) {
+            if (matchedKey && matchedKey !== activeEmojiSectionKey) {
               setActiveEmojiChip(matchedKey, true);
             }
           });
@@ -2773,8 +3355,8 @@ export function createMessagesController(bridge) {
       body.querySelectorAll('[data-jump-folder]').forEach((b) => {
         b.addEventListener('click', () => {
           const fk = b.getAttribute('data-jump-folder');
-          const folder = folders.find((x) => x.folder_key === fk);
-          if (!folder) return;
+          if (!fk) return;
+          if (fk !== '__standard__' && !folders.some((x) => x.folder_key === fk)) return;
           setActiveEmojiChip(fk, true);
           const idx = b.getAttribute('data-section-idx');
           const target = body.querySelector(`#au-msg-pk-section-${idx}`);
@@ -2786,7 +3368,7 @@ export function createMessagesController(bridge) {
             sectionsBox.scrollTo({ top, behavior: 'smooth' });
             emojiBodyScrollTop = top;
           }
-          if (!emojiFolderItemsMap.has(fk)) loadAllEmojiFolderItems();
+          if (fk !== '__standard__' && !emojiFolderItemsMap.has(fk)) loadAllEmojiFolderItems();
         });
       });
       body.querySelectorAll('[data-pick-emoji]').forEach((b) => {
@@ -2977,6 +3559,8 @@ export function createMessagesController(bridge) {
     if (!m || m.deleted_at) return;
     state.sheetMsgId = msgId;
     const isMine = m.sender_id === uid();
+    const yukiReply = m.message_type === 'text' ? parseYukiReplyMarker(m.content) : null;
+    const copyText = yukiReply ? yukiReply.text : (m.content || '');
     const isBookmarked = bookmarks.includes(m.id);
     openSheet('msg');
 
@@ -2990,13 +3574,13 @@ export function createMessagesController(bridge) {
       </div>
       <div class="au-msg-group">
         <button type="button" class="au-msg-mrow" id="au-msg-act-reply">${ICONS.reply}<span>Reply</span></button>
-        ${isMine && (m.message_type === 'text' || m.message_type === 'emoji') ? `<button type="button" class="au-msg-mrow" id="au-msg-act-edit">${ICONS.edit}<span>Edit message</span></button>` : ''}
-        ${m.content ? `<button type="button" class="au-msg-mrow" id="au-msg-act-copy">${ICONS.copy}<span>Copy text</span></button>` : ''}
+        ${isMine && !yukiReply && (m.message_type === 'text' || m.message_type === 'emoji') ? `<button type="button" class="au-msg-mrow" id="au-msg-act-edit">${ICONS.edit}<span>Edit message</span></button>` : ''}
+        ${copyText ? `<button type="button" class="au-msg-mrow" id="au-msg-act-copy">${ICONS.copy}<span>Copy text</span></button>` : ''}
         <button type="button" class="au-msg-mrow ${m.pinned_at ? 'active' : ''}" id="au-msg-act-pin">${ICONS.pin}<span>${m.pinned_at ? 'Unpin message' : 'Pin message'}</span></button>
         <button type="button" class="au-msg-mrow ${isBookmarked ? 'active' : ''}" id="au-msg-act-save">${ICONS.bookmark}<span>${isBookmarked ? 'Remove bookmark' : 'Bookmark message'}</span></button>
       </div>
       <div class="au-msg-group">
-        ${!isMine ? `<button type="button" class="au-msg-mrow danger" id="au-msg-act-report">${ICONS.flag}<span>Report message</span></button>` : ''}
+        ${!isMine && !yukiReply ? `<button type="button" class="au-msg-mrow danger" id="au-msg-act-report">${ICONS.flag}<span>Report message</span></button>` : ''}
       </div>
       ${isMine ? `
         <div class="au-msg-group">
@@ -3033,7 +3617,7 @@ export function createMessagesController(bridge) {
       if (inp) { inp.value = m.content || ''; inp.focus(); autoSizeTextarea(inp); }
     });
     sheet.querySelector('#au-msg-act-copy')?.addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(m.content || ''); showLocalToast('Copied'); } catch (_) {}
+      try { await navigator.clipboard.writeText(copyText); showLocalToast('Copied'); } catch (_) {}
       closeSheet();
     });
     sheet.querySelector('#au-msg-act-pin')?.addEventListener('click', () => {
@@ -3085,7 +3669,7 @@ export function createMessagesController(bridge) {
         </div>
         <div class="au-msg-group">
           <button type="button" class="au-msg-mrow" id="au-opt-verify">${ICONS.shield}<span>Verify security code</span></button>
-          <button type="button" class="au-msg-mrow" id="au-opt-devices">${ICONS.lock}<span>Linked devices &amp; backup</span></button>
+          <button type="button" class="au-msg-mrow" id="au-opt-devices">${ICONS.user}<span>Linked devices &amp; backup</span></button>
           <button type="button" class="au-msg-mrow" id="au-opt-privacy">${ICONS.gear}<span>Privacy settings</span></button>
         </div>
         <div class="au-msg-group">
@@ -3511,6 +4095,78 @@ export function createMessagesController(bridge) {
     openConversationById,
     openDmWithUser,
 
+    async getShareDestinations() {
+      if (!uid()) return [];
+      try {
+        const res = await svc.fetchInbox({ includeArchived: false, search: '', limit: 20 });
+        const list = Array.isArray(res?.conversations) ? res.conversations : (Array.isArray(res) ? res : []);
+        if (list.length) state.conversations = list;
+        return (state.conversations || []).filter((c) => c && c.id && c.peer);
+      } catch (_) {
+        return (state.conversations || []).filter((c) => c && c.id && c.peer);
+      }
+    },
+
+    async searchShareUsers(query) {
+      if (!uid()) return [];
+      const q = String(query || '').trim();
+      if (!q) return [];
+      try {
+        const res = await svc.searchUsers(q, 12);
+        const rows = Array.isArray(res?.users) ? res.users : (Array.isArray(res) ? res : []);
+        return rows.filter((u) => u && u.id && u.id !== uid());
+      } catch (_) {
+        return [];
+      }
+    },
+
+    async sendSharedItemToDm({ conversationId = null, targetUserId = null, item }) {
+      if (!uid() || !item) return { ok: false, error: 'Please sign in first.' };
+      try {
+        let convId = conversationId;
+        if (!convId && targetUserId) {
+          const openRes = await svc.openOrCreateDm(targetUserId);
+          convId = openRes?.conversation_id || openRes?.conversation?.id || openRes?.id || null;
+        }
+        if (!convId) return { ok: false, error: 'Could not open conversation.' };
+
+        let messageType = 'text';
+        let content = '';
+        if (item.type === 'anime') {
+          messageType = 'anime';
+          content = encodeAnimeCardMarker(item.anime);
+          if (!content) return { ok: false, error: 'Invalid anime data.' };
+        } else if (item.type === 'reel') {
+          messageType = 'text';
+          content = encodeReelCardMarker(item.reel);
+          if (!content) return { ok: false, error: 'Invalid reel data.' };
+        } else {
+          return { ok: false, error: 'Unsupported item.' };
+        }
+
+        const res = await svc.sendMessage({
+          conversationId: convId,
+          messageType,
+          content,
+          mediaPath: null,
+          animeId: null,
+          replyToId: null,
+          clientNonce: makeClientNonce()
+        });
+        const real = res?.message;
+        if (real?.id && state.activeConvId === convId) {
+          if (!state.messages.some((m) => m.id === real.id)) {
+            state.messages.push({ ...real, reactions: real.reactions || [], _pending: false, _failed: false });
+          }
+          if (mounted) renderMessagesList();
+        }
+        loadInbox(true);
+        return { ok: true, conversationId: convId };
+      } catch (err) {
+        return { ok: false, error: String(err?.message || 'Could not send message.') };
+      }
+    },
+
     disconnect() {
       cleanupDmViewportSync();
       disconnectRealtime();
@@ -3530,6 +4186,10 @@ export function createMessagesController(bridge) {
         document.body.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
       }
       emitUnread();
+    },
+
+    getActiveConversationId() {
+      return mounted ? state.activeConvId : null;
     },
 
     getUnreadCount() {

@@ -4,9 +4,9 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.51';
-import { createFeedChatController } from './feed-chat.js?v=2.99.59';
-import { createMessagesController } from './messages.js?v=2.99.59';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.63';
+import { createFeedChatController } from './feed-chat.js?v=2.99.63';
+import { createMessagesController } from './messages.js?v=2.99.63';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -14,9 +14,14 @@ export function createUnifiedFeed(bridge) {
   let activeSubTab = 'chat';
 
   let mountedRoot = null;
-  let shareDraftReel = null;
-  let shareSending = false;
-  let shareSent = false;
+  let shareDraft = null; // { type: 'reel', reel } | { type: 'anime', anime }
+  let shareDmList = [];
+  let shareDmLoading = false;
+  let shareDmQuery = '';
+  let shareDmResults = [];
+  let shareDmSearchTimer = null;
+  let shareSentTargets = new Set();
+  let shareSendingTargets = new Set();
   let shareCloseTimer = null;
   let pendingRefreshOnMount = false;
   let unreadCount = 0;
@@ -178,140 +183,334 @@ export function createUnifiedFeed(bridge) {
     }
   }
 
-  function openShareSheet(reel) {
+  function getSharePortalSlot() {
+    let slot = document.getElementById('au-global-share-modal-slot');
+    if (!slot) {
+      slot = document.createElement('div');
+      slot.id = 'au-global-share-modal-slot';
+      document.body.appendChild(slot);
+    }
+    return slot;
+  }
+
+  async function loadShareDmList() {
+    shareDmLoading = true;
+    renderShareModal();
+    try {
+      shareDmList = await dmCtrl.getShareDestinations();
+    } catch (_) {
+      shareDmList = [];
+    }
+    shareDmLoading = false;
+    renderShareModal();
+  }
+
+  function openUnifiedShareSheet(draft) {
     if (!bridge.getSession()?.userId) {
-      bridge.showToast('Sign in to share reels into Feed Chat.', true);
+      bridge.showToast('Sign in to share in Chat or DMs.', true);
       return;
     }
+    if (!draft || !draft.type) return;
     clearShareCloseTimer();
-    shareDraftReel = reel;
-    shareSending = false;
-    shareSent = false;
+    shareDraft = draft;
+    shareDmQuery = '';
+    shareDmResults = [];
+    shareSentTargets = new Set();
+    shareSendingTargets = new Set();
     renderShareModal();
+    loadShareDmList();
+  }
+
+  function openShareSheet(reel) {
+    if (!reel) return;
+    openUnifiedShareSheet({ type: 'reel', reel });
+  }
+
+  function openShareAnime(anime) {
+    if (!anime) return;
+    openUnifiedShareSheet({ type: 'anime', anime });
   }
 
   function closeShareSheet() {
     clearShareCloseTimer();
-    shareDraftReel = null;
-    shareSending = false;
-    shareSent = false;
+    if (shareDmSearchTimer) {
+      clearTimeout(shareDmSearchTimer);
+      shareDmSearchTimer = null;
+    }
+    shareDraft = null;
+    shareDmQuery = '';
+    shareDmResults = [];
+    shareSentTargets = new Set();
+    shareSendingTargets = new Set();
     renderShareModal();
   }
 
-  async function confirmShareReel(jumpToChat = false) {
-    if (!shareDraftReel || shareSending || shareSent) return;
-    shareSending = true;
+  async function sendToGeneralTarget(jumpToChat = false) {
+    if (!shareDraft) return;
+    const key = 'general';
+    if (shareSendingTargets.has(key) || shareSentTargets.has(key)) return;
+    shareSendingTargets.add(key);
     renderShareModal();
-    const ok = await chatCtrl.shareReelToChat(shareDraftReel);
-    shareSending = false;
+    let ok = false;
+    if (shareDraft.type === 'reel') {
+      ok = await chatCtrl.shareReelToChat(shareDraft.reel);
+    } else if (shareDraft.type === 'anime') {
+      ok = await chatCtrl.shareAnimeToChat(shareDraft.anime);
+    }
+    shareSendingTargets.delete(key);
     if (ok) {
-      shareSent = true;
+      shareSentTargets.add(key);
+      bridge.showToast('Sent to General Chat!');
       renderShareModal();
-      clearShareCloseTimer();
       if (jumpToChat) {
+        clearShareCloseTimer();
         shareCloseTimer = setTimeout(() => {
           closeShareSheet();
-          switchSubTab('chat');
-        }, 280);
-      } else {
-        shareCloseTimer = setTimeout(() => {
-          closeShareSheet();
-        }, 720);
+          if (typeof bridge.onJumpToFeedChat === 'function') bridge.onJumpToFeedChat('general');
+          else switchSubTab('chat', { chatView: 'general' });
+        }, 220);
       }
     } else {
       renderShareModal();
     }
   }
 
+  async function sendToDmTarget({ targetKey, conversationId = null, targetUserId = null, name = 'chat' }) {
+    if (!shareDraft || !targetKey) return;
+    if (shareSendingTargets.has(targetKey) || shareSentTargets.has(targetKey)) return;
+    shareSendingTargets.add(targetKey);
+    renderShareModal();
+    const res = await dmCtrl.sendSharedItemToDm({
+      conversationId,
+      targetUserId,
+      item: shareDraft
+    });
+    shareSendingTargets.delete(targetKey);
+    if (res?.ok) {
+      shareSentTargets.add(targetKey);
+      bridge.showToast(`Sent to ${name}!`);
+    } else {
+      bridge.showToast(res?.error || 'Could not send message.', true);
+    }
+    renderShareModal();
+  }
+
+  function renderSendPillHtml(targetKey, extraAttrs) {
+    const sent = shareSentTargets.has(targetKey);
+    const sending = shareSendingTargets.has(targetKey);
+    const label = sent
+      ? `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>Sent</span>`
+      : sending
+        ? `<span>…</span>`
+        : `<span>Send</span>`;
+    return `<button type="button" class="au-share-send-pill ${sent ? 'is-sent' : ''}" ${extraAttrs} ${sending || sent ? 'disabled' : ''}>${label}</button>`;
+  }
+
   function renderShareModal() {
-    const slot = mountedRoot?.querySelector('#au-feed-share-modal-slot');
-    if (!slot) return;
-    if (!shareDraftReel) {
+    const slot = getSharePortalSlot();
+    const innerSlot = mountedRoot?.querySelector('#au-feed-share-modal-slot');
+    if (innerSlot) innerSlot.innerHTML = '';
+    if (!shareDraft) {
       slot.innerHTML = '';
       return;
     }
-    const thumb = sanitizeReelThumbUrl(shareDraftReel.thumbnail_url, shareDraftReel.youtube_id);
-    const sendLabel = shareSent
-      ? `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg><span>Sent</span>`
-      : shareSending
-        ? `<span>Sending…</span>`
-        : `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg><span>Send</span>`;
+
+    const isAnime = shareDraft.type === 'anime';
+    const heading = isAnime ? 'Share Anime' : 'Share Reel';
+    let previewHtml = '';
+    if (isAnime) {
+      const a = shareDraft.anime || {};
+      const title = a.title || a.titleEnglish || a.titleRomaji || 'Anime';
+      const sub = [
+        a.format ? String(a.format).replace(/_/g, ' ') : '',
+        a.totalEpisodes || a.episodes ? `${a.totalEpisodes || a.episodes} ep` : '',
+        a.score ? `★ ${a.score}` : ''
+      ].filter(Boolean).join(' · ') || 'Anime';
+      const cover = String(a.coverImage || a.cover || '');
+      previewHtml = `
+        <div class="au-share-preview-card">
+          <div class="au-share-preview-poster is-anime">
+            ${cover ? `<img class="au-share-preview-thumb" src="${esc(cover)}" alt="" />` : `<span class="au-share-preview-play">★</span>`}
+          </div>
+          <div class="au-share-preview-meta">
+            <span class="au-share-preview-tag">★ Anime</span>
+            <div class="au-share-preview-title">${esc(title)}</div>
+            <div class="au-share-preview-sub">${esc(sub)}</div>
+          </div>
+        </div>
+      `;
+    } else {
+      const r = shareDraft.reel || {};
+      const thumb = sanitizeReelThumbUrl(r.thumbnail_url, r.youtube_id);
+      previewHtml = `
+        <div class="au-share-preview-card">
+          <div class="au-share-preview-poster">
+            <img class="au-share-preview-thumb" src="${esc(thumb)}" alt="" />
+            <span class="au-share-preview-play" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+            </span>
+          </div>
+          <div class="au-share-preview-meta">
+            <span class="au-share-preview-tag">
+              <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true"><polygon points="8 5 19 12 8 19 8 5"/></svg>
+              Reel
+            </span>
+            <div class="au-share-preview-title">${esc(r.title || 'Anime Reel')}</div>
+            <div class="au-share-preview-sub">${esc(r.channel_title || 'Creator')}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    const q = shareDmQuery.trim();
+    const convIdsShown = new Set();
+    const dmRows = q
+      ? shareDmResults.map((u) => {
+          const name = u.display_name || u.username || 'Member';
+          const key = `user:${u.id}`;
+          return {
+            key,
+            name,
+            sub: u.username ? `@${u.username}` : 'Send DM',
+            avatarKey: u.avatar_key || 'avatar_1',
+            avatarUrl: u.avatar_url || '',
+            attrs: `data-share-dm-user="${esc(u.id)}" data-share-dm-name="${esc(name)}"`
+          };
+        })
+      : shareDmList.map((c) => {
+          const p = c.peer || {};
+          const name = p.display_name || p.username || 'Member';
+          const key = `conv:${c.id}`;
+          convIdsShown.add(p.id);
+          return {
+            key,
+            name,
+            sub: p.username ? `@${p.username}` : 'Direct message',
+            avatarKey: p.avatar_key || 'avatar_1',
+            avatarUrl: p.avatar_url || '',
+            attrs: `data-share-dm-conv="${esc(c.id)}" data-share-dm-name="${esc(name)}"`
+          };
+        });
+
+    const anySent = shareSentTargets.size > 0;
+    const prevFocus = slot.querySelector('#au-share-dm-search');
+    const restoreCaret = prevFocus === document.activeElement ? prevFocus.selectionStart : null;
 
     slot.innerHTML = `
-      <div class="au-feed-modal-backdrop" data-share-close="1">
-        <div class="au-feed-modal-card au-share-sheet-card" role="dialog" aria-modal="true" aria-label="Share Reel" onclick="event.stopPropagation()">
+      <div class="au-feed-modal-backdrop au-share-portal-backdrop" data-share-close="1">
+        <div class="au-feed-modal-card au-share-sheet-card" role="dialog" aria-modal="true" aria-label="${heading}" onclick="event.stopPropagation()">
           <div class="au-share-sheet-handle" aria-hidden="true"></div>
           <div class="au-share-sheet-head">
-            <h4>Share Reel</h4>
+            <h4>${heading}</h4>
             <button type="button" class="au-share-close-btn" data-share-close="1" aria-label="Close">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
             </button>
           </div>
 
-          <div class="au-share-preview-card">
-            <div class="au-share-preview-poster">
-              <img class="au-share-preview-thumb" src="${esc(thumb)}" alt="" />
-              <span class="au-share-preview-play" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
-              </span>
-            </div>
-            <div class="au-share-preview-meta">
-              <span class="au-share-preview-tag">
-                <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true"><polygon points="8 5 19 12 8 19 8 5"/></svg>
-                Reel
-              </span>
-              <div class="au-share-preview-title">${esc(shareDraftReel.title || 'Anime Reel')}</div>
-              <div class="au-share-preview-sub">${esc(shareDraftReel.channel_title || 'Creator')}</div>
-            </div>
-          </div>
+          ${previewHtml}
 
           <div class="au-share-dest-list">
-            <div class="au-share-dest-row">
+            <div class="au-share-dest-row is-general">
               <div class="au-share-dest-info">
                 <div class="au-share-dest-avatar" aria-hidden="true">
                   <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
                 </div>
                 <div class="au-share-dest-text">
-                  <span class="au-share-dest-name">Feed Chat</span>
-                  <span class="au-share-dest-sub">Universal community chat</span>
+                  <span class="au-share-dest-name">General Chat</span>
+                  <span class="au-share-dest-sub">Everyone in Feed Chat</span>
                 </div>
               </div>
-              <button
-                type="button"
-                class="au-share-send-pill ${shareSent ? 'is-sent' : ''}"
-                data-share-send="stay"
-                ${shareSending || shareSent ? 'disabled' : ''}
-              >
-                ${sendLabel}
-              </button>
+              ${renderSendPillHtml('general', 'data-share-send="stay"')}
+            </div>
+
+            <div class="au-share-dm-head">
+              <span>Direct Messages</span>
+              <input type="search" class="au-share-dm-search" id="au-share-dm-search" placeholder="Search people…" value="${esc(shareDmQuery)}" autocomplete="off" />
+            </div>
+
+            <div class="au-share-dm-scroll">
+              ${
+                shareDmLoading && !dmRows.length
+                  ? `<div class="au-share-dm-empty">Loading chats…</div>`
+                  : dmRows.length === 0
+                    ? `<div class="au-share-dm-empty">${q ? 'No matching users found.' : 'No recent DMs yet — search a username above.'}</div>`
+                    : dmRows.map((row) => `
+                        <div class="au-share-dest-row">
+                          <div class="au-share-dest-info">
+                            <div class="au-share-dm-av">${bridge.renderAvatarCircle(row.avatarKey, row.name, 36, row.avatarUrl)}</div>
+                            <div class="au-share-dest-text">
+                              <span class="au-share-dest-name">${esc(row.name)}</span>
+                              <span class="au-share-dest-sub">${esc(row.sub)}</span>
+                            </div>
+                          </div>
+                          ${renderSendPillHtml(row.key, row.attrs)}
+                        </div>
+                      `).join('')
+              }
             </div>
           </div>
 
           <div class="au-share-sheet-footer">
-            <span class="au-share-sheet-note">${shareSent ? 'Shared to Feed Chat' : 'Sends reel preview directly'}</span>
-            ${
-              shareSent
-                ? `<button type="button" class="au-share-open-chat-link" data-share-open-chat="1">View in Chat →</button>`
-                : `<button type="button" class="au-share-open-chat-link" data-share-send="jump" ${shareSending ? 'disabled' : ''}>Send &amp; Open Chat</button>`
-            }
+            <span class="au-share-sheet-note">${anySent ? `Sent to ${shareSentTargets.size} chat${shareSentTargets.size > 1 ? 's' : ''}` : 'Choose General Chat or a DM'}</span>
+            <button type="button" class="au-share-open-chat-link" data-share-open-chat="1">${anySent ? 'Done' : 'Open Chat →'}</button>
           </div>
         </div>
       </div>
     `;
 
+    const searchInp = slot.querySelector('#au-share-dm-search');
+    if (searchInp) {
+      if (restoreCaret !== null) {
+        searchInp.focus();
+        try { searchInp.setSelectionRange(restoreCaret, restoreCaret); } catch (_) {}
+      }
+      searchInp.addEventListener('input', () => {
+        shareDmQuery = searchInp.value;
+        if (shareDmSearchTimer) clearTimeout(shareDmSearchTimer);
+        if (!shareDmQuery.trim()) {
+          shareDmResults = [];
+          renderShareModal();
+          return;
+        }
+        shareDmSearchTimer = setTimeout(async () => {
+          shareDmLoading = true;
+          renderShareModal();
+          shareDmResults = await dmCtrl.searchShareUsers(shareDmQuery);
+          shareDmLoading = false;
+          renderShareModal();
+        }, 260);
+      });
+    }
+
     slot.querySelectorAll('[data-share-close]').forEach((el) => {
       el.onclick = () => closeShareSheet();
     });
     slot.querySelectorAll('[data-share-send]').forEach((btn) => {
-      btn.onclick = () => {
-        const mode = btn.getAttribute('data-share-send');
-        confirmShareReel(mode === 'jump');
-      };
+      btn.onclick = () => sendToGeneralTarget(btn.getAttribute('data-share-send') === 'jump');
+    });
+    slot.querySelectorAll('[data-share-dm-conv]').forEach((btn) => {
+      btn.onclick = () => sendToDmTarget({
+        targetKey: `conv:${btn.getAttribute('data-share-dm-conv')}`,
+        conversationId: btn.getAttribute('data-share-dm-conv'),
+        name: btn.getAttribute('data-share-dm-name') || 'DM'
+      });
+    });
+    slot.querySelectorAll('[data-share-dm-user]').forEach((btn) => {
+      btn.onclick = () => sendToDmTarget({
+        targetKey: `user:${btn.getAttribute('data-share-dm-user')}`,
+        targetUserId: btn.getAttribute('data-share-dm-user'),
+        name: btn.getAttribute('data-share-dm-name') || 'DM'
+      });
     });
     slot.querySelectorAll('[data-share-open-chat]').forEach((btn) => {
       btn.onclick = () => {
+        const hadSent = shareSentTargets.size > 0;
+        const sentGeneral = shareSentTargets.has('general');
         closeShareSheet();
-        switchSubTab('chat');
+        if (!hadSent) {
+          if (typeof bridge.onJumpToFeedChat === 'function') bridge.onJumpToFeedChat(sentGeneral ? 'general' : 'inbox');
+          else switchSubTab('chat', { chatView: sentGeneral ? 'general' : 'inbox' });
+        }
       };
     });
   }
@@ -471,12 +670,31 @@ export function createUnifiedFeed(bridge) {
       chatCtrl.syncOwnCustomization(patch);
     },
 
+    openShareSheet(reel) {
+      openShareSheet(reel);
+    },
+
+    openShareAnime(anime) {
+      openShareAnime(anime);
+    },
+
     getUnreadCount() {
       return unreadCount;
     },
 
     getActiveSubTab() {
       return activeSubTab;
+    },
+
+    getActiveChatContext() {
+      return {
+        subtab: activeSubTab,
+        chatView: chatViewMode,
+        conversationId:
+          activeSubTab === 'chat' && chatViewMode === 'inbox' && typeof dmCtrl.getActiveConversationId === 'function'
+            ? dmCtrl.getActiveConversationId()
+            : null
+      };
     }
   };
 }

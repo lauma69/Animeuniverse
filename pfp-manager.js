@@ -271,6 +271,7 @@ export function createPfpManager(bridge) {
 
   let editorCleanup = null;
   let activeBusy = false;
+  let edgeFnUnavailable = false;
 
   const esc = (s) =>
     typeof bridge.escapeHtml === 'function'
@@ -311,9 +312,261 @@ export function createPfpManager(bridge) {
     };
   }
 
+  function buildPublicPfpUrl(baseUrl, storagePath) {
+    return `${baseUrl}/storage/v1/object/public/${PFP_BUCKET}/${storagePath}`;
+  }
+
+  function decoratePfpRows(baseUrl, rows) {
+    return (Array.isArray(rows) ? rows : []).map((r) => ({
+      id: r.id,
+      user_id: r.user_id,
+      storage_path: r.storage_path,
+      public_url: buildPublicPfpUrl(baseUrl, r.storage_path),
+      is_current: Boolean(r.is_current),
+      created_at: r.created_at
+    }));
+  }
+
+  function isNetworkOrMissingFnError(err, status = 0) {
+    if (status === 404) return true;
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+      err?.name === 'TypeError' ||
+      msg.includes('failed to fetch') ||
+      msg.includes('networkerror') ||
+      msg.includes('load failed') ||
+      msg.includes('fetch failed')
+    );
+  }
+
+  function normalizePfpErrorMessage(err) {
+    const raw = String(err?.message || err || '').trim();
+    const lower = raw.toLowerCase();
+    if (!raw || lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('load failed')) {
+      return 'Could not reach the server. Check your connection and try again.';
+    }
+    if (lower.includes('42p01') || lower.includes('pgrst205') || (lower.includes('user_pfps') && lower.includes('not found'))) {
+      return 'Custom profile pictures are not set up on this server yet.';
+    }
+    return raw;
+  }
+
+  async function restJson(baseUrl, apiKey, token, path, options = {}) {
+    const headers = {
+      apikey: apiKey,
+      Authorization: `Bearer ${token}`,
+      ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {})
+    };
+    const resp = await fetch(`${baseUrl}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+    });
+    const text = await resp.text();
+    let data = null;
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = null; }
+    }
+    if (!resp.ok) {
+      const msg = data?.message || data?.error || data?.hint || `Request failed (${resp.status}).`;
+      const err = new Error(msg);
+      err.status = resp.status;
+      err.code = data?.code || '';
+      throw err;
+    }
+    return data;
+  }
+
+  async function fetchOwnPfpsRest(baseUrl, apiKey, token, uid) {
+    const q = `/rest/v1/user_pfps?select=id,user_id,storage_path,is_current,created_at&user_id=eq.${encodeURIComponent(uid)}&order=is_current.desc,created_at.desc`;
+    const rows = await restJson(baseUrl, apiKey, token, q);
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  async function removeStorageObjectRest(baseUrl, apiKey, token, storagePath) {
+    const resp = await fetch(`${baseUrl}/storage/v1/object/${PFP_BUCKET}/${storagePath}`, {
+      method: 'DELETE',
+      headers: { apikey: apiKey, Authorization: `Bearer ${token}` }
+    });
+    if (!resp.ok && resp.status !== 404 && resp.status !== 400) {
+      const errBody = await resp.json().catch(() => ({}));
+      const msg = String(errBody?.message || errBody?.error || '').toLowerCase();
+      if (!msg.includes('not found') && !msg.includes('no such')) {
+        throw new Error(errBody?.message || errBody?.error || `Storage delete failed (${resp.status}).`);
+      }
+    }
+  }
+
+  async function callManagePfpViaRest(payload, baseUrl, apiKey, token, uid) {
+    const action = String(payload?.action || '').trim().toLowerCase();
+
+    if (action === 'list') {
+      const rows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const history = decoratePfpRows(baseUrl, rows);
+      const current = history.find((r) => r.is_current) || null;
+      return { current, history, max_saved: PFP_MAX_SAVED };
+    }
+
+    if (action === 'commit') {
+      const storagePath = String(payload?.storage_path || '').trim();
+      if (!storagePath || !storagePath.startsWith(`${uid}/pfp_`)) {
+        throw new Error('Invalid storage path for this account.');
+      }
+
+      const existing = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const prevCurrent = existing.find((r) => r.is_current) || null;
+
+      // Free room BEFORE inserting so the DB owner-insert limit trigger (max 3) passes cleanly
+      if (existing.length >= PFP_MAX_SAVED) {
+        const sortedOldestFirst = [...existing]
+          .filter((r) => r.storage_path !== storagePath)
+          .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+        const toRemoveCount = existing.length - PFP_MAX_SAVED + 1;
+        const candidates = sortedOldestFirst.slice(0, toRemoveCount);
+        for (const old of candidates) {
+          try { await removeStorageObjectRest(baseUrl, apiKey, token, old.storage_path); } catch (_) {}
+          await restJson(
+            baseUrl, apiKey, token,
+            `/rest/v1/user_pfps?id=eq.${encodeURIComponent(old.id)}&user_id=eq.${encodeURIComponent(uid)}`,
+            { method: 'DELETE' }
+          );
+        }
+      }
+
+      await restJson(
+        baseUrl, apiKey, token,
+        `/rest/v1/user_pfps?user_id=eq.${encodeURIComponent(uid)}&is_current=eq.true`,
+        { method: 'PATCH', body: { is_current: false } }
+      );
+
+      try {
+        await restJson(
+          baseUrl, apiKey, token,
+          `/rest/v1/user_pfps`,
+          {
+            method: 'POST',
+            headers: { Prefer: 'return=representation' },
+            body: { user_id: uid, storage_path: storagePath, is_current: true }
+          }
+        );
+      } catch (insErr) {
+        if (prevCurrent?.id) {
+          try {
+            await restJson(
+              baseUrl, apiKey, token,
+              `/rest/v1/user_pfps?id=eq.${encodeURIComponent(prevCurrent.id)}&user_id=eq.${encodeURIComponent(uid)}`,
+              { method: 'PATCH', body: { is_current: true } }
+            );
+          } catch (_) {}
+        }
+        throw insErr;
+      }
+
+      const newPublicUrl = buildPublicPfpUrl(baseUrl, storagePath);
+      await restJson(
+        baseUrl, apiKey, token,
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`,
+        { method: 'PATCH', body: { avatar_url: newPublicUrl, updated_at: new Date().toISOString() } }
+      );
+
+      const updatedRows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const history = decoratePfpRows(baseUrl, updatedRows);
+      const current = history.find((r) => r.is_current) || null;
+      return { current, history, profile_avatar_url: newPublicUrl };
+    }
+
+    if (action === 'restore') {
+      const pfpId = String(payload?.pfp_id || '').trim();
+      const rows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const target = rows.find((r) => r.id === pfpId);
+      if (!target) throw new Error('Profile picture not found.');
+      const prevCurrent = rows.find((r) => r.is_current) || null;
+
+      await restJson(
+        baseUrl, apiKey, token,
+        `/rest/v1/user_pfps?user_id=eq.${encodeURIComponent(uid)}&is_current=eq.true`,
+        { method: 'PATCH', body: { is_current: false } }
+      );
+      try {
+        await restJson(
+          baseUrl, apiKey, token,
+          `/rest/v1/user_pfps?id=eq.${encodeURIComponent(pfpId)}&user_id=eq.${encodeURIComponent(uid)}`,
+          { method: 'PATCH', body: { is_current: true } }
+        );
+      } catch (promErr) {
+        if (prevCurrent?.id) {
+          try {
+            await restJson(
+              baseUrl, apiKey, token,
+              `/rest/v1/user_pfps?id=eq.${encodeURIComponent(prevCurrent.id)}&user_id=eq.${encodeURIComponent(uid)}`,
+              { method: 'PATCH', body: { is_current: true } }
+            );
+          } catch (_) {}
+        }
+        throw promErr;
+      }
+
+      const restoredUrl = buildPublicPfpUrl(baseUrl, target.storage_path);
+      await restJson(
+        baseUrl, apiKey, token,
+        `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`,
+        { method: 'PATCH', body: { avatar_url: restoredUrl, updated_at: new Date().toISOString() } }
+      );
+
+      const updatedRows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const history = decoratePfpRows(baseUrl, updatedRows);
+      const current = history.find((r) => r.is_current) || null;
+      return { current, history, profile_avatar_url: restoredUrl };
+    }
+
+    if (action === 'delete') {
+      const pfpId = String(payload?.pfp_id || '').trim();
+      const rows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const target = rows.find((r) => r.id === pfpId);
+      if (!target) throw new Error('Profile picture not found.');
+
+      await removeStorageObjectRest(baseUrl, apiKey, token, target.storage_path);
+      await restJson(
+        baseUrl, apiKey, token,
+        `/rest/v1/user_pfps?id=eq.${encodeURIComponent(pfpId)}&user_id=eq.${encodeURIComponent(uid)}`,
+        { method: 'DELETE' }
+      );
+
+      const remaining = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      let nextProfileAvatarUrl = null;
+      if (target.is_current) {
+        if (remaining.length > 0) {
+          const fallbackRow = remaining[0];
+          await restJson(
+            baseUrl, apiKey, token,
+            `/rest/v1/user_pfps?id=eq.${encodeURIComponent(fallbackRow.id)}&user_id=eq.${encodeURIComponent(uid)}`,
+            { method: 'PATCH', body: { is_current: true } }
+          );
+          nextProfileAvatarUrl = buildPublicPfpUrl(baseUrl, fallbackRow.storage_path);
+        }
+        await restJson(
+          baseUrl, apiKey, token,
+          `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`,
+          { method: 'PATCH', body: { avatar_url: nextProfileAvatarUrl, updated_at: new Date().toISOString() } }
+        );
+      } else {
+        const curr = remaining.find((r) => r.is_current) || null;
+        nextProfileAvatarUrl = curr ? buildPublicPfpUrl(baseUrl, curr.storage_path) : null;
+      }
+
+      const updatedRows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
+      const history = decoratePfpRows(baseUrl, updatedRows);
+      const current = history.find((r) => r.is_current) || null;
+      return { deleted: true, deleted_id: pfpId, current, history, profile_avatar_url: nextProfileAvatarUrl };
+    }
+
+    throw new Error('Unsupported profile picture action.');
+  }
+
   async function callManagePfp(payload) {
     const session = getSession();
-    if (!session?.accessToken) {
+    if (!session?.accessToken || !session?.userId) {
       throw new Error('Please sign in to manage custom profile pictures.');
     }
     if (typeof bridge.refreshSessionTokenIfNeeded === 'function') {
@@ -321,27 +574,45 @@ export function createPfpManager(bridge) {
     }
     const freshSession = getSession();
     const token = freshSession?.accessToken;
-    if (!token) throw new Error('Your session has expired. Please sign in again.');
+    const uid = freshSession?.userId;
+    if (!token || !uid) throw new Error('Your session has expired. Please sign in again.');
 
     const baseUrl = String(bridge.getVaultBaseUrl?.() || '').replace(/\/+$/, '');
     const apiKey = bridge.getVaultPublicKey?.() || '';
     if (!baseUrl) throw new Error('Cloud configuration is missing.');
 
-    const resp = await fetch(`${baseUrl}/functions/v1/manage-pfp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: apiKey,
-        Authorization: `Bearer ${token}`
-      },
-      body: JSON.stringify(payload)
-    });
+    // Try the manage-pfp Edge Function first; gracefully fall back to owner-RLS REST/Storage if undeployed or CORS-blocked
+    if (!edgeFnUnavailable) {
+      try {
+        const resp = await fetch(`${baseUrl}/functions/v1/manage-pfp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: apiKey,
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify(payload)
+        });
 
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data?.error || `Profile picture request failed (${resp.status}).`);
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) return data;
+        if (resp.status !== 404) {
+          throw new Error(data?.error || `Profile picture request failed (${resp.status}).`);
+        }
+        edgeFnUnavailable = true;
+      } catch (err) {
+        if (!isNetworkOrMissingFnError(err)) {
+          throw err;
+        }
+        edgeFnUnavailable = true;
+      }
     }
-    return data;
+
+    try {
+      return await callManagePfpViaRest(payload, baseUrl, apiKey, token, uid);
+    } catch (restErr) {
+      throw new Error(normalizePfpErrorMessage(restErr));
+    }
   }
 
   async function uploadWebpToStorage(storagePath, blob) {
@@ -432,7 +703,7 @@ export function createPfpManager(bridge) {
       return cache.history;
     } catch (err) {
       cache.loading = false;
-      cache.error = String(err?.message || 'Could not load saved profile pictures.');
+      cache.error = normalizePfpErrorMessage(err);
       bridge.onStateChange?.();
       return cache.history;
     }
@@ -520,7 +791,7 @@ export function createPfpManager(bridge) {
 
     closeEditor();
 
-    const VIEWPORT_PX = 280;
+    const VIEWPORT_PX = 300;
     const editorState = {
       zoom: 1,
       rotationDeg: 0,
@@ -537,53 +808,68 @@ export function createPfpManager(bridge) {
       <div class="pfp-editor-sheet" role="dialog" aria-modal="true" aria-labelledby="pfp-editor-title">
         <div class="pfp-editor-header">
           <div>
-            <div class="micro-label" style="color:var(--accent-primary);">ADJUST PORTRAIT</div>
-            <h3 class="serif-heading" id="pfp-editor-title" style="font-size:22px;margin:2px 0 0;">Edit Profile Picture</h3>
+            <div class="pfp-editor-kicker">ADJUST PORTRAIT</div>
+            <h3 class="serif-heading pfp-editor-title" id="pfp-editor-title">Edit Profile Picture</h3>
           </div>
-          <button type="button" class="hub-close" id="pfp-editor-close" aria-label="Cancel">✕</button>
+          <button type="button" class="pfp-editor-close" id="pfp-editor-close" aria-label="Cancel">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
 
         <div class="pfp-editor-stage-wrap">
-          <div class="pfp-editor-stage" id="pfp-editor-stage" style="width:${VIEWPORT_PX}px;height:${VIEWPORT_PX}px;">
+          <div class="pfp-editor-stage" id="pfp-editor-stage">
             <canvas id="pfp-editor-canvas" width="${VIEWPORT_PX}" height="${VIEWPORT_PX}"></canvas>
+            <div class="pfp-editor-grid" aria-hidden="true"></div>
             <div class="pfp-editor-circle-mask" aria-hidden="true"></div>
           </div>
-          <div class="pfp-editor-preview-col">
-            <span class="pfp-editor-preview-label">Preview</span>
-            <canvas id="pfp-editor-preview" class="pfp-editor-preview-circle" width="96" height="96"></canvas>
-            <span class="pfp-editor-meta">${decoded.width}×${decoded.height}<br/>${esc(formatBytes(file.size))}</span>
+          <div class="pfp-editor-pill-meta">
+            <span class="tabular-num">${decoded.width}×${decoded.height}</span>
+            <span class="pfp-meta-dot" aria-hidden="true"></span>
+            <span class="tabular-num">${esc(formatBytes(file.size))}</span>
+            <span class="pfp-meta-dot" aria-hidden="true"></span>
+            <span>512px WebP</span>
           </div>
         </div>
 
         <div class="pfp-editor-controls">
           <div class="pfp-editor-zoom-row">
-            <button type="button" class="pfp-icon-btn" id="pfp-zoom-out" aria-label="Zoom out">−</button>
+            <button type="button" class="pfp-icon-btn" id="pfp-zoom-out" aria-label="Zoom out">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
             <input type="range" id="pfp-zoom-slider" min="1" max="3" step="0.01" value="1" aria-label="Zoom" />
-            <button type="button" class="pfp-icon-btn" id="pfp-zoom-in" aria-label="Zoom in">+</button>
+            <button type="button" class="pfp-icon-btn" id="pfp-zoom-in" aria-label="Zoom in">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
             <span class="pfp-editor-zoom-val tabular-num" id="pfp-zoom-val">1.0×</span>
           </div>
-          <div class="pfp-editor-btn-row">
-            <button type="button" class="pfp-chip-btn" id="pfp-rotate-left">↺ Rotate Left</button>
-            <button type="button" class="pfp-chip-btn" id="pfp-rotate-right">↻ Rotate Right</button>
-            <button type="button" class="pfp-chip-btn" id="pfp-reset">Reset</button>
+          <div class="pfp-editor-toolbar" role="group" aria-label="Image adjustments">
+            <button type="button" class="pfp-tool-btn" id="pfp-rotate-left" title="Rotate left" aria-label="Rotate left">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+              <span>Left</span>
+            </button>
+            <button type="button" class="pfp-tool-btn" id="pfp-rotate-right" title="Rotate right" aria-label="Rotate right">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              <span>Right</span>
+            </button>
+            <button type="button" class="pfp-tool-btn" id="pfp-reset" title="Reset crop" aria-label="Reset crop">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>
+              <span>Reset</span>
+            </button>
           </div>
-          <div class="pfp-editor-hint">Drag to reposition • Converted to 512×512 WebP (target 50–150 KB)</div>
         </div>
 
         <div class="pfp-editor-error" id="pfp-editor-error" style="display:none;"></div>
 
         <div class="pfp-editor-actions">
-          <button type="button" class="btn-secondary" id="pfp-editor-cancel">Cancel</button>
-          <button type="button" class="btn-primary" id="pfp-editor-confirm">Save Picture</button>
+          <button type="button" class="pfp-act-btn is-cancel" id="pfp-editor-cancel">Cancel</button>
+          <button type="button" class="pfp-act-btn is-save" id="pfp-editor-confirm">Save Picture</button>
         </div>
       </div>
     `;
     document.body.appendChild(overlay);
 
     const canvas = overlay.querySelector('#pfp-editor-canvas');
-    const previewCanvas = overlay.querySelector('#pfp-editor-preview');
     const ctx = canvas.getContext('2d', { alpha: false });
-    const pCtx = previewCanvas.getContext('2d', { alpha: false });
     const zoomSlider = overlay.querySelector('#pfp-zoom-slider');
     const zoomVal = overlay.querySelector('#pfp-zoom-val');
     const errEl = overlay.querySelector('#pfp-editor-error');
@@ -597,15 +883,14 @@ export function createPfpManager(bridge) {
       editorState.offsetX = clamped.x;
       editorState.offsetY = clamped.y;
 
-      pCtx.clearRect(0, 0, 96, 96);
-      pCtx.imageSmoothingEnabled = true;
-      pCtx.imageSmoothingQuality = 'high';
-      pCtx.drawImage(canvas, 0, 0, VIEWPORT_PX, VIEWPORT_PX, 0, 0, 96, 96);
-
-      if (zoomVal) zoomVal.textContent = `${editorState.zoom.toFixed(1)}×`;
-      if (zoomSlider && Math.abs(Number(zoomSlider.value) - editorState.zoom) > 0.005) {
-        zoomSlider.value = String(editorState.zoom);
+      const pct = Math.max(0, Math.min(100, ((editorState.zoom - 1) / 2) * 100));
+      if (zoomSlider) {
+        zoomSlider.style.setProperty('--zoom-pct', `${pct.toFixed(1)}%`);
+        if (Math.abs(Number(zoomSlider.value) - editorState.zoom) > 0.005) {
+          zoomSlider.value = String(editorState.zoom);
+        }
       }
+      if (zoomVal) zoomVal.textContent = `${editorState.zoom.toFixed(1)}×`;
     };
 
     const setError = (msg) => {
@@ -665,8 +950,9 @@ export function createPfpManager(bridge) {
       const m = getPointerMetrics();
       if (!m) return;
       if (lastPanCenter) {
-        editorState.offsetX += m.cx - lastPanCenter.x;
-        editorState.offsetY += m.cy - lastPanCenter.y;
+        const dragScale = VIEWPORT_PX / Math.max(1, stage.clientWidth || VIEWPORT_PX);
+        editorState.offsetX += (m.cx - lastPanCenter.x) * dragScale;
+        editorState.offsetY += (m.cy - lastPanCenter.y) * dragScale;
       }
       if (m.dist > 0 && lastPinchDist && lastPinchDist > 0) {
         const scaleFactor = m.dist / lastPinchDist;
@@ -838,7 +1124,7 @@ export function createPfpManager(bridge) {
           />
         </div>
 
-        ${cache.error ? `<div class="pfp-inline-error">${esc(cache.error)}</div>` : ''}
+        ${cache.error ? `<div class="pfp-inline-error"><span>${esc(cache.error)}</span><button type="button" class="pfp-retry-btn" id="btn-pfp-retry" ${cache.loading ? 'disabled' : ''}>Retry</button></div>` : ''}
 
         ${
           cache.loading && items.length === 0
@@ -920,6 +1206,14 @@ export function createPfpManager(bridge) {
         if (id) restorePfp(id);
       };
     });
+
+    const retryBtn = rootEl.querySelector('#btn-pfp-retry');
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        edgeFnUnavailable = false;
+        loadHistory({ force: true });
+      };
+    }
 
     rootEl.querySelectorAll('[data-pfp-delete]').forEach((btn) => {
       btn.onclick = () => {

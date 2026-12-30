@@ -123,6 +123,39 @@ export function createMessagesService(bridge) {
     }
   }
 
+  function hydrateEmojiCachesFromStorage() {
+    try {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(EMOJI_FOLDER_ITEMS_PREFIX)) continue;
+        const raw = localStorage.getItem(k);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.emojis)) {
+          parsed.emojis.forEach(registerEmojiMeta);
+        }
+      }
+      const rawFolders = localStorage.getItem(EMOJI_FOLDERS_CACHE_KEY);
+      if (rawFolders) {
+        const parsed = JSON.parse(rawFolders);
+        if (parsed && Array.isArray(parsed.folders)) {
+          parsed.folders.forEach((f) => {
+            if (f?.rep_id && f?.rep_path) {
+              registerEmojiMeta({
+                id: f.rep_id,
+                bucket_name: f.bucket_name,
+                storage_path: f.rep_path,
+                mime_type: f.mime_type
+              });
+            }
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  hydrateEmojiCachesFromStorage();
+
   async function listStorageObjects(bucket, prefix = '') {
     const base = bridge.getVaultBaseUrl();
     const key = bridge.getVaultPublicKey();
@@ -340,11 +373,22 @@ export function createMessagesService(bridge) {
     const id = String(emojiId || '').trim().toLowerCase();
     if (!id) return '';
     if (emojiUrlCache.has(id)) return emojiUrlCache.get(id);
-    if (bridge.EmojiCacheManager?.objectUrls?.has(id)) return bridge.EmojiCacheManager.objectUrls.get(id);
-    const meta = bridge.EmojiCacheManager?.getById?.(id);
+    if (bridge.EmojiCacheManager?.objectUrls?.has(id)) {
+      const objUrl = bridge.EmojiCacheManager.objectUrls.get(id);
+      if (objUrl) return objUrl;
+    }
+    const meta =
+      bridge.EmojiCacheManager?.getById?.(id) ||
+      bridge.EmojiCacheManager?.byId?.get?.(id) ||
+      emojiPathById.get(id);
     if (meta?.url) {
       emojiUrlCache.set(id, meta.url);
       return meta.url;
+    }
+    if (meta?.storage_path) {
+      const url = buildPublicStorageUrl(meta.bucket_name, meta.storage_path);
+      emojiUrlCache.set(id, url);
+      return url;
     }
     return '';
   }
@@ -554,6 +598,7 @@ export function createMessagesService(bridge) {
     // Storage & Emoji Folders
     loadEmojiCharacterFolders,
     loadEmojiFolderItems,
+    hydrateEmojiCachesFromStorage,
     resolveEmojiUrl,
     fetchCachedImageObjectUrl,
     validateImageFile,

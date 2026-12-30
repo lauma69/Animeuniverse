@@ -1436,18 +1436,13 @@ body.au-dm-keyboard-open .midnight-bottom-dock-wrap {
   line-height: 1.2;
 }
 
-.au-msg-std-row {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: nowrap;
-  align-items: center;
+.au-msg-std-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(37px, 1fr));
   gap: 4px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  padding-bottom: 2px;
+  align-items: center;
+  justify-items: center;
 }
-.au-msg-std-row::-webkit-scrollbar { display: none; }
 
 .au-msg-std-btn {
   width: 37px;
@@ -1498,6 +1493,11 @@ body.au-dm-keyboard-open .midnight-bottom-dock-wrap {
   overflow: hidden;
   box-sizing: border-box;
   transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+.au-msg-char-chip.is-std {
+  padding: 0;
+  font-size: 20px;
+  line-height: 1;
 }
 .au-msg-char-chip:hover {
   border-color: var(--m-border-gold);
@@ -2011,3 +2011,347 @@ body.au-dm-keyboard-open .midnight-bottom-dock-wrap {
   white-space: nowrap;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.7);
 }
+
+/* Shared Anime & Reel Cards in DM */
+.au-msg-bubble.card-bubble {
+  padding: 0;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+
+.au-msg-anime-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: min(270px, 72vw);
+  padding: 9px;
+  border-radius: 15px;
+  border: 1px solid rgba(212, 175, 106, 0.34);
+  background: linear-gradient(135deg, rgba(22, 24, 35, 0.98), rgba(12, 14, 22, 0.98));
+  color: var(--m-text);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.au-msg-anime-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(212, 175, 106, 0.65);
+}
+
+.au-msg-anime-cover {
+  width: 48px;
+  height: 68px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.au-msg-anime-cover.is-empty {
+  display: grid;
+  place-items: center;
+  color: var(--m-gold-2);
+  font-size: 18px;
+}
+
+.au-msg-anime-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.au-msg-anime-kicker {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--m-gold-2);
+}
+
+.au-msg-anime-title {
+  font-family: 'Sora', sans-serif;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: #F4F5FA;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.au-msg-anime-sub {
+  font-size: 11px;
+  color: var(--m-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.au-msg-anime-open {
+  align-self: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #1A1305;
+  background: var(--m-gold-grad);
+  flex-shrink: 0;
+}
+
+.au-msg-reel-card {
+  position: relative;
+  display: block;
+  width: min(226px, 68vw);
+  aspect-ratio: 16 / 10;
+  border-radius: 15px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0B0D14;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.au-msg-reel-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(212, 175, 106, 0.56);
+}
+
+.au-msg-reel-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.au-msg-reel-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.1) 42%, rgba(0, 0, 0, 0.86) 100%);
+}
+
+.au-msg-reel-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(10, 12, 18, 0.78);
+  border: 1px solid rgba(212, 175, 106, 0.42);
+  color: var(--m-gold-2);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.au-msg-reel-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -56%);
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(212, 175, 106, 0.92);
+  color: #14110A;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  padding-left: 2px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.au-msg-reel-info {
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.au-msg-reel-title {
+  font-family: 'Sora', sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #FFF;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.au-msg-reel-creator {
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.76);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* =========================================
+   YUKI AI INLINE REPLIES & DM @MENTION MENU
+   ========================================= */
+.au-msg-row.yuki-reply .au-msg-bubble {
+  background: linear-gradient(155deg, rgba(28, 22, 46, 0.96) 0%, rgba(16, 19, 30, 0.98) 100%);
+  border: 1px solid rgba(212, 175, 55, 0.34);
+  color: var(--m-text);
+  box-shadow: 0 6px 20px -6px rgba(139, 92, 246, 0.28);
+}
+
+.au-msg-yuki-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  padding-left: 2px;
+  flex-wrap: wrap;
+}
+
+.au-msg-yuki-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid rgba(212, 175, 55, 0.5);
+  background: #141722;
+  flex-shrink: 0;
+}
+
+.au-msg-yuki-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--m-gold-2);
+}
+
+.au-msg-yuki-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  background: rgba(167, 139, 250, 0.16);
+  border: 1px solid rgba(167, 139, 250, 0.42);
+  color: #DDD6FE;
+}
+
+.au-msg-yuki-asked {
+  font-size: 11px;
+  color: var(--m-dim);
+}
+
+.au-msg-bubble.yuki-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  color: var(--m-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.au-msg-yuki-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.au-msg-yuki-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--m-gold-2);
+  animation: auMsgYukiPulse 1.15s infinite ease-in-out;
+}
+.au-msg-yuki-dots span:nth-child(2) { animation-delay: 0.16s; }
+.au-msg-yuki-dots span:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes auMsgYukiPulse {
+  0%, 80%, 100% { opacity: 0.28; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-2px); }
+}
+
+.au-msg-mention-dropdown {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 10px;
+  right: 10px;
+  z-index: 35;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-radius: 16px;
+  background: #10131C;
+  border: 1px solid rgba(212, 175, 55, 0.32);
+  box-shadow: 0 -14px 38px rgba(0, 0, 0, 0.84);
+  max-height: 220px;
+  overflow-y: auto;
+}
+.au-msg-mention-dropdown.open {
+  display: flex;
+}
+
+.au-msg-mention-opt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--m-text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.au-msg-mention-opt:hover,
+.au-msg-mention-opt.is-selected {
+  background: rgba(212, 175, 55, 0.14);
+}
+.au-msg-mention-opt.is-yuki .m-tag-hint {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: rgba(167, 139, 250, 0.18);
+  border: 1px solid rgba(167, 139, 250, 0.42);
+  color: #DDD6FE;
+}
+.au-msg-mention-opt .m-tag-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--m-dim);
+}
+.au-msg-mention-opt .m-name {
+  font-weight: 600;
+  color: var(--m-text);
+}
+.au-msg-mention-opt .m-yuki-av {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid rgba(212, 175, 55, 0.45);
+  flex-shrink: 0;
+}
+
+

@@ -871,6 +871,7 @@ export function createFeedReelsController(bridge) {
   let liveDiscoveryPage = 0;
   let onShareCallback = null;
   let onReturnToChatCallback = null;
+  let onOpenFeedChatCallback = null;
   let onSwitchSubTabCallback = null;
   let getUnreadCountCallback = null;
   let hasFeedTagUnreadCallback = null;
@@ -3316,11 +3317,23 @@ export function createFeedReelsController(bridge) {
     bindSlideEvents(containerEl);
 
     containerEl.querySelectorAll('[data-reel-subtab]').forEach((btn) => {
-      btn.onclick = (e) => {
+      const stopGesture = (e) => {
         e.stopPropagation();
+      };
+      btn.addEventListener('pointerdown', stopGesture);
+      btn.addEventListener('touchstart', stopGesture, { passive: true });
+      btn.addEventListener('mousedown', stopGesture);
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelActiveGesture('reel-nav-btn');
         const target = btn.getAttribute('data-reel-subtab');
-        if (target === 'chat' && typeof onSwitchSubTabCallback === 'function') {
-          onSwitchSubTabCallback('chat');
+        if (target === 'chat') {
+          if (typeof onOpenFeedChatCallback === 'function') {
+            onOpenFeedChatCallback();
+          } else if (typeof onSwitchSubTabCallback === 'function') {
+            onSwitchSubTabCallback('chat');
+          }
         } else if (target === 'reels' && typeof onSwitchSubTabCallback === 'function') {
           onSwitchSubTabCallback('reels');
         }
@@ -3456,6 +3469,9 @@ export function createFeedReelsController(bridge) {
       }
       if (callbacks && typeof callbacks.onReturnToChat === 'function') {
         onReturnToChatCallback = callbacks.onReturnToChat;
+      }
+      if (callbacks && typeof callbacks.onOpenFeedChat === 'function') {
+        onOpenFeedChatCallback = callbacks.onOpenFeedChat;
       }
       if (callbacks && typeof callbacks.onSwitchSubTab === 'function') {
         onSwitchSubTabCallback = callbacks.onSwitchSubTab;

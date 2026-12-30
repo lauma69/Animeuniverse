@@ -7880,6 +7880,181 @@ export function openYukiModal() {
   scheduleYukiDiscordInvitationCheck();
 }
 
+export async function askYukiInChat({
+  prompt = '',
+  history = [],
+  senderName = 'Member',
+  channelType = 'general',
+  peerName = ''
+} = {}) {
+  const bridge = yukiStore.bridge;
+  const effectiveLang = resolveEffectiveYukiLanguage();
+  const cleanPrompt = String(prompt || '').replace(/(?:^|[^A-Za-z0-9_])@yuki(?![A-Za-z0-9_])/gi, ' ').replace(/\s+/g, ' ').trim() || 'Hey Yuki!';
+  const userTz = getBrowserTimezone();
+
+  const normalizeForChatReply = (rawText) => {
+    let txt = stripInlineEmojiTokens(String(rawText || '').trim());
+    txt = txt.replace(/\n{3,}/g, '\n\n').trim();
+    if (txt.length > 1300) txt = `${txt.slice(0, 1297).trimEnd()}…`;
+    return txt;
+  };
+
+  if (!isBrowserOnline()) {
+    const fallbackText =
+      normalizeYukiLanguage(effectiveLang) === 'hinglish'
+        ? 'Abhi connection offline lag raha hai — online aate hi @yuki se phir poochhna!'
+        : "Looks like we're offline right now — tag @yuki again once you're back online!";
+    return {
+      ok: true,
+      text: fallbackText,
+      emotion: 'thinking',
+      expressionId: 'thinking',
+      expressionUrl: '/assets/aistudio/what_d40199d3.png'
+    };
+  }
+
+  let session = bridge?.getSession?.();
+  const roomContextNote = channelType === 'dm'
+    ? `[Context: You are replying inline inside a private Direct Message conversation between @${senderName}${peerName ? ` and @${peerName}` : ''}. Reply directly in 1-4 concise, natural sentences as Yuki without saying "Gemini", "AI bot", or "language model". No markdown code blocks unless asked.]`
+    : `[Context: You are replying inline inside Anime Universe General Community Chat to @${senderName}. Reply directly in 1-4 concise, friendly, engaging sentences as Yuki without saying "Gemini", "AI bot", or "language model".]`;
+
+  const contextualPrompt = `${roomContextNote}\nUser message: ${cleanPrompt.slice(0, 1200)}`;
+  const normalizedHistory = Array.isArray(history)
+    ? history
+        .filter((h) => h && h.text)
+        .slice(-10)
+        .map((h) => ({
+          role: h.role === 'model' ? 'model' : 'user',
+          text: String(h.text).slice(0, 600)
+        }))
+    : [];
+
+  let result = null;
+
+  if (session?.accessToken && bridge?.getBaseUrl?.()) {
+    const edgePayload = JSON.stringify({
+      mode: 'chat',
+      message: contextualPrompt.slice(0, YUKI_MAX_INPUT_LENGTH),
+      local_hour: new Date().getHours(),
+      timezone: userTz,
+      preferred_language: effectiveLang,
+      conversation_history: normalizedHistory,
+      recent_expressions: yukiStore.recentExprIds
+    });
+
+    let refreshedAuthOnce = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetchWithTimeout(
+          `${bridge.getBaseUrl()}/functions/v1/yuki-chat`,
+          {
+            method: 'POST',
+            headers: {
+              apikey: bridge.getAnonKey(),
+              Authorization: `Bearer ${session.accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: edgePayload
+          },
+          YUKI_EDGE_TIMEOUT_MS
+        );
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.ok && data.message) {
+          const emotion = normalizeEmotion(data.emotion);
+          const cleanBody = normalizeForChatReply(data.message);
+          if (cleanBody) {
+            const safeUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url)
+              ? data.expression_url
+              : '/assets/aistudio/here_c80bf7f0.png';
+            result = {
+              ok: true,
+              text: cleanBody,
+              emotion,
+              expressionId: data.expression || emotion,
+              expressionUrl: safeUrl
+            };
+            break;
+          }
+        }
+        if (res.status === 401 && !refreshedAuthOnce && typeof bridge?.refreshSession === 'function') {
+          refreshedAuthOnce = true;
+          try { await bridge.refreshSession(); } catch (_) {}
+          const refreshed = bridge?.getSession?.();
+          if (refreshed?.accessToken) {
+            session = refreshed;
+            continue;
+          }
+        }
+        if (res.status === 401 || String(data?.code || '') === 'YUKI_DISABLED') break;
+      } catch (_) {}
+      if (attempt === 0 && isBrowserOnline()) {
+        await delayMs(450);
+      }
+    }
+  }
+
+  if (!result && typeof window !== 'undefined' && window.location?.origin?.startsWith('http') && isBrowserOnline()) {
+    try {
+      const geminiContents = normalizedHistory.map((h) => ({
+        role: h.role === 'model' ? 'model' : 'user',
+        parts: [{ text: h.text }]
+      }));
+      geminiContents.push({
+        role: 'user',
+        parts: [{ text: `${senderName}: ${cleanPrompt}` }]
+      });
+      const sysPrompt = [
+        'You are Yuki, the witty, expressive, warm anime companion inside Anime Universe.',
+        channelType === 'dm'
+          ? `You were tagged with @yuki inside a private Direct Message between ${senderName}${peerName ? ` and ${peerName}` : ''}.`
+          : `You were tagged with @yuki inside Anime Universe General Community Chat by ${senderName}.`,
+        buildYukiLanguageInstruction(effectiveLang),
+        'NEVER mention "Gemini", "AI", "chatbot", or "language model". Reply in 1-4 short conversational sentences. You may include 1-2 standard emojis naturally.'
+      ].filter(Boolean).join('\n');
+
+      const fallbackRes = await fetchWithTimeout(
+        '/api/gemini',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'gemini-3.5-flash-lite',
+            systemInstruction: sysPrompt,
+            contents: geminiContents,
+            generationConfig: { temperature: 0.78, topP: 0.92, maxOutputTokens: 512 }
+          })
+        },
+        YUKI_PROXY_TIMEOUT_MS
+      );
+      const fallbackData = await fallbackRes.json().catch(() => null);
+      const fallbackText = normalizeForChatReply(fallbackData?.text || '');
+      if (fallbackRes.ok && fallbackText) {
+        const inferredEmotion = inferEmotionFromReplyText(fallbackText, 'smug');
+        result = {
+          ok: true,
+          text: fallbackText,
+          emotion: inferredEmotion,
+          expressionId: inferredEmotion,
+          expressionUrl: '/assets/aistudio/here_c80bf7f0.png'
+        };
+      }
+    } catch (_) {}
+  }
+
+  if (!result) {
+    return {
+      ok: false,
+      text: normalizeYukiLanguage(effectiveLang) === 'hinglish'
+        ? 'Hmm, abhi network thoda slow lag raha hai — ek second baad phir @yuki try karna!'
+        : "Sorry, my connection hiccuped for a moment — try tagging @yuki again in a second!",
+      emotion: 'thinking',
+      expressionId: 'thinking',
+      expressionUrl: '/assets/aistudio/what_d40199d3.png'
+    };
+  }
+  return result;
+}
+
 // Pure helpers exported for automated scenario verification
 export const __yukiTestExports = {
   VALID_EMOTIONS,
@@ -7910,6 +8085,7 @@ export const __yukiTestExports = {
   resetYukiUserSessionState,
   syncYukiUserIsolation,
   sendYukiChatMessage,
+  askYukiInChat,
   updateYukiMemory,
   normalizeStructuredMemory,
   pickExpressionForConversation,

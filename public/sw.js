@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.59';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.63';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const EMOJI_FOLDER_CACHE_NAME = 'au-emoji-folder-cache-v1';
 const REACTION_VIDEO_CACHE_NAME = 'rating-reaction-video-cache-v1';
@@ -108,7 +108,7 @@ self.addEventListener('push', (event) => {
         icon: '/icon-192.png',
         badge: '/icon-192.png',
         tag: notifId ? `au-notif-${notifId}` : 'au-notif',
-        renotify: false,
+        renotify: Boolean(notifId),
         data
       });
     })
