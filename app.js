@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.63';
-import { createPfpManager, isSafeHttpsUrl } from './pfp-manager.js?v=2.99.61';
+import { createUnifiedFeed } from './feed.js?v=2.99.66';
+import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.66';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -3102,6 +3102,23 @@ function getAvatarImgUrl(avatarKey, avatarUrl = '') {
   return getAvatarPreset(avatarKey, avatarUrl).img;
 }
 
+function buildCustomAvatarImgProps(avPreset) {
+  if (!avPreset || !avPreset.isCustom) {
+    return {
+      attrs: '',
+      onError: AVATAR_IMG_ONERROR
+    };
+  }
+  const proxySrc = buildImageProxyUrl(avPreset.img);
+  const proxyAttr = proxySrc ? ` data-proxy-src="${escapeHtml(proxySrc)}"` : '';
+  const fallbackAttr = avPreset.fallbackImg ? ` data-fallback-src="${escapeHtml(avPreset.fallbackImg)}"` : '';
+  const onError = `if(!this.dataset.proxied&&this.dataset.proxySrc){this.dataset.proxied='1';this.src=this.dataset.proxySrc;}else if(!this.dataset.fb&&this.dataset.fallbackSrc){this.dataset.fb='1';this.src=this.dataset.fallbackSrc;}else{this.style.opacity='0';}`;
+  return {
+    attrs: `${proxyAttr}${fallbackAttr}`,
+    onError
+  };
+}
+
 function renderAvatarCircle(avatarKey, username = 'A', sizePx = 28, avatarUrl = '', frameKeyOverride = undefined) {
   const av = getAvatarPreset(avatarKey, avatarUrl);
   const frame =
@@ -3111,15 +3128,12 @@ function renderAvatarCircle(avatarKey, username = 'A', sizePx = 28, avatarUrl = 
   const initial = String(username || 'A').trim().charAt(0).toUpperCase() || 'A';
   const frameSize = Math.round(sizePx * 1.38);
   const frameMargin = frame ? Math.max(2, Math.round(sizePx * 0.14)) : 0;
-  const imgOnError = av.isCustom
-    ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
-    : AVATAR_IMG_ONERROR;
-  const fallbackAttr = av.isCustom ? ` data-fallback-src="${escapeHtml(av.fallbackImg)}"` : '';
+  const imgProps = buildCustomAvatarImgProps(av);
   return `
     <div class="avatar-framed-wrap${frame ? ' has-frame' : ''}" style="position:relative;width:${sizePx}px;height:${sizePx}px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;overflow:visible;${frameMargin ? `margin:${frameMargin}px;` : ''}">
       <div style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;border:${frame ? '1px solid rgba(255,255,255,0.18)' : '1.5px solid rgba(255,255,255,0.32)'};background:linear-gradient(135deg,${av.c1},${av.c2});display:inline-flex;align-items:center;justify-content:center;">
         <span style="position:absolute;color:#FFF;font-size:${Math.max(10, Math.round(sizePx * 0.44))}px;font-weight:700;pointer-events:none;">${escapeHtml(initial)}</span>
-        <img src="${escapeHtml(av.img)}"${fallbackAttr} alt="" onerror="${imgOnError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;" />
+        <img src="${escapeHtml(av.img)}"${imgProps.attrs} alt="" onerror="${imgProps.onError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;" />
       </div>
       ${
         frame
@@ -4885,7 +4899,7 @@ function invalidateCloudSyncWatermark() {
   lastCloudSyncWatermark = { userId: '', sig: '', syncedAt: 0 };
 }
 
-function buildUserCloudWatermark(uaRows, homeRows, colRows) {
+function buildUserCloudWatermark(uaRows, homeRows, colRows, profRows = null) {
   const uaSig = Array.isArray(uaRows)
     ? uaRows.map((r) => `${Number(r.anime_id)}:${r.updated_at || ''}`).join(',')
     : 'err';
@@ -4899,7 +4913,11 @@ function buildUserCloudWatermark(uaRows, homeRows, colRows) {
   const colSig = Array.isArray(colRows)
     ? colRows.map((c) => `${c.id || ''}:${c.updated_at || ''}`).join(',')
     : 'err';
-  return `${uaSig}|${htSig}|${colSig}`;
+  const p = Array.isArray(profRows) ? profRows[0] : (profRows && typeof profRows === 'object' ? profRows : null);
+  const profSig = p
+    ? `${p.username || ''}:${p.avatar_key || ''}:${p.avatar_frame || ''}:${p.avatar_url || ''}:${p.comment_decoration_id || ''}:${Number(p.xp || 0)}`
+    : 'noprof';
+  return `${uaSig}|${htSig}|${colSig}|${profSig}`;
 }
 
 function schedulePostCloudSyncTasks(silent, activeUserId) {
@@ -4945,14 +4963,15 @@ async function loadCloudData(silent = false) {
       lastCloudSyncWatermark.userId === activeUserId &&
       lastCloudSyncWatermark.sig
     ) {
-      const [wmUa, wmHome, wmCols] = await Promise.all([
+      const [wmUa, wmHome, wmCols, wmProf] = await Promise.all([
         supabaseRequest(`/rest/v1/user_anime?user_id=eq.${uid}&select=anime_id,updated_at&order=updated_at.desc`).catch(() => null),
         supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id`).catch(() => null),
-        supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,updated_at&order=updated_at.desc`).catch(() => null)
+        supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,updated_at&order=updated_at.desc`).catch(() => null),
+        supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=username,avatar_key,avatar_frame,avatar_url,comment_decoration_id,xp`).catch(() => null)
       ]);
       if (!state.session || state.session.userId !== activeUserId) return;
-      if (Array.isArray(wmUa) && Array.isArray(wmHome) && Array.isArray(wmCols)) {
-        const currentSig = buildUserCloudWatermark(wmUa, wmHome, wmCols);
+      if (Array.isArray(wmUa) && Array.isArray(wmHome) && Array.isArray(wmCols) && Array.isArray(wmProf)) {
+        const currentSig = buildUserCloudWatermark(wmUa, wmHome, wmCols, wmProf);
         if (currentSig === lastCloudSyncWatermark.sig) {
           schedulePostCloudSyncTasks(true, activeUserId);
           return;
@@ -5011,7 +5030,7 @@ async function loadCloudData(silent = false) {
     if (Array.isArray(normRows) && Array.isArray(homeRows) && Array.isArray(colRows)) {
       lastCloudSyncWatermark = {
         userId: activeUserId,
-        sig: buildUserCloudWatermark(normRows, homeRows, colRows),
+        sig: buildUserCloudWatermark(normRows, homeRows, colRows, prof),
         syncedAt: Date.now()
       };
     }
@@ -5485,14 +5504,34 @@ function normalizeAnimeGenresWithAdult(genres, isAdult = false) {
   return list;
 }
 
-function isFeedChatNotificationRow(row) {
+function isDmNotificationRow(row) {
   if (!row || typeof row !== 'object') return false;
   const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
   const screen = String(row.target_screen || row.targetScreen || meta.screen || meta.target_screen || '').trim().toLowerCase();
   const subtab = String(row.target_subtab || row.subtab || meta.subtab || '').trim().toLowerCase();
   const kind = String(row.kind || meta.kind || '').trim().toLowerCase();
-  const hasConv = Boolean(row.conversation_id || meta.conversation_id || meta.conversationId);
-  if (hasConv || subtab === 'dm' || kind === 'dm_message' || kind === 'dm_request') return false;
+  const dedupe = String(row.dedupe_key || '').trim().toLowerCase();
+  const title = String(row.title || '').trim().toLowerCase();
+  const body = String(row.message || row.preview_text || row.content_preview || row.body || '').trim().toLowerCase();
+  return (
+    Boolean(row.conversation_id || row.conversationId || meta.conversation_id || meta.conversationId) ||
+    screen === 'dm' ||
+    subtab === 'dm' ||
+    kind === 'dm_message' ||
+    kind === 'dm_request' ||
+    dedupe.startsWith('dm_conv_') ||
+    title === 'new encrypted message' ||
+    title === 'encrypted message request' ||
+    body === 'open anime universe to read.'
+  );
+}
+
+function isFeedChatNotificationRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (isDmNotificationRow(row)) return false;
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const screen = String(row.target_screen || row.targetScreen || meta.screen || meta.target_screen || '').trim().toLowerCase();
+  const subtab = String(row.target_subtab || row.subtab || meta.subtab || '').trim().toLowerCase();
   return screen === 'feed' || subtab === 'chat';
 }
 
@@ -5734,7 +5773,7 @@ async function loadCommunityReviews({ force = false } = {}) {
         username: r.user_id === state.session?.userId ? state.profile.username : 'Member',
         avatar_key: r.user_id === state.session?.userId ? state.profile.avatarKey : 'avatar_1',
         avatar_url: r.user_id === state.session?.userId ? (state.profile.avatarUrl || null) : null,
-        comment_decoration_id: null
+        comment_decoration_id: r.user_id === state.session?.userId ? normalizeCommentDecorationId(state.profile.commentDecorationId) : null
       };
       const animeGenres = Array.isArray(anime.genres) ? anime.genres : [];
       return {
@@ -5744,7 +5783,7 @@ async function loadCommunityReviews({ force = false } = {}) {
         username: prof.username,
         avatar_key: prof.avatar_key,
         avatar_url: prof.avatar_url || null,
-        comment_decoration_id: normalizeCommentDecorationId(r.comment_decoration_id),
+        comment_decoration_id: prof.comment_decoration_id ?? normalizeCommentDecorationId(r.comment_decoration_id),
         anime_id: Number(r.anime_id),
         anime_title:
           (anime.title_english && anime.title_english !== 'null' ? anime.title_english : '') ||
@@ -6482,7 +6521,7 @@ async function renderCommunityTemplateToPngBlob(grp) {
       ? (state.profile.avatarKey || cachedP?.avatar_key || r.avatar_key || 'avatar_1')
       : (cachedP?.avatar_key || r.avatar_key || 'avatar_1');
     const resolvedAvUrl = isOwnRev
-      ? (state.profile.avatarUrl || cachedP?.avatar_url || r.avatar_url || '')
+      ? (state.profile && state.profile.avatarUrl !== undefined ? (state.profile.avatarUrl || '') : (cachedP?.avatar_url || r.avatar_url || ''))
       : (cachedP?.avatar_url || r.avatar_url || '');
     const avatarPreset = getAvatarPreset(resolvedAvKey, resolvedAvUrl);
     const framePreset = getAvatarFramePreset(resolvedAvKey, resolvedAvUrl);
@@ -8266,16 +8305,19 @@ function extractCommunityPosters(reviews) {
       const key = normalizeCommunityUserKey(r);
       const username = String(r.username || 'Member').trim() || 'Member';
       if (!key) return;
+      const safeAvUrl = isSafeHttpsUrl(r.avatar_url) ? r.avatar_url : null;
       const existing = posterMap.get(key);
       if (existing) {
         existing.animeIds.add(Number(grp.anime_id));
         if (!existing.avatarKey && r.avatar_key) existing.avatarKey = r.avatar_key;
+        if (!existing.avatarUrl && safeAvUrl) existing.avatarUrl = safeAvUrl;
       } else {
         posterMap.set(key, {
           key,
           userId: String(r.user_id || ''),
           username,
           avatarKey: r.avatar_key || 'avatar_1',
+          avatarUrl: safeAvUrl,
           animeIds: new Set([Number(grp.anime_id)])
         });
       }
@@ -8287,6 +8329,7 @@ function extractCommunityPosters(reviews) {
       userId: p.userId,
       username: p.username,
       avatarKey: p.avatarKey,
+      avatarUrl: p.avatarUrl || null,
       postCount: p.animeIds.size
     }))
     .sort((a, b) => b.postCount - a.postCount || a.username.localeCompare(b.username));
@@ -14550,7 +14593,7 @@ const DiscussionRealtimeManager = {
         username: resolvedUsername,
         avatar_key: resolvedAvatarKey,
         avatar_url: isOwn
-          ? (state.profile?.avatarUrl ?? cached?.avatar_url ?? m.avatar_url ?? null)
+          ? (state.profile && state.profile.avatarUrl !== undefined ? (state.profile.avatarUrl || null) : (cached?.avatar_url ?? m.avatar_url ?? null))
           : (cached?.avatar_url ?? m.avatar_url ?? null),
         comment_decoration_id: resolvedDecorationId,
         replyTo: nextReplyTo
@@ -14669,13 +14712,28 @@ const DiscussionRealtimeManager = {
               scrollChatFeedSmoothly(rec.user_id === state.session?.userId);
             }
           } else if (evType === 'UPDATE' && table === 'profiles' && rec && rec.id) {
-            const nextAvatarKey = normalizeAvatarCompositeKey(rec.avatar_key, rec.avatar_url, rec.avatar_frame);
-            const nextUsername = rec.username || this.profileCache.get(rec.id)?.username || 'Member';
-            const nextCommentDec = normalizeCommentDecorationId(rec.comment_decoration_id);
+            const existingProf = this.profileCache.get(rec.id) || {};
+            const hasKeyUpdate = rec.avatar_key !== undefined || rec.avatar_frame !== undefined;
+            const nextAvatarKey = hasKeyUpdate
+              ? normalizeAvatarCompositeKey(
+                  rec.avatar_key !== undefined ? rec.avatar_key : existingProf.avatar_key,
+                  rec.avatar_url !== undefined ? rec.avatar_url : existingProf.avatar_url,
+                  rec.avatar_frame
+                )
+              : (existingProf.avatar_key || 'avatar_1');
+            const nextUsername = rec.username || existingProf.username || 'Member';
+            const nextCommentDec =
+              rec.comment_decoration_id !== undefined
+                ? normalizeCommentDecorationId(rec.comment_decoration_id)
+                : (existingProf.comment_decoration_id ?? null);
+            const nextAvatarUrl =
+              rec.avatar_url !== undefined
+                ? (isSafeHttpsUrl(rec.avatar_url) ? rec.avatar_url : null)
+                : (existingProf.avatar_url || null);
             this.profileCache.set(rec.id, {
               username: nextUsername,
               avatar_key: nextAvatarKey,
-              avatar_url: rec.avatar_url || null,
+              avatar_url: nextAvatarUrl,
               comment_decoration_id: nextCommentDec
             });
             let changed = false;
@@ -14688,7 +14746,7 @@ const DiscussionRealtimeManager = {
                     ...updatedMsg,
                     username: nextUsername,
                     avatar_key: nextAvatarKey,
-                    avatar_url: isSafeHttpsUrl(rec.avatar_url) ? rec.avatar_url : null,
+                    avatar_url: nextAvatarUrl,
                     comment_decoration_id: nextCommentDec
                   };
                 }
@@ -14711,7 +14769,7 @@ const DiscussionRealtimeManager = {
                 if (r && r.user_id === rec.id) {
                   r.username = nextUsername;
                   r.avatar_key = nextAvatarKey;
-                  r.avatar_url = isSafeHttpsUrl(rec.avatar_url) ? rec.avatar_url : null;
+                  r.avatar_url = nextAvatarUrl;
                   r.comment_decoration_id = nextCommentDec;
                   changed = true;
                 }
@@ -15003,7 +15061,7 @@ function updateMentionDropdownDom(scope, suggestions) {
         data-pick-mention-avatar="${escapeHtml(u.avatar_key || 'avatar_1')}"
         data-pick-mention-scope="${escapeHtml(scope)}"
       >
-        ${renderAvatarCircle(u.avatar_key || 'avatar_1', u.username, 28)}
+        ${renderAvatarCircle(u.avatar_key || 'avatar_1', u.username, 28, u.avatar_url || '')}
         <span class="m-name">${escapeHtml(u.username)}</span>
         <span class="m-tag-hint">@Tag</span>
       </button>`
@@ -15989,14 +16047,22 @@ async function fetchAuthoritativeUnreadSnapshot() {
       }
       const id = String(row?.id || '').trim();
       if (!id) return;
-      const meta = row?.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+      const meta = row?.metadata && typeof row?.metadata === 'object' ? row.metadata : {};
+      // Exclude DM system placeholder notifications ("New encrypted message" / "Open Anime Universe to read.")
+      // completely from Community/Notifications unread state; DMs handle their own inbox badge & live alerts.
+      if (isDmNotificationRow(row)) {
+        skippedBridgedModernIds.push(id);
+        if (meta.message_id) {
+          skippedBridgedModernIds.push(`dm_msg_${meta.message_id}`, `dm_notif_msg_${meta.message_id}`, `msg_${meta.message_id}`);
+        }
+        return;
+      }
       const targetScreen = String(meta.screen || meta.target_screen || '').trim().toLowerCase();
       const conversationId = meta.conversation_id || meta.conversationId || null;
       const kind = String(meta.kind || '').trim().toLowerCase();
-      const subtab = String(meta.subtab || (conversationId || kind === 'dm_message' || kind === 'dm_request' ? 'dm' : '')).trim().toLowerCase();
-      const isDmRow = Boolean(conversationId) || subtab === 'dm' || kind === 'dm_message' || kind === 'dm_request';
+      const subtab = String(meta.subtab || '').trim().toLowerCase();
       unreadIds.add(id);
-      if (!isDmRow && (targetScreen === 'feed' || subtab === 'chat')) {
+      if (targetScreen === 'feed' || subtab === 'chat') {
         unreadFeedTagIds.add(id);
       }
       rowsById.set(id, {
@@ -16005,10 +16071,11 @@ async function fetchAuthoritativeUnreadSnapshot() {
         title: row?.title || 'Anime Universe • Notification',
         body: row?.message || '',
         animeId: meta.anime_id ? Number(meta.anime_id) : null,
-        targetScreen: targetScreen || (subtab === 'chat' || isDmRow ? 'feed' : ''),
+        targetScreen: targetScreen || (subtab === 'chat' ? 'feed' : ''),
         subtab,
         conversationId,
         kind,
+        dedupe_key: row?.dedupe_key || '',
         createdAt: row?.created_at || '',
         messageId: meta.message_id || null,
         commentId: meta.comment_id || meta.message_id || null,
@@ -16089,16 +16156,24 @@ async function refreshUnreadNotificationCount() {
       NativeNotificationBridge.hasPrimedUnread = true;
       if (isInitialSync && Array.isArray(snap.skippedBridgedModernIds) && snap.skippedBridgedModernIds.length > 0) {
         NativeNotificationBridge.markSeenInNative(snap.skippedBridgedModernIds);
+      } else if (Array.isArray(snap.skippedBridgedModernIds) && snap.skippedBridgedModernIds.length > 0) {
+        NativeNotificationBridge.markSeenInNative(snap.skippedBridgedModernIds);
       }
       if (isInitialSync && snap.unreadIds.size > 0) {
         NativeNotificationBridge.markSeenInNative(Array.from(snap.unreadIds));
       }
       if (newlyDetectedEntries.length > 0) {
-        // Alert only modern `notifications` rows (legacy `user_notifications` rows are mirrored
-        // into `notifications` with sender name and message, preventing duplicate "Community Alert" popups).
+        // Alert only non-DM, non-Feed-Chat modern notifications here (messages.js & feed-chat.js
+        // dispatch the single authoritative user notification for DMs and General Chat tags/replies).
         const batch = newlyDetectedEntries.slice(0, 5).reverse();
         for (const entry of batch) {
           if (entry.rowMeta?.isLegacy) continue;
+          if (isDmNotificationRow(entry.rowMeta) || isFeedChatNotificationRow(entry.rowMeta)) {
+            const supIds = [entry.nid];
+            if (entry.rowMeta?.messageId) supIds.push(`msg_${entry.rowMeta.messageId}`, `feed_msg_${entry.rowMeta.messageId}`);
+            NativeNotificationBridge.markSeenInNative(supIds);
+            continue;
+          }
           NativeNotificationBridge.alertNewlyDetectedUnread(entry.alertKey, summary, {
             ...(entry.rowMeta || {}),
             rawId: entry.nid
@@ -16204,11 +16279,13 @@ function normalizeModernNotificationRow(row) {
   const legId = extractLegacyNotificationId(row);
   const convId = meta.conversation_id || meta.conversationId || null;
   const kind = String(meta.kind || '').trim().toLowerCase();
-  const subtab = String(meta.subtab || (convId || kind === 'dm_message' || kind === 'dm_request' ? 'dm' : '')).trim().toLowerCase();
+  const isDmRow = isDmNotificationRow(row);
+  const subtab = String(meta.subtab || (isDmRow ? 'dm' : '')).trim().toLowerCase();
   return {
     id: String(row.id),
     modern_id: String(row.id),
     legacy_notification_id: legId || null,
+    dedupe_key: row.dedupe_key || '',
     title: row.title || 'Anime Universe',
     message: row.message || '',
     preview_text: row.message || '',
@@ -16220,12 +16297,13 @@ function normalizeModernNotificationRow(row) {
     sender_user_id: row.sender_user_id || meta.sender_user_id || null,
     sender_username: meta.sender_name || meta.sender_username || 'Anime Universe',
     sender_avatar_key: meta.sender_avatar || meta.sender_avatar_key || 'avatar_1',
+    sender_avatar_url: isSafeHttpsUrl(meta.sender_avatar_url) ? meta.sender_avatar_url : null,
     anime_id: Number(meta.anime_id || 0) || null,
     anime_title: meta.anime_title || '',
     anime_cover_image: meta.anime_cover_image || '',
     comment_id: meta.comment_id || meta.message_id || null,
     message_id: meta.message_id || null,
-    target_screen: String(meta.screen || meta.target_screen || (convId || subtab === 'dm' ? 'feed' : '')).trim().toLowerCase(),
+    target_screen: isDmRow ? 'dm' : String(meta.screen || meta.target_screen || '').trim().toLowerCase(),
     target_subtab: subtab,
     conversation_id: convId,
     kind,
@@ -16268,12 +16346,13 @@ async function loadUserNotifications(reset = true) {
       fetchAuthoritativeUnreadSnapshot().catch(() => null)
     ]);
     if (state.session?.userId !== uid) return;
-    const legacyIncoming = Array.isArray(data?.notifications) ? data.notifications : [];
+    const legacyIncoming = (Array.isArray(data?.notifications) ? data.notifications : []).filter((n) => !isDmNotificationRow(n));
     const legacyIds = new Set(legacyIncoming.map((n) => String(n.id)));
 
     const modernIncoming = Array.isArray(modernRows)
       ? modernRows
           .filter((r) => {
+            if (isDmNotificationRow(r)) return false;
             if (isLegacyBridgedModernRow(r)) return false;
             const legId = extractLegacyNotificationId(r);
             return !legId || !legacyIds.has(legId);
@@ -16282,9 +16361,11 @@ async function loadUserNotifications(reset = true) {
       : [];
 
     const mergedIncoming = deduplicateNotificationItems(
-      [...legacyIncoming, ...modernIncoming].sort(
-        (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
-      )
+      [...legacyIncoming, ...modernIncoming]
+        .filter((n) => !isDmNotificationRow(n))
+        .sort(
+          (a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+        )
     );
 
     state.notifications.items = reset
@@ -16621,10 +16702,7 @@ function renderObsidianTopBar({ title, accentTitleTail = null, subtitle, leftAct
   const av = getAvatarPreset(state.profile.avatarKey, state.profile.avatarUrl || '');
   const frame = getAvatarFramePreset(state.profile.avatarKey);
   const initial = String(state.profile.username || 'A').trim().charAt(0).toUpperCase() || 'A';
-  const topbarOnErr = av.isCustom
-    ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
-    : AVATAR_IMG_ONERROR;
-  const topbarFallbackAttr = av.isCustom ? ` data-fallback-src="${escapeHtml(av.fallbackImg)}"` : '';
+  const topbarImgProps = buildCustomAvatarImgProps(av);
   return `
     <header class="obsidian-topbar">
       <div class="topbar-left">
@@ -16643,7 +16721,7 @@ function renderObsidianTopBar({ title, accentTitleTail = null, subtitle, leftAct
         <button class="profile-avatar-btn${frame ? ' has-frame' : ''}" data-nav="profile" title="Open Profile">
           <span class="profile-avatar-inner" style="background:linear-gradient(135deg,${av.c1},${av.c2});">
             <span style="position:absolute;color:#FFF;font-size:15px;font-weight:700;pointer-events:none;">${escapeHtml(initial)}</span>
-            <img src="${escapeHtml(av.img)}"${topbarFallbackAttr} alt="" onerror="${topbarOnErr}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />
+            <img src="${escapeHtml(av.img)}"${topbarImgProps.attrs} alt="" onerror="${topbarImgProps.onError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />
           </span>
           ${
             frame
@@ -17855,17 +17933,19 @@ function renderCommunityScreen() {
         ? `
           ${nState.error ? `<div class="feedback-banner error" style="margin-bottom:12px;">! ${escapeHtml(nState.error)}</div>` : ''}
           ${
-            nState.loading && nState.items.length === 0
-              ? `<div class="app-card" style="text-align:center;padding:40px 20px;color:var(--text-secondary);">Loading tagged notifications...</div>`
-              : nState.items.length === 0
-              ? `<div class="app-card" style="text-align:center;padding:42px 24px;">
-                   <div class="serif-heading" style="font-size:24px;margin-bottom:6px;">All caught up</div>
-                   <p style="color:var(--text-secondary);font-size:13.5px;">When someone tags you in any anime template — new or old — it appears here for instant one-tap jump.</p>
-                 </div>`
-              : `
-                <div class="tagged-you-list">
-                  ${nState.items
-                    .map((n) => {
+            (() => {
+              const visibleTaggedItems = (nState.items || []).filter((n) => !isDmNotificationRow(n));
+              return nState.loading && visibleTaggedItems.length === 0
+                ? `<div class="app-card" style="text-align:center;padding:40px 20px;color:var(--text-secondary);">Loading tagged notifications...</div>`
+                : visibleTaggedItems.length === 0
+                ? `<div class="app-card" style="text-align:center;padding:42px 24px;">
+                     <div class="serif-heading" style="font-size:24px;margin-bottom:6px;">All caught up</div>
+                     <p style="color:var(--text-secondary);font-size:13.5px;">When someone tags you in any anime template — new or old — it appears here for instant one-tap jump.</p>
+                   </div>`
+                : `
+                  <div class="tagged-you-list">
+                    ${visibleTaggedItems
+                      .map((n) => {
                       const nType = n.notification_type || n.type || 'mention_comment';
                       const isFeedNotif =
                         n.target_screen === 'feed' ||
@@ -17914,7 +17994,7 @@ function renderCommunityScreen() {
                             </div>
                             <div class="tagged-you-anime-title">${escapeHtml(isFeedNotif ? 'Anime Universe • Feed Chat' : (n.anime_title || `Anime #${n.anime_id}`))}</div>
                             <div class="tagged-you-who">
-                              ${renderAvatarCircle(n.sender_avatar_key || 'avatar_1', n.sender_username || 'Member', 20)}
+                              ${renderAvatarCircle(n.sender_avatar_key || 'avatar_1', n.sender_username || 'Member', 20, n.sender_avatar_url || '')}
                               <span><strong style="color:var(--highlight);">@${escapeHtml(n.sender_username || 'Member')}</strong> ${actionLabel}</span>
                             </div>
                             ${snippet ? `<div class="tagged-you-snippet">“${escapeHtml(snippet)}”</div>` : ''}
@@ -17932,7 +18012,8 @@ function renderCommunityScreen() {
                        </button>`
                     : ''
                 }
-              `
+              `;
+            })()
           }
         `
         : `
@@ -17984,7 +18065,7 @@ function renderCommunityScreen() {
                     data-comm-remove-user="${escapeHtml(u.key)}"
                     title="Remove @${escapeHtml(u.username)} from filter"
                   >
-                    ${renderAvatarCircle(u.avatarKey || 'avatar_1', u.username, 18)}
+                    ${renderAvatarCircle(u.avatarKey || 'avatar_1', u.username, 18, u.avatarUrl || '')}
                     <span>${escapeHtml(u.username)}</span>
                     <span class="chip-close-x">✕</span>
                   </button>${idx < selectedUsers.length - 1 ? `<span class="community-user-comma">,</span>` : ''}`
@@ -18040,8 +18121,9 @@ function renderCommunityScreen() {
                         data-comm-pick-uid="${escapeHtml(p.userId)}"
                         data-comm-pick-name="${escapeHtml(p.username)}"
                         data-comm-pick-av="${escapeHtml(p.avatarKey || 'avatar_1')}"
+                        data-comm-pick-url="${escapeHtml(p.avatarUrl || '')}"
                       >
-                        ${renderAvatarCircle(p.avatarKey || 'avatar_1', p.username, 22)}
+                        ${renderAvatarCircle(p.avatarKey || 'avatar_1', p.username, 22, p.avatarUrl || '')}
                         <span class="community-user-option-name">${escapeHtml(p.username)}</span>
                         <span class="pill-count-circle">${p.postCount}</span>
                         ${isSelected ? `<span class="community-user-order-badge">#${selIdx + 1}</span>` : ''}
@@ -18132,7 +18214,7 @@ function renderCommunityScreen() {
                       ? (state.profile.avatarKey || cachedP?.avatar_key || r.avatar_key || 'avatar_1')
                       : (cachedP?.avatar_key || r.avatar_key || 'avatar_1');
                     const resolvedAvUrl = isOwnRev
-                      ? (state.profile.avatarUrl || cachedP?.avatar_url || r.avatar_url || '')
+                      ? (state.profile && state.profile.avatarUrl !== undefined ? (state.profile.avatarUrl || '') : (cachedP?.avatar_url || r.avatar_url || ''))
                       : (cachedP?.avatar_url || r.avatar_url || '');
                     const hasFrame = Boolean(getAvatarFramePreset(resolvedAvKey));
                     return `<div style="margin-left:${idx === 0 ? '0' : hasFrame ? '2px' : '-6px'};${hasFrame ? '' : 'border:1.5px solid var(--card-bg);border-radius:999px;'}display:inline-flex;overflow:visible;">
@@ -18346,14 +18428,11 @@ function renderProfileScreen() {
   const avPreset = getAvatarPreset(state.profile.avatarKey, state.profile.avatarUrl || '');
   const activeFrame = getAvatarFramePreset(state.profile.avatarKey);
   const avatarImg = avPreset.img;
-  const profileImgOnErr = avPreset.isCustom
-    ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
-    : AVATAR_IMG_ONERROR;
-  const profileFallbackAttr = avPreset.isCustom ? ` data-fallback-src="${escapeHtml(avPreset.fallbackImg)}"` : '';
+  const profileImgProps = buildCustomAvatarImgProps(avPreset);
   const framesUnlocked = userXp >= AVATAR_FRAME_UNLOCK_XP;
 
   return `
-    <div style="max-width:760px;margin:0 auto;">
+    <div class="profile-screen-shell">
       <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 0 14px;">
         <button class="app-icon-btn" data-nav="home" title="Back">${SVG_ICONS.back}</button>
         <h1 class="serif-heading" style="font-size:24px;">Profile</h1>
@@ -18363,7 +18442,7 @@ function renderProfileScreen() {
       <div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 0 18px;">
         <div id="btn-open-avatar-modal" style="position:relative;width:108px;height:108px;cursor:pointer;overflow:visible;display:flex;align-items:center;justify-content:center;${activeFrame ? 'margin:16px 0;' : ''}" title="Tap to change portrait">
           <div style="width:104px;height:104px;border-radius:50%;padding:3px;background:linear-gradient(135deg,${avPreset.c1},${avPreset.c2});box-shadow:0 12px 32px var(--accent-soft);">
-            <img src="${escapeHtml(avatarImg)}"${profileFallbackAttr} alt="" onerror="${profileImgOnErr}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;border:2.5px solid var(--bg-main);display:block;" />
+            <img src="${escapeHtml(avatarImg)}"${profileImgProps.attrs} alt="" onerror="${profileImgProps.onError}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;border:2.5px solid var(--bg-main);display:block;" />
           </div>
           ${
             activeFrame
@@ -18403,6 +18482,7 @@ function renderProfileScreen() {
         ${libStats.totalEntries} entries • ${libStats.totalSeasons} seasons • ${libStats.totalMovies} movies • ${libStats.totalEpisodesWatched} eps
       </div>
 
+      <div class="profile-feature-cards-grid">
       ${(() => {
         const activeDec = getCommentDecorationPreset(state.profile.commentDecorationId);
         const previewDec = activeDec || BUILT_IN_COMMENT_DECORATIONS[0];
@@ -18508,6 +18588,7 @@ function renderProfileScreen() {
           </button>
         `;
       })()}
+      </div>
 
       ${
         favorites.length > 0
@@ -18538,7 +18619,7 @@ function renderSettingsScreen() {
     osPerm === 'granted' ? '#4ADE80' : osPerm === 'denied' ? '#F87171' : '#FBBF24';
 
   return `
-    <div style="max-width:720px;margin:0 auto;">
+    <div class="settings-screen-shell">
       <div style="display:flex;align-items:center;gap:12px;padding:6px 0 16px;">
         <button class="app-icon-btn" id="btn-settings-back" title="Back">${SVG_ICONS.back}</button>
         <div>
@@ -19643,7 +19724,7 @@ function renderAnimeDiscussionSection(anime, options = {}) {
                     ? (state.profile.avatarKey || cachedProfile?.avatar_key || c.avatar_key || 'avatar_1')
                     : (cachedProfile?.avatar_key || c.avatar_key || 'avatar_1');
                   const effectiveAvatarUrl = isMine
-                    ? (state.profile.avatarUrl || cachedProfile?.avatar_url || c.avatar_url || '')
+                    ? (state.profile && state.profile.avatarUrl !== undefined ? (state.profile.avatarUrl || '') : (cachedProfile?.avatar_url || c.avatar_url || ''))
                     : (cachedProfile?.avatar_url || c.avatar_url || '');
                   const effectiveUsername = isMine
                     ? (state.profile.username || cachedProfile?.username || c.username || 'Member')
@@ -19854,15 +19935,17 @@ function renderNotificationsScreen() {
           ? `<div class="app-card" style="border-radius:24px;text-align:center;padding:32px 20px;color:var(--text-secondary);">
                Loading notifications...
              </div>`
-          : nState.items.length === 0
-          ? `<div class="app-card" style="border-radius:24px;text-align:center;padding:40px 20px;color:var(--text-secondary);">
-               <div style="font-size:15px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">No notifications yet</div>
-               <div style="font-size:13px;">Messages, reminders, updates, @mentions, and thread replies will appear here in real time.</div>
-             </div>`
-          : `
-            <div style="display:flex;flex-direction:column;gap:10px;">
-              ${nState.items
-                .map((n) => {
+          : (() => {
+              const visibleNotifItems = (nState.items || []).filter((n) => !isDmNotificationRow(n));
+              return visibleNotifItems.length === 0
+                ? `<div class="app-card" style="border-radius:24px;text-align:center;padding:40px 20px;color:var(--text-secondary);">
+                     <div style="font-size:15px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">No notifications yet</div>
+                     <div style="font-size:13px;">Messages, reminders, updates, @mentions, and thread replies will appear here in real time.</div>
+                   </div>`
+                : `
+                  <div style="display:flex;flex-direction:column;gap:10px;">
+                    ${visibleNotifItems
+                      .map((n) => {
                   const nType = String(n.notification_type || n.type || 'message').toLowerCase();
                   const nPreview = formatPlainPreviewWithEmojis(n.message || n.preview_text || n.content_preview || '');
                   const badgeLabel =
@@ -19909,7 +19992,7 @@ function renderNotificationsScreen() {
                         data-notif-reply="${escapeHtml(n.reply_id || '')}"
                         style="flex:1;min-width:0;display:flex;align-items:flex-start;gap:12px;background:transparent;border:none;padding:0;color:inherit;text-align:left;cursor:pointer;"
                       >
-                        ${renderAvatarCircle(n.sender_avatar_key || 'avatar_1', n.sender_username || 'Anime Universe', 40)}
+                        ${renderAvatarCircle(n.sender_avatar_key || 'avatar_1', n.sender_username || 'Anime Universe', 40, n.sender_avatar_url || '')}
                         <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;">
                           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                             <span style="padding:2px 8px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:0.08em;background:rgba(232,200,143,0.14);color:var(--accent-primary);border:1px solid rgba(232,200,143,0.3);">
@@ -19965,7 +20048,8 @@ function renderNotificationsScreen() {
                    </button>`
                 : ''
             }
-          `
+          `;
+            })()
       }
     </div>
   `;
@@ -20958,7 +21042,7 @@ function renderInAppNotifBannerOverlay() {
   return `
     <div id="in-app-notif-banner" class="in-app-notif-banner" role="alert">
       <div style="flex-shrink:0;">
-        ${renderAvatarCircle(b.senderAvatar || 'avatar_1', b.senderName || 'Anime Universe', 36)}
+        ${renderAvatarCircle(b.senderAvatar || 'avatar_1', b.senderName || 'Anime Universe', 36, b.senderAvatarUrl || '')}
       </div>
       <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;">
         <div style="font-size:11px;font-weight:700;color:var(--accent-primary);letter-spacing:0.06em;text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -21367,10 +21451,7 @@ function renderModals() {
     const previewFrame = getAvatarFramePreset(previewFrameKey);
     const userXp = getUserXp();
     const framesUnlocked = userXp >= AVATAR_FRAME_UNLOCK_XP;
-    const frImgOnErr = avPreset.isCustom
-      ? `if(!this.dataset.fb){this.dataset.fb='1';this.src=this.dataset.fallbackSrc||'';}else{this.style.opacity='0';}`
-      : AVATAR_IMG_ONERROR;
-    const frFallbackAttr = avPreset.isCustom ? ` data-fallback-src="${escapeHtml(avPreset.fallbackImg)}"` : '';
+    const frImgProps = buildCustomAvatarImgProps(avPreset);
 
     return `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -21404,7 +21485,7 @@ function renderModals() {
             >
               <div class="avatar-frame-preview-stage">
                 <div class="avatar-frame-preview-circle" style="background:linear-gradient(135deg,${avPreset.c1},${avPreset.c2});">
-                  <img src="${escapeHtml(avPreset.img)}"${frFallbackAttr} alt="" onerror="${frImgOnErr}" />
+                  <img src="${escapeHtml(avPreset.img)}"${frImgProps.attrs} alt="" onerror="${frImgProps.onError}" />
                 </div>
                 ${!activeFrameKey ? `<div class="avatar-frame-check-badge">✓</div>` : ''}
               </div>
@@ -21424,7 +21505,7 @@ function renderModals() {
                 >
                   <div class="avatar-frame-preview-stage">
                     <div class="avatar-frame-preview-circle" style="background:linear-gradient(135deg,${avPreset.c1},${avPreset.c2});">
-                      <img src="${avPreset.img}" alt="" onerror="${AVATAR_IMG_ONERROR}" />
+                      <img src="${escapeHtml(avPreset.img)}"${frImgProps.attrs} alt="" onerror="${frImgProps.onError}" />
                     </div>
                     <img class="avatar-frame-overlay" src="${fr.img}" alt="${escapeHtml(fr.name)}" onerror="${AVATAR_IMG_ONERROR}" style="width:82px;height:82px;" />
                     ${isEquipped ? `<div class="avatar-frame-check-badge">✓</div>` : ''}
@@ -21709,7 +21790,7 @@ function renderModals() {
                                   ? (state.profile.avatarKey || cachedRevProf?.avatar_key || rev.avatar_key || 'avatar_1')
                                   : (cachedRevProf?.avatar_key || rev.avatar_key || 'avatar_1');
                                 const revAvatarUrl = isMyRev
-                                  ? (state.profile.avatarUrl || cachedRevProf?.avatar_url || rev.avatar_url || '')
+                                  ? (state.profile && state.profile.avatarUrl !== undefined ? (state.profile.avatarUrl || '') : (cachedRevProf?.avatar_url || rev.avatar_url || ''))
                                   : (cachedRevProf?.avatar_url || rev.avatar_url || '');
                                 const revDisplayName = isMyRev
                                   ? (state.profile.username || cachedRevProf?.username || rev.username || 'Member')
@@ -22051,11 +22132,13 @@ function syncOwnAvatarAcrossViewsGlobal(compositeKey, avatarUrl = undefined) {
     avatarUrl !== undefined
       ? (isSafeHttpsUrl(avatarUrl) ? avatarUrl : null)
       : (isSafeHttpsUrl(state.profile?.avatarUrl) ? state.profile.avatarUrl : null);
+  const resolvedDec = normalizeCommentDecorationId(state.profile?.commentDecorationId);
   if (Array.isArray(state.communityReviews)) {
     state.communityReviews.forEach((r) => {
       if (r && r.user_id === myId) {
         r.avatar_key = compositeKey;
         r.avatar_url = resolvedUrl;
+        r.comment_decoration_id = resolvedDec;
       }
     });
   }
@@ -22064,6 +22147,7 @@ function syncOwnAvatarAcrossViewsGlobal(compositeKey, avatarUrl = undefined) {
       if (c && c.user_id === myId) {
         c.avatar_key = compositeKey;
         c.avatar_url = resolvedUrl;
+        c.comment_decoration_id = resolvedDec;
       }
     });
   }
@@ -22095,6 +22179,7 @@ function getPfpManagerInstance() {
       getCurrentAvatarUrl: () => state.profile?.avatarUrl || null,
       getVaultBaseUrl,
       getVaultPublicKey,
+      fetchViaSupabaseTransport,
       refreshSessionTokenIfNeeded,
       escapeHtml,
       showToast,
@@ -22104,6 +22189,7 @@ function getPfpManagerInstance() {
       onAvatarUrlChanged: (nextUrl) => {
         const cleanUrl = isSafeHttpsUrl(nextUrl) ? nextUrl : null;
         state.profile.avatarUrl = cleanUrl;
+        invalidateCloudSyncWatermark();
         syncOwnAvatarAcrossViewsGlobal(state.profile.avatarKey || 'avatar_1', cleanUrl);
         saveProfileCache();
         renderApp();
@@ -24600,6 +24686,7 @@ function bindAppEvents() {
       const uid = btn.getAttribute('data-comm-pick-uid') || '';
       const username = btn.getAttribute('data-comm-pick-name') || 'Member';
       const avatarKey = btn.getAttribute('data-comm-pick-av') || 'avatar_1';
+      const avatarUrl = btn.getAttribute('data-comm-pick-url') || '';
       if (!key) return;
       const cur = Array.isArray(state.communitySelectedUsers) ? [...state.communitySelectedUsers] : [];
       const existsIdx = cur.findIndex((u) => u.key === key);
@@ -24612,7 +24699,7 @@ function bindAppEvents() {
           showToast('Max 3 users can be selected at once (by → 1, 2, 3)', true);
           return;
         }
-        cur.push({ key, userId: uid, username, avatarKey });
+        cur.push({ key, userId: uid, username, avatarKey, avatarUrl: isSafeHttpsUrl(avatarUrl) ? avatarUrl : null });
         state.communitySelectedUsers = cur;
         renderApp();
       }
@@ -26986,6 +27073,7 @@ function bindAppEvents() {
       const nextComposite = composeAvatarKey(baseKey, currentFrame);
       state.profile.avatarKey = nextComposite;
       state.profile.avatarUrl = null;
+      invalidateCloudSyncWatermark();
       syncOwnAvatarAcrossViews(nextComposite, null);
       saveProfileCache();
       renderApp();
@@ -28821,6 +28909,9 @@ const NativeNotificationBridge = {
     // 1) Direct Android Kotlin @JavascriptInterface bridge (MainActivity.kt)
     if (typeof window !== 'undefined' && window.AnimeNativeBridge) {
       try {
+        if (Array.isArray(data?.aliasIds) && data.aliasIds.length > 0) {
+          this.markSeenInNative(data.aliasIds);
+        }
         if (typeof window.AnimeNativeBridge.sendLocalNotificationWithType === 'function') {
           if (window.AnimeNativeBridge.sendLocalNotificationWithType(cleanTitle, cleanBody, notifType)) {
             return true;
@@ -28991,10 +29082,36 @@ const NativeNotificationBridge = {
 
   async dispatchAlert(payload) {
     if (!this.isCategoryEnabled(payload?.type)) return;
+    const rawTitleLower = String(payload?.title || '').trim().toLowerCase();
+    const rawBodyLower = String(payload?.body || payload?.message || '').trim().toLowerCase();
+    // Block system placeholder DM notifications completely; real DM alerts always come from messages.js with peer username
+    if (
+      !payload?.explicitTest &&
+      (rawTitleLower === 'new encrypted message' ||
+        rawTitleLower === 'encrypted message request' ||
+        rawBodyLower === 'open anime universe to read.')
+    ) {
+      const supIds = [payload?.id, payload?.rawId, payload?.messageId ? `msg_${payload.messageId}` : ''].filter(Boolean);
+      if (supIds.length > 0) this.markSeenInNative(supIds);
+      return;
+    }
     const nid = String(payload?.id || '').trim();
+    const msgIdVal = String(payload?.messageId || payload?.message_id || '').trim();
+    const cmtIdVal = String(payload?.commentId || payload?.comment_id || '').trim();
+    const rplIdVal = String(payload?.replyId || payload?.reply_id || '').trim();
+    const autoAliases = [];
+    if (msgIdVal) {
+      autoAliases.push(msgIdVal, `msg_${msgIdVal}`, `feed_msg_${msgIdVal}`, `dm_msg_${msgIdVal}`, `dm_notif_msg_${msgIdVal}`);
+    }
+    if (cmtIdVal) {
+      autoAliases.push(`comment_${cmtIdVal}`);
+    }
+    if (rplIdVal) {
+      autoAliases.push(`reply_${rplIdVal}`);
+    }
     const aliasIds = Array.from(
       new Set(
-        [nid, ...(Array.isArray(payload?.aliasIds) ? payload.aliasIds : [])]
+        [nid, ...(Array.isArray(payload?.aliasIds) ? payload.aliasIds : []), ...autoAliases]
           .map((x) => String(x || '').trim())
           .filter(Boolean)
       )
@@ -29041,6 +29158,7 @@ const NativeNotificationBridge = {
     //    Rust atomically claims + writes `nid` itself; passing `nid` prevents races.
     const delivered = await this.sendOsNotificationBar(payload.title, payload.body, {
       notificationId: nid,
+      aliasIds,
       explicitTest: Boolean(payload?.explicitTest),
       type: payload.type || 'message',
       targetScreen: payload.targetScreen || '',
@@ -29062,6 +29180,7 @@ const NativeNotificationBridge = {
 
   async alertNewlyDetectedUnread(notifId, summary, rowMeta = null) {
     if (!notifId || this.alertedIds.has(notifId)) return;
+    if (isDmNotificationRow(rowMeta) || isFeedChatNotificationRow(rowMeta)) return;
     const subtab = String(rowMeta?.subtab || '').toLowerCase();
     const kind = String(rowMeta?.kind || '').toLowerCase();
     const isDmAlert = Boolean(rowMeta?.conversationId) || subtab === 'dm' || kind === 'dm_message' || kind === 'dm_request';
@@ -29274,6 +29393,20 @@ const NotificationRealtimeManager = {
 
           if (data.table === 'notifications') {
             if (evType === 'INSERT' && rec && rec.user_id === uid) {
+              const normalized = normalizeModernNotificationRow(rec);
+              const isDmRow = isDmNotificationRow(rec) || isDmNotificationRow(normalized);
+              if (isDmRow) {
+                // Remove DM system placeholder notifications completely (live user notifications come from messages.js)
+                const dmAliasIds = [
+                  String(rec.id || '').trim(),
+                  normalized.message_id ? `msg_${normalized.message_id}` : '',
+                  normalized.message_id ? `dm_msg_${normalized.message_id}` : '',
+                  normalized.message_id ? `dm_notif_msg_${normalized.message_id}` : ''
+                ].filter(Boolean);
+                dmAliasIds.forEach((aid) => NativeNotificationBridge.markSeenPersistent(aid));
+                NativeNotificationBridge.markSeenInNative(dmAliasIds);
+                return;
+              }
               // Bridged rows mirror legacy `user_notifications` rows: skip double-counting unread state,
               // but still dispatch the single rich alert (with sender name + message) using both IDs as aliases
               // so neither Realtime nor the desktop Rust poller can fire a duplicate.
@@ -29281,13 +29414,10 @@ const NotificationRealtimeManager = {
               const isBridged =
                 isLegacyBridgedModernRow(rec) ||
                 Boolean(bridgedLegId && NativeNotificationBridge.knownUnreadIds.has(bridgedLegId));
-              const normalized = normalizeModernNotificationRow(rec);
-              const isDmRow = Boolean(normalized.conversation_id) || normalized.target_subtab === 'dm' || normalized.kind === 'dm_message' || normalized.kind === 'dm_request';
-              const msgAlias = isDmRow && normalized.message_id
-                ? `dm_msg_${normalized.message_id}`
-                : (!isDmRow && isFeedChatNotificationRow(normalized) && normalized.message_id ? `feed_msg_${normalized.message_id}` : '');
-              const dmNotifAlias = isDmRow && normalized.message_id ? `dm_notif_msg_${normalized.message_id}` : '';
-              const aliasIds = [String(rec.id || '').trim(), bridgedLegId, msgAlias, dmNotifAlias].filter(Boolean);
+              const isFeedChatRow = isFeedChatNotificationRow(normalized);
+              const msgAlias = isFeedChatRow && normalized.message_id ? `feed_msg_${normalized.message_id}` : '';
+              const extraMsgKey = normalized.message_id ? `msg_${normalized.message_id}` : '';
+              const aliasIds = [String(rec.id || '').trim(), bridgedLegId, msgAlias, extraMsgKey].filter(Boolean);
               if (!NativeNotificationBridge.knownUnreadSignatures) {
                 NativeNotificationBridge.knownUnreadSignatures = new Map();
               }
@@ -29301,7 +29431,7 @@ const NotificationRealtimeManager = {
                   uid
                 );
                 state.notifications.unreadCount = outcome.unreadCount;
-                if (!normalized.is_read && isFeedChatNotificationRow(normalized)) {
+                if (!normalized.is_read && isFeedChatRow) {
                   if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
                   state.notifications.unreadFeedTagIds.add(normalized.id);
                   state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
@@ -29316,7 +29446,12 @@ const NotificationRealtimeManager = {
                   refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace());
                 }
               }
-              if (!normalized.is_read) {
+              if (isFeedChatRow) {
+                // feed-chat.js emits the single clean user mention/reply notification ("<User> tagged/replied to you in General");
+                // suppress the duplicate system notification ("@<User> mentioned you in Feed Chat").
+                aliasIds.forEach((aid) => NativeNotificationBridge.markSeenPersistent(aid));
+                NativeNotificationBridge.markSeenInNative(aliasIds);
+              } else if (!normalized.is_read) {
                 NativeNotificationBridge.dispatchAlert({
                   id: normalized.id,
                   rawId: normalized.id,
@@ -29324,8 +29459,8 @@ const NotificationRealtimeManager = {
                   title: normalized.title,
                   body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
                   type: normalized.type,
-                  targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' || isDmRow ? 'feed' : ''),
-                  subtab: normalized.target_subtab || (isDmRow ? 'dm' : ''),
+                  targetScreen: normalized.target_screen || '',
+                  subtab: normalized.target_subtab || '',
                   conversationId: normalized.conversation_id || null,
                   kind: normalized.kind || '',
                   messageId: normalized.message_id || normalized.comment_id || null,
@@ -29338,21 +29473,32 @@ const NotificationRealtimeManager = {
                 });
               }
             } else if (evType === 'UPDATE' && rec && rec.user_id === uid) {
+              const normalized = normalizeModernNotificationRow(rec);
+              const isDmRow = isDmNotificationRow(rec) || isDmNotificationRow(normalized);
+              if (isDmRow) {
+                const dmAliasIds = [
+                  String(rec.id || '').trim(),
+                  normalized.message_id ? `msg_${normalized.message_id}` : '',
+                  normalized.message_id ? `dm_msg_${normalized.message_id}` : '',
+                  normalized.message_id ? `dm_notif_msg_${normalized.message_id}` : ''
+                ].filter(Boolean);
+                NativeNotificationBridge.markSeenInNative(dmAliasIds);
+                return;
+              }
               const outcome = NotificationSyncState.onRealtimeUpdate(
                 oldRec ? { ...oldRec, recipient_user_id: uid } : null,
                 { ...rec, recipient_user_id: uid },
                 uid
               );
               const updatedId = String(rec.id || '').trim();
-              const normalized = normalizeModernNotificationRow(rec);
               const newIsRead = Boolean(rec.is_read);
               const newReadAt = rec.read_at || null;
-              const isDmRow = Boolean(normalized.conversation_id) || normalized.target_subtab === 'dm' || normalized.kind === 'dm_message' || normalized.kind === 'dm_request';
+              const isFeedChatRow = isFeedChatNotificationRow(normalized);
               if (updatedId) {
                 if (!state.notifications.unreadFeedTagIds) state.notifications.unreadFeedTagIds = new Set();
                 if (newIsRead) {
                   state.notifications.unreadFeedTagIds.delete(updatedId);
-                } else if (isFeedChatNotificationRow(normalized)) {
+                } else if (isFeedChatRow) {
                   state.notifications.unreadFeedTagIds.add(updatedId);
                 }
                 state.notifications.unreadFeedTagCount = state.notifications.unreadFeedTagIds.size;
@@ -29398,28 +29544,33 @@ const NotificationRealtimeManager = {
                 NativeNotificationBridge.knownUnreadSignatures.set(updatedId, nextSig);
                 const msgToken = normalized.message_id || rec.created_at || String(Date.now());
                 const perMsgAlertId = `${updatedId}:${msgToken}`;
-                const aliasIds = isDmRow && normalized.message_id
-                  ? [`dm_msg_${normalized.message_id}`, `dm_notif_msg_${normalized.message_id}`]
-                  : (!isDmRow && isFeedChatNotificationRow(normalized) && normalized.message_id ? [`feed_msg_${normalized.message_id}`] : []);
-                NativeNotificationBridge.dispatchAlert({
-                  id: perMsgAlertId,
-                  rawId: updatedId,
-                  aliasIds,
-                  title: normalized.title,
-                  body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
-                  type: normalized.type,
-                  targetScreen: normalized.target_screen || (normalized.target_subtab === 'chat' || isDmRow ? 'feed' : ''),
-                  subtab: normalized.target_subtab || (isDmRow ? 'dm' : ''),
-                  conversationId: normalized.conversation_id || null,
-                  kind: normalized.kind || '',
-                  messageId: normalized.message_id || normalized.comment_id || null,
-                  senderName: normalized.sender_username,
-                  senderAvatar: normalized.sender_avatar_key,
-                  animeId: normalized.anime_id,
-                  commentId: normalized.comment_id,
-                  threadId: normalized.thread_id,
-                  replyId: normalized.reply_id
-                });
+                const aliasIds = isFeedChatRow && normalized.message_id
+                  ? [`feed_msg_${normalized.message_id}`, `msg_${normalized.message_id}`]
+                  : [];
+                if (isFeedChatRow) {
+                  aliasIds.forEach((aid) => NativeNotificationBridge.markSeenPersistent(aid));
+                  NativeNotificationBridge.markSeenInNative(aliasIds);
+                } else {
+                  NativeNotificationBridge.dispatchAlert({
+                    id: perMsgAlertId,
+                    rawId: updatedId,
+                    aliasIds,
+                    title: normalized.title,
+                    body: formatPlainPreviewWithEmojis(normalized.message).slice(0, 140),
+                    type: normalized.type,
+                    targetScreen: normalized.target_screen || '',
+                    subtab: normalized.target_subtab || '',
+                    conversationId: normalized.conversation_id || null,
+                    kind: normalized.kind || '',
+                    messageId: normalized.message_id || normalized.comment_id || null,
+                    senderName: normalized.sender_username,
+                    senderAvatar: normalized.sender_avatar_key,
+                    animeId: normalized.anime_id,
+                    commentId: normalized.comment_id,
+                    threadId: normalized.thread_id,
+                    replyId: normalized.reply_id
+                  });
+                }
               }
               state.notifications.unreadCount = outcome.unreadCount;
               if (outcome.unreadCount === 0) {

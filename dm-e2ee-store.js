@@ -151,6 +151,16 @@ export function createIndexedDbE2eeStore() {
         req.onerror = () => reject(req.error || new Error('Failed to read cached messages.'));
       });
     },
+    async getAllCachedMessages(userId) {
+      const db = await dbPromise;
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORES.CACHE, 'readonly');
+        const idx = tx.objectStore(STORES.CACHE).index('by_user');
+        const req = idx.getAll(IDBKeyRange.only(userId));
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => reject(req.error || new Error('Failed to list cached messages.'));
+      });
+    },
 
     async clearAllForUser(userId) {
       await idbTx(dbPromise, STORES.DEVICE, 'readwrite', (s) => s.delete(userId));
@@ -204,6 +214,11 @@ export function createMemoryE2eeStore() {
     async getCachedMessagesForConversation(userId, conversationId) {
       return [...cache.values()]
         .filter((r) => r.userId === userId && r.conversationId === conversationId)
+        .map((r) => structuredClone(r));
+    },
+    async getAllCachedMessages(userId) {
+      return [...cache.values()]
+        .filter((r) => r.userId === userId)
         .map((r) => structuredClone(r));
     },
 

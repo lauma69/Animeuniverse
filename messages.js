@@ -9,8 +9,9 @@ import {
   isSafeHttpUrl,
   isSafeHttpsUrl,
   makeClientNonce
-} from './messages-service.js?v=2.99.60';
-import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.59';
+} from './messages-service.js?v=2.99.66';
+import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.66';
+import { buildImageProxyUrl } from './pfp-manager.js?v=2.99.66';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';
@@ -168,20 +169,6 @@ export function createMessagesController(bridge) {
     return raw || 'End-to-end encryption is unavailable right now.';
   }
 
-  function formatE2eeError(err) {
-    const raw = String(err?.message || err || '').trim();
-    if (/register_dm_device|upload_dm_prekeys|get_my_dm_devices|get_dm_peer_devices|claim_dm_prekey_bundle|send_dm_message_e2ee|edit_dm_message_e2ee|get_dm_envelopes|dm_devices|dm_prekeys|dm_message_envelopes|dm_key_backups|PGRST202|42883|42P01|schema cache/i.test(raw)) {
-      return 'E2EE database setup is missing. Run supabase/migrations/20261232_dm_e2ee_signal_protocol.sql (after 20261230_direct_messaging_system.sql) in the Supabase SQL Editor.';
-    }
-    if (/yan_e2ee|vodozemac|fetch Wasm|WASM|WebAssembly|magic word|returned HTML/i.test(raw)) {
-      return 'E2EE crypto module (/vendor/vodozemac/yan_e2ee.js and yan_e2ee_bg.wasm) failed to load. Redeploy those files with Content-Type: application/wasm.';
-    }
-    if (/IndexedDB/i.test(raw)) {
-      return 'Browser key storage (IndexedDB) is blocked in this mode. Allow site storage and retry.';
-    }
-    return raw || 'End-to-end encryption is unavailable right now.';
-  }
-
   let rootEl = null;
   let callbacks = {};
   let mounted = false;
@@ -277,6 +264,8 @@ export function createMessagesController(bridge) {
   const profileCache = new Map(); // userId -> { username, avatar_key, avatar_url, avatar_frame }
   const mediaUrlMap = new Map();  // storagePath -> signedUrl
   const seenNotifIds = new Set();
+  const pendingEncryptedNotifs = new Map(); // msgId -> { rec, timerId }
+  const decryptedEnvelopeCache = new Map(); // msgId -> payload
 
   // Single multiplexed WebSocket
   let ws = null;
@@ -338,16 +327,40 @@ export function createMessagesController(bridge) {
   }
 
   function renderAvatarHtml(peer, size = 50, showOnlineDot = false) {
-    const name = getPeerDisplayName(peer);
+    const cached = peer?.id ? profileCache.get(peer.id) : null;
+    const effPeer = cached
+      ? {
+          ...peer,
+          username: peer?.username || cached.username,
+          avatar_key: peer?.avatar_key || cached.avatar_key,
+          avatar_url: peer?.avatar_url !== undefined ? peer.avatar_url : cached.avatar_url,
+          avatar_frame: peer?.avatar_frame !== undefined ? peer.avatar_frame : cached.avatar_frame
+        }
+      : peer;
+    const name = getPeerDisplayName(effPeer);
     const initial = esc((name || '?').slice(0, 1).toUpperCase());
-    let imgHtml = initial;
-    if (typeof peer?.avatar_url === 'string' && isSafeHttpsUrl(peer.avatar_url)) {
-      imgHtml = `<img class="au-msg-av-img" src="${esc(peer.avatar_url)}" alt="${esc(name)}" loading="lazy" />`;
-    } else if (typeof bridge.renderAvatarCircle === 'function' && peer?.avatar_key) {
-      const inner = bridge.renderAvatarCircle(peer.avatar_key, name, size, peer.avatar_url || '');
-      return `<div class="au-msg-avatar" style="width:${size}px;height:${size}px;">${inner}${showOnlineDot && peer?.presence?.is_online ? '<span class="au-msg-dot"></span>' : ''}</div>`;
+    const dot = showOnlineDot && effPeer?.presence?.is_online ? '<span class="au-msg-dot"></span>' : '';
+    const safeUrl = typeof effPeer?.avatar_url === 'string' && isSafeHttpsUrl(effPeer.avatar_url) ? effPeer.avatar_url : '';
+
+    if (typeof bridge.renderAvatarCircle === 'function') {
+      const inner = bridge.renderAvatarCircle(
+        effPeer?.avatar_key || 'avatar_1',
+        name,
+        size,
+        safeUrl,
+        effPeer?.avatar_frame || undefined
+      );
+      return `<div class="au-msg-avatar" style="width:${size}px;height:${size}px;">${inner}${dot}</div>`;
     }
-    const dot = showOnlineDot && peer?.presence?.is_online ? '<span class="au-msg-dot"></span>' : '';
+
+    let imgHtml = initial;
+    if (safeUrl) {
+      const proxied = buildImageProxyUrl(safeUrl);
+      const onErrAttr = proxied && proxied !== safeUrl
+        ? `if(!this.dataset.proxyTried){this.dataset.proxyTried='1';this.src='${esc(proxied)}';return;}this.style.display='none';`
+        : `this.style.display='none';`;
+      imgHtml = `<img class="au-msg-av-img" src="${esc(safeUrl)}" alt="${esc(name)}" loading="lazy" onerror="${onErrAttr}" />`;
+    }
     return `<div class="au-msg-avatar" style="width:${size}px;height:${size}px;">${imgHtml}${dot}</div>`;
   }
 
@@ -571,6 +584,63 @@ export function createMessagesController(bridge) {
     } catch (_) {}
   }
 
+  function formatDecryptedNotifBody(rec, payload) {
+    if (!payload) return previewTextForMessage(rec);
+    const decryptedMsg = {
+      ...(rec || {}),
+      content: String(payload.text || ''),
+      message_type:
+        payload.type === 'emoji' || payload.type === 'text'
+          ? payload.type
+          : rec?.message_type || 'text',
+      _decrypted: true
+    };
+    const preview = previewTextForMessage(decryptedMsg);
+    if (typeof bridge.formatPlainPreviewWithEmojis === 'function') {
+      return bridge.formatPlainPreviewWithEmojis(preview);
+    }
+    return preview;
+  }
+
+  function cacheDecryptedEnvelopePayload(msgId, payload) {
+    if (!msgId || !payload) return;
+    decryptedEnvelopeCache.set(msgId, payload);
+    if (decryptedEnvelopeCache.size > 120) {
+      const oldest = decryptedEnvelopeCache.keys().next().value;
+      if (oldest) decryptedEnvelopeCache.delete(oldest);
+    }
+  }
+
+  function emitDmNotification(rec, { bodyOverride = null } = {}) {
+    if (!rec?.conversation_id) return;
+    const conv =
+      state.conversations.find((c) => c.id === rec.conversation_id) ||
+      state.requests.find((c) => c.id === rec.conversation_id);
+    const knownPeer = conv?.peer || profileCache.get(rec.sender_id) || null;
+    const resolvedName = (knownPeer && getPeerDisplayName(knownPeer)) || '';
+    const senderLabel = resolvedName && resolvedName !== 'Member' ? resolvedName : 'New message';
+    maybeShowBrowserNotification({
+      title: senderLabel,
+      body: bodyOverride || previewTextForMessage(rec),
+      convId: rec.conversation_id,
+      msgId: rec.id,
+      senderName: resolvedName || 'Member',
+      senderAvatar: knownPeer?.avatar_key || 'avatar_1'
+    });
+  }
+
+  function applyDecryptedPayloadToInboxPreview(convId, messageId, payload, revision = 0) {
+    if (!convId || !messageId || !payload) return false;
+    let updated = false;
+    for (const c of state.conversations || []) {
+      if (c.id === convId && c.last_message?.id === messageId) {
+        applyDecryptedPayloadToMsg(c.last_message, payload, revision);
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
   // -------------------------------------------------------------------------
   // INBOX LOADING & ACTIONS
   // -------------------------------------------------------------------------
@@ -598,6 +668,23 @@ export function createMessagesController(bridge) {
       const reqs = Array.isArray(res?.requests) ? res.requests : [];
       convs.forEach((c) => rememberProfile(c.peer));
       reqs.forEach((r) => rememberProfile(r.peer));
+
+      await Promise.all(
+        convs.map(async (c) => {
+          const lm = c?.last_message;
+          if (!lm || lm.deleted || Number(lm.encryption_version || 0) < 1 || String(lm.content || '').trim()) return;
+          const memPayload = decryptedEnvelopeCache.get(lm.id);
+          if (memPayload) {
+            applyDecryptedPayloadToMsg(lm, memPayload, 0);
+            return;
+          }
+          const cached = await e2ee.getCachedDecrypted(lm.id).catch(() => null);
+          if (cached?.payload) {
+            cacheDecryptedEnvelopePayload(lm.id, cached.payload);
+            applyDecryptedPayloadToMsg(lm, cached.payload, cached.revision || 0);
+          }
+        })
+      );
 
       state.conversations = convs;
       state.requests = reqs;
@@ -770,6 +857,7 @@ export function createMessagesController(bridge) {
     if (mounted) {
       const chatEl = rootEl?.querySelector('.au-msg-chat');
       if (chatEl) chatEl.classList.remove('open');
+      renderDesktopEmptyChatPane();
       syncOverlayLayer();
       loadInbox(true);
     }
@@ -924,29 +1012,44 @@ export function createMessagesController(bridge) {
 
     if (needFetchIds.length && myDev?.id) {
       try {
-        const envRes = await svc.fetchEnvelopes({
-          conversationId: convId,
-          deviceRowId: myDev.id,
-          messageIds: needFetchIds
-        });
-        const envByMsg = new Map();
-        for (const e of envRes?.envelopes || []) envByMsg.set(e.message_id, e);
+        await e2ee.syncOwnHistoryOnLogin?.().catch(() => {});
+        // Re-check local cache after account history vault hydration
+        const stillNeedIds = [];
         for (const m of encRows) {
           if (m._decrypted) continue;
-          const env = envByMsg.get(m.id);
-          if (!env) {
-            m._encrypted = true;
-            m._decryptFailed = true;
-            m._decryptError = 'Encrypted for another device.';
-            continue;
-          }
-          const dec = await e2ee.decryptEnvelope(env);
-          if (dec.ok && dec.payload) {
-            applyDecryptedPayloadToMsg(m, dec.payload, Number(env.revision || 0));
+          const cachedAfterSync = await e2ee.getCachedDecrypted(m.id).catch(() => null);
+          if (cachedAfterSync?.payload) {
+            applyDecryptedPayloadToMsg(m, cachedAfterSync.payload, cachedAfterSync.revision || 0);
           } else {
-            m._encrypted = true;
-            m._decryptFailed = true;
-            m._decryptError = dec.error || 'Unable to decrypt on this device.';
+            stillNeedIds.push(m.id);
+          }
+        }
+        if (stillNeedIds.length) {
+          const fetchFn = svc.fetchAccountEnvelopes || svc.fetchEnvelopes;
+          const envRes = await fetchFn({
+            conversationId: convId,
+            deviceRowId: myDev.id,
+            messageIds: stillNeedIds
+          });
+          const envByMsg = new Map();
+          for (const e of envRes?.envelopes || []) envByMsg.set(e.message_id, e);
+          for (const m of encRows) {
+            if (m._decrypted) continue;
+            const env = envByMsg.get(m.id);
+            if (!env) {
+              m._encrypted = true;
+              m._decryptFailed = true;
+              m._decryptError = 'Encrypted before multi-device sync was enabled.';
+              continue;
+            }
+            const dec = await e2ee.decryptEnvelope(env);
+            if (dec.ok && dec.payload) {
+              applyDecryptedPayloadToMsg(m, dec.payload, Number(env.revision || 0));
+            } else {
+              m._encrypted = true;
+              m._decryptFailed = true;
+              m._decryptError = dec.error || 'Unable to decrypt on this device.';
+            }
           }
         }
       } catch (_) {
@@ -1135,7 +1238,8 @@ export function createMessagesController(bridge) {
           isYuki: false,
           tagHint: 'In chat',
           avatarKey: peer.avatar_key || 'avatar_1',
-          avatarUrl: peer.avatar_url || ''
+          avatarUrl: peer.avatar_url || '',
+          avatarFrame: peer.avatar_frame || undefined
         });
       }
     }
@@ -1156,7 +1260,7 @@ export function createMessagesController(bridge) {
       const avHtml = u.isYuki
         ? `<img class="m-yuki-av" src="${esc(YUKI_DEFAULT_AVATAR)}" alt="Yuki" />`
         : (typeof bridge.renderAvatarCircle === 'function'
-          ? bridge.renderAvatarCircle(u.avatarKey || 'avatar_1', u.username, 24, u.avatarUrl || '')
+          ? bridge.renderAvatarCircle(u.avatarKey || 'avatar_1', u.username, 24, u.avatarUrl || '', u.avatarFrame || undefined)
           : `<span class="m-yuki-av" style="display:grid;place-items:center;font-size:11px;font-weight:700;">${esc(u.username.slice(0, 1).toUpperCase())}</span>`);
       return `
         <button type="button" class="au-msg-mention-opt ${idx === safeIdx ? 'is-selected' : ''} ${u.isYuki ? 'is-yuki' : ''}" data-dm-mention-idx="${idx}" role="option" aria-selected="${idx === safeIdx ? 'true' : 'false'}">
@@ -1454,43 +1558,59 @@ export function createMessagesController(bridge) {
 
     try {
       let real = null;
+      let sentViaE2ee = false;
       if (isTextLike && peerId) {
-        // Genuine Signal/Olm Double Ratchet E2EE — zero plaintext leaves the browser!
-        const enc = await e2ee.encryptMessage({
-          conversationId,
-          peerUserId: peerId,
-          text: content,
-          messageType,
-          replyTo: replySnapshot
-        });
-        if (!enc.encrypted) {
-          throw new Error('End-to-end encryption is not active on the recipient’s device yet.');
-        }
-        if (enc.keyChangeWarning) {
-          showLocalToast('Warning: recipient security code changed. Tap the lock icon to verify.');
-        }
-        const res = await svc.sendEncryptedMessage({
-          conversationId,
-          senderDeviceRowId: enc.senderDeviceRowId,
-          envelopes: enc.envelopes,
-          replyToId,
-          clientNonce: nonce
-        });
-        real = res?.message;
-        if (real?.id) {
-          await e2ee.cacheOwnSentMessage({
+        let enc = null;
+        try {
+          // Use Signal/Olm Double Ratchet E2EE whenever recipient has active E2EE device keys
+          enc = await e2ee.encryptMessage({
             conversationId,
-            messageId: real.id,
-            payload: enc.localPayload,
-            revision: 0
+            peerUserId: peerId,
+            text: content,
+            messageType,
+            replyTo: replySnapshot
           });
-          real.content = enc.localPayload.text;
-          real._encrypted = true;
-          real._decrypted = true;
-          real._replyDecrypted = enc.localPayload.replyTo;
+        } catch (encErr) {
+          const msg = String(encErr?.message || '');
+          const canFallback =
+            /no valid prekey available|Encryption device is not ready|not initialized|E2EE database setup|register_dm_device|get_dm_peer_devices|dm_devices|dm_prekeys|WASM|WebAssembly|yan_e2ee|vodozemac|IndexedDB/i.test(
+              msg
+            );
+          if (!canFallback) throw encErr;
+          enc = { encrypted: false, reason: 'fallback' };
         }
-      } else {
-        // Excluded media/GIF/anime types remain on existing non-E2EE path
+
+        if (enc?.encrypted) {
+          if (enc.keyChangeWarning) {
+            showLocalToast('Warning: recipient security code changed. Verify in chat options.');
+          }
+          const res = await svc.sendEncryptedMessage({
+            conversationId,
+            senderDeviceRowId: enc.senderDeviceRowId,
+            envelopes: enc.envelopes,
+            replyToId,
+            clientNonce: nonce
+          });
+          real = res?.message;
+          sentViaE2ee = true;
+          if (real?.id) {
+            await e2ee.cacheOwnSentMessage({
+              conversationId,
+              messageId: real.id,
+              payload: enc.localPayload,
+              revision: 0
+            });
+            cacheDecryptedEnvelopePayload(real.id, enc.localPayload);
+            real.content = enc.localPayload.text;
+            real._encrypted = true;
+            real._decrypted = true;
+            real._replyDecrypted = enc.localPayload.replyTo;
+          }
+        }
+      }
+
+      if (!sentViaE2ee) {
+        // Recipient has not updated/opened E2EE yet or media/GIF/anime type: send seamlessly via standard DM RPC
         const res = await svc.sendMessage({
           conversationId,
           messageType,
@@ -1501,6 +1621,10 @@ export function createMessagesController(bridge) {
           clientNonce: nonce
         });
         real = res?.message;
+        if (real && !Number(real.encryption_version || 0)) {
+          real._encrypted = false;
+          real._decrypted = false;
+        }
       }
 
       if (real?.id) {
@@ -1783,6 +1907,8 @@ export function createMessagesController(bridge) {
     autoSizeTextarea(inp);
   }
 
+  let serverGifConfigured = null;
+
   function getGiphyKey() {
     try { return String(localStorage.getItem(GIF_KEY_STORAGE) || '').trim(); } catch (_) { return ''; }
   }
@@ -1802,8 +1928,43 @@ export function createMessagesController(bridge) {
       renderPickerBody();
       return;
     }
-    const key = getGiphyKey();
-    if (!key) {
+
+    const catObj = GIF_CATEGORIES.find((c) => c.id === state.gifCategory);
+    const q = state.gifQuery.trim() || catObj?.q || '';
+    const localKey = getGiphyKey();
+
+    state.gifKeyPrompt = false;
+    state.gifLoading = true;
+    state.gifError = '';
+    renderPickerBody();
+
+    // 1. Prefer server-side Supabase Edge Function using the project's GIPHY_API_KEY secret
+    if (serverGifConfigured !== false && typeof bridge.supabaseRequest === 'function') {
+      try {
+        const res = await bridge.supabaseRequest('/functions/v1/gif-search', 'POST', {
+          q,
+          category: state.gifCategory,
+          limit: 24
+        });
+        if (res && res.configured === false) {
+          serverGifConfigured = false;
+        } else if (res && Array.isArray(res.items)) {
+          serverGifConfigured = true;
+          state.gifItems = res.items.filter((g) => g?.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
+          if (!state.gifItems.length) state.gifError = res.error || 'No GIFs found.';
+          const gearBtn = rootEl?.querySelector('#au-msg-gif-key-btn');
+          if (gearBtn) gearBtn.style.display = 'none';
+          state.gifLoading = false;
+          if (state.pickerOpen && state.pickerTab === 'gif') renderPickerBody();
+          return;
+        }
+      } catch (_) {
+        // Fall back to direct GIPHY if user saved a local device key
+      }
+    }
+
+    // 2. Fallback to optional device-local GIPHY API key if server secret is not yet configured
+    if (!localKey) {
       state.gifItems = [];
       state.gifLoading = false;
       state.gifKeyPrompt = true;
@@ -1811,16 +1972,10 @@ export function createMessagesController(bridge) {
       renderPickerBody();
       return;
     }
-    state.gifKeyPrompt = false;
-    state.gifLoading = true;
-    state.gifError = '';
-    renderPickerBody();
 
-    const catObj = GIF_CATEGORIES.find((c) => c.id === state.gifCategory);
-    const q = state.gifQuery.trim() || catObj?.q || '';
     const endpoint = q
-      ? `https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(key)}&q=${encodeURIComponent(q)}&limit=24&rating=pg-13`
-      : `https://api.giphy.com/v1/gifs/trending?api_key=${encodeURIComponent(key)}&limit=24&rating=pg-13`;
+      ? `https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(localKey)}&q=${encodeURIComponent(q)}&limit=24&rating=pg-13`
+      : `https://api.giphy.com/v1/gifs/trending?api_key=${encodeURIComponent(localKey)}&limit=24&rating=pg-13`;
 
     try {
       const res = await fetch(endpoint);
@@ -2163,19 +2318,92 @@ export function createMessagesController(bridge) {
     }
 
     if (evType === 'INSERT' && rec.sender_id !== myId) {
-      const conv = state.conversations.find((c) => c.id === rec.conversation_id) || state.requests.find((c) => c.id === rec.conversation_id);
-      const knownPeer = conv?.peer || profileCache.get(rec.sender_id) || null;
-      const isEnc = Number(rec.encryption_version || 0) >= 1;
-      const resolvedName = (knownPeer && getPeerDisplayName(knownPeer)) || '';
-      const senderLabel = resolvedName && resolvedName !== 'Member' ? resolvedName : 'New message';
-      maybeShowBrowserNotification({
-        title: senderLabel,
-        body: isEnc ? 'Encrypted message' : previewTextForMessage(rec),
-        convId: rec.conversation_id,
-        msgId: rec.id,
-        senderName: resolvedName || 'Member',
-        senderAvatar: knownPeer?.avatar_key || 'avatar_1'
-      });
+      const isEnc = Number(rec.encryption_version || 0) >= 1 && !String(rec.content || '').trim();
+      if (!isEnc) {
+        emitDmNotification(rec);
+      } else {
+        const memPayload = decryptedEnvelopeCache.get(rec.id);
+        if (memPayload) {
+          applyDecryptedPayloadToInboxPreview(rec.conversation_id, rec.id, memPayload, 0);
+          emitDmNotification(rec, { bodyOverride: formatDecryptedNotifBody(rec, memPayload) });
+        } else if (!seenNotifIds.has(rec.id)) {
+          const prevPending = pendingEncryptedNotifs.get(rec.id);
+          if (prevPending?.timerId) clearTimeout(prevPending.timerId);
+
+          const resolveEncryptedAndNotify = async () => {
+            const entry = pendingEncryptedNotifs.get(rec.id);
+            if (!entry) return;
+            pendingEncryptedNotifs.delete(rec.id);
+            try {
+              const cached =
+                decryptedEnvelopeCache.get(rec.id) ||
+                (await e2ee.getCachedDecrypted(rec.id).catch(() => null))?.payload ||
+                null;
+              if (cached) {
+                cacheDecryptedEnvelopePayload(rec.id, cached);
+                applyDecryptedPayloadToInboxPreview(rec.conversation_id, rec.id, cached, 0);
+                emitDmNotification(rec, { bodyOverride: formatDecryptedNotifBody(rec, cached) });
+                return;
+              }
+              let myDev = e2ee.getCurrentDevice();
+              if (!myDev?.id) {
+                myDev = await e2ee.ensureReady().catch(() => null);
+              }
+              if (myDev?.id) {
+                await e2ee.syncOwnHistoryOnLogin?.().catch(() => {});
+                const fetchFn = svc.fetchAccountEnvelopes || svc.fetchEnvelopes;
+                const envRes = await fetchFn({
+                  conversationId: rec.conversation_id,
+                  deviceRowId: myDev.id,
+                  messageIds: [rec.id]
+                }).catch(() => null);
+                const env = (envRes?.envelopes || []).find((e) => e.message_id === rec.id);
+                if (env) {
+                  const dec = await e2ee.decryptEnvelope(env).catch(() => ({ ok: false }));
+                  if (dec.ok && dec.payload) {
+                    const rev = Number(env.revision || 0);
+                    cacheDecryptedEnvelopePayload(rec.id, dec.payload);
+                    applyDecryptedPayloadToInboxPreview(rec.conversation_id, rec.id, dec.payload, rev);
+                    if (state.activeConvId === rec.conversation_id) {
+                      const m = state.messages.find((x) => x.id === rec.id);
+                      if (m && !m._decrypted) {
+                        applyDecryptedPayloadToMsg(m, dec.payload, rev);
+                        if (mounted) {
+                          renderMessagesList();
+                          renderPinnedBar();
+                        }
+                      }
+                    }
+                    emitDmNotification(rec, { bodyOverride: formatDecryptedNotifBody(rec, dec.payload) });
+                    return;
+                  }
+                }
+              }
+            } catch (_) {}
+            emitDmNotification(rec, { bodyOverride: 'New message' });
+          };
+
+          const timerId = setTimeout(() => {
+            resolveEncryptedAndNotify();
+          }, 1200);
+          pendingEncryptedNotifs.set(rec.id, { rec, timerId });
+
+          // Also check local cache immediately in case envelope already arrived & cached
+          e2ee
+            .getCachedDecrypted(rec.id)
+            .then((hit) => {
+              if (hit?.payload && pendingEncryptedNotifs.has(rec.id)) {
+                const entry = pendingEncryptedNotifs.get(rec.id);
+                if (entry?.timerId) clearTimeout(entry.timerId);
+                pendingEncryptedNotifs.delete(rec.id);
+                cacheDecryptedEnvelopePayload(rec.id, hit.payload);
+                applyDecryptedPayloadToInboxPreview(rec.conversation_id, rec.id, hit.payload, hit.revision || 0);
+                emitDmNotification(rec, { bodyOverride: formatDecryptedNotifBody(rec, hit.payload) });
+              }
+            })
+            .catch(() => {});
+        }
+      }
     }
     loadInbox(true);
   }
@@ -2189,10 +2417,18 @@ export function createMessagesController(bridge) {
     }
     if (!myDev?.id || env.recipient_device_row_id !== myDev.id) return;
     const dec = await e2ee.decryptEnvelope(env).catch(() => ({ ok: false }));
+    const rev = Number(env.revision || 0);
+    if (dec.ok && dec.payload) {
+      cacheDecryptedEnvelopePayload(env.message_id, dec.payload);
+      const inboxUpdated = applyDecryptedPayloadToInboxPreview(env.conversation_id, env.message_id, dec.payload, rev);
+      if (inboxUpdated && mounted && !state.activeConvId) {
+        renderInbox();
+      }
+    }
     if (state.activeConvId === env.conversation_id) {
       const m = state.messages.find((x) => x.id === env.message_id);
       if (m) {
-        if (dec.ok && dec.payload) applyDecryptedPayloadToMsg(m, dec.payload, Number(env.revision || 0));
+        if (dec.ok && dec.payload) applyDecryptedPayloadToMsg(m, dec.payload, rev);
         else { m._encrypted = true; m._decryptFailed = true; m._decryptError = dec.error || 'Unable to decrypt.'; }
         if (mounted) {
           renderMessagesList();
@@ -2200,6 +2436,27 @@ export function createMessagesController(bridge) {
         }
       } else {
         loadMessagesPage({ reset: true });
+      }
+    }
+    if (evType === 'INSERT' && env.sender_id !== uid() && dec.ok && dec.payload) {
+      const pending = pendingEncryptedNotifs.get(env.message_id);
+      if (pending) {
+        if (pending.timerId) clearTimeout(pending.timerId);
+        pendingEncryptedNotifs.delete(env.message_id);
+        emitDmNotification(pending.rec, { bodyOverride: formatDecryptedNotifBody(pending.rec, dec.payload) });
+      } else if (!seenNotifIds.has(env.message_id)) {
+        // Envelope arrived before dm_messages row; wait briefly for dm_messages INSERT, else notify with decrypted body
+        setTimeout(() => {
+          if (seenNotifIds.has(env.message_id) || pendingEncryptedNotifs.has(env.message_id)) return;
+          const syntheticRec = {
+            id: env.message_id,
+            conversation_id: env.conversation_id,
+            sender_id: env.sender_id,
+            message_type: dec.payload.type || 'text',
+            encryption_version: 1
+          };
+          emitDmNotification(syntheticRec, { bodyOverride: formatDecryptedNotifBody(syntheticRec, dec.payload) });
+        }, 450);
       }
     }
   }
@@ -2230,6 +2487,21 @@ export function createMessagesController(bridge) {
   // -------------------------------------------------------------------------
   // RENDERING
   // -------------------------------------------------------------------------
+  function renderDesktopEmptyChatPane() {
+    if (state.activeConvId) return;
+    const chatPane = rootEl?.querySelector('#au-msg-chat-pane');
+    if (!chatPane) return;
+    chatPane.innerHTML = `
+      <div class="au-msg-desktop-empty">
+        <div class="au-msg-desktop-empty-ico">${ICONS.send}</div>
+        <h3>Direct Messages</h3>
+        <p>Select a conversation on the left or start a new encrypted chat with another Anime Universe member.</p>
+        <button type="button" class="au-msg-btn au-msg-btn-gold" id="au-msg-desktop-new-btn">New Message</button>
+      </div>
+    `;
+    chatPane.querySelector('#au-msg-desktop-new-btn')?.addEventListener('click', () => openNewMessageSheet());
+  }
+
   function renderShell() {
     if (!rootEl) return;
     rootEl.innerHTML = `
@@ -2248,6 +2520,7 @@ export function createMessagesController(bridge) {
     if (mask) mask.onclick = () => closeSheet();
     renderInbox();
     if (state.activeConvId) renderChatOverlay();
+    else renderDesktopEmptyChatPane();
   }
 
   function renderInbox() {
@@ -2304,7 +2577,7 @@ export function createMessagesController(bridge) {
           const preview = c.last_message ? previewTextForMessage(c.last_message) : 'Start chatting';
           const prefix = c.last_message && c.last_message.sender_id === uid() && !c.last_message.deleted ? 'You: ' : '';
           return `
-            <button type="button" class="au-msg-conv ${isUnread ? 'unread' : ''}" data-open-conv="${esc(c.id)}">
+            <button type="button" class="au-msg-conv ${isUnread ? 'unread' : ''} ${state.activeConvId === c.id ? 'active' : ''}" data-open-conv="${esc(c.id)}">
               ${renderAvatarHtml(c.peer, 50, true)}
               <div class="au-msg-c-body">
                 <div class="au-msg-c-name-row">
@@ -3136,7 +3409,7 @@ export function createMessagesController(bridge) {
         <div class="au-msg-pk-tabs">
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'emoji' ? 'active' : ''}" data-pk-tab="emoji">Emoji</button>
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'gif' ? 'active' : ''}" data-pk-tab="gif">GIFs</button>
-          ${state.pickerTab === 'gif' ? `<button type="button" class="au-msg-pk-gear" id="au-msg-gif-key-btn" title="GIPHY API key" aria-label="Configure GIPHY API key">${ICONS.gear}</button>` : ''}
+          ${state.pickerTab === 'gif' && serverGifConfigured !== true ? `<button type="button" class="au-msg-pk-gear" id="au-msg-gif-key-btn" title="GIPHY API key" aria-label="Configure GIPHY API key">${ICONS.gear}</button>` : ''}
           <button type="button" class="au-msg-pk-close" id="au-msg-pk-close" aria-label="Close picker">&times;</button>
         </div>
         ${state.pickerTab === 'gif' ? `
@@ -3390,7 +3663,7 @@ export function createMessagesController(bridge) {
       body.innerHTML = `
         <div class="au-msg-gif-state">
           <b>Connect GIPHY for Live GIFs</b>
-          <span>Enter your GIPHY API key to browse and send live GIFs. It is saved only on this device.</span>
+          <span>Server secret <code>GIPHY_API_KEY</code> is not configured yet. Admins can add <code>GIPHY_API_KEY</code> in Supabase Secrets, or you can paste a key for this device.</span>
           <div class="au-msg-api-key-box">
             <input id="au-msg-giphy-key-inp" type="password" placeholder="Paste GIPHY API key" value="${esc(getGiphyKey())}" />
             <button type="button" id="au-msg-giphy-key-save">Save</button>
@@ -4170,6 +4443,10 @@ export function createMessagesController(bridge) {
     disconnect() {
       cleanupDmViewportSync();
       disconnectRealtime();
+      for (const entry of pendingEncryptedNotifs.values()) {
+        if (entry?.timerId) clearTimeout(entry.timerId);
+      }
+      pendingEncryptedNotifs.clear();
       if (visibilityBound) {
         document.removeEventListener('visibilitychange', visibilityBound);
         visibilityBound = null;

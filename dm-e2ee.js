@@ -15,7 +15,7 @@
 // ZERO private keys ever leave the user's device unencrypted.
 // ============================================================================
 
-import { createIndexedDbE2eeStore } from './dm-e2ee-store.js?v=2.99.54';
+import { createIndexedDbE2eeStore } from './dm-e2ee-store.js?v=2.99.66';
 
 export const E2EE_PROTOCOL = 'olm-v1';
 export const E2EE_VERSION = 1;
@@ -124,6 +124,28 @@ async function deriveBackupAesKey(passphrase, saltBytes, iterations = BACKUP_KDF
   );
 }
 
+async function deriveSyncVaultAesKey(syncSecretB64, saltBytes) {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    base64ToBytes(syncSecretB64),
+    'HKDF',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: saltBytes,
+      info: textEnc.encode('au-dm-vault-v1')
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
 // Default browser loader for pinned audited vodozemac WASM (@chisquare-tech/yan-e2ee@0.2.0, Apache-2.0)
 let defaultVodoInitPromise = null;
 async function loadDefaultVodozemac() {
@@ -165,6 +187,209 @@ export function createDmE2eeEngine({
   let lastError = '';
   let initPromise = null;
   let currentDevice = null; // metadata only (no unpickled private keys kept long-term)
+
+  // Automatic account-level multi-device sync state (in-RAM only for sibling vaults)
+  let syncSecretPromise = null;
+  let cachedSyncSecretUserId = null;
+  let cachedSyncSecretB64 = null;
+  let vaultPublishTimer = null;
+  let vaultPublishInFlight = null;
+  let historySyncPromise = null;
+  let historySyncedUserId = null;
+  const accountVaultCache = new Map(); // siblingDeviceRowId -> { device, sessions: Map<senderDevId, sessRec> }
+  const siblingRuntimeSessions = new Map(); // `${siblingDeviceRowId}:${senderDevId}` -> sessionPickle
+
+  function resetAccountSyncMemory() {
+    if (vaultPublishTimer) {
+      clearTimeout(vaultPublishTimer);
+      vaultPublishTimer = null;
+    }
+    syncSecretPromise = null;
+    cachedSyncSecretUserId = null;
+    cachedSyncSecretB64 = null;
+    historySyncPromise = null;
+    historySyncedUserId = null;
+    accountVaultCache.clear();
+    siblingRuntimeSessions.clear();
+  }
+
+  async function getOrLoadSyncSecret() {
+    const userId = getUserId();
+    if (!userId || typeof api.getOrCreateSyncSecret !== 'function') return null;
+    if (cachedSyncSecretUserId === userId && cachedSyncSecretB64) return cachedSyncSecretB64;
+    if (syncSecretPromise) return syncSecretPromise;
+    syncSecretPromise = (async () => {
+      try {
+        const res = await api.getOrCreateSyncSecret();
+        const secret = res?.sync_secret_b64 || res?.syncSecretB64 || null;
+        if (secret) {
+          cachedSyncSecretUserId = userId;
+          cachedSyncSecretB64 = String(secret);
+        }
+        return cachedSyncSecretB64;
+      } catch (_) {
+        return null;
+      } finally {
+        syncSecretPromise = null;
+      }
+    })();
+    return syncSecretPromise;
+  }
+
+  async function publishDeviceVaultNow() {
+    const userId = getUserId();
+    if (!userId || typeof api.upsertDeviceVault !== 'function') return false;
+    if (vaultPublishInFlight) return vaultPublishInFlight;
+    vaultPublishInFlight = (async () => {
+      try {
+        const st = getStore();
+        const dev = await st.getDevice(userId);
+        if (!dev?.deviceRowId || !dev?.pickleKey || !dev?.accountPickle) return false;
+        const secretB64 = await getOrLoadSyncSecret();
+        if (!secretB64) return false;
+
+        const sessions = await st.getAllSessions(userId);
+        let cachedPayloads = [];
+        if (typeof st.getAllCachedMessages === 'function') {
+          const allCached = await st.getAllCachedMessages(userId).catch(() => []);
+          cachedPayloads = (Array.isArray(allCached) ? allCached : [])
+            .filter((r) => r?.messageId && r?.conversationId && r?.payload)
+            .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+            .slice(0, 400)
+            .map((r) => ({
+              conversationId: r.conversationId,
+              messageId: r.messageId,
+              senderId: r.senderId || null,
+              revision: Number(r.revision || 0),
+              payload: r.payload,
+              createdAt: Number(r.createdAt || 0)
+            }));
+        }
+
+        const bundleJson = JSON.stringify({
+          v: 1,
+          device: dev,
+          sessions: (sessions || []).map((s) => ({
+            peerUserId: s.peerUserId,
+            peerDeviceRowId: s.peerDeviceRowId,
+            peerCurve25519Key: s.peerCurve25519Key,
+            peerEd25519Key: s.peerEd25519Key,
+            sessionId: s.sessionId,
+            sessionPickle: s.sessionPickle,
+            updatedAt: s.updatedAt || 0
+          })),
+          cachedPayloads,
+          exportedAt: Date.now()
+        });
+
+        const salt = randomBytes(16);
+        const iv = randomBytes(12);
+        const aesKey = await deriveSyncVaultAesKey(secretB64, salt);
+        const ct = new Uint8Array(
+          await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, textEnc.encode(bundleJson))
+        );
+
+        await api.upsertDeviceVault({
+          deviceRowId: dev.deviceRowId,
+          salt: bytesToBase64(salt),
+          iv: bytesToBase64(iv),
+          encryptedBlob: bytesToBase64(ct)
+        });
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        vaultPublishInFlight = null;
+      }
+    })();
+    return vaultPublishInFlight;
+  }
+
+  function scheduleVaultPublish(delayMs = 1200) {
+    if (typeof api.upsertDeviceVault !== 'function') return;
+    if (vaultPublishTimer) clearTimeout(vaultPublishTimer);
+    vaultPublishTimer = setTimeout(() => {
+      vaultPublishTimer = null;
+      publishDeviceVaultNow().catch(() => {});
+    }, Math.max(150, Number(delayMs) || 1200));
+  }
+
+  async function flushVaultPublish() {
+    if (vaultPublishTimer) {
+      clearTimeout(vaultPublishTimer);
+      vaultPublishTimer = null;
+    }
+    return publishDeviceVaultNow();
+  }
+
+  async function syncOwnHistoryOnLogin({ force = false } = {}) {
+    const userId = getUserId();
+    if (!userId || typeof api.getAccountRecoveryBundle !== 'function') return false;
+    if (!force && historySyncedUserId === userId && accountVaultCache.size > 0) return true;
+    if (historySyncPromise) return historySyncPromise;
+
+    historySyncPromise = (async () => {
+      try {
+        const res = await api.getAccountRecoveryBundle();
+        const secretB64 = res?.sync_secret_b64 || res?.syncSecretB64 || cachedSyncSecretB64;
+        const vaults = Array.isArray(res?.vaults) ? res.vaults : [];
+        if (!secretB64) return false;
+        cachedSyncSecretUserId = userId;
+        cachedSyncSecretB64 = String(secretB64);
+
+        const st = getStore();
+        for (const v of vaults) {
+          if (!v?.device_row_id || !v?.salt || !v?.iv || !v?.encrypted_blob) continue;
+          try {
+            const salt = base64ToBytes(v.salt);
+            const iv = base64ToBytes(v.iv);
+            const ct = base64ToBytes(v.encrypted_blob);
+            const aesKey = await deriveSyncVaultAesKey(cachedSyncSecretB64, salt);
+            const plainBytes = new Uint8Array(
+              await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, ct)
+            );
+            const parsed = JSON.parse(textDec.decode(plainBytes));
+            if (parsed?.device?.pickleKey && parsed?.device?.accountPickle) {
+              const sessMap = new Map();
+              for (const s of parsed.sessions || []) {
+                if (s?.peerDeviceRowId && s?.sessionPickle) {
+                  sessMap.set(String(s.peerDeviceRowId), s);
+                }
+              }
+              accountVaultCache.set(String(v.device_row_id), {
+                device: parsed.device,
+                sessions: sessMap
+              });
+            }
+            if (Array.isArray(parsed?.cachedPayloads)) {
+              for (const cp of parsed.cachedPayloads) {
+                if (!cp?.messageId || !cp?.conversationId || !cp?.payload) continue;
+                const existing = await st.getCachedMessage(userId, cp.messageId).catch(() => null);
+                if (!existing || Number(existing.revision || 0) < Number(cp.revision || 0)) {
+                  await st.putCachedMessage({
+                    userId,
+                    conversationId: cp.conversationId,
+                    messageId: cp.messageId,
+                    senderId: cp.senderId || null,
+                    revision: Number(cp.revision || 0),
+                    payload: cp.payload,
+                    createdAt: Number(cp.createdAt || cp.payload?.ts || Date.now())
+                  }).catch(() => {});
+                }
+              }
+            }
+          } catch (_) {}
+        }
+        historySyncedUserId = userId;
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        historySyncPromise = null;
+      }
+    })();
+    return historySyncPromise;
+  }
 
   function getStore() {
     if (!activeStore) activeStore = createIndexedDbE2eeStore();
@@ -328,6 +553,7 @@ export function createDmE2eeEngine({
         ed25519Key: rec.ed25519Key
       };
       setStatus('ready');
+      scheduleVaultPublish(400);
       return currentDevice;
     } catch (err) {
       const msg = String(err?.message || err || 'Encryption setup failed.');
@@ -476,6 +702,7 @@ export function createDmE2eeEngine({
       sessRec.sessionPickle = session.pickle(pickleKey);
       sessRec.updatedAt = Date.now();
       await st.putSession(sessRec);
+      scheduleVaultPublish(1200);
       return envelope;
     } finally {
       if (olmMsg) {
@@ -561,6 +788,7 @@ export function createDmE2eeEngine({
       payload,
       createdAt: payload?.ts || Date.now()
     });
+    scheduleVaultPublish(1200);
   }
 
   async function getCachedDecrypted(messageId) {
@@ -591,8 +819,97 @@ export function createDmE2eeEngine({
     const vodo = await ensureCrypto();
     const devRec = await st.getDevice(userId);
     if (!devRec) return { ok: false, error: 'No local device key available.' };
-    const pickleKey = base64ToBytes(devRec.pickleKey);
     const senderDevId = envelope.sender_device_row_id || `curve:${envelope.sender_curve25519_key}`;
+
+    const isForCurrentDevice = !envelope.recipient_device_row_id || envelope.recipient_device_row_id === devRec.id;
+
+    // Sibling-device envelope recovery path (decrypt in RAM using synced vault keys)
+    if (!isForCurrentDevice) {
+      const targetVaultId = String(envelope.recipient_device_row_id);
+      let vaultEntry = accountVaultCache.get(targetVaultId);
+      if (!vaultEntry) {
+        await syncOwnHistoryOnLogin({ force: true }).catch(() => {});
+        vaultEntry = accountVaultCache.get(targetVaultId);
+      }
+      if (!vaultEntry?.device?.pickleKey || !vaultEntry?.device?.accountPickle) {
+        return { ok: false, error: 'Encrypted on another device whose key vault is not synced yet.' };
+      }
+
+      const sibPickleKey = base64ToBytes(vaultEntry.device.pickleKey);
+      const rtKey = `${targetVaultId}:${senderDevId}`;
+      const existingSessPickle = siblingRuntimeSessions.get(rtKey) || vaultEntry.sessions.get(senderDevId)?.sessionPickle || null;
+      let sibPlaintextJson = null;
+
+      if (existingSessPickle) {
+        let sibSess = null;
+        try {
+          sibSess = vodo.Session.from_pickle(existingSessPickle, sibPickleKey);
+          sibPlaintextJson = sibSess.decrypt(envelope.olm_message_type, envelope.ciphertext);
+          siblingRuntimeSessions.set(rtKey, sibSess.pickle(sibPickleKey));
+        } catch (_) {
+          if (envelope.olm_message_type === 1) {
+            return { ok: false, error: 'Unable to decrypt older sibling-device message.' };
+          }
+        } finally {
+          if (sibSess) {
+            try { sibSess.free(); } catch (_) {}
+          }
+        }
+      }
+
+      if (sibPlaintextJson === null && envelope.olm_message_type === 0) {
+        const sibAccount = vodo.Account.from_pickle(vaultEntry.device.accountPickle, sibPickleKey);
+        let creationRes = null;
+        let inboundSession = null;
+        try {
+          creationRes = sibAccount.create_inbound_session(
+            envelope.sender_curve25519_key,
+            0,
+            envelope.ciphertext
+          );
+          sibPlaintextJson = creationRes.plaintext;
+          inboundSession = creationRes.take_session();
+          vaultEntry.device.accountPickle = sibAccount.pickle(sibPickleKey);
+          siblingRuntimeSessions.set(rtKey, inboundSession.pickle(sibPickleKey));
+        } catch (_) {
+          return { ok: false, error: 'Unable to decrypt message on this device.' };
+        } finally {
+          if (inboundSession) {
+            try { inboundSession.free(); } catch (_) {}
+          }
+          if (creationRes) {
+            try { creationRes.free(); } catch (_) {}
+          }
+          try { sibAccount.free(); } catch (_) {}
+        }
+      }
+
+      if (sibPlaintextJson === null) {
+        return { ok: false, error: 'Unable to decrypt message on this device.' };
+      }
+
+      let parsedSib;
+      try {
+        parsedSib = JSON.parse(sibPlaintextJson);
+        if (!parsedSib || typeof parsedSib !== 'object') throw new Error('Invalid payload');
+      } catch (_) {
+        return { ok: false, error: 'Decrypted message payload was malformed.' };
+      }
+
+      await st.putCachedMessage({
+        userId,
+        conversationId: envelope.conversation_id,
+        messageId: envelope.message_id,
+        senderId: envelope.sender_id,
+        revision,
+        payload: parsedSib,
+        createdAt: parsedSib.ts || Date.now()
+      });
+      scheduleVaultPublish(1500);
+      return { ok: true, payload: parsedSib, fromCache: false, recoveredFromSibling: true };
+    }
+
+    const pickleKey = base64ToBytes(devRec.pickleKey);
 
     // Verify sender's current identity key against peer_trust when possible
     let peerDeviceInfo = null;
@@ -689,6 +1006,7 @@ export function createDmE2eeEngine({
       payload: parsed,
       createdAt: parsed.ts || Date.now()
     });
+    scheduleVaultPublish(1500);
     return { ok: true, payload: parsed, fromCache: false };
   }
 
@@ -884,10 +1202,13 @@ export function createDmE2eeEngine({
     getMyDevices: () => api.getMyDevices(),
     revokeDevice,
     resetCurrentDeviceIdentity,
+    syncOwnHistoryOnLogin,
+    flushVaultPublish,
     async clearLocalKeys() {
       const userId = getUserId();
       if (userId) await getStore().clearAllForUser(userId);
       currentDevice = null;
+      resetAccountSyncMemory();
       setStatus('idle');
     },
     verifySignature: async (ed25519Key, messageString, signature) => {

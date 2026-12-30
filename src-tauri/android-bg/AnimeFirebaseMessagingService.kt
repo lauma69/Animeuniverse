@@ -81,11 +81,6 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
             ?: remoteMessage.messageId
             ?: System.currentTimeMillis().toString()).trim()
 
-        // Deduplicate so FCM and WorkManager polling never show the same alert twice
-        if (!markSeenIfNew(applicationContext, notificationId)) {
-            return
-        }
-
         val title = (remoteMessage.notification?.title
             ?: data["title"]
             ?: "Anime Universe").trim().ifEmpty { "Anime Universe" }
@@ -97,6 +92,7 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
         val screen = (data["screen"] ?: data["target_screen"] ?: "notifications").trim()
         val targetScreen = (data["target_screen"] ?: screen).trim()
         val subtab = (data["subtab"] ?: "").trim()
+        val kind = (data["kind"] ?: "").trim().lowercase()
         val topic = (data["topic"] ?: "general").trim()
         val animeId = (data["anime_id"] ?: "").trim()
         val animeTitle = (data["anime_title"] ?: "").trim()
@@ -106,10 +102,45 @@ class AnimeFirebaseMessagingService : FirebaseMessagingService() {
         val messageId = (data["message_id"] ?: "").trim()
         val parentMessageId = (data["parent_message_id"] ?: "").trim()
 
-        // When the app is open, never post an OS notification — show the in-app banner only.
+        val titleLower = title.lowercase()
+        val bodyLower = body.lowercase()
+        if (kind == "dm_message" || kind == "dm_request" ||
+            subtab.equals("dm", ignoreCase = true) ||
+            titleLower == "new encrypted message" ||
+            titleLower == "encrypted message request" ||
+            bodyLower == "open anime universe to read."
+        ) {
+            markSeenIfNew(applicationContext, notificationId)
+            if (messageId.isNotEmpty()) markSeenIfNew(applicationContext, "msg_$messageId")
+            return
+        }
+
+        // Deduplicate so FCM, WebView local notifications, and WorkManager never alert twice for the same notification or message
+        if (!markSeenIfNew(applicationContext, notificationId)) {
+            return
+        }
+        if (messageId.isNotEmpty() && !markSeenIfNew(applicationContext, "msg_$messageId")) {
+            return
+        }
+
+        // When the app is open, never post an OS notification — show the in-app banner only
+        // (and skip foreground chat/DM pushes because the live WebView socket dispatches the user alert).
         if (MainActivity.isAppInForeground()) {
+            if (subtab.equals("chat", ignoreCase = true) || subtab.equals("dm", ignoreCase = true)) {
+                return
+            }
+            val aliasArr = JSONArray().apply {
+                put(notificationId)
+                if (messageId.isNotEmpty()) {
+                    put(messageId)
+                    put("msg_$messageId")
+                    put("feed_msg_$messageId")
+                    put("dm_msg_$messageId")
+                }
+            }
             val alertPayload = JSONObject().apply {
                 put("id", notificationId)
+                put("aliasIds", aliasArr)
                 put("title", title)
                 put("body", body)
                 put("type", type)

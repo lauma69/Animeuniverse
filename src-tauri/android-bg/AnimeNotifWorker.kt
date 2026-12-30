@@ -317,8 +317,33 @@ class AnimeNotifWorker(
             val row = rows.optJSONObject(i) ?: continue
             val id = row.optString("id").trim()
             if (id.isBlank() || seen.contains(id)) continue
+
+            val metadata = row.optJSONObject("metadata")
+            val metaKind = metadata?.optString("kind")?.trim()?.lowercase().orEmpty()
+            val metaSubtab = metadata?.optString("subtab")?.trim()?.lowercase().orEmpty()
+            val hasConv = !(metadata?.optString("conversation_id")?.trim().isNullOrEmpty())
+            val rawTitle = row.optString("title").trim()
+            val rawBody = row.optString("message").trim().ifEmpty { row.optString("preview_text").trim() }
+            val msgId = metadata?.optString("message_id")?.trim().orEmpty()
+            val msgSeenKey = if (msgId.isNotEmpty()) "msg_$msgId" else ""
+
             seen.add(id)
+            if (msgSeenKey.isNotEmpty()) {
+                if (seen.contains(msgSeenKey)) {
+                    changed = true
+                    continue
+                }
+                seen.add(msgSeenKey)
+            }
             changed = true
+
+            if (hasConv || metaKind == "dm_message" || metaKind == "dm_request" || metaSubtab == "dm" ||
+                rawTitle.equals("New encrypted message", ignoreCase = true) ||
+                rawTitle.equals("Encrypted message request", ignoreCase = true) ||
+                rawBody.equals("Open Anime Universe to read.", ignoreCase = true)
+            ) {
+                continue
+            }
 
             // Avoid duplicating notifications already delivered by FCM or already visible in the shade.
             val pushStatus = row.optString("push_delivery_status").trim().lowercase()
@@ -335,7 +360,7 @@ class AnimeNotifWorker(
             }
             if (!allowed) continue
 
-            val title = row.optString("title").trim().ifEmpty {
+            val title = rawTitle.ifEmpty {
                 when (type) {
                     "reply" -> "Anime Universe • New Reply"
                     "mention" -> "Anime Universe • Tagged You"
@@ -344,11 +369,8 @@ class AnimeNotifWorker(
                     else -> "Anime Universe • Notification"
                 }
             }
-            val preview = row.optString("message").trim()
-                .ifEmpty { row.optString("preview_text").trim() }
-                .ifEmpty { "You have a new notification in Anime Universe." }
+            val preview = rawBody.ifEmpty { "You have a new notification in Anime Universe." }
 
-            val metadata = row.optJSONObject("metadata")
             val targetScreen = metadata?.optString("target_screen")?.ifBlank { "notifications" } ?: "notifications"
             val topic = metadata?.optString("topic") ?: "general"
 

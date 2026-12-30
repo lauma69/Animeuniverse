@@ -45,6 +45,47 @@ function generateUniqueId() {
   return `${Date.now().toString(36)}${rand}`;
 }
 
+export function buildImageProxyUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || !isSafeHttpsUrl(clean)) return '';
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      const proto = String(window.location.protocol || '');
+      const origin = String(window.location.origin || '');
+      if (origin && origin !== 'null' && (proto === 'http:' || proto === 'https:')) {
+        return `${origin}/api/image-proxy?url=${encodeURIComponent(clean)}`;
+      }
+    }
+  } catch (_) {}
+  return `https://animeuniverse.pages.dev/api/image-proxy?url=${encodeURIComponent(clean)}`;
+}
+
+function getSupabaseProxyUrls() {
+  const endpoints = [];
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      const proto = String(window.location.protocol || '');
+      const origin = String(window.location.origin || '');
+      if (origin && origin !== 'null' && (proto === 'http:' || proto === 'https:')) {
+        endpoints.push(`${origin}/api/supabase`);
+      }
+    }
+  } catch (_) {}
+  const prod = 'https://animeuniverse.pages.dev/api/supabase';
+  if (!endpoints.includes(prod)) endpoints.push(prod);
+  return endpoints;
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
 async function detectImageMagicFormat(file) {
   try {
     const buf = new Uint8Array(await file.slice(0, 16).arrayBuffer());
@@ -351,31 +392,78 @@ export function createPfpManager(bridge) {
     return raw;
   }
 
+  async function proxySupabaseFetch(payload) {
+    const endpoints = getSupabaseProxyUrls();
+    let lastErr = null;
+    for (const ep of endpoints) {
+      try {
+        const resp = await fetch(ep, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (resp.status === 404 || resp.status === 405) {
+          const cloneText = await resp.clone().text().catch(() => '');
+          if (!cloneText.includes('"PGRST') && !cloneText.includes('"NOT_FOUND"')) {
+            continue;
+          }
+        }
+        return resp;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('Could not reach the server.');
+  }
+
   async function restJson(baseUrl, apiKey, token, path, options = {}) {
+    const method = options.method || 'GET';
+    const prefer = options.headers?.Prefer || options.headers?.prefer || '';
+    const parseResp = async (resp) => {
+      const text = await resp.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) { data = null; }
+      }
+      if (!resp.ok) {
+        const msg = data?.message || data?.error || data?.hint || `Request failed (${resp.status}).`;
+        const err = new Error(msg);
+        err.status = resp.status;
+        err.code = data?.code || '';
+        throw err;
+      }
+      return data;
+    };
+
+    if (typeof bridge.fetchViaSupabaseTransport === 'function') {
+      const resp = await bridge.fetchViaSupabaseTransport(path, method, options.body, token, prefer);
+      return parseResp(resp);
+    }
+
     const headers = {
       apikey: apiKey,
       Authorization: `Bearer ${token}`,
       ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers || {})
     };
-    const resp = await fetch(`${baseUrl}${path}`, {
-      method: options.method || 'GET',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined
-    });
-    const text = await resp.text();
-    let data = null;
-    if (text) {
-      try { data = JSON.parse(text); } catch (_) { data = null; }
+    try {
+      const resp = await fetch(`${baseUrl}${path}`, {
+        method,
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+      });
+      return await parseResp(resp);
+    } catch (netErr) {
+      if (!isNetworkOrMissingFnError(netErr)) throw netErr;
+      const proxyResp = await proxySupabaseFetch({
+        path,
+        method,
+        accessToken: token,
+        prefer,
+        body: options.body !== undefined ? options.body : undefined
+      });
+      return await parseResp(proxyResp);
     }
-    if (!resp.ok) {
-      const msg = data?.message || data?.error || data?.hint || `Request failed (${resp.status}).`;
-      const err = new Error(msg);
-      err.status = resp.status;
-      err.code = data?.code || '';
-      throw err;
-    }
-    return data;
   }
 
   async function fetchOwnPfpsRest(baseUrl, apiKey, token, uid) {
@@ -385,10 +473,21 @@ export function createPfpManager(bridge) {
   }
 
   async function removeStorageObjectRest(baseUrl, apiKey, token, storagePath) {
-    const resp = await fetch(`${baseUrl}/storage/v1/object/${PFP_BUCKET}/${storagePath}`, {
-      method: 'DELETE',
-      headers: { apikey: apiKey, Authorization: `Bearer ${token}` }
-    });
+    const objPath = `/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
+    let resp;
+    try {
+      resp = await fetch(`${baseUrl}${objPath}`, {
+        method: 'DELETE',
+        headers: { apikey: apiKey, Authorization: `Bearer ${token}` }
+      });
+    } catch (netErr) {
+      if (!isNetworkOrMissingFnError(netErr)) throw netErr;
+      resp = await proxySupabaseFetch({
+        path: objPath,
+        method: 'DELETE',
+        accessToken: token
+      });
+    }
     if (!resp.ok && resp.status !== 404 && resp.status !== 400) {
       const errBody = await resp.json().catch(() => ({}));
       const msg = String(errBody?.message || errBody?.error || '').toLowerCase();
@@ -581,18 +680,21 @@ export function createPfpManager(bridge) {
     const apiKey = bridge.getVaultPublicKey?.() || '';
     if (!baseUrl) throw new Error('Cloud configuration is missing.');
 
-    // Try the manage-pfp Edge Function first; gracefully fall back to owner-RLS REST/Storage if undeployed or CORS-blocked
+    // Try the manage-pfp Edge Function (direct or proxied) first; gracefully fall back to owner-RLS REST/Storage
     if (!edgeFnUnavailable) {
       try {
-        const resp = await fetch(`${baseUrl}/functions/v1/manage-pfp`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            apikey: apiKey,
-            Authorization: `Bearer ${token}`
-          },
-          body: JSON.stringify(payload)
-        });
+        const resp =
+          typeof bridge.fetchViaSupabaseTransport === 'function'
+            ? await bridge.fetchViaSupabaseTransport('/functions/v1/manage-pfp', 'POST', payload, token)
+            : await fetch(`${baseUrl}/functions/v1/manage-pfp`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  apikey: apiKey,
+                  Authorization: `Bearer ${token}`
+                },
+                body: JSON.stringify(payload)
+              });
 
         const data = await resp.json().catch(() => ({}));
         if (resp.ok) return data;
@@ -604,6 +706,20 @@ export function createPfpManager(bridge) {
         if (!isNetworkOrMissingFnError(err)) {
           throw err;
         }
+        // Retry manage-pfp once via /api/supabase proxy if direct failed
+        try {
+          const pResp = await proxySupabaseFetch({
+            path: '/functions/v1/manage-pfp',
+            method: 'POST',
+            accessToken: token,
+            body: payload
+          });
+          const pData = await pResp.json().catch(() => ({}));
+          if (pResp.ok) return pData;
+          if (pResp.status !== 404) {
+            throw new Error(pData?.error || `Profile picture request failed (${pResp.status}).`);
+          }
+        } catch (_) {}
         edgeFnUnavailable = true;
       }
     }
@@ -625,19 +741,35 @@ export function createPfpManager(bridge) {
 
     const baseUrl = String(bridge.getVaultBaseUrl?.() || '').replace(/\/+$/, '');
     const apiKey = bridge.getVaultPublicKey?.() || '';
-    const uploadUrl = `${baseUrl}/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
+    const objPath = `/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
+    const uploadUrl = `${baseUrl}${objPath}`;
 
-    const resp = await fetch(uploadUrl, {
-      method: 'POST',
-      headers: {
-        apikey: apiKey,
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'image/webp',
-        'x-upsert': 'false',
-        'cache-control': '31536000'
-      },
-      body: blob
-    });
+    let resp;
+    try {
+      resp = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'image/webp',
+          'x-upsert': 'false',
+          'cache-control': '31536000'
+        },
+        body: blob
+      });
+    } catch (netErr) {
+      if (!isNetworkOrMissingFnError(netErr)) throw netErr;
+      const arrBuf = await blob.arrayBuffer();
+      resp = await proxySupabaseFetch({
+        path: objPath,
+        method: 'POST',
+        accessToken: token,
+        contentType: 'image/webp',
+        upsert: 'false',
+        cacheControl: '31536000',
+        bodyBase64: arrayBufferToBase64(arrBuf)
+      });
+    }
 
     if (!resp.ok) {
       const errBody = await resp.json().catch(() => ({}));
@@ -653,13 +785,22 @@ export function createPfpManager(bridge) {
       if (!token) return;
       const baseUrl = String(bridge.getVaultBaseUrl?.() || '').replace(/\/+$/, '');
       const apiKey = bridge.getVaultPublicKey?.() || '';
-      await fetch(`${baseUrl}/storage/v1/object/${PFP_BUCKET}/${storagePath}`, {
-        method: 'DELETE',
-        headers: {
-          apikey: apiKey,
-          Authorization: `Bearer ${token}`
-        }
-      });
+      const objPath = `/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
+      try {
+        await fetch(`${baseUrl}${objPath}`, {
+          method: 'DELETE',
+          headers: {
+            apikey: apiKey,
+            Authorization: `Bearer ${token}`
+          }
+        });
+      } catch (_) {
+        await proxySupabaseFetch({
+          path: objPath,
+          method: 'DELETE',
+          accessToken: token
+        });
+      }
     } catch (_) {}
   }
 
@@ -826,8 +967,6 @@ export function createPfpManager(bridge) {
             <span class="tabular-num">${decoded.width}×${decoded.height}</span>
             <span class="pfp-meta-dot" aria-hidden="true"></span>
             <span class="tabular-num">${esc(formatBytes(file.size))}</span>
-            <span class="pfp-meta-dot" aria-hidden="true"></span>
-            <span>512px WebP</span>
           </div>
         </div>
 
@@ -1066,7 +1205,7 @@ export function createPfpManager(bridge) {
         applyServerResult(data, true);
         setSaving(false, 'Save Picture');
         closeEditor();
-        bridge.showToast?.(`Profile picture updated! (${formatBytes(webpBlob.size)} WebP)`);
+        bridge.showToast?.('Profile picture updated!');
       } catch (err) {
         if (uploadedPath) {
           await tryCleanupOrphanStorageObject(uploadedPath);
@@ -1091,30 +1230,22 @@ export function createPfpManager(bridge) {
     if (!session?.userId) {
       return `
         <div class="pfp-section">
-          <div class="pfp-section-head">
-            <div class="micro-label" style="color:var(--accent-primary);">CUSTOM PROFILE PICTURE</div>
-          </div>
-          <div class="pfp-guest-note">Sign in to upload, crop, and save up to ${PFP_MAX_SAVED} custom profile pictures.</div>
+          <div class="pfp-guest-note">Sign in to upload a custom profile picture.</div>
         </div>
       `;
     }
 
     const items = cache.history.slice(0, PFP_MAX_SAVED);
-    const hasRoom = items.length < PFP_MAX_SAVED;
     return `
       <div class="pfp-section">
         <div class="pfp-section-head">
-          <div>
-            <div class="micro-label" style="color:var(--accent-primary);">CUSTOM PROFILE PICTURE</div>
-            <div class="pfp-section-sub">${items.length}/${PFP_MAX_SAVED} saved • 512×512 WebP${hasRoom ? '' : ' • Oldest replaced on upload'}</div>
-          </div>
           <button
             type="button"
             class="pfp-upload-btn"
             id="btn-pfp-upload"
             ${activeBusy ? 'disabled' : ''}
           >
-            ${activeBusy ? 'Working…' : '＋ Upload'}
+            ${activeBusy ? 'Working…' : 'Upload'}
           </button>
           <input
             type="file"
@@ -1128,9 +1259,9 @@ export function createPfpManager(bridge) {
 
         ${
           cache.loading && items.length === 0
-            ? `<div class="pfp-empty-note">Loading saved pictures…</div>`
+            ? `<div class="pfp-empty-note">Loading…</div>`
             : items.length === 0
-            ? `<div class="pfp-empty-note">No custom pictures yet. JPG, PNG, or WebP up to 5 MB.</div>`
+            ? ''
             : `
               <div class="pfp-history-grid">
                 ${items
@@ -1146,12 +1277,13 @@ export function createPfpManager(bridge) {
                       : hasActiveCustom
                       ? `Previous ${idx}`
                       : `Saved ${idx + 1}`;
+                    const proxyUrl = url ? buildImageProxyUrl(url) : '';
                     return `
                       <div class="pfp-history-card ${isCurrent ? 'is-current' : ''}">
                         <div class="pfp-history-ring">
                           ${
                             url
-                              ? `<img src="${esc(url)}" alt="${esc(slotLabel)}" loading="lazy" />`
+                              ? `<img src="${esc(url)}" data-proxy-src="${esc(proxyUrl)}" onerror="if(!this.dataset.proxied&&this.dataset.proxySrc){this.dataset.proxied='1';this.src=this.dataset.proxySrc;}" alt="${esc(slotLabel)}" loading="lazy" />`
                               : `<span class="pfp-history-missing">?</span>`
                           }
                           ${isCurrent ? `<span class="pfp-current-badge">✓</span>` : ''}

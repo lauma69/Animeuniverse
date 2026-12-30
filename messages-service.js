@@ -678,6 +678,38 @@ export function createMessagesService(bridge) {
         p_message_ids: messageIds
       }),
 
+    fetchAccountEnvelopes: ({ conversationId, deviceRowId, messageIds }) =>
+      rpc('get_dm_envelopes_for_account', {
+        p_conversation_id: conversationId,
+        p_device_row_id: deviceRowId,
+        p_message_ids: messageIds
+      }).catch(() =>
+        rpc('get_dm_envelopes', {
+          p_conversation_id: conversationId,
+          p_device_row_id: deviceRowId,
+          p_message_ids: messageIds
+        })
+      ),
+
+    getOrCreateSyncSecret: () => rpc('get_or_create_dm_sync_secret', {}),
+
+    upsertDeviceVault: ({ deviceRowId, salt, iv, encryptedBlob }) =>
+      rpc('upsert_dm_device_vault', {
+        p_device_row_id: deviceRowId,
+        p_salt: salt,
+        p_iv: iv,
+        p_encrypted_blob: encryptedBlob
+      }),
+
+    getAccountRecoveryBundle: () => rpc('get_dm_account_recovery_bundle', {}),
+
+    backfillOwnEnvelopes: ({ conversationId, senderDeviceRowId, items }) =>
+      rpc('backfill_own_dm_envelopes', {
+        p_conversation_id: conversationId,
+        p_sender_device_row_id: senderDeviceRowId,
+        p_items: items
+      }),
+
     saveKeyBackup: (params) => rpc('save_dm_key_backup', params),
     getKeyBackup: () => rpc('get_dm_key_backup', {})
   };

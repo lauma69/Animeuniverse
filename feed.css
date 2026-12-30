@@ -3174,6 +3174,36 @@
   }
 }
 
+@media (min-width: 900px) {
+  .au-feed-root.is-chat-mode {
+    padding: 14px 18px;
+  }
+
+  .au-chat-shell {
+    max-width: 1120px;
+    width: 100%;
+    border-radius: 22px;
+  }
+
+  .au-chat-bubble-col {
+    max-width: min(72%, 680px);
+  }
+
+  .au-chat-emoji-tray {
+    max-width: 520px;
+    right: auto;
+    width: calc(100% - 24px);
+  }
+
+  .au-reels-body {
+    padding: 12px 24px;
+  }
+
+  .au-reels-stage-frame {
+    max-height: calc(100dvh - 28px);
+  }
+}
+
 @media (max-width: 899px) {
   .au-reel-viewport-wrap {
     max-width: 100%;

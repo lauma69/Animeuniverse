@@ -15301,5 +15301,70 @@ textarea.yuki-composer-input {
   100% { transform: translate(var(--dx), var(--dy)) scale(0.2); opacity: 0; }
 }
 
+/* ==========================================================================
+   DESKTOP / PC RESPONSIVE SHELLS & MULTI-COLUMN GRIDS
+   ========================================================================== */
+.profile-screen-shell {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+}
 
+.settings-screen-shell {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.profile-feature-cards-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+@media (min-width: 900px) {
+  .profile-screen-shell {
+    max-width: 1060px;
+  }
+
+  .settings-screen-shell {
+    max-width: 880px;
+  }
+
+  .profile-feature-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+
+  .profile-feature-cards-grid > * {
+    margin-bottom: 0 !important;
+  }
+}
+
+@media (min-width: 960px) {
+  .community-review-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .modal-sheet {
+    max-width: 600px;
+  }
+
+  .modal-sheet.custom-profile-modal-sheet,
+  .modal-sheet.avatar-frames-modal-sheet,
+  .modal-sheet.comment-dec-modal-sheet {
+    max-width: 720px;
+  }
+}
+
+@media (min-width: 1200px) {
+  .poster-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
 

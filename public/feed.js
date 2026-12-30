@@ -4,9 +4,9 @@
 // instant switching without reloads, and integrated Reel-to-Chat sharing.
 // ============================================================================
 
-import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.63';
-import { createFeedChatController } from './feed-chat.js?v=2.99.63';
-import { createMessagesController } from './messages.js?v=2.99.63';
+import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.66';
+import { createFeedChatController } from './feed-chat.js?v=2.99.66';
+import { createMessagesController } from './messages.js?v=2.99.66';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 

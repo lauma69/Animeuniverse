@@ -765,14 +765,20 @@ export function createFeedChatController(bridge) {
           } else if (table === 'feed_chat_reactions') {
             await handleRealtimeReactionEvent(evType, rec, oldRec);
           } else if (table === 'profiles' && evType === 'UPDATE' && rec?.id) {
-            const nextComposite = normalizeAvatarKey(rec.avatar_key, rec.avatar_url, rec.avatar_frame);
-            const nextDecId = normDecId(rec.comment_decoration_id);
-            const nextName = rec.username || profileCache.get(rec.id)?.username || 'Member';
+            const prevProf = profileCache.get(rec.id) || {};
+            const nextAvatarUrl = rec.avatar_url !== undefined ? (rec.avatar_url || null) : (prevProf.avatar_url ?? null);
+            const nextAvatarFrame = rec.avatar_frame !== undefined ? (rec.avatar_frame || null) : (prevProf.avatar_frame ?? null);
+            const rawKey = rec.avatar_key !== undefined ? rec.avatar_key : prevProf.avatar_key;
+            const nextComposite = normalizeAvatarKey(rawKey, nextAvatarUrl, nextAvatarFrame);
+            const nextDecId = rec.comment_decoration_id !== undefined
+              ? normDecId(rec.comment_decoration_id)
+              : (prevProf.comment_decoration_id ?? null);
+            const nextName = rec.username || prevProf.username || 'Member';
             profileCache.set(rec.id, {
               username: nextName,
               avatar_key: nextComposite,
-              avatar_url: rec.avatar_url || null,
-              avatar_frame: rec.avatar_frame || null,
+              avatar_url: nextAvatarUrl,
+              avatar_frame: nextAvatarFrame,
               comment_decoration_id: nextDecId
             });
             let touched = false;
@@ -785,8 +791,8 @@ export function createFeedChatController(bridge) {
                   ...nextMsg,
                   username: nextName,
                   avatar_key: nextComposite,
-                  avatar_url: rec.avatar_url ?? m.avatar_url,
-                  avatar_frame: rec.avatar_frame ?? m.avatar_frame,
+                  avatar_url: nextAvatarUrl,
+                  avatar_frame: nextAvatarFrame,
                   comment_decoration_id: nextDecId
                 };
               }
@@ -1441,7 +1447,7 @@ export function createFeedChatController(bridge) {
           >
             ${u.isYuki
               ? `<img class="au-yuki-chat-avatar" src="${YUKI_DEFAULT_AVATAR}" alt="Yuki" style="width:28px;height:28px;" />`
-              : bridge.renderAvatarCircle(normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame), u.username, 28)}
+              : bridge.renderAvatarCircle(normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame), u.username, 28, u.avatar_url || '')}
             <span class="m-name">${u.isYuki ? 'Yuki (@yuki)' : esc(u.username)}</span>
             <span class="m-tag-hint">${u.isYuki ? 'Ask AI' : '@Tag'}</span>
           </button>
@@ -1981,15 +1987,25 @@ export function createFeedChatController(bridge) {
       const cached = profileCache.get(m.user_id);
       const ownProf = isOwn ? bridge.getProfile() : null;
       const effectiveAvatarKey = isOwn
-        ? normalizeAvatarKey(cached?.avatar_key || ownProf?.avatarKey || m.avatar_key, m.avatar_url, m.avatar_frame)
-        : normalizeAvatarKey(cached?.avatar_key || m.avatar_key, m.avatar_url, m.avatar_frame);
+        ? normalizeAvatarKey(
+            ownProf?.avatarKey || cached?.avatar_key || m.avatar_key,
+            ownProf && ownProf.avatarUrl !== undefined ? ownProf.avatarUrl : (cached?.avatar_url ?? m.avatar_url),
+            ownProf?.avatarFrame !== undefined ? ownProf.avatarFrame : (cached?.avatar_frame ?? m.avatar_frame)
+          )
+        : normalizeAvatarKey(
+            cached?.avatar_key || m.avatar_key,
+            cached && cached.avatar_url !== undefined ? cached.avatar_url : m.avatar_url,
+            cached && cached.avatar_frame !== undefined ? cached.avatar_frame : m.avatar_frame
+          );
       const effectiveAvatarUrl = isOwn
-        ? (ownProf?.avatarUrl ?? cached?.avatar_url ?? m.avatar_url ?? '')
-        : (cached?.avatar_url ?? m.avatar_url ?? '');
+        ? (ownProf && ownProf.avatarUrl !== undefined
+            ? (ownProf.avatarUrl || '')
+            : (cached && cached.avatar_url !== undefined ? (cached.avatar_url || '') : (m.avatar_url || '')))
+        : (cached && cached.avatar_url !== undefined ? (cached.avatar_url || '') : (m.avatar_url || ''));
       const effectiveUsername = yukiReply
         ? 'Yuki'
         : isOwn
-        ? (cached?.username || ownProf?.username || m.username || 'You')
+        ? (ownProf?.username || cached?.username || m.username || 'You')
         : (cached?.username || m.username || 'Member');
 
       const decId = yukiReply ? null : resolveEffectiveDecorationId(m.user_id, m.comment_decoration_id);
@@ -3351,17 +3367,19 @@ export function createFeedChatController(bridge) {
       const uid = patch.userId || currentUserId();
       if (!uid) return;
       const existing = profileCache.get(uid) || {};
+      const nextUrl =
+        patch.avatarUrl !== undefined
+          ? (patch.avatarUrl || null)
+          : (existing.avatar_url !== undefined ? existing.avatar_url : (bridge.getProfile()?.avatarUrl || null));
       const nextKey = patch.avatarKey
-        ? normalizeAvatarKey(patch.avatarKey)
+        ? normalizeAvatarKey(patch.avatarKey, nextUrl)
         : (existing.avatar_key || bridge.getProfile()?.avatarKey || 'avatar_1');
       const nextDec =
         patch.commentDecorationId !== undefined
           ? normDecId(patch.commentDecorationId)
-          : (existing.comment_decoration_id ?? normDecId(bridge.getProfile()?.commentDecorationId));
-      const nextUrl =
-        patch.avatarUrl !== undefined
-          ? (patch.avatarUrl || null)
-          : (existing.avatar_url ?? bridge.getProfile()?.avatarUrl ?? null);
+          : (existing.comment_decoration_id !== undefined
+              ? existing.comment_decoration_id
+              : normDecId(bridge.getProfile()?.commentDecorationId));
       const nextName = patch.username || existing.username || bridge.getProfile()?.username || 'You';
       profileCache.set(uid, {
         ...existing,

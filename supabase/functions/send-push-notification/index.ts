@@ -897,6 +897,24 @@ serve(async (req: Request) => {
       );
     }
 
+    const metaObj = (metadata && typeof metadata === "object" ? metadata : {}) as Record<string, unknown>;
+    const metaKind = String(metaObj.kind ?? "").trim().toLowerCase();
+    const cleanTitleLower = String(title || "").trim().toLowerCase();
+    const cleanMsgLower = String(message || "").trim().toLowerCase();
+    if (
+      metaKind === "dm_message" ||
+      metaKind === "dm_request" ||
+      cleanTitleLower === "new encrypted message" ||
+      cleanTitleLower === "encrypted message request" ||
+      cleanMsgLower === "open anime universe to read."
+    ) {
+      await updateNotificationStatus("skipped", "dm_system_notification_suppressed");
+      return new Response(
+        JSON.stringify({ success: true, skipped: true, reason: "dm_system_notification_suppressed" }),
+        { status: 200, headers }
+      );
+    }
+
     const { data: recipientSettings } = await adminClient
       .from("user_notification_settings")
       .select(

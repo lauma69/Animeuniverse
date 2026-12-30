@@ -955,6 +955,45 @@ struct UnifiedNotifRow {
 }
 
 #[cfg(desktop)]
+fn is_dm_system_row(row: &UnifiedNotifRow) -> bool {
+    if let Some(dk) = row.dedupe_key.as_deref() {
+        if dk.trim().to_ascii_lowercase().starts_with("dm_conv_") {
+            return true;
+        }
+    }
+    if let Some(t) = row.title.as_deref() {
+        let tl = t.trim().to_ascii_lowercase();
+        if tl == "new encrypted message" || tl == "encrypted message request" {
+            return true;
+        }
+    }
+    if let Some(m) = row.message.as_deref() {
+        if m.trim().eq_ignore_ascii_case("open anime universe to read.") {
+            return true;
+        }
+    }
+    if let Some(meta) = row.metadata.as_ref().and_then(|v| v.as_object()) {
+        if let Some(conv) = meta.get("conversation_id").and_then(|v| v.as_str()) {
+            if !conv.trim().is_empty() {
+                return true;
+            }
+        }
+        if let Some(kind) = meta.get("kind").and_then(|v| v.as_str()) {
+            let kl = kind.trim().to_ascii_lowercase();
+            if kl == "dm_message" || kl == "dm_request" {
+                return true;
+            }
+        }
+        if let Some(sub) = meta.get("subtab").and_then(|v| v.as_str()) {
+            if sub.trim().eq_ignore_ascii_case("dm") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(desktop)]
 fn extract_legacy_id_from_row(row: &UnifiedNotifRow) -> Option<String> {
     if let Some(val) = &row.legacy_notification_id {
         let s = match val {
@@ -1302,6 +1341,20 @@ fn start_desktop_notification_poller(app: AppHandle) {
                     let mut alias_ids = vec![row_id.clone()];
                     if let Some(ref lid) = legacy_id {
                         alias_ids.push(lid.clone());
+                    }
+                    if let Some(meta) = row.metadata.as_ref().and_then(|v| v.as_object()) {
+                        if let Some(mid) = meta.get("message_id").and_then(|v| v.as_str()) {
+                            let clean_mid = mid.trim();
+                            if !clean_mid.is_empty() {
+                                alias_ids.push(format!("msg_{}", clean_mid));
+                                alias_ids.push(format!("feed_msg_{}", clean_mid));
+                            }
+                        }
+                    }
+
+                    if is_dm_system_row(row) {
+                        newly_seen_ids.extend(alias_ids);
+                        continue;
                     }
 
                     if alias_ids.iter().any(|id| seen.contains(id)) {
