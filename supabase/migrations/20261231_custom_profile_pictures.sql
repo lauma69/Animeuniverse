@@ -12,40 +12,50 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- ----------------------------------------------------------------------------
 -- 1. STORAGE BUCKET: `profile-pictures`
 -- ----------------------------------------------------------------------------
-INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-VALUES (
-    'profile-pictures',
-    'profile-pictures',
-    TRUE,
-    524288, -- 512 KB hard server limit (client compresses 512x512 WebP to ~50-150 KB)
-    ARRAY['image/webp']
-)
-ON CONFLICT (id) DO UPDATE
-    SET public = TRUE,
-        file_size_limit = EXCLUDED.file_size_limit,
-        allowed_mime_types = EXCLUDED.allowed_mime_types;
+DO $$
+BEGIN
+    INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+    VALUES (
+        'profile-pictures',
+        'profile-pictures',
+        TRUE,
+        524288, -- 512 KB hard server limit (client compresses 512x512 WebP to ~50-150 KB)
+        ARRAY['image/webp']
+    )
+    ON CONFLICT (id) DO UPDATE
+        SET public = TRUE,
+            file_size_limit = EXCLUDED.file_size_limit,
+            allowed_mime_types = EXCLUDED.allowed_mime_types;
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'Skipping profile-pictures bucket creation (create public bucket profile-pictures in Supabase Storage UI if needed).';
+END $$;
 
 -- Storage RLS Policies: strict UUID folder isolation (`<auth.uid()>/pfp_<id>.webp`)
-DROP POLICY IF EXISTS profile_pictures_public_read ON storage.objects;
-CREATE POLICY profile_pictures_public_read ON storage.objects
-    FOR SELECT USING (bucket_id = 'profile-pictures');
+DO $$
+BEGIN
+    DROP POLICY IF EXISTS profile_pictures_public_read ON storage.objects;
+    CREATE POLICY profile_pictures_public_read ON storage.objects
+        FOR SELECT USING (bucket_id = 'profile-pictures');
 
-DROP POLICY IF EXISTS profile_pictures_owner_insert ON storage.objects;
-CREATE POLICY profile_pictures_owner_insert ON storage.objects
-    FOR INSERT WITH CHECK (
-        bucket_id = 'profile-pictures'
-        AND auth.uid() IS NOT NULL
-        AND (storage.foldername(name))[1] = auth.uid()::text
-        AND name ~ ('^' || auth.uid()::text || '/pfp_[A-Za-z0-9_-]{8,64}\.webp$')
-    );
+    DROP POLICY IF EXISTS profile_pictures_owner_insert ON storage.objects;
+    CREATE POLICY profile_pictures_owner_insert ON storage.objects
+        FOR INSERT WITH CHECK (
+            bucket_id = 'profile-pictures'
+            AND auth.uid() IS NOT NULL
+            AND (storage.foldername(name))[1] = auth.uid()::text
+            AND name ~ ('^' || auth.uid()::text || '/pfp_[A-Za-z0-9_-]{8,64}\.webp$')
+        );
 
-DROP POLICY IF EXISTS profile_pictures_owner_delete ON storage.objects;
-CREATE POLICY profile_pictures_owner_delete ON storage.objects
-    FOR DELETE USING (
-        bucket_id = 'profile-pictures'
-        AND auth.uid() IS NOT NULL
-        AND (storage.foldername(name))[1] = auth.uid()::text
-    );
+    DROP POLICY IF EXISTS profile_pictures_owner_delete ON storage.objects;
+    CREATE POLICY profile_pictures_owner_delete ON storage.objects
+        FOR DELETE USING (
+            bucket_id = 'profile-pictures'
+            AND auth.uid() IS NOT NULL
+            AND (storage.foldername(name))[1] = auth.uid()::text
+        );
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'Skipping profile-pictures storage policies (apply via Supabase Storage UI if needed).';
+END $$;
 
 -- Note: No UPDATE policy — PFPs always use unique filenames to prevent cache staleness
 -- and prevent accidental overwrite of another object.
