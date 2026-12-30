@@ -129,7 +129,8 @@ export async function onRequestPost(context) {
       respHeaders['Content-Range'] = contentRange;
     }
 
-    return new Response(text || '{}', {
+    const safeBody = text && text.trim() ? text : JSON.stringify({ ok: true, status: upstream.status });
+    return new Response(safeBody, {
       status: upstream.status,
       headers: respHeaders
     });

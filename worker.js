@@ -141,7 +141,8 @@ async function handleSupabaseProxy(request, env) {
 
     const upstream = await fetch(targetUrl.toString(), fetchInit);
     const text = await upstream.text();
-    return new Response(text || '{}', {
+    const safeBody = text && text.trim() ? text : JSON.stringify({ ok: true, status: upstream.status });
+    return new Response(safeBody, {
       status: upstream.status,
       headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
     });
