@@ -565,6 +565,75 @@ export function createMessagesService(bridge) {
       try {
         localStorage.removeItem(EMOJI_FOLDERS_CACHE_KEY);
       } catch (_) {}
-    }
+    },
+
+    // E2EE Device, Prekey, Envelope & Zero-Knowledge Backup RPCs
+    registerDevice: (params) =>
+      rpc('register_dm_device', {
+        p_device_id: params.device_id,
+        p_device_label: params.device_label,
+        p_platform: params.platform,
+        p_curve25519_key: params.curve25519_key,
+        p_ed25519_key: params.ed25519_key,
+        p_identity_signature: params.identity_signature,
+        p_fallback_key_id: params.fallback_key_id ?? null,
+        p_fallback_key_pub: params.fallback_key_pub ?? null,
+        p_fallback_key_sig: params.fallback_key_sig ?? null
+      }),
+
+    uploadPrekeys: (params) =>
+      rpc('upload_dm_prekeys', {
+        p_device_row_id: params.device_row_id,
+        p_prekeys: params.prekeys || [],
+        p_fallback_key_id: params.fallback_key_id ?? null,
+        p_fallback_key_pub: params.fallback_key_pub ?? null,
+        p_fallback_key_sig: params.fallback_key_sig ?? null
+      }),
+
+    getMyDevices: () => rpc('get_my_dm_devices', {}),
+
+    revokeDevice: (deviceRowId) =>
+      rpc('revoke_dm_device', { p_device_row_id: deviceRowId }),
+
+    getPeerDevices: (targetUserId) =>
+      rpc('get_dm_peer_devices', { p_target_user_id: targetUserId }),
+
+    claimPrekeyBundle: (targetUserId, targetDeviceRowId) =>
+      rpc('claim_dm_prekey_bundle', {
+        p_target_user_id: targetUserId,
+        p_target_device_row_id: targetDeviceRowId
+      }),
+
+    sendEncryptedMessage: ({
+      conversationId,
+      senderDeviceRowId,
+      envelopes,
+      replyToId = null,
+      clientNonce = makeClientNonce()
+    }) =>
+      rpc('send_dm_message_e2ee', {
+        p_conversation_id: conversationId,
+        p_sender_device_row_id: senderDeviceRowId,
+        p_envelopes: envelopes,
+        p_reply_to_id: replyToId,
+        p_client_nonce: clientNonce
+      }),
+
+    editEncryptedMessage: ({ messageId, senderDeviceRowId, envelopes }) =>
+      rpc('edit_dm_message_e2ee', {
+        p_message_id: messageId,
+        p_sender_device_row_id: senderDeviceRowId,
+        p_envelopes: envelopes
+      }),
+
+    fetchEnvelopes: ({ conversationId, deviceRowId, messageIds }) =>
+      rpc('get_dm_envelopes', {
+        p_conversation_id: conversationId,
+        p_device_row_id: deviceRowId,
+        p_message_ids: messageIds
+      }),
+
+    saveKeyBackup: (params) => rpc('save_dm_key_backup', params),
+    getKeyBackup: () => rpc('get_dm_key_backup', {})
   };
 }

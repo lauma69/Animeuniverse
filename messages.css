@@ -79,6 +79,30 @@
   background: var(--m-bg);
 }
 
+.au-msg-app.has-overlay .au-msg-shell {
+  z-index: 80;
+}
+
+@media (max-width: 768px) {
+  .au-msg-app.has-overlay .au-msg-chat.open {
+    position: fixed;
+    inset: 0;
+    z-index: 75;
+  }
+  .au-msg-app.has-overlay .au-msg-mask.open {
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+  }
+  .au-msg-app.has-overlay .au-msg-sheet.open {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 90;
+  }
+}
+
 @media (min-width: 520px) {
   .au-msg-app {
     background:

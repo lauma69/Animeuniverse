@@ -6,3 +6,11 @@
 
 /sw.js
   Cache-Control: no-cache, no-store, must-revalidate
+
+/vendor/vodozemac/yan_e2ee_bg.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=86400
+
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin

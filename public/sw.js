@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.53';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.55';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const EMOJI_FOLDER_CACHE_NAME = 'au-emoji-folder-cache-v1';
 const REACTION_VIDEO_CACHE_NAME = 'rating-reaction-video-cache-v1';
@@ -25,6 +25,10 @@ const STATIC_ASSETS = [
   '/feed-chat.js',
   '/messages-service.js',
   '/messages.js',
+  '/dm-e2ee-store.js',
+  '/dm-e2ee.js',
+  '/vendor/vodozemac/yan_e2ee.js',
+  '/vendor/vodozemac/yan_e2ee_bg.wasm',
   '/pfp-manager.js',
   '/manifest.json',
   '/icon-192.png',
@@ -170,7 +174,7 @@ self.addEventListener('fetch', (event) => {
       .then((networkResponse) => {
         if (networkResponse && networkResponse.status === 200 && url.origin === self.location.origin) {
           const ct = (networkResponse.headers.get('content-type') || '').toLowerCase();
-          const isAssetPath = /\.(png|jpg|jpeg|webp|svg|gif|mp3|css|js|json|woff2?)$/i.test(url.pathname);
+          const isAssetPath = /\.(png|jpg|jpeg|webp|svg|gif|mp3|css|js|json|wasm|woff2?)$/i.test(url.pathname);
           if (!(isAssetPath && ct.includes('text/html'))) {
             const clone = networkResponse.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone)).catch(() => {});

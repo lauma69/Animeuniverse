@@ -9,7 +9,8 @@ import {
   isSafeHttpUrl,
   isSafeHttpsUrl,
   makeClientNonce
-} from './messages-service.js?v=2.99.50';
+} from './messages-service.js?v=2.99.54';
+import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.54';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';
@@ -75,7 +76,9 @@ const ICONS = {
   block: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="5.7" y1="5.7" x2="18.3" y2="18.3"/></svg>`,
   link: `<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
   anime: `<svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>`,
-  user: `<svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`
+  user: `<svg viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`,
+  lock: `<svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`,
+  shield: `<svg viewBox="0 0 24 24"><path d="M12 2l7 4v6c0 5-3.5 9-7 10-3.5-1-7-5-7-10V6l7-4z"/><polyline points="9 12 11 14 15 10"/></svg>`
 };
 
 function readJsonStorage(key, fallback) {
@@ -148,10 +151,27 @@ function isMutedNow(mutedUntil) {
 
 export function createMessagesController(bridge) {
   const svc = createMessagesService(bridge);
+  const e2eeWarnings = new Set(); // peerUserIds with detected identity key change
+  const memoryDrafts = {}; // In-memory only for E2EE chats (no plaintext drafts in localStorage)
 
   let rootEl = null;
   let callbacks = {};
   let mounted = false;
+
+  const e2ee = createDmE2eeEngine({
+    api: svc,
+    getUserId: () => bridge.getSession()?.userId || null,
+    onIdentityKeyChanged: ({ peerUserId }) => {
+      if (peerUserId) e2eeWarnings.add(peerUserId);
+      if (mounted) {
+        renderChatHeader();
+        showLocalToast('Security code changed for this contact. Tap the lock icon to verify.');
+      }
+    },
+    onStatusChange: () => {
+      if (mounted && state?.activeConvId) renderChatHeader();
+    }
+  });
 
   const state = {
     tab: 'recent', // 'recent' | 'requests' | 'archived'
@@ -291,6 +311,13 @@ export function createMessagesController(bridge) {
   function previewTextForMessage(msg) {
     if (!msg) return 'Start a conversation';
     if (msg.deleted || msg.deleted_at) return 'Message unsent';
+    if (Number(msg.encryption_version || 0) >= 1) {
+      if (msg._decryptFailed) return 'Encrypted message (unable to decrypt)';
+      const rawEnc = String(msg.content || '').trim();
+      if (!rawEnc) return 'Encrypted message';
+      if (/^\[emoji:[^\]]+\]$/.test(rawEnc)) return 'Sticker';
+      return rawEnc.replace(/\[emoji:[^\]]+\]/g, '✨');
+    }
     if (msg.message_type === 'image') return msg.content ? `📷 ${msg.content}` : '📷 Photo';
     if (msg.message_type === 'gif') return 'GIF';
     if (msg.message_type === 'anime') return '★ Shared an anime';
@@ -488,8 +515,13 @@ export function createMessagesController(bridge) {
     if (refreshed) await openConversation(refreshed);
   }
 
-  async function startDmWithUser(targetUserId) {
-    if (!targetUserId || !uid()) return;
+  async function startDmWithUser(targetUserId, profileHint = null) {
+    if (!targetUserId) return;
+    if (!uid()) {
+      showLocalToast('Sign in to send direct messages.');
+      return;
+    }
+    if (profileHint) rememberProfile(profileHint);
     try {
       const res = await svc.openOrCreateDm(targetUserId);
       const conv = res?.conversation;
@@ -498,7 +530,26 @@ export function createMessagesController(bridge) {
       await openConversation(conv);
       loadInbox(true);
     } catch (err) {
-      showLocalToast(err?.message || 'Unable to start conversation.');
+      const raw = String(err?.message || '');
+      if (/open_or_create_dm|does not exist|schema cache|404/i.test(raw)) {
+        showLocalToast('DM backend is not set up yet. Run the DM SQL migration in Supabase.');
+      } else {
+        showLocalToast(raw || 'Unable to start conversation.');
+      }
+    }
+  }
+
+  async function openDmWithUser(target) {
+    const id = typeof target === 'string' ? target : target?.id;
+    if (!id) return;
+    if (target && typeof target === 'object') rememberProfile(target);
+    await startDmWithUser(id, typeof target === 'object' ? target : null);
+  }
+
+  function syncOverlayLayer() {
+    const appEl = rootEl?.querySelector('.au-msg-app');
+    if (appEl) {
+      appEl.classList.toggle('has-overlay', Boolean(state.activeConvId || state.sheet));
     }
   }
 
@@ -516,6 +567,7 @@ export function createMessagesController(bridge) {
     if (mounted) {
       const chatEl = rootEl?.querySelector('.au-msg-chat');
       if (chatEl) chatEl.classList.remove('open');
+      syncOverlayLayer();
       loadInbox(true);
     }
   }
@@ -546,6 +598,41 @@ export function createMessagesController(bridge) {
       if (state.activeConvId !== convId) return;
 
       const list = Array.isArray(res?.messages) ? res.messages : [];
+      // Decrypt any E2EE rows locally using device IndexedDB keys & vodozemac WASM
+      await hydrateEncryptedMessages(convId, list);
+      // Local private search over decrypted E2EE cache when searching in-conversation
+      const q = state.chatSearchQuery.trim();
+      let filteredList = list;
+      if (q) {
+        const localHits = await e2ee.searchLocalMessages(convId, q).catch(() => new Set());
+        if (localHits.size > 0) {
+          const seenIds = new Set(list.map((m) => m.id));
+          const missingHits = [...localHits].filter((id) => !seenIds.has(id));
+          if (missingHits.length > 0) {
+            const fullRes = await svc.fetchMessages({
+              conversationId: convId,
+              limit: 80,
+              search: '',
+              mediaFilter: state.mediaFilter,
+              fromUserId: state.fromUserId
+            });
+            const allRows = Array.isArray(fullRes?.messages) ? fullRes.messages : [];
+            await hydrateEncryptedMessages(convId, allRows);
+            const combinedMap = new Map();
+            for (const m of list) combinedMap.set(m.id, m);
+            for (const m of allRows) {
+              if (localHits.has(m.id) && !combinedMap.has(m.id)) combinedMap.set(m.id, m);
+            }
+            filteredList = [...combinedMap.values()].sort(
+              (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+            );
+          } else {
+            filteredList = list.filter(
+              (m) => Number(m.encryption_version || 0) === 0 || localHits.has(m.id)
+            );
+          }
+        }
+      }
       state.hasMoreOlder = Boolean(res?.has_more);
       state.myLastReadId = res?.my_last_read_message_id || null;
       state.myLastReadAt = res?.my_last_read_at || null;
@@ -563,12 +650,12 @@ export function createMessagesController(bridge) {
         // Determine unread divider boundary on open
         const myReadMs = state.myLastReadAt ? new Date(state.myLastReadAt).getTime() : 0;
         if (myReadMs > 0 && !state.chatSearchQuery && !state.mediaFilter) {
-          const firstUnread = list.find(
+          const firstUnread = filteredList.find(
             (m) => m.sender_id !== uid() && !m.deleted_at && new Date(m.created_at).getTime() > myReadMs
           );
           state.initialUnreadBoundaryId = firstUnread?.id || null;
         }
-        state.messages = list;
+        state.messages = filteredList;
         if (mounted) {
           renderChatHeader();
           renderPinnedBar();
@@ -612,12 +699,109 @@ export function createMessagesController(bridge) {
     }
   }
 
+  async function hydrateEncryptedMessages(convId, list) {
+    const encRows = (list || []).filter((m) => m && Number(m.encryption_version || 0) >= 1 && !m.deleted_at);
+    if (!encRows.length) return;
+
+    let myDev = e2ee.getCurrentDevice();
+    if (!myDev?.id) {
+      try { myDev = await e2ee.ensureReady(); } catch (_) { myDev = null; }
+    }
+
+    const needFetchIds = [];
+    for (const m of encRows) {
+      const cached = await e2ee.getCachedDecrypted(m.id).catch(() => null);
+      if (cached?.payload) {
+        applyDecryptedPayloadToMsg(m, cached.payload, cached.revision || 0);
+      } else {
+        needFetchIds.push(m.id);
+      }
+    }
+
+    if (needFetchIds.length && myDev?.id) {
+      try {
+        const envRes = await svc.fetchEnvelopes({
+          conversationId: convId,
+          deviceRowId: myDev.id,
+          messageIds: needFetchIds
+        });
+        const envByMsg = new Map();
+        for (const e of envRes?.envelopes || []) envByMsg.set(e.message_id, e);
+        for (const m of encRows) {
+          if (m._decrypted) continue;
+          const env = envByMsg.get(m.id);
+          if (!env) {
+            m._encrypted = true;
+            m._decryptFailed = true;
+            m._decryptError = 'Encrypted for another device.';
+            continue;
+          }
+          const dec = await e2ee.decryptEnvelope(env);
+          if (dec.ok && dec.payload) {
+            applyDecryptedPayloadToMsg(m, dec.payload, Number(env.revision || 0));
+          } else {
+            m._encrypted = true;
+            m._decryptFailed = true;
+            m._decryptError = dec.error || 'Unable to decrypt on this device.';
+          }
+        }
+      } catch (_) {
+        for (const m of encRows) {
+          if (!m._decrypted) {
+            m._encrypted = true;
+            m._decryptFailed = true;
+            m._decryptError = 'Unable to load encrypted payload.';
+          }
+        }
+      }
+    }
+
+    // Hydrate reply_to snippets strictly from local decrypted payloads
+    const byId = new Map((list || []).map((m) => [m.id, m]));
+    for (const m of encRows) {
+      if (m.reply_to && Number(m.reply_to.encryption_version || 0) >= 1 && !m.reply_to.content) {
+        const orig = byId.get(m.reply_to.id);
+        if (orig?._decrypted && orig.content) {
+          m.reply_to = { ...m.reply_to, content: String(orig.content).slice(0, 90) };
+        } else if (m._replyDecrypted?.text) {
+          m.reply_to = { ...m.reply_to, content: String(m._replyDecrypted.text).slice(0, 90) };
+        }
+      }
+    }
+  }
+
+  function applyDecryptedPayloadToMsg(m, payload, revision = 0) {
+    m._encrypted = true;
+    m._decrypted = true;
+    m._decryptFailed = false;
+    m._decryptError = '';
+    m._revision = revision;
+    m.content = String(payload?.text || '');
+    if (payload?.type === 'emoji' || payload?.type === 'text') {
+      m.message_type = payload.type;
+    }
+    if (payload?.replyTo) {
+      m._replyDecrypted = payload.replyTo;
+      if (m.reply_to) {
+        m.reply_to = { ...m.reply_to, content: String(payload.replyTo.text || '').slice(0, 90) };
+      }
+    }
+  }
+
   function mergeIncomingMessage(msg) {
     if (!msg?.id) return;
     const incomingNonce = msg._nonce || msg.client_nonce || null;
     const idx = state.messages.findIndex((m) => m.id === msg.id || (incomingNonce && m._nonce && m._nonce === incomingNonce));
     if (idx >= 0) {
-      state.messages[idx] = { ...state.messages[idx], ...msg, _pending: false, _failed: false };
+      const prev = state.messages[idx];
+      // Preserve locally decrypted plaintext if server echoes empty ciphertext row
+      const merged = { ...prev, ...msg, _pending: false, _failed: false };
+      if (Number(msg.encryption_version || 0) >= 1 && !msg.content && prev._decrypted && !msg.deleted_at) {
+        merged.content = prev.content;
+        merged._decrypted = true;
+        merged._encrypted = true;
+      }
+      state.messages[idx] = merged;
     } else {
       state.messages.push(msg);
       state.messages.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
@@ -670,16 +854,49 @@ export function createMessagesController(bridge) {
     if (state.editingMsg) {
       if (!text) return;
       const targetId = state.editingMsg.id;
+      const targetMsg = state.editingMsg;
       try {
-        const res = await svc.editMessage(targetId, text);
-        const m = state.messages.find((x) => x.id === targetId);
-        if (m) {
-          m.content = res?.content ?? text;
-          m.edited_at = res?.edited_at || new Date().toISOString();
+        if (Number(targetMsg.encryption_version || 0) >= 1) {
+          const peerId = state.activeConv?.peer?.id;
+          const enc = await e2ee.encryptMessage({
+            conversationId: convId,
+            peerUserId: peerId,
+            text,
+            messageType: targetMsg.message_type === 'emoji' ? 'emoji' : 'text',
+            replyTo: targetMsg._replyDecrypted || targetMsg.reply_to || null
+          });
+          if (!enc.encrypted) {
+            throw new Error('Recipient has no active encrypted device.');
+          }
+          const res = await svc.editEncryptedMessage({
+            messageId: targetId,
+            senderDeviceRowId: enc.senderDeviceRowId,
+            envelopes: enc.envelopes
+          });
+          const nextRev = Number(targetMsg._revision || 0) + 1;
+          await e2ee.cacheOwnSentMessage({
+            conversationId: convId,
+            messageId: targetId,
+            payload: enc.localPayload,
+            revision: nextRev
+          });
+          const m = state.messages.find((x) => x.id === targetId);
+          if (m) {
+            applyDecryptedPayloadToMsg(m, enc.localPayload, nextRev);
+            m.edited_at = res?.edited_at || new Date().toISOString();
+          }
+        } else {
+          const res = await svc.editMessage(targetId, text);
+          const m = state.messages.find((x) => x.id === targetId);
+          if (m) {
+            m.content = res?.content ?? text;
+            m.edited_at = res?.edited_at || new Date().toISOString();
+          }
         }
         state.editingMsg = null;
         if (inp) inp.value = '';
         delete drafts[convId];
+        delete memoryDrafts[convId];
         writeJsonStorage(DRAFTS_KEY, drafts);
         autoSizeTextarea(inp);
         renderComposerBar();
@@ -713,6 +930,7 @@ export function createMessagesController(bridge) {
     if (!text) return;
     if (inp) inp.value = '';
     delete drafts[convId];
+    delete memoryDrafts[convId];
     writeJsonStorage(DRAFTS_KEY, drafts);
     autoSizeTextarea(inp);
     const isSoloCustom = /^\[emoji:[a-z0-9_.-]{1,80}\]$/i.test(text);
@@ -725,6 +943,8 @@ export function createMessagesController(bridge) {
 
   async function dispatchSend({ conversationId, messageType = 'text', content = '', mediaPath = null, animeId = null, existingNonce = null }) {
     const nonce = existingNonce || makeClientNonce();
+    const isTextLike = (messageType === 'text' || messageType === 'emoji') && !mediaPath && !animeId;
+    const peerId = state.activeConv?.peer?.id;
     const replySnapshot = state.replyTo
       ? {
           id: state.replyTo.id,
@@ -751,6 +971,10 @@ export function createMessagesController(bridge) {
       reply_to: replySnapshot,
       created_at: new Date().toISOString(),
       reactions: [],
+      encryption_version: isTextLike ? E2EE_VERSION : 0,
+      protocol: isTextLike ? E2EE_PROTOCOL : null,
+      _encrypted: isTextLike,
+      _decrypted: isTextLike,
       _pending: true,
       _failed: false,
       _nonce: nonce
@@ -767,16 +991,56 @@ export function createMessagesController(bridge) {
     }
 
     try {
-      const res = await svc.sendMessage({
-        conversationId,
-        messageType,
-        content,
-        mediaPath,
-        animeId,
-        replyToId,
-        clientNonce: nonce
-      });
-      const real = res?.message;
+      let real = null;
+      if (isTextLike && peerId) {
+        // Genuine Signal/Olm Double Ratchet E2EE — zero plaintext leaves the browser!
+        const enc = await e2ee.encryptMessage({
+          conversationId,
+          peerUserId: peerId,
+          text: content,
+          messageType,
+          replyTo: replySnapshot
+        });
+        if (!enc.encrypted) {
+          throw new Error('End-to-end encryption is not active on the recipient’s device yet.');
+        }
+        if (enc.keyChangeWarning) {
+          showLocalToast('Warning: recipient security code changed. Tap the lock icon to verify.');
+        }
+        const res = await svc.sendEncryptedMessage({
+          conversationId,
+          senderDeviceRowId: enc.senderDeviceRowId,
+          envelopes: enc.envelopes,
+          replyToId,
+          clientNonce: nonce
+        });
+        real = res?.message;
+        if (real?.id) {
+          await e2ee.cacheOwnSentMessage({
+            conversationId,
+            messageId: real.id,
+            payload: enc.localPayload,
+            revision: 0
+          });
+          real.content = enc.localPayload.text;
+          real._encrypted = true;
+          real._decrypted = true;
+          real._replyDecrypted = enc.localPayload.replyTo;
+        }
+      } else {
+        // Excluded media/GIF/anime types remain on existing non-E2EE path
+        const res = await svc.sendMessage({
+          conversationId,
+          messageType,
+          content,
+          mediaPath,
+          animeId,
+          replyToId,
+          clientNonce: nonce
+        });
+        real = res?.message;
+      }
+
       if (real?.id) {
         const idx = state.messages.findIndex((m) => m._nonce === nonce || m.id === tempId || m.id === real.id);
         const merged = { ...real, reply_to: real.reply_to || replySnapshot, reactions: real.reactions || [], _pending: false, _failed: false };
@@ -829,6 +1093,7 @@ export function createMessagesController(bridge) {
   async function handleDeleteMessage(messageId) {
     try {
       await svc.deleteMessage(messageId);
+      await e2ee.deleteCachedDecrypted(messageId).catch(() => {});
       const m = state.messages.find((x) => x.id === messageId);
       if (m) {
         m.deleted_at = new Date().toISOString();
@@ -1167,6 +1432,7 @@ export function createMessagesController(bridge) {
               broadcast: { self: false },
               postgres_changes: [
                 { event: '*', schema: 'public', table: 'dm_messages' },
+                { event: '*', schema: 'public', table: 'dm_message_envelopes' },
                 { event: '*', schema: 'public', table: 'dm_reactions' },
                 { event: 'UPDATE', schema: 'public', table: 'dm_participant_state' }
               ]
@@ -1225,6 +1491,8 @@ export function createMessagesController(bridge) {
 
           if (table === 'dm_messages' && rec) {
             handleRealtimeMessage(evType, rec);
+          } else if (table === 'dm_message_envelopes' && rec) {
+            handleRealtimeEnvelope(evType, rec);
           } else if (table === 'dm_reactions' && rec) {
             handleRealtimeReaction(rec);
           } else if (table === 'dm_participant_state' && rec) {
@@ -1294,15 +1562,37 @@ export function createMessagesController(bridge) {
     }
 
     if (evType === 'INSERT' && rec.sender_id !== myId) {
-      const peerName = profileCache.get(rec.sender_id)?.username || 'New message';
+      const isEnc = Number(rec.encryption_version || 0) >= 1;
+      const peerName = isEnc ? 'New encrypted message' : (profileCache.get(rec.sender_id)?.username || 'New message');
       maybeShowBrowserNotification({
         title: peerName,
-        body: previewTextForMessage(rec),
+        body: isEnc ? 'Open Anime Universe to read.' : previewTextForMessage(rec),
         convId: rec.conversation_id,
         msgId: rec.id
       });
     }
     loadInbox(true);
+  }
+
+  async function handleRealtimeEnvelope(evType, env) {
+    if (!env?.message_id || !env?.conversation_id) return;
+    if (evType !== 'INSERT' && evType !== 'UPDATE') return;
+    const myDev = e2ee.getCurrentDevice();
+    if (!myDev?.id || env.recipient_device_row_id !== myDev.id) return;
+    const dec = await e2ee.decryptEnvelope(env).catch(() => ({ ok: false }));
+    if (state.activeConvId === env.conversation_id) {
+      const m = state.messages.find((x) => x.id === env.message_id);
+      if (m) {
+        if (dec.ok && dec.payload) applyDecryptedPayloadToMsg(m, dec.payload, Number(env.revision || 0));
+        else { m._encrypted = true; m._decryptFailed = true; m._decryptError = dec.error || 'Unable to decrypt.'; }
+        if (mounted) {
+          renderMessagesList();
+          renderPinnedBar();
+        }
+      } else {
+        loadMessagesPage({ reset: true });
+      }
+    }
   }
 
   function handleRealtimeReaction(rec) {
@@ -1502,6 +1792,7 @@ export function createMessagesController(bridge) {
     const chatEl = rootEl?.querySelector('#au-msg-chat-pane');
     if (!chatEl || !state.activeConv) return;
     chatEl.classList.add('open');
+    syncOverlayLayer();
     chatEl.innerHTML = `
       <div class="au-msg-chat-head" id="au-msg-chat-head"></div>
       <div id="au-msg-chat-search-slot"></div>
@@ -1551,13 +1842,17 @@ export function createMessagesController(bridge) {
     chatEl.querySelector('#au-msg-send-btn')?.addEventListener('click', () => handleSend());
 
     if (inp) {
-      inp.value = drafts[state.activeConvId] || '';
+      inp.value = memoryDrafts[state.activeConvId] || drafts[state.activeConvId] || '';
       autoSizeTextarea(inp);
       inp.addEventListener('input', () => {
         if (state.activeConvId) {
-          if (inp.value) drafts[state.activeConvId] = inp.value;
-          else delete drafts[state.activeConvId];
-          writeJsonStorage(DRAFTS_KEY, drafts);
+          // Keep drafts in memory only so sensitive message text is never persisted to localStorage
+          if (inp.value) memoryDrafts[state.activeConvId] = inp.value;
+          else delete memoryDrafts[state.activeConvId];
+          if (drafts[state.activeConvId]) {
+            delete drafts[state.activeConvId];
+            writeJsonStorage(DRAFTS_KEY, drafts);
+          }
         }
         autoSizeTextarea(inp);
         if (inp.value.trim()) sendTypingBroadcast();
@@ -1623,6 +1918,14 @@ export function createMessagesController(bridge) {
     const statusClass = state.peerTyping ? 'typing' : peer.presence?.is_online ? '' : 'off';
     const statusText = state.peerTyping ? 'typing…' : formatLastSeen(peer.presence);
 
+    const e2eeWarn = Boolean(peer.id && e2eeWarnings.has(peer.id));
+    const e2eeSt = e2ee.getStatus();
+    const lockTitle = e2eeWarn
+      ? 'Security code changed — tap to verify'
+      : e2eeSt.status === 'ready'
+        ? 'End-to-end encrypted — tap to verify security code'
+        : 'Encryption settings & devices';
+
     head.innerHTML = `
       <button type="button" class="au-msg-icon-btn" id="au-msg-back-btn" aria-label="Back to messages">${ICONS.back}</button>
       ${renderAvatarHtml(peer, 40, true)}
@@ -1631,12 +1934,14 @@ export function createMessagesController(bridge) {
         <div class="au-msg-status ${statusClass}">${esc(statusText)}</div>
       </div>
       <div class="au-msg-head-btns">
+        <button type="button" class="au-msg-icon-btn ${e2eeWarn ? 'on' : ''}" id="au-msg-e2ee-btn" title="${esc(lockTitle)}" aria-label="${esc(lockTitle)}" style="color:${e2eeWarn ? '#ff9f43' : e2eeSt.status === 'ready' ? 'var(--m-gold, #d4af37)' : 'inherit'};">${ICONS.lock}</button>
         <button type="button" class="au-msg-icon-btn ${state.chatSearchOpen ? 'on' : ''}" id="au-msg-search-toggle" title="Search &amp; Filter" aria-label="Search messages">${ICONS.search}</button>
         <button type="button" class="au-msg-icon-btn" id="au-msg-opts-btn" title="More options" aria-label="More options">${ICONS.more}</button>
       </div>
     `;
 
     head.querySelector('#au-msg-back-btn')?.addEventListener('click', () => closeConversation());
+    head.querySelector('#au-msg-e2ee-btn')?.addEventListener('click', () => openSafetyNumberSheet());
     head.querySelector('#au-msg-search-toggle')?.addEventListener('click', () => {
       state.chatSearchOpen = !state.chatSearchOpen;
       state.filterPopOpen = false;
@@ -1840,6 +2145,9 @@ export function createMessagesController(bridge) {
       if (isDeleted) {
         bubbleCls += ' deleted';
         innerHtml = 'Message unsent';
+      } else if (m._decryptFailed) {
+        bubbleCls += ' deleted';
+        innerHtml = `${esc(m._decryptError || 'Encrypted message — unavailable on this device.')}`;
       } else if (m.message_type === 'image') {
         bubbleCls += ' img-bubble';
         const src = mediaUrlMap.get(m.media_path) || '';
@@ -1865,9 +2173,15 @@ export function createMessagesController(bridge) {
         : '';
 
       const isSeen = isMe && !m._pending && !m._failed && peerReadMs > 0 && ts <= peerReadMs;
+      const encBadge = Number(m.encryption_version || 0) >= 1
+        ? `<span title="End-to-end encrypted" style="opacity:0.75;">🔒</span>`
+        : (!isDeleted && (m.message_type === 'text' || m.message_type === 'emoji')
+          ? `<span title="Historical unencrypted message" style="opacity:0.55;">unencrypted</span>`
+          : '');
       const metaHtml = `
         <div class="au-msg-time-row">
           ${m.pinned_at && !isDeleted ? `<span title="Pinned">📌</span>` : ''}
+          ${encBadge}
           ${m.edited_at && !isDeleted ? `<span>edited</span>` : ''}
           <span>${esc(formatClock(m.created_at))}</span>
           ${isMe && m._pending ? `<span>Sending…</span>` : ''}
@@ -2214,6 +2528,7 @@ export function createMessagesController(bridge) {
     const sheet = rootEl?.querySelector('#au-msg-sheet');
     if (mask) mask.classList.add('open');
     if (sheet) sheet.classList.add('open');
+    syncOverlayLayer();
   }
 
   function closeSheet() {
@@ -2223,6 +2538,7 @@ export function createMessagesController(bridge) {
     const sheet = rootEl?.querySelector('#au-msg-sheet');
     if (mask) mask.classList.remove('open');
     if (sheet) sheet.classList.remove('open');
+    syncOverlayLayer();
   }
 
   function openNewMessageSheet() {
@@ -2234,13 +2550,18 @@ export function createMessagesController(bridge) {
 
   async function fetchUsersForSheet(q) {
     state.userSearchLoading = true;
+    state.userSearchError = '';
     renderNewMessageResults();
     try {
       const res = await svc.searchUsers(q, 20);
       state.userSearchResults = Array.isArray(res?.users) ? res.users : [];
       state.userSearchResults.forEach(rememberProfile);
-    } catch (_) {
+    } catch (err) {
       state.userSearchResults = [];
+      const raw = String(err?.message || '');
+      state.userSearchError = /search_dm_users|does not exist|schema cache|404/i.test(raw)
+        ? 'DM backend is not installed yet. Run the DM SQL migration in Supabase.'
+        : (raw || 'Unable to load users right now.');
     } finally {
       state.userSearchLoading = false;
       renderNewMessageResults();
@@ -2281,6 +2602,10 @@ export function createMessagesController(bridge) {
     if (!box) return;
     if (state.userSearchLoading) {
       box.innerHTML = `<div class="au-msg-empty-box" style="padding:18px;">Searching…</div>`;
+      return;
+    }
+    if (state.userSearchError) {
+      box.innerHTML = `<div class="au-msg-empty-box" style="padding:18px;">${esc(state.userSearchError)}</div>`;
       return;
     }
     if (!state.userSearchResults.length) {
@@ -2416,6 +2741,8 @@ export function createMessagesController(bridge) {
           <button type="button" class="au-msg-mrow" id="au-opt-media">${ICONS.image}<span>Browse media &amp; links</span></button>
         </div>
         <div class="au-msg-group">
+          <button type="button" class="au-msg-mrow" id="au-opt-verify">${ICONS.shield}<span>Verify security code</span></button>
+          <button type="button" class="au-msg-mrow" id="au-opt-devices">${ICONS.lock}<span>Linked devices &amp; backup</span></button>
           <button type="button" class="au-msg-mrow" id="au-opt-privacy">${ICONS.gear}<span>Privacy settings</span></button>
         </div>
         <div class="au-msg-group">
@@ -2460,6 +2787,8 @@ export function createMessagesController(bridge) {
       renderChatSearchBar();
       loadMessagesPage({ reset: true });
     });
+    sheet.querySelector('#au-opt-verify')?.addEventListener('click', () => openSafetyNumberSheet());
+    sheet.querySelector('#au-opt-devices')?.addEventListener('click', () => openE2eeDevicesSheet());
     sheet.querySelector('#au-opt-privacy')?.addEventListener('click', () => openPrivacySheet());
     sheet.querySelector('#au-opt-block')?.addEventListener('click', async () => {
       closeSheet();
@@ -2489,6 +2818,130 @@ export function createMessagesController(bridge) {
       showLocalToast('Deleted from your inbox');
       closeConversation();
     });
+  }
+
+  async function openSafetyNumberSheet() {
+    if (!state.activeConv?.peer?.id) return;
+    const peer = state.activeConv.peer;
+    openSheet('verify');
+    const sheet = rootEl?.querySelector('#au-msg-sheet');
+    if (!sheet) return;
+    sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">Computing security code…</div>`;
+    try {
+      const info = await e2ee.computeSafetyNumber(peer.id);
+      const grid = info.groups.map((g) => `<span style="font-family:monospace;font-size:15px;letter-spacing:1px;padding:6px 8px;border-radius:8px;background:var(--m-surface-2);border:1px solid var(--m-border);text-align:center;">${esc(g)}</span>`).join('');
+      sheet.innerHTML = `
+        <div class="au-msg-sheet-handle"></div>
+        <div class="au-msg-sheet-head">
+          <div>
+            <h3>Security Code</h3>
+            <p class="sub">Compare with ${esc(getPeerDisplayName(peer))} out-of-band</p>
+          </div>
+          <button type="button" class="au-msg-pk-close" id="au-msg-sheet-x">&times;</button>
+        </div>
+        <div class="au-msg-sheet-list" style="gap:12px;">
+          ${info.hasKeyChange ? `<div style="padding:10px 12px;border-radius:10px;background:rgba(255,159,67,0.14);border:1px solid rgba(255,159,67,0.45);font-size:12px;line-height:1.45;"><b>Security code changed.</b> ${esc(getPeerDisplayName(peer))} registered a new device key. Verify this code before sending sensitive messages.</div>` : ''}
+          ${info.peerDevices.length === 0 ? `<div class="au-msg-empty-box">${esc(getPeerDisplayName(peer))} has not enabled end-to-end encryption on any active device yet.</div>` : `<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:4px 0;">${grid}</div>`}
+          <div style="font-size:12px;opacity:0.75;line-height:1.45;">
+            Status: <b>${info.verified ? 'Verified' : info.peerDevices.length ? 'Not yet verified' : 'Pending peer setup'}</b> · ${info.peerDevices.length} peer device${info.peerDevices.length === 1 ? '' : 's'} · ${info.myDeviceCount} of your devices.<br/>
+            Historical messages sent before encryption remain labeled <i>unencrypted</i>. Images, GIFs, and anime cards are not yet encrypted in this phase.
+          </div>
+          ${info.peerDevices.length ? `<button type="button" class="au-msg-btn au-msg-btn-gold" id="au-verify-mark-btn" style="width:100%;">${info.verified ? 'Re-verify security code' : 'Mark as verified'}</button>` : ''}
+        </div>
+      `;
+      sheet.querySelector('#au-msg-sheet-x')?.addEventListener('click', () => closeSheet());
+      sheet.querySelector('#au-verify-mark-btn')?.addEventListener('click', async () => {
+        await e2ee.markPeerVerified(peer.id, info.peerDevices);
+        e2eeWarnings.delete(peer.id);
+        renderChatHeader();
+        showLocalToast('Security code verified');
+        closeSheet();
+      });
+    } catch (err) {
+      sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">${esc(err?.message || 'Could not compute security code.')}</div>`;
+    }
+  }
+
+  async function openE2eeDevicesSheet() {
+    openSheet('devices');
+    const sheet = rootEl?.querySelector('#au-msg-sheet');
+    if (!sheet) return;
+    sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">Loading encryption devices…</div>`;
+    try {
+      await e2ee.ensureReady().catch(() => {});
+      const res = await e2ee.getMyDevices();
+      const myDevId = e2ee.getCurrentDevice()?.id || null;
+      const list = Array.isArray(res?.devices) ? res.devices : [];
+      sheet.innerHTML = `
+        <div class="au-msg-sheet-handle"></div>
+        <div class="au-msg-sheet-head">
+          <div>
+            <h3>Encryption &amp; Devices</h3>
+            <p class="sub">Manage linked devices and zero-knowledge key backup</p>
+          </div>
+          <button type="button" class="au-msg-pk-close" id="au-msg-sheet-x">&times;</button>
+        </div>
+        <div class="au-msg-sheet-list" style="gap:10px;">
+          <div class="au-msg-group">
+            ${list.length === 0 ? `<div class="au-msg-empty-box">No devices registered yet.</div>` : list.map((d) => `
+              <div class="au-msg-sheet-row" style="justify-content:space-between;align-items:center;">
+                <div>
+                  <div class="nm">${esc(d.device_label || d.platform)}${d.id === myDevId ? ' · This device' : ''}</div>
+                  <div class="st off">${d.is_active ? `Active · ${Number(d.prekey_count || 0)} prekeys` : 'Revoked'}</div>
+                </div>
+                ${d.is_active ? `<button type="button" class="au-msg-btn au-msg-btn-danger" data-revoke-dev="${esc(d.id)}">Revoke</button>` : ''}
+              </div>
+            `).join('')}
+          </div>
+          <div style="padding:10px 12px;border-radius:10px;background:var(--m-surface-2);border:1px solid var(--m-border);display:flex;flex-direction:column;gap:8px;">
+            <b style="font-size:13px;">Encrypted recovery backup (optional)</b>
+            <small style="opacity:0.75;line-height:1.4;">Encrypted on this device with your passphrase before upload. We cannot recover your keys or decrypt backups without it. If you lose your device without a backup, older encrypted messages cannot be recovered.</small>
+            <input id="au-e2ee-backup-pw" type="password" placeholder="Passphrase (min 12 characters)" autocomplete="new-password" style="background:var(--m-surface);color:var(--m-text);border:1px solid var(--m-border);border-radius:8px;padding:8px 10px;font-size:13px;" />
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="au-msg-btn au-msg-btn-gold" id="au-e2ee-backup-save" style="flex:1;">Save backup</button>
+              <button type="button" class="au-msg-btn au-msg-btn-ghost" id="au-e2ee-backup-restore" style="flex:1;">Restore backup</button>
+            </div>
+          </div>
+          <small style="opacity:0.65;font-size:11px;line-height:1.4;">Private keys stay in this browser’s IndexedDB and are never uploaded in plaintext. Note: browser storage protects against server-side access, not against a compromised device or malicious script execution.</small>
+        </div>
+      `;
+      sheet.querySelector('#au-msg-sheet-x')?.addEventListener('click', () => closeSheet());
+      sheet.querySelectorAll('[data-revoke-dev]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const id = b.getAttribute('data-revoke-dev');
+          if (!id) return;
+          if (!confirm('Revoke this device? It will no longer receive future encrypted messages.')) return;
+          try {
+            await e2ee.revokeDevice(id);
+            showLocalToast('Device revoked');
+            openE2eeDevicesSheet();
+          } catch (err) {
+            showLocalToast(err?.message || 'Could not revoke device.');
+          }
+        });
+      });
+      sheet.querySelector('#au-e2ee-backup-save')?.addEventListener('click', async () => {
+        const pw = sheet.querySelector('#au-e2ee-backup-pw')?.value || '';
+        try {
+          await e2ee.createRecoveryBackup(pw);
+          showLocalToast('Encrypted recovery backup saved');
+        } catch (err) {
+          showLocalToast(err?.message || 'Could not save backup.');
+        }
+      });
+      sheet.querySelector('#au-e2ee-backup-restore')?.addEventListener('click', async () => {
+        const pw = sheet.querySelector('#au-e2ee-backup-pw')?.value || '';
+        try {
+          await e2ee.restoreRecoveryBackup(pw);
+          showLocalToast('Keys restored from encrypted backup');
+          openE2eeDevicesSheet();
+        } catch (err) {
+          showLocalToast(err?.message || 'Could not restore backup.');
+        }
+      });
+    } catch (err) {
+      sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">${esc(err?.message || 'Could not load encryption devices.')}</div>`;
+    }
   }
 
   async function openPrivacySheet() {
@@ -2572,6 +3025,7 @@ export function createMessagesController(bridge) {
         <button type="button" class="au-msg-pk-close" id="au-msg-sheet-x">&times;</button>
       </div>
       <div class="au-msg-sheet-list">
+        ${target.messageId ? `<small style="opacity:0.75;line-height:1.4;padding:0 4px 6px;">Encrypted message contents are never visible to moderators automatically. Submitting a report sends only the reason and metadata you choose.</small>` : ''}
         <div class="au-msg-group">
           ${REPORT_REASONS.map((reason) => `<button type="button" class="au-msg-mrow" data-report-reason="${esc(reason)}">${ICONS.flag}<span>${esc(reason)}</span></button>`).join('')}
         </div>
@@ -2627,6 +3081,7 @@ export function createMessagesController(bridge) {
       mounted = true;
       renderShell();
       if (uid()) {
+        e2ee.ensureReady().catch(() => {});
         ensureRealtimeConnected();
         loadInbox(state.inboxLoadedOnce);
         svc.getPrivacySettings().then((p) => { state.privacy = p; }).catch(() => {});
@@ -2637,7 +3092,9 @@ export function createMessagesController(bridge) {
           document.addEventListener('visibilitychange', visibilityBound);
         }
       }
-      if (cbs.targetConversationId) {
+      if (cbs.targetUser) {
+        openDmWithUser(cbs.targetUser);
+      } else if (cbs.targetConversationId) {
         openConversationById(cbs.targetConversationId);
       }
     },
@@ -2658,6 +3115,7 @@ export function createMessagesController(bridge) {
     },
 
     openConversationById,
+    openDmWithUser,
 
     disconnect() {
       disconnectRealtime();

@@ -224,6 +224,7 @@ export function createFeedChatController(bridge) {
   let onOpenReel = null;
   let onUnreadChange = null;
   let onBackToMessages = null;
+  let onMessageUser = null;
   let viewportCleanup = null;
   let globalClickCleanup = null;
   let markReadTimer = null;
@@ -1721,9 +1722,12 @@ export function createFeedChatController(bridge) {
           : null;
 
       // Render framed avatar on BOTH own & other ungrouped messages (Live Chat parity)
+      const canDmAuthor = Boolean(onMessageUser && !isOwn && m.user_id && !isDeleted);
       const avatarHtml = isGrouped
         ? `<div class="au-chat-avatar-spacer"></div>`
-        : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>`;
+        : canDmAuthor
+          ? `<button type="button" class="au-chat-avatar-col au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message or interact with ${esc(effectiveUsername)}" aria-label="Options for ${esc(effectiveUsername)}">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</button>`
+          : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>`;
 
       const resolvedReel = resolveMessageReelView(m);
       const hasReelCard = Boolean(resolvedReel);
@@ -1860,7 +1864,9 @@ export function createFeedChatController(bridge) {
         <div class="au-chat-row ${isOwn ? 'is-own' : 'is-other'} ${isGrouped ? 'is-grouped' : ''} ${rowPaletteClass} ${isHighlighted ? 'au-chat-msg-highlight' : ''}" ${rowPaletteStyle} data-msg-id="${esc(m.id)}">
           ${avatarHtml}
           <div class="au-chat-bubble-col">
-            ${!isGrouped ? `<div class="au-chat-sender-name c-user">${esc(effectiveUsername)}</div>` : ''}
+            ${!isGrouped ? (canDmAuthor
+              ? `<button type="button" class="au-chat-sender-name c-user au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message ${esc(effectiveUsername)}">${esc(effectiveUsername)}</button>`
+              : `<div class="au-chat-sender-name c-user">${esc(effectiveUsername)}</div>`) : ''}
             <div class="au-chat-bubble-line">
               ${bubbleBlockHtml}
               ${quickHoverActions}
@@ -1884,7 +1890,7 @@ export function createFeedChatController(bridge) {
     const canDelete = isOwn || isAdmin();
     const menuWidth = 220;
     const left = Math.min(Math.max(12, state.contextMenu.x), Math.max(12, window.innerWidth - menuWidth - 12));
-    const top = Math.min(Math.max(12, state.contextMenu.y), Math.max(12, window.innerHeight - 290));
+    const top = Math.min(Math.max(12, state.contextMenu.y), Math.max(12, window.innerHeight - 335));
 
     return `
       <div class="au-chat-ctx-menu" style="left:${left}px;top:${top}px;" role="menu">
@@ -1893,6 +1899,7 @@ export function createFeedChatController(bridge) {
             <button type="button" class="au-chat-ctx-react-btn" data-react-msg="${esc(msg.id)}" data-react-emoji="${esc(em)}">${em}</button>
           `).join('')}
         </div>
+        ${!isOwn && msg.user_id && onMessageUser ? `<button type="button" class="au-chat-ctx-item is-accent" data-ctx-action="dm" data-msg-target="${esc(msg.id)}">Message ${esc(msg.username || 'user')}</button>` : ''}
         <button type="button" class="au-chat-ctx-item" data-ctx-action="reply" data-msg-target="${esc(msg.id)}">Reply</button>
         ${!isOwn && msg.user_id ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="tag" data-msg-target="${esc(msg.id)}">@ Tag ${esc(msg.username || 'user')}</button>` : ''}
         ${msg.content ? `<button type="button" class="au-chat-ctx-item" data-ctx-action="copy" data-msg-target="${esc(msg.id)}">Copy text</button>` : ''}
@@ -2026,7 +2033,7 @@ export function createFeedChatController(bridge) {
       <div class="au-chat-shell">
         <div class="au-chat-header">
           <div class="au-chat-header-left">
-            ${onBackToMessages ? `<button type="button" class="au-chat-icon-btn" data-chat-action="back-to-messages" title="Back to Messages" aria-label="Back to Messages" style="margin-right:4px;"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>` : ''}
+            ${onBackToMessages ? `<button type="button" class="au-chat-back-pill" data-chat-action="back-to-messages" title="Back to Messages &amp; DMs" aria-label="Back to Messages &amp; DMs"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg><span>Messages</span></button>` : ''}
             <h3 class="au-chat-room-title">General</h3>
             <span class="au-chat-conn-pill ${connClass}">${connText}</span>
           </div>
@@ -2546,7 +2553,17 @@ export function createFeedChatController(bridge) {
           render();
           return;
         }
-        if (act === 'reply') {
+        if (act === 'dm') {
+          render();
+          if (typeof onMessageUser === 'function' && msg.user_id) {
+            onMessageUser({
+              id: msg.user_id,
+              username: msg.username || 'Member',
+              avatar_key: msg.avatar_key || 'avatar_1',
+              avatar_url: msg.avatar_url || ''
+            });
+          }
+        } else if (act === 'reply') {
           setReplyTargetFromMsg(msg);
         } else if (act === 'tag') {
           render();
@@ -2761,6 +2778,7 @@ export function createFeedChatController(bridge) {
       containerEl = el;
       onOpenReel = callbacks.onOpenReel || null;
       onBackToMessages = callbacks.onBackToMessages || null;
+      onMessageUser = callbacks.onMessageUser || null;
       if (callbacks.onUnreadChange) onUnreadChange = callbacks.onUnreadChange;
       if (callbacks.targetMessageId) {
         state.pendingJumpMessageId = String(callbacks.targetMessageId);

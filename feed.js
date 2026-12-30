@@ -5,8 +5,8 @@
 // ============================================================================
 
 import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.51';
-import { createFeedChatController } from './feed-chat.js?v=2.99.52';
-import { createMessagesController } from './messages.js?v=2.99.51';
+import { createFeedChatController } from './feed-chat.js?v=2.99.55';
+import { createMessagesController } from './messages.js?v=2.99.55';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -84,7 +84,7 @@ export function createUnifiedFeed(bridge) {
     mountedRoot.classList.toggle('is-chat-mode', activeSubTab === 'chat');
     if (opts.chatView === 'general' || opts.targetMessageId || opts.focusComposer) {
       chatViewMode = 'general';
-    } else if (opts.chatView === 'inbox' || opts.targetConversationId) {
+    } else if (opts.chatView === 'inbox' || opts.targetConversationId || opts.targetUser) {
       chatViewMode = 'inbox';
     }
     mountedRoot.classList.toggle('is-dm-inbox-mode', activeSubTab === 'chat' && chatViewMode === 'inbox');
@@ -130,7 +130,7 @@ export function createUnifiedFeed(bridge) {
       reelsCtrl.pause();
       if (opts.chatView === 'general' || opts.targetMessageId || opts.focusComposer) {
         chatViewMode = 'general';
-      } else if (opts.chatView === 'inbox' || opts.targetConversationId) {
+      } else if (opts.chatView === 'inbox' || opts.targetConversationId || opts.targetUser) {
         chatViewMode = 'inbox';
       }
       if (chatPane) {
@@ -140,6 +140,7 @@ export function createUnifiedFeed(bridge) {
             targetMessageId: opts.targetMessageId || null,
             preserveScroll: Boolean(opts.preserveScroll),
             onBackToMessages: () => switchSubTab('chat', { chatView: 'inbox' }),
+            onMessageUser: (targetUser) => switchSubTab('chat', { chatView: 'inbox', targetUser }),
             onOpenReel: (reelMeta) => {
               saveSubTab('reels');
               reelsCtrl.openSpecificReel(reelMeta, true);
@@ -151,6 +152,7 @@ export function createUnifiedFeed(bridge) {
           chatCtrl.unmount();
           dmCtrl.mount(chatPane, {
             targetConversationId: opts.targetConversationId || null,
+            targetUser: opts.targetUser || null,
             getGeneralUnreadCount: () => generalUnreadCount,
             onOpenGeneral: () => switchSubTab('chat', { chatView: 'general', preserveScroll: true }),
             onOpenReels: () => switchSubTab('reels', {}),
