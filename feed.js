@@ -5,7 +5,8 @@
 // ============================================================================
 
 import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.98.5';
-import { createFeedChatController } from './feed-chat.js?v=2.98.5';
+import { createFeedChatController } from './feed-chat.js?v=2.99.50';
+import { createMessagesController } from './messages.js?v=2.99.50';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -26,9 +27,13 @@ export function createUnifiedFeed(bridge) {
   let shareCloseTimer = null;
   let pendingRefreshOnMount = false;
   let unreadCount = 0;
+  let generalUnreadCount = 0;
+  let dmUnreadCount = 0;
+  let chatViewMode = 'inbox'; // 'inbox' | 'general'
 
   const reelsCtrl = createFeedReelsController(bridge);
   const chatCtrl = createFeedChatController(bridge);
+  const dmCtrl = createMessagesController(bridge);
 
   function esc(v) {
     return bridge.escapeHtml(String(v ?? ''));
@@ -37,6 +42,20 @@ export function createUnifiedFeed(bridge) {
   function saveSubTab(tab) {
     activeSubTab = tab === 'chat' ? 'chat' : 'reels';
     try { sessionStorage.setItem(SUBTAB_STORAGE_KEY, activeSubTab); } catch (_) {}
+  }
+
+  function syncCombinedUnread() {
+    updateUnreadIndicators(Math.max(0, generalUnreadCount) + Math.max(0, dmUnreadCount));
+  }
+
+  function updateGeneralUnread(count) {
+    generalUnreadCount = Math.max(0, Number(count || 0));
+    syncCombinedUnread();
+  }
+
+  function updateDmUnread(count) {
+    dmUnreadCount = Math.max(0, Number(count || 0));
+    syncCombinedUnread();
   }
 
   function updateUnreadIndicators(count) {
@@ -70,6 +89,12 @@ export function createUnifiedFeed(bridge) {
 
     mountedRoot.classList.toggle('is-reels-mode', activeSubTab === 'reels');
     mountedRoot.classList.toggle('is-chat-mode', activeSubTab === 'chat');
+    if (opts.chatView === 'general' || opts.targetMessageId || opts.focusComposer) {
+      chatViewMode = 'general';
+    } else if (opts.chatView === 'inbox' || opts.targetConversationId) {
+      chatViewMode = 'inbox';
+    }
+    mountedRoot.classList.toggle('is-dm-inbox-mode', activeSubTab === 'chat' && chatViewMode === 'inbox');
 
     mountedRoot.querySelectorAll('[data-feed-subtab]').forEach((btn) => {
       const isAct = btn.getAttribute('data-feed-subtab') === activeSubTab;
@@ -84,6 +109,7 @@ export function createUnifiedFeed(bridge) {
 
     if (activeSubTab === 'reels') {
       chatCtrl.unmount();
+      dmCtrl.unmount();
       if (!opts.keepReturnContext) {
         reelsCtrl.setOpenedFromChat(false);
       }
@@ -92,7 +118,7 @@ export function createUnifiedFeed(bridge) {
           forceRefresh: Boolean(opts.forceRefresh),
           onShare: (reel) => openShareSheet(reel),
           onReturnToChat: () => switchSubTab('chat', { preserveScroll: true }),
-          onOpenFeedChat: () => switchSubTab('chat', { focusComposer: true }),
+          onOpenFeedChat: () => switchSubTab('chat', { chatView: 'inbox' }),
           onSwitchSubTab: (tab) =>
             switchSubTab(
               tab,
@@ -109,20 +135,37 @@ export function createUnifiedFeed(bridge) {
       updateUnreadIndicators(unreadCount);
     } else {
       reelsCtrl.pause();
+      if (opts.chatView === 'general' || opts.targetMessageId || opts.focusComposer) {
+        chatViewMode = 'general';
+      } else if (opts.chatView === 'inbox' || opts.targetConversationId) {
+        chatViewMode = 'inbox';
+      }
       if (chatPane) {
-        chatCtrl.mount(chatPane, {
-          targetMessageId: opts.targetMessageId || null,
-          preserveScroll: Boolean(opts.preserveScroll),
-          onOpenReel: (reelMeta) => {
-            saveSubTab('reels');
-            reelsCtrl.openSpecificReel(reelMeta, true);
-            switchSubTab('reels', { keepReturnContext: true });
-          },
-          onUnreadChange: updateUnreadIndicators
-        });
+        if (chatViewMode === 'general') {
+          dmCtrl.unmount();
+          chatCtrl.mount(chatPane, {
+            targetMessageId: opts.targetMessageId || null,
+            preserveScroll: Boolean(opts.preserveScroll),
+            onBackToMessages: () => switchSubTab('chat', { chatView: 'inbox' }),
+            onOpenReel: (reelMeta) => {
+              saveSubTab('reels');
+              reelsCtrl.openSpecificReel(reelMeta, true);
+              switchSubTab('reels', { keepReturnContext: true });
+            },
+            onUnreadChange: updateGeneralUnread
+          });
+        } else {
+          chatCtrl.unmount();
+          dmCtrl.mount(chatPane, {
+            targetConversationId: opts.targetConversationId || null,
+            onOpenGeneral: () => switchSubTab('chat', { chatView: 'general', preserveScroll: true }),
+            onOpenReels: () => switchSubTab('reels', {}),
+            onUnreadChange: updateDmUnread
+          });
+        }
       }
     }
-    if (opts.focusComposer && activeSubTab === 'chat') {
+    if (opts.focusComposer && activeSubTab === 'chat' && chatViewMode === 'general') {
       setTimeout(() => {
         const inp = mountedRoot?.querySelector('#au-feed-chat-input');
         if (inp) {
@@ -282,7 +325,9 @@ export function createUnifiedFeed(bridge) {
       const badgeStyle = unreadCount > 0 ? 'inline-flex' : 'none';
       const badgeText = unreadCount > 99 ? '99+' : String(unreadCount);
       const hasTagDot = Boolean(typeof bridge.hasFeedTagUnread === 'function' && bridge.hasFeedTagUnread());
-      const modeClass = activeSubTab === 'chat' ? 'is-chat-mode' : 'is-reels-mode';
+      const modeClass = activeSubTab === 'chat'
+        ? (chatViewMode === 'inbox' ? 'is-chat-mode is-dm-inbox-mode' : 'is-chat-mode')
+        : 'is-reels-mode';
       return `
         <section class="au-feed-root ${modeClass}" id="au-unified-feed-root" aria-label="Anime Universe Feed">
           <header class="au-feed-topbar">
@@ -335,6 +380,7 @@ export function createUnifiedFeed(bridge) {
       clearShareCloseTimer();
       reelsCtrl.unmount();
       chatCtrl.unmount();
+      dmCtrl.unmount();
       mountedRoot = null;
     },
 
@@ -383,13 +429,17 @@ export function createUnifiedFeed(bridge) {
     },
 
     syncAuthSession() {
-      chatCtrl.initBackgroundUnread(updateUnreadIndicators);
+      chatCtrl.initBackgroundUnread(updateGeneralUnread);
+      dmCtrl.initBackgroundUnread(updateDmUnread);
     },
 
     disconnectOnSignOut() {
       pendingRefreshOnMount = false;
       reelsCtrl.unmount();
       chatCtrl.disconnect();
+      dmCtrl.disconnect();
+      generalUnreadCount = 0;
+      dmUnreadCount = 0;
       unreadCount = 0;
       updateUnreadIndicators(0);
     },
@@ -397,10 +447,26 @@ export function createUnifiedFeed(bridge) {
     openChat({ targetMessageId = null, focusComposer = false } = {}) {
       pendingRefreshOnMount = false;
       saveSubTab('chat');
+      chatViewMode = targetMessageId || focusComposer ? 'general' : chatViewMode;
       if (mountedRoot) {
-        switchSubTab('chat', { targetMessageId, focusComposer });
+        switchSubTab('chat', {
+          chatView: targetMessageId || focusComposer ? 'general' : 'inbox',
+          targetMessageId,
+          focusComposer
+        });
       } else if (targetMessageId) {
         chatCtrl.openMessageById(targetMessageId);
+      }
+    },
+
+    openMessages({ conversationId = null } = {}) {
+      pendingRefreshOnMount = false;
+      saveSubTab('chat');
+      chatViewMode = 'inbox';
+      if (mountedRoot) {
+        switchSubTab('chat', { chatView: 'inbox', targetConversationId: conversationId });
+      } else if (conversationId) {
+        dmCtrl.openConversationById(conversationId);
       }
     },
 

@@ -223,6 +223,7 @@ export function createFeedChatController(bridge) {
   let reelRefCache = new Map(); // reel_id UUID -> canonical feed_reels metadata
   let onOpenReel = null;
   let onUnreadChange = null;
+  let onBackToMessages = null;
   let viewportCleanup = null;
   let globalClickCleanup = null;
   let markReadTimer = null;
@@ -2022,7 +2023,8 @@ export function createFeedChatController(bridge) {
       <div class="au-chat-shell">
         <div class="au-chat-header">
           <div class="au-chat-header-left">
-            <h3 class="au-chat-room-title">Feed Chat</h3>
+            ${onBackToMessages ? `<button type="button" class="au-chat-icon-btn" data-chat-action="back-to-messages" title="Back to Messages" aria-label="Back to Messages" style="margin-right:4px;"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>` : ''}
+            <h3 class="au-chat-room-title">General</h3>
             <span class="au-chat-conn-pill ${connClass}">${connText}</span>
           </div>
           <div class="au-chat-header-right">
@@ -2512,6 +2514,8 @@ export function createFeedChatController(bridge) {
             });
           }
           render();
+        } else if (act === 'back-to-messages') {
+          if (typeof onBackToMessages === 'function') onBackToMessages();
         } else if (act === 'open-blocked') {
           state.blockedPanelOpen = true;
           loadBlockedUsers().then(() => render());
@@ -2753,6 +2757,7 @@ export function createFeedChatController(bridge) {
     mount(el, callbacks = {}) {
       containerEl = el;
       onOpenReel = callbacks.onOpenReel || null;
+      onBackToMessages = callbacks.onBackToMessages || null;
       if (callbacks.onUnreadChange) onUnreadChange = callbacks.onUnreadChange;
       if (callbacks.targetMessageId) {
         state.pendingJumpMessageId = String(callbacks.targetMessageId);

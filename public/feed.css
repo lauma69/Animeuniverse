@@ -29,7 +29,8 @@
   z-index: 15;
 }
 
-.au-feed-root.is-reels-mode .au-feed-topbar {
+.au-feed-root.is-reels-mode .au-feed-topbar,
+.au-feed-root.is-dm-inbox-mode .au-feed-topbar {
   display: none;
 }
 

@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.98.5';
+import { createUnifiedFeed } from './feed.js?v=2.99.50';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -22042,6 +22042,20 @@ function openFeedChatNotification(messageId = null) {
   }
 }
 
+function openDirectMessageNotification(conversationId = null) {
+  state.inAppNotifBanner = null;
+  const feed = getUnifiedFeedInstance();
+  const convId = conversationId ? String(conversationId) : null;
+  if (state.tab !== 'feed') {
+    feed.openMessages({ conversationId: convId });
+    state.tab = 'feed';
+    renderApp();
+  } else {
+    renderApp();
+    feed.openMessages({ conversationId: convId });
+  }
+}
+
 var appRouterBridge = null;
 
 let lastAuthRenderState = { onAuth: false, mode: null };
@@ -28306,7 +28320,12 @@ const NativeNotificationBridge = {
     const replyId = clickData.reply_id || clickData.replyId || null;
     const messageId = clickData.message_id || clickData.messageId || null;
 
-    if (aid > 0) {
+    const conversationId = clickData.conversation_id || clickData.conversationId || clickData.metadata?.conversation_id || null;
+    const notifKind = String(clickData.kind || clickData.metadata?.kind || '').trim().toLowerCase();
+
+    if (conversationId || notifKind === 'dm_message' || notifKind === 'dm_request') {
+      openDirectMessageNotification(conversationId);
+    } else if (aid > 0) {
       await openCommunityHubForAnime(aid, {
         tab: 'discussion',
         fallbackTitle: String(clickData.anime_title || clickData.animeTitle || ''),
