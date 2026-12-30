@@ -1585,6 +1585,77 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   }
 }
 
+function getGeminiProxyEndpoints() {
+  const out = [];
+  try {
+    if (typeof window !== 'undefined' && window.location) {
+      const origin = String(window.location.origin || '');
+      const proto = String(window.location.protocol || '');
+      if (origin && origin !== 'null' && (proto === 'http:' || proto === 'https:')) {
+        out.push(`${origin}/api/gemini`);
+      }
+    }
+  } catch (_) {}
+  const prod = 'https://animeuniverse.pages.dev/api/gemini';
+  if (!out.includes(prod)) out.push(prod);
+  return out;
+}
+
+async function callGeminiFallbackEndpoints(payloadObj, timeoutMs = YUKI_PROXY_TIMEOUT_MS) {
+  const payloadStr = JSON.stringify(payloadObj);
+  const endpoints = getGeminiProxyEndpoints();
+  for (const url of endpoints) {
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadStr
+        },
+        timeoutMs
+      );
+      if (res.status === 404 || res.status === 405) {
+        const textPeek = await res.clone().text().catch(() => '');
+        if (!textPeek.includes('"error"') && !textPeek.includes('"text"')) continue;
+      }
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) return { ok: true, status: res.status, data };
+    } catch (_) {}
+  }
+  return { ok: false, status: 0, data: null };
+}
+
+async function invokeYukiChatEdge(bridge, edgePayloadObj, session) {
+  if (typeof bridge?.supabaseRequest === 'function') {
+    try {
+      const data = await bridge.supabaseRequest('/functions/v1/yuki-chat', 'POST', edgePayloadObj);
+      return { ok: true, status: 200, data };
+    } catch (err) {
+      const status = Number(err?.status || 0);
+      if (status > 0) {
+        return { ok: false, status, data: err?.data || null, error: err };
+      }
+      throw err;
+    }
+  }
+  const res = await fetchWithTimeout(
+    `${bridge.getBaseUrl()}/functions/v1/yuki-chat`,
+    {
+      method: 'POST',
+      headers: {
+        apikey: bridge.getAnonKey(),
+        Authorization: `Bearer ${session.accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(edgePayloadObj)
+    },
+    18000
+  );
+  const data = await res.json().catch(() => null);
+  return { ok: res.ok, status: res.status, data };
+}
+
 function classifyConnectionFailure(err, res = null) {
   if (!isBrowserOnline()) return 'offline';
   if (res) {
@@ -6244,7 +6315,7 @@ async function sendYukiChatMessage(rawText) {
     let errorInfo = null;
 
     const userTz = getBrowserTimezone();
-    const edgePayload = JSON.stringify({
+    const edgePayloadObj = {
       mode: 'chat',
       message: clean.slice(0, YUKI_MAX_INPUT_LENGTH),
       local_hour: new Date().getHours(),
@@ -6252,10 +6323,10 @@ async function sendYukiChatMessage(rawText) {
       preferred_language: effectiveLang,
       conversation_history: conversationHistoryPayload,
       recent_expressions: yukiStore.recentExprIds
-    });
+    };
 
     const tryDirectProxyFallback = async () => {
-      if (typeof window === 'undefined' || !window.location?.origin?.startsWith('http') || !isBrowserOnline()) {
+      if (!isBrowserOnline()) {
         return null;
       }
       const catalogHint = getUsableCatalog()
@@ -6287,21 +6358,16 @@ async function sendYukiChatMessage(rawText) {
 
       for (let pAttempt = 0; pAttempt < 2; pAttempt++) {
         try {
-          const fallbackRes = await fetchWithTimeout(
-            '/api/gemini',
+          const fallbackRes = await callGeminiFallbackEndpoints(
             {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                model: 'gemini-3.5-flash-lite',
-                systemInstruction: sysPrompt,
-                contents: fallbackContents,
-                generationConfig: { temperature: 0.78, topP: 0.92, maxOutputTokens: 768 }
-              })
+              model: 'gemini-3.5-flash-lite',
+              systemInstruction: sysPrompt,
+              contents: fallbackContents,
+              generationConfig: { temperature: 0.78, topP: 0.92, maxOutputTokens: 768 }
             },
             YUKI_PROXY_TIMEOUT_MS
           );
-          const fallbackData = await fallbackRes.json().catch(() => null);
+          const fallbackData = fallbackRes?.data || null;
           const fallbackText = String(fallbackData?.text || '').trim();
           if (fallbackRes.ok && fallbackText) {
             const inferredEmotion = inferEmotionFromReplyText(fallbackText, 'smug');
@@ -6344,20 +6410,8 @@ async function sendYukiChatMessage(rawText) {
     let refreshedAuthOnce = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const res = await fetchWithTimeout(
-          `${bridge.getBaseUrl()}/functions/v1/yuki-chat`,
-          {
-            method: 'POST',
-            headers: {
-              apikey: bridge.getAnonKey(),
-              Authorization: `Bearer ${session.accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: edgePayload
-          },
-          YUKI_EDGE_TIMEOUT_MS
-        );
-        const data = await res.json().catch(() => null);
+        const res = await invokeYukiChatEdge(bridge, edgePayloadObj, session);
+        const data = res?.data || null;
         if (res.ok && data?.ok && data.message) {
           const emotion = normalizeEmotion(data.emotion);
           const serverUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url) ? data.expression_url : null;
@@ -7931,8 +7985,8 @@ export async function askYukiInChat({
 
   let result = null;
 
-  if (session?.accessToken && bridge?.getBaseUrl?.()) {
-    const edgePayload = JSON.stringify({
+  if (session?.accessToken && (typeof bridge?.supabaseRequest === 'function' || bridge?.getBaseUrl?.())) {
+    const edgePayloadObj = {
       mode: 'chat',
       message: contextualPrompt.slice(0, YUKI_MAX_INPUT_LENGTH),
       local_hour: new Date().getHours(),
@@ -7940,32 +7994,21 @@ export async function askYukiInChat({
       preferred_language: effectiveLang,
       conversation_history: normalizedHistory,
       recent_expressions: yukiStore.recentExprIds
-    });
+    };
 
     let refreshedAuthOnce = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetchWithTimeout(
-          `${bridge.getBaseUrl()}/functions/v1/yuki-chat`,
-          {
-            method: 'POST',
-            headers: {
-              apikey: bridge.getAnonKey(),
-              Authorization: `Bearer ${session.accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: edgePayload
-          },
-          YUKI_EDGE_TIMEOUT_MS
-        );
-        const data = await res.json().catch(() => null);
+        const res = await invokeYukiChatEdge(bridge, edgePayloadObj, session);
+        const data = res?.data || null;
         if (res.ok && data?.ok && data.message) {
           const emotion = normalizeEmotion(data.emotion);
           const cleanBody = normalizeForChatReply(data.message);
           if (cleanBody) {
+            const localFallback = FALLBACK_ASSETS[emotion] || FALLBACK_ASSETS.happy || '/assets/aistudio/here_c80bf7f0.png';
             const safeUrl = data.expression_url && !yukiStore.brokenExprUrls.has(data.expression_url)
               ? data.expression_url
-              : '/assets/aistudio/here_c80bf7f0.png';
+              : localFallback;
             result = {
               ok: true,
               text: cleanBody,
@@ -7985,15 +8028,18 @@ export async function askYukiInChat({
             continue;
           }
         }
-        if (res.status === 401 || String(data?.code || '') === 'YUKI_DISABLED') break;
-      } catch (_) {}
+        if (res.status === 401 || res.status === 404 || String(data?.code || '') === 'YUKI_DISABLED') break;
+      } catch (_) {
+        // Fall through immediately to /api/gemini fallback if edge call fails
+        break;
+      }
       if (attempt === 0 && isBrowserOnline()) {
-        await delayMs(450);
+        await delayMs(350);
       }
     }
   }
 
-  if (!result && typeof window !== 'undefined' && window.location?.origin?.startsWith('http') && isBrowserOnline()) {
+  if (!result && isBrowserOnline()) {
     try {
       const geminiContents = normalizedHistory.map((h) => ({
         role: h.role === 'model' ? 'model' : 'user',
@@ -8012,30 +8058,26 @@ export async function askYukiInChat({
         'NEVER mention "Gemini", "AI", "chatbot", or "language model". Reply in 1-4 short conversational sentences. You may include 1-2 standard emojis naturally.'
       ].filter(Boolean).join('\n');
 
-      const fallbackRes = await fetchWithTimeout(
-        '/api/gemini',
+      const fallbackRes = await callGeminiFallbackEndpoints(
         {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: 'gemini-3.5-flash-lite',
-            systemInstruction: sysPrompt,
-            contents: geminiContents,
-            generationConfig: { temperature: 0.78, topP: 0.92, maxOutputTokens: 512 }
-          })
+          model: 'gemini-3.5-flash-lite',
+          systemInstruction: sysPrompt,
+          contents: geminiContents,
+          generationConfig: { temperature: 0.78, topP: 0.92, maxOutputTokens: 512 }
         },
         YUKI_PROXY_TIMEOUT_MS
       );
-      const fallbackData = await fallbackRes.json().catch(() => null);
+      const fallbackData = fallbackRes?.data || null;
       const fallbackText = normalizeForChatReply(fallbackData?.text || '');
       if (fallbackRes.ok && fallbackText) {
         const inferredEmotion = inferEmotionFromReplyText(fallbackText, 'smug');
+        const localFallback = FALLBACK_ASSETS[inferredEmotion] || FALLBACK_ASSETS.happy || '/assets/aistudio/here_c80bf7f0.png';
         result = {
           ok: true,
           text: fallbackText,
           emotion: inferredEmotion,
           expressionId: inferredEmotion,
-          expressionUrl: '/assets/aistudio/here_c80bf7f0.png'
+          expressionUrl: localFallback
         };
       }
     } catch (_) {}

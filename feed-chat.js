@@ -22,7 +22,8 @@ const YUKI_DEFAULT_AVATAR = '/assets/aistudio/here_c80bf7f0.png';
 function safeYukiAvatarSrc(raw) {
   const s = String(raw || '').trim();
   if (!s) return YUKI_DEFAULT_AVATAR;
-  if (s.startsWith('/assets/')) return s;
+  if (s.startsWith('/assets/aistudio/')) return s;
+  if (s.startsWith('/assets/yuki-')) return YUKI_DEFAULT_AVATAR;
   if (/^https:\/\/[^\s<>"']+$/i.test(s)) return s;
   return YUKI_DEFAULT_AVATAR;
 }
@@ -364,6 +365,15 @@ export function createFeedChatController(bridge) {
 
   function esc(v) {
     return bridge.escapeHtml(String(v ?? ''));
+  }
+
+  function buildYukiAvatarImgHtml(srcUrl, extraStyle = '') {
+    const safe = safeYukiAvatarSrc(srcUrl);
+    const primary = safe.startsWith('/')
+      ? safe
+      : (typeof bridge.buildImageProxyUrl === 'function' ? (bridge.buildImageProxyUrl(safe) || safe) : safe);
+    const styleAttr = extraStyle ? ` style="${extraStyle}"` : '';
+    return `<img class="au-yuki-chat-avatar" src="${esc(primary)}" alt="Yuki"${styleAttr} onerror="if(this.dataset.fb)return;this.dataset.fb='1';this.src='${YUKI_DEFAULT_AVATAR}'" />`;
   }
 
   function currentUserId() {
@@ -1446,7 +1456,7 @@ export function createFeedChatController(bridge) {
             data-feed-pick-mention-avatar="${esc(u.avatar_key || 'avatar_1')}"
           >
             ${u.isYuki
-              ? `<img class="au-yuki-chat-avatar" src="${YUKI_DEFAULT_AVATAR}" alt="Yuki" style="width:28px;height:28px;" />`
+              ? buildYukiAvatarImgHtml(u.avatar_url || YUKI_DEFAULT_AVATAR, 'width:28px;height:28px;')
               : bridge.renderAvatarCircle(normalizeAvatarKey(u.avatar_key, u.avatar_url, u.avatar_frame), u.username, 28, u.avatar_url || '')}
             <span class="m-name">${u.isYuki ? 'Yuki (@yuki)' : esc(u.username)}</span>
             <span class="m-tag-hint">${u.isYuki ? 'Ask AI' : '@Tag'}</span>
@@ -2019,7 +2029,7 @@ export function createFeedChatController(bridge) {
       const avatarHtml = isGrouped
         ? `<div class="au-chat-avatar-spacer"></div>`
         : yukiReply
-          ? `<div class="au-chat-avatar-col"><img class="au-yuki-chat-avatar" src="${esc(yukiReply.expr)}" alt="Yuki" /></div>`
+          ? `<div class="au-chat-avatar-col">${buildYukiAvatarImgHtml(yukiReply.expr)}</div>`
           : canDmAuthor
             ? `<button type="button" class="au-chat-avatar-col au-chat-user-trigger" data-open-menu="${esc(m.id)}" title="Message or interact with ${esc(effectiveUsername)}" aria-label="Options for ${esc(effectiveUsername)}">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</button>`
             : `<div class="au-chat-avatar-col">${bridge.renderAvatarCircle(effectiveAvatarKey, effectiveUsername, 32, effectiveAvatarUrl)}</div>`;
@@ -2199,7 +2209,7 @@ export function createFeedChatController(bridge) {
     if (state.yukiThinking) {
       html += `
         <div class="au-yuki-thinking-row">
-          <img class="au-yuki-chat-avatar" src="${YUKI_DEFAULT_AVATAR}" alt="Yuki" style="width:24px;height:24px;" />
+          ${buildYukiAvatarImgHtml(YUKI_DEFAULT_AVATAR, 'width:24px;height:24px;')}
           <div class="au-yuki-thinking-pill">
             <span class="au-yuki-thinking-dots"><i></i><i></i><i></i></span>
             <span>Yuki is thinking…</span>

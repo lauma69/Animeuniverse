@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.69';
+import { createUnifiedFeed } from './feed.js?v=2.99.70';
 import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.66';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
@@ -36,7 +36,7 @@ import {
   renderYukiInlineTriggerHtml,
   renderYukiProactiveBannerHtml,
   renderYukiSettingsPanelHtml
-} from './yuki-assistant.js?v=2.99.63';
+} from './yuki-assistant.js?v=2.99.70';
 import {
   bindExploreSectionEvents,
   createInitialExploreState,
@@ -3226,13 +3226,16 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
     }
   };
 
+  const isEdgeFn = String(path || '').startsWith('/functions/v1/');
+  const proxyTimeoutMs = isEdgeFn ? 26000 : 8000;
+
   const tryProxy = async () => {
     const endpoints = getSupabaseProxyEndpoints();
     let lastErr = null;
     for (const proxyUrl of endpoints) {
       try {
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        const timer = controller ? setTimeout(() => controller.abort(), proxyTimeoutMs) : null;
         try {
           const resp = await fetch(proxyUrl, {
             method: 'POST',
@@ -3269,7 +3272,7 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
       return await tryProxy();
     } catch (proxyErr) {
       // Fallback to direct once if proxy itself failed
-      return await tryDirect(3000).catch(() => {
+      return await tryDirect(isEdgeFn ? 10000 : 3000).catch(() => {
         throw proxyErr;
       });
     }
@@ -3322,7 +3325,7 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
   }
 
   try {
-    return await tryDirect(2600);
+    return await tryDirect(isEdgeFn ? 9000 : 2600);
   } catch (directErr) {
     setPreferSupabaseProxy(true);
     try {
@@ -22209,6 +22212,7 @@ function getUnifiedFeedInstance() {
       getSession: () => state.session,
       getProfile: () => state.profile,
       renderAvatarCircle,
+      buildImageProxyUrl,
       escapeHtml,
       showToast,
       // Live Chat Feature Parity Ecosystem (Shared Single-Source-of-Truth)
@@ -27704,6 +27708,8 @@ async function handleYukiActionResult({ clientActions = [], executedActions = []
 registerYukiBridge({
   getBaseUrl: getVaultBaseUrl,
   getAnonKey: getVaultPublicKey,
+  supabaseRequest,
+  buildImageProxyUrl,
   getSession: () => state.session,
   refreshSession: () => refreshSessionTokenIfNeeded(true),
   getVault: () => state.vault,

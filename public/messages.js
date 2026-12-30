@@ -426,24 +426,32 @@ export function createMessagesController(bridge) {
     };
   }
 
-  const YUKI_MENTION_TRIGGER_RE = /(?:^|[\s(])@yuki(?=$|[\s.,!?:;)])/i;
-  const YUKI_DEFAULT_AVATAR = '/assets/yuki-neutral.png';
+  const YUKI_MENTION_TRIGGER_RE = /(?:^|[^A-Za-z0-9_])@yuki(?![A-Za-z0-9_])/i;
+  const YUKI_DEFAULT_AVATAR = '/assets/aistudio/here_c80bf7f0.png';
   let yukiReplyInFlightKey = '';
 
   function safeYukiAvatarSrc(url) {
     const raw = String(url || '').trim();
     if (!raw) return YUKI_DEFAULT_AVATAR;
-    if (raw.startsWith('/assets/yuki-')) return raw;
+    if (raw.startsWith('/assets/aistudio/')) return raw;
+    if (raw.startsWith('/assets/yuki-')) return YUKI_DEFAULT_AVATAR;
     if (isSafeHttpsUrl(raw)) return raw;
     return YUKI_DEFAULT_AVATAR;
+  }
+
+  function renderYukiAvatarImgHtml(className, srcUrl) {
+    const safe = safeYukiAvatarSrc(srcUrl);
+    const primary = safe.startsWith('/') ? safe : (buildImageProxyUrl(safe) || safe);
+    return `<img class="${esc(className)}" src="${esc(primary)}" alt="Yuki" onerror="if(this.dataset.fb)return;this.dataset.fb='1';this.src='${YUKI_DEFAULT_AVATAR}'" />`;
   }
 
   function encodeYukiReplyMarker({ askedBy = 'Member', emotion = 'happy', exprUrl = YUKI_DEFAULT_AVATAR, text = '' }) {
     const cleanAsked = sanitizeCardField(askedBy || 'Member', 48) || 'Member';
     const cleanEmo = sanitizeCardField(emotion || 'happy', 24) || 'happy';
-    const cleanUrl = sanitizeCardField(safeYukiAvatarSrc(exprUrl), 180) || YUKI_DEFAULT_AVATAR;
+    const safeExpr = safeYukiAvatarSrc(exprUrl);
+    const cleanUrl = safeExpr.length <= 280 ? sanitizeCardField(safeExpr, 280) : YUKI_DEFAULT_AVATAR;
     const cleanBody = String(text || '').trim();
-    return `[yuki_reply:${cleanAsked}|${cleanEmo}|${cleanUrl}]${cleanBody}`;
+    return `[yuki_reply:${cleanAsked}|${cleanEmo}|${cleanUrl || YUKI_DEFAULT_AVATAR}]${cleanBody}`;
   }
 
   function parseYukiReplyMarker(rawText) {
@@ -1261,7 +1269,7 @@ export function createMessagesController(bridge) {
     const safeIdx = Math.max(0, Math.min(dm.selectedIdx || 0, dm.matches.length - 1));
     dd.innerHTML = dm.matches.map((u, idx) => {
       const avHtml = u.isYuki
-        ? `<img class="m-yuki-av" src="${esc(YUKI_DEFAULT_AVATAR)}" alt="Yuki" />`
+        ? renderYukiAvatarImgHtml('m-yuki-av', u.avatarUrl || YUKI_DEFAULT_AVATAR)
         : (typeof bridge.renderAvatarCircle === 'function'
           ? bridge.renderAvatarCircle(u.avatarKey || 'avatar_1', u.username, 24, u.avatarUrl || '', u.avatarFrame || undefined)
           : `<span class="m-yuki-av" style="display:grid;place-items:center;font-size:11px;font-weight:700;">${esc(u.username.slice(0, 1).toUpperCase())}</span>`);
@@ -1513,7 +1521,8 @@ export function createMessagesController(bridge) {
   async function dispatchSend({ conversationId, messageType = 'text', content = '', mediaPath = null, animeId = null, existingNonce = null }) {
     const nonce = existingNonce || makeClientNonce();
     const isTextLike = (messageType === 'text' || messageType === 'emoji') && !mediaPath && !animeId;
-    const peerId = state.activeConv?.peer?.id;
+    const convMatch = (state.conversations || []).find((c) => c && c.id === conversationId);
+    const peerId = convMatch?.peer?.id || state.activeConv?.peer?.id;
     const replySnapshot = state.replyTo
       ? {
           id: state.replyTo.id,
@@ -3186,7 +3195,7 @@ export function createMessagesController(bridge) {
       scroller.innerHTML = `<div class="au-msg-empty-box">Loading messages…</div>`;
       return;
     }
-    if (state.messages.length === 0) {
+    if (state.messages.length === 0 && state.yukiTypingConvId !== state.activeConvId) {
       scroller.innerHTML = `<div class="au-msg-empty-box">${state.chatSearchQuery || state.mediaFilter || state.fromUserId ? 'No matching messages.' : 'Say hello to start your conversation.'}</div>`;
       return;
     }
@@ -3214,13 +3223,13 @@ export function createMessagesController(bridge) {
       }
 
       const isMe = m.sender_id === myId;
-      const ts = new Date(m.created_at).getTime() || 0;
-      const grouped = prevSender === m.sender_id && Math.abs(ts - prevTs) < 5 * 60 * 1000;
-      prevSender = m.sender_id;
-      prevTs = ts;
-
       const isDeleted = Boolean(m.deleted_at);
       const yukiReply = !isDeleted && !m._decryptFailed && m.message_type === 'text' ? parseYukiReplyMarker(m.content) : null;
+      const effectiveSender = yukiReply ? '__yuki__' : m.sender_id;
+      const ts = new Date(m.created_at).getTime() || 0;
+      const grouped = prevSender === effectiveSender && Math.abs(ts - prevTs) < 5 * 60 * 1000;
+      prevSender = effectiveSender;
+      prevTs = ts;
       const replyHtml = m.reply_to && !isDeleted
         ? `<div class="au-msg-reply-quote" data-jump-msg="${esc(m.reply_to.id)}">↩ ${esc(m.reply_to.sender_id === myId ? 'You' : getPeerDisplayName(state.activeConv?.peer))}: ${esc(m.reply_to.deleted ? 'Message unsent' : previewTextForMessage(m.reply_to))}</div>`
         : '';
@@ -3315,7 +3324,7 @@ export function createMessagesController(bridge) {
 
       const rowSideCls = yukiReply ? 'them yuki-reply' : `${isMe ? 'me' : 'them'} ${grouped ? 'grouped' : ''}`;
       const yukiHeadHtml = yukiReply
-        ? `<div class="au-msg-yuki-head"><img class="au-msg-yuki-avatar" src="${esc(yukiReply.exprUrl)}" alt="Yuki" /><span class="au-msg-yuki-name">Yuki</span><span class="au-msg-yuki-badge">AI</span><span class="au-msg-yuki-asked">· to @${esc(yukiReply.askedBy)}</span></div>`
+        ? `<div class="au-msg-yuki-head">${renderYukiAvatarImgHtml('au-msg-yuki-avatar', yukiReply.exprUrl)}<span class="au-msg-yuki-name">Yuki</span><span class="au-msg-yuki-badge">AI</span><span class="au-msg-yuki-asked">· to @${esc(yukiReply.askedBy)}</span></div>`
         : '';
 
       html += `
@@ -3336,7 +3345,7 @@ export function createMessagesController(bridge) {
       html += `<div class="au-msg-row them" id="au-msg-typing-row"><div class="au-msg-bubble typing"><span></span><span></span><span></span></div></div>`;
     }
     if (state.yukiTypingConvId === state.activeConvId) {
-      html += `<div class="au-msg-row them yuki-reply" id="au-msg-yuki-typing-row"><div class="au-msg-yuki-head"><img class="au-msg-yuki-avatar" src="${esc(YUKI_DEFAULT_AVATAR)}" alt="Yuki" /><span class="au-msg-yuki-name">Yuki</span><span class="au-msg-yuki-badge">AI</span></div><div class="au-msg-bubble yuki-thinking"><span>Yuki is thinking</span><span class="au-msg-yuki-dots"><span></span><span></span><span></span></span></div></div>`;
+      html += `<div class="au-msg-row them yuki-reply" id="au-msg-yuki-typing-row"><div class="au-msg-yuki-head">${renderYukiAvatarImgHtml('au-msg-yuki-avatar', YUKI_DEFAULT_AVATAR)}<span class="au-msg-yuki-name">Yuki</span><span class="au-msg-yuki-badge">AI</span></div><div class="au-msg-bubble yuki-thinking"><span>Yuki is thinking</span><span class="au-msg-yuki-dots"><span></span><span></span><span></span></span></div></div>`;
     }
 
     scroller.innerHTML = html;
