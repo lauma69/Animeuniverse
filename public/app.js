@@ -3,7 +3,7 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.66';
+import { createUnifiedFeed } from './feed.js?v=2.99.67';
 import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.66';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {

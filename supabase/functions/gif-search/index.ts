@@ -40,10 +40,17 @@ serve(async (req: Request) => {
     const giphyKey = (
       Deno.env.get("GIPHY_API_KEY") ??
       Deno.env.get("GIF_API_KEY") ??
+      Deno.env.get("GIPHY_KEY") ??
       ""
     ).trim();
 
-    if (!giphyKey) {
+    const tenorKey = (
+      Deno.env.get("TENOR_API_KEY") ??
+      Deno.env.get("TENOR_KEY") ??
+      ""
+    ).trim();
+
+    if (!giphyKey && !tenorKey) {
       return jsonResponse({
         configured: false,
         provider: "giphy",
@@ -59,7 +66,7 @@ serve(async (req: Request) => {
     if (req.method === "GET") {
       const url = new URL(req.url);
       query = (url.searchParams.get("q") ?? "").trim();
-      category = (url.searchParams.get("category") ?? "").trim();
+      category = (url.searchParams.get("category") ?? "").trim().toLowerCase();
       limit = Number(url.searchParams.get("limit") ?? 24) || 24;
       offset = Number(url.searchParams.get("offset") ?? 0) || 0;
     } else {
@@ -78,33 +85,87 @@ serve(async (req: Request) => {
       happy: "anime happy",
       laugh: "anime laugh",
       love: "anime love",
-      sad: "anime sad",
+      sad: "anime cry",
+      cry: "anime cry",
       angry: "anime angry",
-      shock: "anime shocked",
+      shock: "anime shock",
+      smug: "anime smug",
+      sleepy: "anime sleepy",
+      blush: "anime blush",
+      hype: "anime hype",
       hyped: "anime hype",
+      wave: "anime wave",
     };
 
     const effectiveQuery = (
       query ||
       categoryQueryMap[category] ||
-      (category && category !== "trending" ? category : "")
+      (category && category !== "trending" ? `anime ${category}` : "")
     ).slice(0, 100);
 
-    const giphyUrl = effectiveQuery
-      ? `https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(giphyKey)}&q=${encodeURIComponent(effectiveQuery)}&limit=${clampedLimit}&offset=${clampedOffset}&rating=pg-13`
-      : `https://api.giphy.com/v1/gifs/trending?api_key=${encodeURIComponent(giphyKey)}&limit=${clampedLimit}&offset=${clampedOffset}&rating=pg-13`;
+    if (giphyKey) {
+      const giphyUrl = effectiveQuery
+        ? `https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(giphyKey)}&q=${encodeURIComponent(effectiveQuery)}&limit=${clampedLimit}&offset=${clampedOffset}&rating=pg-13`
+        : `https://api.giphy.com/v1/gifs/trending?api_key=${encodeURIComponent(giphyKey)}&limit=${clampedLimit}&offset=${clampedOffset}&rating=pg-13`;
 
-    const resp = await fetch(giphyUrl);
+      const resp = await fetch(giphyUrl);
+      if (!resp.ok) {
+        const detail = await resp.text().catch(() => "");
+        return jsonResponse(
+          {
+            configured: true,
+            provider: "giphy",
+            error:
+              resp.status === 401 || resp.status === 403
+                ? "Server GIPHY_API_KEY was rejected by GIPHY."
+                : `GIPHY upstream error (${resp.status})`,
+            detail: detail.slice(0, 200),
+            items: [],
+          },
+          resp.status === 401 || resp.status === 403 ? 502 : resp.status
+        );
+      }
+
+      const data = await resp.json().catch(() => ({}));
+      const rows = Array.isArray(data?.data) ? data.data : [];
+      const items = rows
+        .map((g: Record<string, unknown>) => {
+          const images = (g?.images ?? {}) as Record<string, Record<string, unknown>>;
+          const url = String(images?.fixed_height?.url || images?.original?.url || "").trim();
+          const preview = String(images?.fixed_height_small?.url || images?.fixed_height?.url || "").trim();
+          return {
+            id: String(g?.id ?? "").trim(),
+            url,
+            preview,
+            title: String(g?.title ?? "GIF").trim() || "GIF",
+          };
+        })
+        .filter((item: { id: string; url: string; preview: string }) =>
+          item.id && isSafeHttpsUrl(item.url) && isSafeHttpsUrl(item.preview)
+        );
+
+      return jsonResponse({
+        configured: true,
+        provider: "giphy",
+        items,
+      });
+    }
+
+    const tenorUrl = effectiveQuery
+      ? `https://tenor.googleapis.com/v2/search?key=${encodeURIComponent(tenorKey)}&q=${encodeURIComponent(effectiveQuery)}&limit=${clampedLimit}&contentfilter=medium&media_filter=gif,tinygif`
+      : `https://tenor.googleapis.com/v2/featured?key=${encodeURIComponent(tenorKey)}&limit=${clampedLimit}&contentfilter=medium&media_filter=gif,tinygif`;
+
+    const resp = await fetch(tenorUrl);
     if (!resp.ok) {
       const detail = await resp.text().catch(() => "");
       return jsonResponse(
         {
           configured: true,
-          provider: "giphy",
+          provider: "tenor",
           error:
             resp.status === 401 || resp.status === 403
-              ? "Server GIPHY_API_KEY is invalid or unauthorized."
-              : `GIPHY upstream error (${resp.status})`,
+              ? "Server TENOR_API_KEY was rejected by Tenor."
+              : `Tenor upstream error (${resp.status})`,
           detail: detail.slice(0, 200),
           items: [],
         },
@@ -113,17 +174,17 @@ serve(async (req: Request) => {
     }
 
     const data = await resp.json().catch(() => ({}));
-    const rows = Array.isArray(data?.data) ? data.data : [];
+    const rows = Array.isArray(data?.results) ? data.results : [];
     const items = rows
       .map((g: Record<string, unknown>) => {
-        const images = (g?.images ?? {}) as Record<string, Record<string, unknown>>;
-        const url = String(images?.fixed_height?.url || images?.original?.url || "").trim();
-        const preview = String(images?.fixed_height_small?.url || images?.fixed_height?.url || "").trim();
+        const mf = (g?.media_formats ?? {}) as Record<string, Record<string, unknown>>;
+        const url = String(mf?.gif?.url || mf?.mediumgif?.url || mf?.tinygif?.url || "").trim();
+        const preview = String(mf?.tinygif?.url || mf?.nanogif?.url || mf?.gif?.url || "").trim();
         return {
           id: String(g?.id ?? "").trim(),
           url,
           preview,
-          title: String(g?.title ?? "GIF").trim() || "GIF",
+          title: String(g?.content_description ?? g?.title ?? "GIF").trim() || "GIF",
         };
       })
       .filter((item: { id: string; url: string; preview: string }) =>
@@ -132,7 +193,7 @@ serve(async (req: Request) => {
 
     return jsonResponse({
       configured: true,
-      provider: "giphy",
+      provider: "tenor",
       items,
     });
   } catch (err) {

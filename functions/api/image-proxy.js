@@ -33,7 +33,9 @@ const ALLOWED_IMAGE_HOST_SUFFIXES = [
   'bilibili.com',
   'qpic.cn',
   'qq.com',
-  'doubanio.com'
+  'doubanio.com',
+  'ytimg.com',
+  'ggpht.com'
 ];
 
 function isAllowedImageHost(hostname) {

@@ -1908,12 +1908,9 @@ export function createMessagesController(bridge) {
   }
 
   let serverGifConfigured = null;
+  let serverGifProvider = 'giphy';
 
-  function getGiphyKey() {
-    try { return String(localStorage.getItem(GIF_KEY_STORAGE) || '').trim(); } catch (_) { return ''; }
-  }
-
-  async function loadGifs() {
+  async function loadGifs({ forceRecheck = false } = {}) {
     if (state.gifCategory === 'favorites') {
       state.gifItems = gifFavs;
       state.gifLoading = false;
@@ -1931,72 +1928,59 @@ export function createMessagesController(bridge) {
 
     const catObj = GIF_CATEGORIES.find((c) => c.id === state.gifCategory);
     const q = state.gifQuery.trim() || catObj?.q || '';
-    const localKey = getGiphyKey();
 
     state.gifKeyPrompt = false;
     state.gifLoading = true;
     state.gifError = '';
+    if (forceRecheck) serverGifConfigured = null;
     renderPickerBody();
 
-    // 1. Prefer server-side Supabase Edge Function using the project's GIPHY_API_KEY secret
-    if (serverGifConfigured !== false && typeof bridge.supabaseRequest === 'function') {
-      try {
-        const res = await bridge.supabaseRequest('/functions/v1/gif-search', 'POST', {
-          q,
-          category: state.gifCategory,
-          limit: 24
-        });
-        if (res && res.configured === false) {
-          serverGifConfigured = false;
-        } else if (res && Array.isArray(res.items)) {
-          serverGifConfigured = true;
-          state.gifItems = res.items.filter((g) => g?.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
-          if (!state.gifItems.length) state.gifError = res.error || 'No GIFs found.';
-          const gearBtn = rootEl?.querySelector('#au-msg-gif-key-btn');
-          if (gearBtn) gearBtn.style.display = 'none';
-          state.gifLoading = false;
-          if (state.pickerOpen && state.pickerTab === 'gif') renderPickerBody();
-          return;
-        }
-      } catch (_) {
-        // Fall back to direct GIPHY if user saved a local device key
-      }
-    }
-
-    // 2. Fallback to optional device-local GIPHY API key if server secret is not yet configured
-    if (!localKey) {
+    if (typeof bridge.supabaseRequest !== 'function') {
       state.gifItems = [];
       state.gifLoading = false;
-      state.gifKeyPrompt = true;
-      state.gifError = '';
+      state.gifError = 'Live GIFs are unavailable right now.';
       renderPickerBody();
       return;
     }
 
-    const endpoint = q
-      ? `https://api.giphy.com/v1/gifs/search?api_key=${encodeURIComponent(localKey)}&q=${encodeURIComponent(q)}&limit=24&rating=pg-13`
-      : `https://api.giphy.com/v1/gifs/trending?api_key=${encodeURIComponent(localKey)}&limit=24&rating=pg-13`;
-
     try {
-      const res = await fetch(endpoint);
-      if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? 'Invalid GIPHY API key.' : `GIF error (${res.status})`);
-      const data = await res.json();
-      const rows = Array.isArray(data?.data) ? data.data : [];
-      state.gifItems = rows
-        .map((g) => ({
-          id: String(g.id || ''),
-          url: String(g.images?.fixed_height?.url || g.images?.original?.url || ''),
-          preview: String(g.images?.fixed_height_small?.url || g.images?.fixed_height?.url || ''),
-          title: String(g.title || 'GIF')
-        }))
-        .filter((g) => g.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
-      if (!state.gifItems.length) state.gifError = 'No GIFs found.';
+      const res = await bridge.supabaseRequest('/functions/v1/gif-search', 'POST', {
+        q,
+        category: state.gifCategory,
+        limit: 24
+      });
+      if (res && res.configured === false) {
+        serverGifConfigured = false;
+        state.gifItems = [];
+        state.gifKeyPrompt = true;
+        state.gifError = '';
+      } else if (res && Array.isArray(res.items)) {
+        serverGifConfigured = true;
+        if (res.provider) serverGifProvider = String(res.provider).toLowerCase();
+        state.gifItems = res.items.filter((g) => g?.id && isSafeHttpsUrl(g.url) && isSafeHttpsUrl(g.preview));
+        if (!state.gifItems.length) state.gifError = res.error || 'No GIFs found.';
+      } else {
+        state.gifItems = [];
+        state.gifError = res?.error || 'Could not load GIFs.';
+      }
     } catch (err) {
       state.gifItems = [];
-      state.gifError = err?.message || 'Could not load GIFs.';
+      const status = Number(err?.status || 0);
+      const rawMsg = String(err?.message || '').trim();
+      if (status === 404 || /not found|requested function/i.test(rawMsg)) {
+        state.gifError = 'Live GIFs service (gif-search Edge Function) is not deployed in Supabase yet.';
+      } else if (err?.data && typeof err.data === 'object' && err.data.error) {
+        state.gifError = String(err.data.error);
+      } else {
+        state.gifError = rawMsg || 'Could not load GIFs.';
+      }
     } finally {
       state.gifLoading = false;
       if (state.pickerOpen && state.pickerTab === 'gif') renderPickerBody();
+      const foot = rootEl?.querySelector('.au-msg-gif-foot span:first-child');
+      if (foot) {
+        foot.textContent = serverGifProvider === 'tenor' ? 'Powered by Tenor' : 'Powered by GIPHY';
+      }
     }
   }
 
@@ -3409,7 +3393,6 @@ export function createMessagesController(bridge) {
         <div class="au-msg-pk-tabs">
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'emoji' ? 'active' : ''}" data-pk-tab="emoji">Emoji</button>
           <button type="button" class="au-msg-pk-tab ${state.pickerTab === 'gif' ? 'active' : ''}" data-pk-tab="gif">GIFs</button>
-          ${state.pickerTab === 'gif' && serverGifConfigured !== true ? `<button type="button" class="au-msg-pk-gear" id="au-msg-gif-key-btn" title="GIPHY API key" aria-label="Configure GIPHY API key">${ICONS.gear}</button>` : ''}
           <button type="button" class="au-msg-pk-close" id="au-msg-pk-close" aria-label="Close picker">&times;</button>
         </div>
         ${state.pickerTab === 'gif' ? `
@@ -3424,7 +3407,7 @@ export function createMessagesController(bridge) {
           </div>
         ` : ''}
         <div class="au-msg-pk-body" id="au-msg-pk-body"></div>
-        ${state.pickerTab === 'gif' ? `<div class="au-msg-gif-foot"><span>Powered by GIPHY</span><span id="au-msg-gif-foot-count">${gifFavs.length} saved</span></div>` : ''}
+        ${state.pickerTab === 'gif' ? `<div class="au-msg-gif-foot"><span>${serverGifProvider === 'tenor' ? 'Powered by Tenor' : 'Powered by GIPHY'}</span><span id="au-msg-gif-foot-count">${gifFavs.length} saved</span></div>` : ''}
       </div>
     `;
 
@@ -3449,10 +3432,6 @@ export function createMessagesController(bridge) {
     slot.querySelector('#au-msg-pk-close')?.addEventListener('click', () => {
       state.pickerOpen = false;
       renderPicker();
-    });
-    slot.querySelector('#au-msg-gif-key-btn')?.addEventListener('click', () => {
-      state.gifKeyPrompt = !state.gifKeyPrompt;
-      renderPickerBody();
     });
     slot.querySelectorAll('[data-gif-cat]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -3662,23 +3641,12 @@ export function createMessagesController(bridge) {
     if (state.gifKeyPrompt) {
       body.innerHTML = `
         <div class="au-msg-gif-state">
-          <b>Connect GIPHY for Live GIFs</b>
-          <span>Server secret <code>GIPHY_API_KEY</code> is not configured yet. Admins can add <code>GIPHY_API_KEY</code> in Supabase Secrets, or you can paste a key for this device.</span>
-          <div class="au-msg-api-key-box">
-            <input id="au-msg-giphy-key-inp" type="password" placeholder="Paste GIPHY API key" value="${esc(getGiphyKey())}" />
-            <button type="button" id="au-msg-giphy-key-save">Save</button>
-          </div>
+          <b>Live GIFs Not Configured Yet</b>
+          <span>Server secret <code>GIPHY_API_KEY</code> (or <code>TENOR_API_KEY</code>) is missing in Supabase Edge Function Secrets for <code>gif-search</code>.</span>
+          <button type="button" class="au-msg-btn au-msg-btn-gold" id="au-msg-gif-retry-btn" style="padding:7px 16px;font-size:12px;">Retry</button>
         </div>
       `;
-      body.querySelector('#au-msg-giphy-key-save')?.addEventListener('click', () => {
-        const val = body.querySelector('#au-msg-giphy-key-inp')?.value.trim() || '';
-        try {
-          if (val) localStorage.setItem(GIF_KEY_STORAGE, val);
-          else localStorage.removeItem(GIF_KEY_STORAGE);
-        } catch (_) {}
-        state.gifKeyPrompt = false;
-        loadGifs();
-      });
+      body.querySelector('#au-msg-gif-retry-btn')?.addEventListener('click', () => loadGifs({ forceRecheck: true }));
       return;
     }
     if (state.gifLoading) {
@@ -3686,7 +3654,15 @@ export function createMessagesController(bridge) {
       return;
     }
     if (state.gifError) {
-      body.innerHTML = `<div class="au-msg-gif-state"><span>${esc(state.gifError)}</span></div>`;
+      body.innerHTML = `
+        <div class="au-msg-gif-state">
+          <span>${esc(state.gifError)}</span>
+          ${state.gifCategory !== 'favorites' && state.gifCategory !== 'recent'
+            ? `<button type="button" class="au-msg-btn au-msg-btn-gold" id="au-msg-gif-retry-btn" style="padding:7px 16px;font-size:12px;">Retry</button>`
+            : ''}
+        </div>
+      `;
+      body.querySelector('#au-msg-gif-retry-btn')?.addEventListener('click', () => loadGifs({ forceRecheck: true }));
       return;
     }
     body.innerHTML = `

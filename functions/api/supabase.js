@@ -53,6 +53,10 @@ export async function onRequestPost(context) {
     const accessToken = String(reqBody.accessToken || '').replace(/[\r\n]/g, '').trim();
     const prefer = String(reqBody.prefer || '').replace(/[\r\n]/g, '').trim();
     const payload = reqBody.body;
+    const bodyBase64 = typeof reqBody.bodyBase64 === 'string' ? reqBody.bodyBase64 : '';
+    const customContentType = String(reqBody.contentType || '').replace(/[\r\n]/g, '').trim();
+    const upsert = String(reqBody.upsert || '').replace(/[\r\n]/g, '').trim();
+    const cacheControl = String(reqBody.cacheControl || '').replace(/[\r\n]/g, '').trim();
 
     if (!ALLOWED_PROXY_METHODS.has(method)) {
       return new Response(JSON.stringify({ error: 'Disallowed HTTP method' }), {
@@ -61,8 +65,14 @@ export async function onRequestPost(context) {
       });
     }
 
+    const isAllowedPrefix = (p) =>
+      p.startsWith('/auth/v1/') ||
+      p.startsWith('/rest/v1/') ||
+      p.startsWith('/functions/v1/') ||
+      p.startsWith('/storage/v1/');
+
     if (
-      (!path.startsWith('/auth/v1/') && !path.startsWith('/rest/v1/') && !path.startsWith('/functions/v1/')) ||
+      !isAllowedPrefix(path) ||
       path.startsWith('//') ||
       path.includes('..') ||
       path.includes('\\') ||
@@ -78,9 +88,7 @@ export async function onRequestPost(context) {
     const targetUrl = new URL(path, supabaseUrl);
     if (
       targetUrl.origin !== baseOriginUrl.origin ||
-      (!targetUrl.pathname.startsWith('/auth/v1/') &&
-        !targetUrl.pathname.startsWith('/rest/v1/') &&
-        !targetUrl.pathname.startsWith('/functions/v1/'))
+      !isAllowedPrefix(targetUrl.pathname)
     ) {
       return new Response(JSON.stringify({ error: 'Invalid normalized Supabase endpoint path' }), {
         status: 400,
@@ -91,15 +99,22 @@ export async function onRequestPost(context) {
     const headers = {
       apikey: supabaseKey,
       Authorization: `Bearer ${accessToken || supabaseKey}`,
-      'Content-Type': 'application/json'
+      'Content-Type': customContentType || 'application/json'
     };
-    if (prefer) {
-      headers.Prefer = prefer;
-    }
+    if (prefer) headers.Prefer = prefer;
+    if (upsert) headers['x-upsert'] = upsert;
+    if (cacheControl) headers['cache-control'] = cacheControl;
 
     const fetchInit = { method, headers };
-    if (method !== 'GET' && method !== 'HEAD' && payload !== undefined) {
-      fetchInit.body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    if (method !== 'GET' && method !== 'HEAD') {
+      if (bodyBase64) {
+        const bin = atob(bodyBase64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        fetchInit.body = bytes;
+      } else if (payload !== undefined) {
+        fetchInit.body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      }
     }
 
     const upstream = await fetch(targetUrl.toString(), fetchInit);
