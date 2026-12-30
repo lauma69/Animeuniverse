@@ -10,7 +10,7 @@ import {
   isSafeHttpsUrl,
   makeClientNonce
 } from './messages-service.js?v=2.99.54';
-import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.54';
+import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.58';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';
@@ -154,6 +154,20 @@ export function createMessagesController(bridge) {
   const svc = createMessagesService(bridge);
   const e2eeWarnings = new Set(); // peerUserIds with detected identity key change
   const memoryDrafts = {}; // In-memory only for E2EE chats (no plaintext drafts in localStorage)
+
+  function formatE2eeError(err) {
+    const raw = String(err?.message || err || '').trim();
+    if (/register_dm_device|upload_dm_prekeys|get_my_dm_devices|get_dm_peer_devices|claim_dm_prekey_bundle|send_dm_message_e2ee|edit_dm_message_e2ee|get_dm_envelopes|dm_devices|dm_prekeys|dm_message_envelopes|dm_key_backups|PGRST202|42883|42P01|schema cache/i.test(raw)) {
+      return 'E2EE database setup is missing. Run supabase/migrations/20261232_dm_e2ee_signal_protocol.sql (after 20261230_direct_messaging_system.sql) in the Supabase SQL Editor.';
+    }
+    if (/yan_e2ee|vodozemac|fetch Wasm|WASM|WebAssembly|magic word|returned HTML/i.test(raw)) {
+      return 'E2EE crypto module (/vendor/vodozemac/yan_e2ee.js and yan_e2ee_bg.wasm) failed to load. Redeploy those files with Content-Type: application/wasm.';
+    }
+    if (/IndexedDB/i.test(raw)) {
+      return 'Browser key storage (IndexedDB) is blocked in this mode. Allow site storage and retry.';
+    }
+    return raw || 'End-to-end encryption is unavailable right now.';
+  }
 
   let rootEl = null;
   let callbacks = {};
@@ -1071,7 +1085,7 @@ export function createMessagesController(bridge) {
         state.messages[idx]._failed = true;
       }
       if (mounted) renderMessagesList();
-      showLocalToast(err?.message || 'Message failed to send.');
+      showLocalToast(isTextLike ? formatE2eeError(err) : (err?.message || 'Message failed to send.'));
     }
   }
 
@@ -1621,7 +1635,10 @@ export function createMessagesController(bridge) {
   async function handleRealtimeEnvelope(evType, env) {
     if (!env?.message_id || !env?.conversation_id) return;
     if (evType !== 'INSERT' && evType !== 'UPDATE') return;
-    const myDev = e2ee.getCurrentDevice();
+    let myDev = e2ee.getCurrentDevice();
+    if (!myDev?.id) {
+      myDev = await e2ee.ensureReady().catch(() => null);
+    }
     if (!myDev?.id || env.recipient_device_row_id !== myDev.id) return;
     const dec = await e2ee.decryptEnvelope(env).catch(() => ({ ok: false }));
     if (state.activeConvId === env.conversation_id) {
@@ -2994,7 +3011,27 @@ export function createMessagesController(bridge) {
         closeSheet();
       });
     } catch (err) {
-      sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">${esc(err?.message || 'Could not compute security code.')}</div>`;
+      const diag = formatE2eeError(err);
+      sheet.innerHTML = `
+        <div class="au-msg-sheet-handle"></div>
+        <div class="au-msg-sheet-head">
+          <div>
+            <h3>Encryption Unavailable</h3>
+            <p class="sub">Setup required before verifying codes</p>
+          </div>
+          <button type="button" class="au-msg-pk-close" id="au-msg-sheet-x">&times;</button>
+        </div>
+        <div class="au-msg-sheet-list" style="gap:10px;">
+          <div style="padding:10px 12px;border-radius:10px;background:rgba(255,159,67,0.14);border:1px solid rgba(255,159,67,0.45);font-size:12px;line-height:1.45;">${esc(diag)}</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="au-msg-btn au-msg-btn-gold" id="au-verify-retry-btn" style="flex:1;">Retry</button>
+            <button type="button" class="au-msg-btn au-msg-btn-ghost" id="au-verify-devices-btn" style="flex:1;">Devices &amp; setup</button>
+          </div>
+        </div>
+      `;
+      sheet.querySelector('#au-msg-sheet-x')?.addEventListener('click', () => closeSheet());
+      sheet.querySelector('#au-verify-retry-btn')?.addEventListener('click', () => openSafetyNumberSheet());
+      sheet.querySelector('#au-verify-devices-btn')?.addEventListener('click', () => openE2eeDevicesSheet());
     }
   }
 
@@ -3004,10 +3041,19 @@ export function createMessagesController(bridge) {
     if (!sheet) return;
     sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">Loading encryption devices…</div>`;
     try {
-      await e2ee.ensureReady().catch(() => {});
+      let initErr = null;
+      try {
+        await e2ee.ensureReady();
+      } catch (err) {
+        initErr = err;
+      }
+      const st = e2ee.getStatus();
       const res = await e2ee.getMyDevices();
       const myDevId = e2ee.getCurrentDevice()?.id || null;
       const list = Array.isArray(res?.devices) ? res.devices : [];
+      const diagBanner = initErr || st.status !== 'ready'
+        ? `<div style="padding:10px 12px;border-radius:10px;background:rgba(255,159,67,0.14);border:1px solid rgba(255,159,67,0.45);font-size:12px;line-height:1.45;"><b>Status: ${esc(st.status)}</b><br/>${esc(formatE2eeError(initErr || st.error))}</div>`
+        : '';
       sheet.innerHTML = `
         <div class="au-msg-sheet-handle"></div>
         <div class="au-msg-sheet-head">
@@ -3018,6 +3064,7 @@ export function createMessagesController(bridge) {
           <button type="button" class="au-msg-pk-close" id="au-msg-sheet-x">&times;</button>
         </div>
         <div class="au-msg-sheet-list" style="gap:10px;">
+          ${diagBanner}
           <div class="au-msg-group">
             ${list.length === 0 ? `<div class="au-msg-empty-box">No devices registered yet.</div>` : list.map((d) => `
               <div class="au-msg-sheet-row" style="justify-content:space-between;align-items:center;">
@@ -3076,7 +3123,23 @@ export function createMessagesController(bridge) {
         }
       });
     } catch (err) {
-      sheet.innerHTML = `<div class="au-msg-sheet-handle"></div><div class="au-msg-empty-box">${esc(err?.message || 'Could not load encryption devices.')}</div>`;
+      const diag = formatE2eeError(err);
+      sheet.innerHTML = `
+        <div class="au-msg-sheet-handle"></div>
+        <div class="au-msg-sheet-head">
+          <div>
+            <h3>Encryption &amp; Devices</h3>
+            <p class="sub">Setup required</p>
+          </div>
+          <button type="button" class="au-msg-pk-close" id="au-msg-sheet-x">&times;</button>
+        </div>
+        <div class="au-msg-sheet-list" style="gap:10px;">
+          <div style="padding:10px 12px;border-radius:10px;background:rgba(255,159,67,0.14);border:1px solid rgba(255,159,67,0.45);font-size:12px;line-height:1.45;">${esc(diag)}</div>
+          <button type="button" class="au-msg-btn au-msg-btn-gold" id="au-e2ee-retry-btn" style="width:100%;">Retry initialization</button>
+        </div>
+      `;
+      sheet.querySelector('#au-msg-sheet-x')?.addEventListener('click', () => closeSheet());
+      sheet.querySelector('#au-e2ee-retry-btn')?.addEventListener('click', () => openE2eeDevicesSheet());
     }
   }
 

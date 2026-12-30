@@ -370,6 +370,40 @@ export default {
           headers
         });
       }
+      if (url.pathname.endsWith('.wasm') || url.pathname.startsWith('/vendor/vodozemac/')) {
+        const ct = (assetResp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) {
+          return new Response('Encryption asset not found', { status: 404 });
+        }
+        const headers = new Headers(assetResp.headers);
+        if (url.pathname.endsWith('.wasm')) {
+          headers.set('Content-Type', 'application/wasm');
+        } else if (url.pathname.endsWith('.js')) {
+          headers.set('Content-Type', 'text/javascript; charset=utf-8');
+        }
+        headers.set('Cache-Control', 'public, max-age=86400');
+        return new Response(assetResp.body, {
+          status: assetResp.status,
+          headers
+        });
+      }
+      if (url.pathname.endsWith('.wasm') || url.pathname.startsWith('/vendor/vodozemac/')) {
+        const ct = (assetResp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) {
+          return new Response('Encryption asset not found', { status: 404 });
+        }
+        const headers = new Headers(assetResp.headers);
+        if (url.pathname.endsWith('.wasm')) {
+          headers.set('Content-Type', 'application/wasm');
+        } else if (url.pathname.endsWith('.js')) {
+          headers.set('Content-Type', 'text/javascript; charset=utf-8');
+        }
+        headers.set('Cache-Control', 'public, max-age=86400');
+        return new Response(assetResp.body, {
+          status: assetResp.status,
+          headers
+        });
+      }
       if (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/sw.js') {
         const noCacheHeaders = new Headers(assetResp.headers);
         noCacheHeaders.set('Cache-Control', 'no-cache, no-store, must-revalidate');

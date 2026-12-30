@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.57';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.58';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const EMOJI_FOLDER_CACHE_NAME = 'au-emoji-folder-cache-v1';
 const REACTION_VIDEO_CACHE_NAME = 'rating-reaction-video-cache-v1';
@@ -182,6 +182,16 @@ self.addEventListener('fetch', (event) => {
         }
         return networkResponse;
       })
-      .catch(() => caches.match(request).then((cached) => cached || caches.match('/index.html')))
+      .catch(async () => {
+        const exact = await caches.match(request);
+        if (exact) return exact;
+        const isAssetPath = /\.(png|jpg|jpeg|webp|svg|gif|mp3|css|js|json|wasm|woff2?)$/i.test(url.pathname);
+        if (isAssetPath) {
+          const byPath = await caches.match(request, { ignoreSearch: true });
+          if (byPath) return byPath;
+          return new Response('Offline asset unavailable', { status: 503 });
+        }
+        return caches.match('/index.html');
+      })
   );
 });

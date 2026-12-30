@@ -129,11 +129,23 @@ let defaultVodoInitPromise = null;
 async function loadDefaultVodozemac() {
   if (!defaultVodoInitPromise) {
     defaultVodoInitPromise = (async () => {
-      const mod = await import('./vendor/vodozemac/yan_e2ee.js?v=0.2.0');
-      await mod.default({
-        module_or_path: new URL('./vendor/vodozemac/yan_e2ee_bg.wasm?v=0.2.0', import.meta.url)
-      });
-      return mod;
+      try {
+        const mod = await import('./vendor/vodozemac/yan_e2ee.js?v=0.2.0');
+        const wasmUrl = new URL('./vendor/vodozemac/yan_e2ee_bg.wasm?v=0.2.0', import.meta.url);
+        const wasmResp = await fetch(wasmUrl);
+        if (!wasmResp.ok) {
+          throw new Error(`Missing E2EE WASM asset (${wasmResp.status}): ${wasmUrl.pathname}`);
+        }
+        const ct = String(wasmResp.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) {
+          throw new Error(`E2EE WASM asset returned HTML instead of WebAssembly: ${wasmUrl.pathname}`);
+        }
+        await mod.default({ module_or_path: wasmResp });
+        return mod;
+      } catch (err) {
+        defaultVodoInitPromise = null;
+        throw err;
+      }
     })();
   }
   return defaultVodoInitPromise;
@@ -217,43 +229,46 @@ export function createDmE2eeEngine({
       setStatus('idle');
       return null;
     }
-    const vodo = await ensureCrypto();
-    const st = getStore();
-
-    let rec = forceNew ? null : await st.getDevice(userId);
+    let rec = null;
     let account = null;
     let pickleKey = null;
-
-    if (!rec) {
-      pickleKey = randomBytes(32);
-      account = new vodo.Account();
-      account.generate_fallback_key();
-      account.generate_one_time_keys(TARGET_UPLOAD_PREKEYS);
-      rec = {
-        userId,
-        deviceId: makeDeviceId(),
-        deviceRowId: null,
-        deviceLabel: detectDeviceLabel(),
-        platform: detectPlatform(),
-        curve25519Key: account.curve25519,
-        ed25519Key: account.ed25519,
-        identitySignature: account.sign(account.curve25519),
-        pickleKey: bytesToBase64(pickleKey),
-        accountPickle: account.pickle(pickleKey),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        revokedAt: null
-      };
-      await st.putDevice(rec);
-    } else {
-      pickleKey = base64ToBytes(rec.pickleKey);
-      account = vodo.Account.from_pickle(rec.accountPickle, pickleKey);
-      if (!rec.curve25519Key) rec.curve25519Key = account.curve25519;
-      if (!rec.ed25519Key) rec.ed25519Key = account.ed25519;
-      if (!rec.identitySignature) rec.identitySignature = account.sign(account.curve25519);
-    }
+    let st = null;
 
     try {
+      const vodo = await ensureCrypto();
+      st = getStore();
+
+      rec = forceNew ? null : await st.getDevice(userId);
+
+      if (!rec) {
+        pickleKey = randomBytes(32);
+        account = new vodo.Account();
+        account.generate_fallback_key();
+        account.generate_one_time_keys(TARGET_UPLOAD_PREKEYS);
+        rec = {
+          userId,
+          deviceId: makeDeviceId(),
+          deviceRowId: null,
+          deviceLabel: detectDeviceLabel(),
+          platform: detectPlatform(),
+          curve25519Key: account.curve25519,
+          ed25519Key: account.ed25519,
+          identitySignature: account.sign(account.curve25519),
+          pickleKey: bytesToBase64(pickleKey),
+          accountPickle: account.pickle(pickleKey),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          revokedAt: null
+        };
+        await st.putDevice(rec);
+      } else {
+        pickleKey = base64ToBytes(rec.pickleKey);
+        account = vodo.Account.from_pickle(rec.accountPickle, pickleKey);
+        if (!rec.curve25519Key) rec.curve25519Key = account.curve25519;
+        if (!rec.ed25519Key) rec.ed25519Key = account.ed25519;
+        if (!rec.identitySignature) rec.identitySignature = account.sign(account.curve25519);
+      }
+
       const fbMap = mapToPlainObject(account.fallback_key());
       const fbEntries = Object.entries(fbMap);
       let fbId = null;
@@ -315,10 +330,10 @@ export function createDmE2eeEngine({
       setStatus('ready');
       return currentDevice;
     } catch (err) {
-      const msg = String(err?.message || '');
-      if (/revoked/i.test(msg)) {
+      const msg = String(err?.message || err || 'Encryption setup failed.');
+      if (rec && st && /revoked/i.test(msg)) {
         rec.revokedAt = Date.now();
-        await st.putDevice(rec);
+        try { await st.putDevice(rec); } catch (_) {}
         setStatus('revoked', msg);
       } else if (/identity key mismatch/i.test(msg)) {
         setStatus('identity_mismatch', msg);
@@ -327,7 +342,9 @@ export function createDmE2eeEngine({
       }
       throw err;
     } finally {
-      try { account.free(); } catch (_) {}
+      if (account) {
+        try { account.free(); } catch (_) {}
+      }
     }
   }
 
