@@ -1,7 +1,8 @@
-const CACHE_NAME = 'anime-universe-pwa-v2.99.72';
+const CACHE_NAME = 'anime-universe-pwa-v2.99.73';
 const EMOJI_CACHE_NAME = 'community-emoji-cache-v1';
 const EMOJI_FOLDER_CACHE_NAME = 'au-emoji-folder-cache-v1';
 const REACTION_VIDEO_CACHE_NAME = 'rating-reaction-video-cache-v1';
+const PFP_CACHE_NAME = 'au-profile-pictures-cache-v1';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -72,7 +73,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((key) => key !== CACHE_NAME && key !== EMOJI_CACHE_NAME && key !== EMOJI_FOLDER_CACHE_NAME && key !== REACTION_VIDEO_CACHE_NAME)
+          .filter((key) => key !== CACHE_NAME && key !== EMOJI_CACHE_NAME && key !== EMOJI_FOLDER_CACHE_NAME && key !== REACTION_VIDEO_CACHE_NAME && key !== PFP_CACHE_NAME)
           .map((key) => caches.delete(key))
       )
     )
@@ -140,6 +141,24 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+  const proxiedTarget = url.pathname === '/api/image-proxy' ? (url.searchParams.get('url') || '') : '';
+  const isPfpRequest =
+    /\/storage\/v1\/object\/public\/profile[_-]pictures\//i.test(url.pathname) ||
+    /\/storage\/v1\/object\/public\/profile[_-]pictures\//i.test(proxiedTarget);
+  if (isPfpRequest) {
+    event.respondWith(
+      caches.open(PFP_CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        const net = await fetch(request);
+        if (net && net.status === 200) {
+          cache.put(request, net.clone()).catch(() => {});
+        }
+        return net;
+      })
+    );
+    return;
+  }
   if (/\/storage\/v1\/object\/public\/(?:community[_-]emojis|yuki[_-]bot[_-]emojis|avatars|rating[_-]reaction)\//i.test(url.pathname)) {
     const bucketCacheName = /\/rating[_-]reaction\//i.test(url.pathname) ? REACTION_VIDEO_CACHE_NAME : EMOJI_CACHE_NAME;
     event.respondWith(

@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.72';
-import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.72';
+import { createUnifiedFeed } from './feed.js?v=2.99.73';
+import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl, shouldPreferImageProxy } from './pfp-manager.js?v=2.99.73';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -3208,19 +3208,39 @@ function getAvatarImgUrl(avatarKey, avatarUrl = '') {
   return getAvatarPreset(avatarKey, avatarUrl).img;
 }
 
+function rememberPfpProxyPreferred() {
+  if (typeof window !== 'undefined') {
+    window.__auPreferPfpProxy = true;
+  }
+  try {
+    setPreferSupabaseProxy(true);
+  } catch (_) {}
+}
+
+if (typeof window !== 'undefined') {
+  window.__auRememberPfpProxy = rememberPfpProxyPreferred;
+}
+
 function buildCustomAvatarImgProps(avPreset) {
+  const rawImg = avPreset?.img || '';
   if (!avPreset || !avPreset.isCustom) {
     return {
+      primarySrc: rawImg,
       attrs: '',
-      onError: AVATAR_IMG_ONERROR
+      onError: `this.style.opacity='0';var prev=this.previousElementSibling;if(prev&&prev.tagName==='SPAN'){prev.style.opacity='1';}`
     };
   }
-  const proxySrc = buildImageProxyUrl(avPreset.img);
-  const proxyAttr = proxySrc ? ` data-proxy-src="${escapeHtml(proxySrc)}"` : '';
+  const proxySrc = buildImageProxyUrl(rawImg);
+  const preferProxy = Boolean(proxySrc && (preferSupabaseProxy || shouldPreferImageProxy()));
+  const primarySrc = preferProxy ? proxySrc : rawImg;
+  const altSrc = preferProxy ? rawImg : proxySrc;
+  const altAttr = altSrc ? ` data-proxy-src="${escapeHtml(altSrc)}"` : '';
   const fallbackAttr = avPreset.fallbackImg ? ` data-fallback-src="${escapeHtml(avPreset.fallbackImg)}"` : '';
-  const onError = `if(!this.dataset.proxied&&this.dataset.proxySrc){this.dataset.proxied='1';this.src=this.dataset.proxySrc;}else if(!this.dataset.fb&&this.dataset.fallbackSrc){this.dataset.fb='1';this.src=this.dataset.fallbackSrc;}else{this.style.opacity='0';}`;
+  const markProxy = preferProxy ? '' : 'if(window.__auRememberPfpProxy){window.__auRememberPfpProxy();}';
+  const onError = `if(!this.dataset.proxied&&this.dataset.proxySrc){this.dataset.proxied='1';${markProxy}this.src=this.dataset.proxySrc;}else if(!this.dataset.fb&&this.dataset.fallbackSrc){this.dataset.fb='1';this.src=this.dataset.fallbackSrc;}else{this.style.opacity='0';var prev=this.previousElementSibling;if(prev&&prev.tagName==='SPAN'){prev.style.opacity='1';}}`;
   return {
-    attrs: `${proxyAttr}${fallbackAttr}`,
+    primarySrc,
+    attrs: `${altAttr}${fallbackAttr}`,
     onError
   };
 }
@@ -3235,11 +3255,13 @@ function renderAvatarCircle(avatarKey, username = 'A', sizePx = 28, avatarUrl = 
   const frameSize = Math.round(sizePx * 1.38);
   const frameMargin = frame ? Math.max(2, Math.round(sizePx * 0.14)) : 0;
   const imgProps = buildCustomAvatarImgProps(av);
+  const hasImg = Boolean(imgProps.primarySrc);
+  const circleBg = av.isCustom ? 'rgba(255,255,255,0.06)' : `linear-gradient(135deg,${av.c1},${av.c2})`;
   return `
     <div class="avatar-framed-wrap${frame ? ' has-frame' : ''}" style="position:relative;width:${sizePx}px;height:${sizePx}px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;overflow:visible;${frameMargin ? `margin:${frameMargin}px;` : ''}">
-      <div style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;border:${frame ? '1px solid rgba(255,255,255,0.18)' : '1.5px solid rgba(255,255,255,0.32)'};background:linear-gradient(135deg,${av.c1},${av.c2});display:inline-flex;align-items:center;justify-content:center;">
-        <span style="position:absolute;color:#FFF;font-size:${Math.max(10, Math.round(sizePx * 0.44))}px;font-weight:700;pointer-events:none;">${escapeHtml(initial)}</span>
-        <img src="${escapeHtml(av.img)}"${imgProps.attrs} alt="" onerror="${imgProps.onError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;" />
+      <div style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;border:${frame ? '1px solid rgba(255,255,255,0.18)' : '1.5px solid rgba(255,255,255,0.32)'};background:${circleBg};display:inline-flex;align-items:center;justify-content:center;">
+        <span style="position:absolute;color:#FFF;font-size:${Math.max(10, Math.round(sizePx * 0.44))}px;font-weight:700;pointer-events:none;opacity:${hasImg ? '0' : '1'};">${escapeHtml(initial)}</span>
+        <img src="${escapeHtml(imgProps.primarySrc)}"${imgProps.attrs} alt="" decoding="async" onerror="${imgProps.onError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;" />
       </div>
       ${
         frame
@@ -16873,9 +16895,9 @@ function renderObsidianTopBar({ title, accentTitleTail = null, subtitle, leftAct
       <div class="topbar-right">
         ${actionsHtml}
         <button class="profile-avatar-btn${frame ? ' has-frame' : ''}" data-nav="profile" title="Open Profile">
-          <span class="profile-avatar-inner" style="background:linear-gradient(135deg,${av.c1},${av.c2});">
-            <span style="position:absolute;color:#FFF;font-size:15px;font-weight:700;pointer-events:none;">${escapeHtml(initial)}</span>
-            <img src="${escapeHtml(av.img)}"${topbarImgProps.attrs} alt="" onerror="${topbarImgProps.onError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />
+          <span class="profile-avatar-inner" style="background:${av.isCustom ? 'rgba(255,255,255,0.06)' : `linear-gradient(135deg,${av.c1},${av.c2})`};">
+            <span style="position:absolute;color:#FFF;font-size:15px;font-weight:700;pointer-events:none;opacity:${topbarImgProps.primarySrc ? '0' : '1'};">${escapeHtml(initial)}</span>
+            <img src="${escapeHtml(topbarImgProps.primarySrc)}"${topbarImgProps.attrs} alt="" decoding="async" onerror="${topbarImgProps.onError}" style="position:relative;z-index:1;width:100%;height:100%;object-fit:cover;border-radius:50%;display:block;" />
           </span>
           ${
             frame
@@ -18596,7 +18618,7 @@ function renderProfileScreen() {
       <div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 0 18px;">
         <div id="btn-open-avatar-modal" style="position:relative;width:108px;height:108px;cursor:pointer;overflow:visible;display:flex;align-items:center;justify-content:center;${activeFrame ? 'margin:16px 0;' : ''}" title="Tap to change portrait">
           <div style="width:104px;height:104px;border-radius:50%;padding:3px;background:linear-gradient(135deg,${avPreset.c1},${avPreset.c2});box-shadow:0 12px 32px var(--accent-soft);">
-            <img src="${escapeHtml(avatarImg)}"${profileImgProps.attrs} alt="" onerror="${profileImgProps.onError}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;border:2.5px solid var(--bg-main);display:block;" />
+            <img src="${escapeHtml(profileImgProps.primarySrc)}"${profileImgProps.attrs} alt="" decoding="async" onerror="${profileImgProps.onError}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;border:2.5px solid var(--bg-main);display:block;" />
           </div>
           ${
             activeFrame

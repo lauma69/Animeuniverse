@@ -320,6 +320,25 @@ test('app.js, feed-chat.js, messages.js, and SQL migration enforce strict isolat
   assert.match(sqlSrc, /resolve_login_email/);
   assert.match(sqlSrc, /auth\.uid\(\) = id/);
   assert.match(sqlSrc, /storage\.foldername\(name\)\)\[1\]/);
+  assert.match(sqlSrc, /DROP POLICY IF EXISTS profiles_select_policy ON public\.profiles;/);
   assert.match(sqlSrc, /profiles_readable_by_authenticated_users/);
+  assert.match(sqlSrc, /Backfilled % profile avatar_url row\(s\)/);
   assert.doesNotMatch(sqlSrc, /\bDROP TABLE\b|\bDELETE FROM\b|\bTRUNCATE\b/i);
+
+  assert.match(appSrc, /shouldPreferImageProxy/);
+  assert.match(appSrc, /opacity:\$\{hasImg \? '0' : '1'\}/);
+  assert.match(messagesSrc, /table: 'profiles'/);
+  assert.match(messagesSrc, /handleRealtimeProfileUpdate/);
+  assert.match(messagesSrc, /syncOwnCustomization\(patch\)/);
+
+  const feedSrc = read('feed.js');
+  assert.match(feedSrc, /dmCtrl\.syncOwnCustomization/);
+
+  const pfpSrc = read('pfp-manager.js');
+  assert.match(pfpSrc, /export function shouldPreferImageProxy/);
+  assert.match(pfpSrc, /Could not update your profile avatar record/);
+
+  const swSrc = read('sw.js');
+  assert.match(swSrc, /PFP_CACHE_NAME/);
+  assert.match(swSrc, /profile\[_-\]pictures/);
 });

@@ -11,7 +11,7 @@ import {
   makeClientNonce
 } from './messages-service.js?v=2.99.66';
 import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.66';
-import { buildImageProxyUrl } from './pfp-manager.js?v=2.99.72';
+import { buildImageProxyUrl, shouldPreferImageProxy } from './pfp-manager.js?v=2.99.73';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';
@@ -363,10 +363,14 @@ export function createMessagesController(bridge) {
     let imgHtml = initial;
     if (safeUrl) {
       const proxied = buildImageProxyUrl(safeUrl);
-      const onErrAttr = proxied && proxied !== safeUrl
-        ? `if(!this.dataset.proxyTried){this.dataset.proxyTried='1';this.src='${esc(proxied)}';return;}this.style.display='none';`
-        : `this.style.display='none';`;
-      imgHtml = `<img class="au-msg-av-img" src="${esc(safeUrl)}" alt="${esc(name)}" loading="lazy" onerror="${onErrAttr}" />`;
+      const useProxyFirst = Boolean(proxied && shouldPreferImageProxy());
+      const primarySrc = useProxyFirst ? proxied : safeUrl;
+      const altSrc = useProxyFirst ? safeUrl : proxied;
+      const markProxy = useProxyFirst ? '' : 'if(window.__auRememberPfpProxy){window.__auRememberPfpProxy();}';
+      const onErrAttr = altSrc && altSrc !== primarySrc
+        ? `if(!this.dataset.proxyTried){this.dataset.proxyTried='1';${markProxy}this.src='${esc(altSrc)}';return;}this.style.display='none';var prev=this.previousElementSibling;if(prev&&prev.tagName==='SPAN'){prev.style.opacity='1';}`
+        : `this.style.display='none';var prev=this.previousElementSibling;if(prev&&prev.tagName==='SPAN'){prev.style.opacity='1';}`;
+      imgHtml = `<span style="position:absolute;opacity:0;pointer-events:none;">${initial}</span><img class="au-msg-av-img" src="${esc(primarySrc)}" alt="${esc(name)}" decoding="async" onerror="${onErrAttr}" />`;
     }
     return `<div class="au-msg-avatar" style="width:${size}px;height:${size}px;">${imgHtml}${dot}</div>`;
   }
@@ -2264,7 +2268,8 @@ export function createMessagesController(bridge) {
                 { event: '*', schema: 'public', table: 'dm_messages' },
                 { event: '*', schema: 'public', table: 'dm_message_envelopes' },
                 { event: '*', schema: 'public', table: 'dm_reactions' },
-                { event: 'UPDATE', schema: 'public', table: 'dm_participant_state' }
+                { event: 'UPDATE', schema: 'public', table: 'dm_participant_state' },
+                { event: 'UPDATE', schema: 'public', table: 'profiles' }
               ]
             },
             access_token: fresh
@@ -2344,6 +2349,8 @@ export function createMessagesController(bridge) {
             handleRealtimeReaction(rec);
           } else if (table === 'dm_participant_state' && rec) {
             handleRealtimeReadState(rec);
+          } else if (table === 'profiles' && rec && rec.id) {
+            handleRealtimeProfileUpdate(rec);
           }
         } catch (_) {}
       };
@@ -2360,6 +2367,38 @@ export function createMessagesController(bridge) {
         }
       };
     } catch (_) {}
+  }
+
+  function handleRealtimeProfileUpdate(rec) {
+    if (!rec?.id) return;
+    rememberProfile(rec);
+    const updated = profileCache.get(rec.id);
+    if (!updated) return;
+    let listChanged = false;
+    state.conversations.forEach((c) => {
+      if (c?.peer?.id === rec.id) {
+        c.peer = { ...c.peer, ...updated };
+        listChanged = true;
+      }
+    });
+    state.requests.forEach((r) => {
+      if (r?.peer?.id === rec.id) {
+        r.peer = { ...r.peer, ...updated };
+        listChanged = true;
+      }
+    });
+    let headChanged = false;
+    if (state.activeConv?.peer?.id === rec.id) {
+      state.activeConv = {
+        ...state.activeConv,
+        peer: { ...state.activeConv.peer, ...updated }
+      };
+      headChanged = true;
+    }
+    if (mounted) {
+      if (listChanged) renderInbox();
+      if (headChanged) renderChatHeader();
+    }
   }
 
   function handleRealtimeMessage(evType, rec) {
@@ -4600,6 +4639,19 @@ export function createMessagesController(bridge) {
         document.body.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
       }
       emitUnread();
+    },
+
+    syncOwnCustomization(patch) {
+      const targetId = patch?.userId || uid();
+      if (!targetId) return;
+      rememberProfile({
+        id: targetId,
+        ...(patch.username !== undefined ? { username: patch.username } : {}),
+        ...(patch.avatarKey !== undefined ? { avatar_key: patch.avatarKey } : {}),
+        ...(patch.avatarUrl !== undefined ? { avatar_url: patch.avatarUrl } : {}),
+        ...(patch.avatarFrame !== undefined ? { avatar_frame: patch.avatarFrame } : {}),
+        ...(patch.commentDecorationId !== undefined ? { comment_decoration_id: patch.commentDecorationId } : {})
+      });
     },
 
     getActiveConversationId() {

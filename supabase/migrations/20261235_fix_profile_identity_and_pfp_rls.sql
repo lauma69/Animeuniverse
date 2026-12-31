@@ -145,6 +145,7 @@ END $$;
 
 -- 5. Ensure all authenticated members can read public profile fields (username, avatar_url, frame)
 --    so every user's PFP & username render consistently on all other devices/accounts
+DROP POLICY IF EXISTS profiles_select_policy ON public.profiles;
 DROP POLICY IF EXISTS profiles_readable_by_authenticated_users ON public.profiles;
 CREATE POLICY profiles_readable_by_authenticated_users ON public.profiles
     FOR SELECT TO authenticated
@@ -163,16 +164,35 @@ BEGIN
     END IF;
 END $$;
 
--- 6. Safe, non-destructive backfill: if a user already has a current row in user_pfps
---    but their profiles.avatar_url is still NULL, sync it using the project's base URL.
---    Replace '<YOUR_PROJECT_REF>' below only if running the manual backfill block in SQL Editor.
---    Example:
---      UPDATE public.profiles p
---      SET avatar_url = 'https://<YOUR_PROJECT_REF>.supabase.co/storage/v1/object/public/profile-pictures/' || u.storage_path,
---          updated_at = NOW()
---      FROM public.user_pfps u
---      WHERE u.user_id = p.id
---        AND u.is_current = TRUE
---        AND (p.avatar_url IS NULL OR trim(p.avatar_url) = '');
+-- 6. Safe, non-destructive auto-backfill: if any profile already stores a valid
+--    Supabase Storage public URL for `profile-pictures`, reuse its origin to fill
+--    missing `profiles.avatar_url` rows from `public.user_pfps WHERE is_current = TRUE`.
+DO $$
+DECLARE
+    v_origin TEXT;
+    v_updated INTEGER := 0;
+BEGIN
+    IF to_regclass('public.user_pfps') IS NOT NULL THEN
+        SELECT substring(p.avatar_url FROM '^(https://[A-Za-z0-9.-]+\.supabase\.co)/storage/v1/object/public/profile-pictures/')
+        INTO v_origin
+        FROM public.profiles p
+        WHERE p.avatar_url LIKE 'https://%.supabase.co/storage/v1/object/public/profile-pictures/%'
+        LIMIT 1;
+
+        IF v_origin IS NOT NULL THEN
+            UPDATE public.profiles p
+            SET avatar_url = v_origin || '/storage/v1/object/public/profile-pictures/' || u.storage_path,
+                updated_at = NOW()
+            FROM public.user_pfps u
+            WHERE u.user_id = p.id
+              AND u.is_current = TRUE
+              AND (p.avatar_url IS NULL OR trim(p.avatar_url) = '');
+            GET DIAGNOSTICS v_updated = ROW_COUNT;
+            RAISE NOTICE 'Backfilled % profile avatar_url row(s) using origin %.', v_updated, v_origin;
+        ELSE
+            RAISE NOTICE 'No existing Supabase avatar_url origin found for auto-backfill. If any user has a current row in user_pfps with NULL profiles.avatar_url, run the manual UPDATE with your project ref.';
+        END IF;
+    END IF;
+END $$;
 
 NOTIFY pgrst, 'reload schema';

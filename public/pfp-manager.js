@@ -111,6 +111,22 @@ export function buildImageProxyUrl(rawUrl) {
   return `https://animeuniverse.pages.dev/api/image-proxy?url=${encodeURIComponent(clean)}`;
 }
 
+export function shouldPreferImageProxy() {
+  try {
+    if (typeof window !== 'undefined' && window.__auPreferPfpProxy === true) return true;
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('au_supabase_proxy_pref_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.proxy === true && Date.now() - Number(parsed.ts || 0) < 6 * 60 * 60 * 1000) {
+          return true;
+        }
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
 function getSupabaseProxyUrls() {
   const endpoints = [];
   try {
@@ -643,11 +659,18 @@ export function createPfpManager(bridge) {
       }
 
       const newPublicUrl = buildPublicPfpUrl(baseUrl, storagePath);
-      await restJson(
+      const patchedProfile = await restJson(
         baseUrl, apiKey, token,
         `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`,
-        { method: 'PATCH', body: { avatar_url: newPublicUrl, updated_at: new Date().toISOString() } }
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: { avatar_url: newPublicUrl, updated_at: new Date().toISOString() }
+        }
       );
+      if (Array.isArray(patchedProfile) && patchedProfile.length === 0) {
+        throw new Error('Could not update your profile avatar record. Please sign out and back in.');
+      }
 
       const updatedRows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
       const history = decoratePfpRows(baseUrl, updatedRows);
@@ -687,11 +710,18 @@ export function createPfpManager(bridge) {
       }
 
       const restoredUrl = buildPublicPfpUrl(baseUrl, target.storage_path);
-      await restJson(
+      const restoredProfile = await restJson(
         baseUrl, apiKey, token,
         `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}`,
-        { method: 'PATCH', body: { avatar_url: restoredUrl, updated_at: new Date().toISOString() } }
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: { avatar_url: restoredUrl, updated_at: new Date().toISOString() }
+        }
       );
+      if (Array.isArray(restoredProfile) && restoredProfile.length === 0) {
+        throw new Error('Could not update your profile avatar record. Please sign out and back in.');
+      }
 
       const updatedRows = await fetchOwnPfpsRest(baseUrl, apiKey, token, uid);
       const history = decoratePfpRows(baseUrl, updatedRows);
@@ -1439,13 +1469,19 @@ export function createPfpManager(bridge) {
                       ? `Previous ${idx}`
                       : `Saved ${idx + 1}`;
                     const proxyUrl = url ? buildImageProxyUrl(url) : '';
+                    const useProxyFirst = Boolean(proxyUrl && shouldPreferImageProxy());
+                    const primaryThumbUrl = useProxyFirst ? proxyUrl : url;
+                    const altThumbUrl = useProxyFirst ? url : proxyUrl;
+                    const thumbErrAttr = useProxyFirst
+                      ? `if(!this.dataset.altTried&&this.dataset.proxySrc){this.dataset.altTried='1';this.src=this.dataset.proxySrc;}`
+                      : `if(!this.dataset.proxied&&this.dataset.proxySrc){this.dataset.proxied='1';if(window.__auRememberPfpProxy)window.__auRememberPfpProxy();this.src=this.dataset.proxySrc;}`;
                     const hideRestore = isCurrent || (isServerCurrent && (!activeProfileUrl || matchesActiveProfile));
                     return `
                       <div class="pfp-history-card ${isCurrent ? 'is-current' : ''}">
                         <div class="pfp-history-ring">
                           ${
-                            url
-                              ? `<img src="${esc(url)}" data-proxy-src="${esc(proxyUrl)}" onerror="if(!this.dataset.proxied&&this.dataset.proxySrc){this.dataset.proxied='1';this.src=this.dataset.proxySrc;}" alt="${esc(slotLabel)}" loading="lazy" />`
+                            primaryThumbUrl
+                              ? `<img src="${esc(primaryThumbUrl)}" data-proxy-src="${esc(altThumbUrl)}" onerror="${thumbErrAttr}" alt="${esc(slotLabel)}" loading="lazy" decoding="async" />`
                               : `<span class="pfp-history-missing">?</span>`
                           }
                           ${isCurrent ? `<span class="pfp-current-badge">✓</span>` : ''}

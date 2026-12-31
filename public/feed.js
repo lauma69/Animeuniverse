@@ -6,7 +6,7 @@
 
 import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.66';
 import { createFeedChatController } from './feed-chat.js?v=2.99.72';
-import { createMessagesController } from './messages.js?v=2.99.72';
+import { createMessagesController } from './messages.js?v=2.99.73';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 
@@ -668,6 +668,9 @@ export function createUnifiedFeed(bridge) {
 
     syncOwnCustomization(patch) {
       chatCtrl.syncOwnCustomization(patch);
+      if (typeof dmCtrl.syncOwnCustomization === 'function') {
+        dmCtrl.syncOwnCustomization(patch);
+      }
     },
 
     openShareSheet(reel) {
