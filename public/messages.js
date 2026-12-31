@@ -11,7 +11,7 @@ import {
   makeClientNonce
 } from './messages-service.js?v=2.99.66';
 import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.66';
-import { buildImageProxyUrl } from './pfp-manager.js?v=2.99.71';
+import { buildImageProxyUrl } from './pfp-manager.js?v=2.99.72';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';

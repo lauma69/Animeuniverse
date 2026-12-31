@@ -1434,7 +1434,7 @@ export function createPfpManager(bridge) {
                     );
                     const isServerCurrent = Boolean(item.is_current);
                     const slotLabel = isCurrent
-                      ? 'Current'
+                      ? 'Active'
                       : hasActiveCustom
                       ? `Previous ${idx}`
                       : `Saved ${idx + 1}`;

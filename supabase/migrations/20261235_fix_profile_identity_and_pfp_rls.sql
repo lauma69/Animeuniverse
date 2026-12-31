@@ -143,4 +143,36 @@ BEGIN
     END IF;
 END $$;
 
+-- 5. Ensure all authenticated members can read public profile fields (username, avatar_url, frame)
+--    so every user's PFP & username render consistently on all other devices/accounts
+DROP POLICY IF EXISTS profiles_readable_by_authenticated_users ON public.profiles;
+CREATE POLICY profiles_readable_by_authenticated_users ON public.profiles
+    FOR SELECT TO authenticated
+    USING (TRUE);
+
+ALTER TABLE public.profiles REPLICA IDENTITY FULL;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+        BEGIN
+            ALTER PUBLICATION supabase_realtime ADD TABLE public.profiles;
+        EXCEPTION WHEN duplicate_object THEN
+            NULL;
+        END;
+    END IF;
+END $$;
+
+-- 6. Safe, non-destructive backfill: if a user already has a current row in user_pfps
+--    but their profiles.avatar_url is still NULL, sync it using the project's base URL.
+--    Replace '<YOUR_PROJECT_REF>' below only if running the manual backfill block in SQL Editor.
+--    Example:
+--      UPDATE public.profiles p
+--      SET avatar_url = 'https://<YOUR_PROJECT_REF>.supabase.co/storage/v1/object/public/profile-pictures/' || u.storage_path,
+--          updated_at = NOW()
+--      FROM public.user_pfps u
+--      WHERE u.user_id = p.id
+--        AND u.is_current = TRUE
+--        AND (p.avatar_url IS NULL OR trim(p.avatar_url) = '');
+
 NOTIFY pgrst, 'reload schema';

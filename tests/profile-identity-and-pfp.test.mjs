@@ -299,11 +299,14 @@ test('app.js JWT identity validation rejects missing/mismatched sub claims', () 
 test('app.js, feed-chat.js, messages.js, and SQL migration enforce strict isolation invariants', () => {
   const appSrc = read('app.js');
   assert.doesNotMatch(appSrc, /prof\.find\(\(row\) => !row\.id \|\| row\.id === activeUserId\) \|\| prof\[0\]/);
+  assert.doesNotMatch(appSrc, /select=[^`'"\n]*\bis_admin\b/, 'public.profiles does not have an is_admin column');
   assert.match(appSrc, /const p = prof\.find\(\(row\) => row && row\.id === activeUserId\);/);
   assert.match(appSrc, /if \(requestEpoch !== activeAuthEpoch \|\| !state\.session \|\| state\.session\.userId !== activeUserId\) return;/);
   assert.match(appSrc, /if \(state\.profile\?\.userId && String\(state\.profile\.userId\) !== String\(ownerId\)\)/);
   assert.match(appSrc, /const candidateSub = decodeJwtSub\(candidateAccess\);\s*if \(!candidateSub \|\| candidateSub !== state\.session\.userId\) return false;/);
   assert.match(appSrc, /saveSession\(nextSession, \{ skipPersist: true \}\)/);
+  assert.match(appSrc, /buildUserCloudWatermark\(normRows, homeRows, colRows, prof, activeUserId\)/);
+  assert.match(appSrc, /supabaseRequest\('\/auth\/v1\/user', 'PUT', \{ data: \{ username: u \} \}\)/);
 
   const feedChatSrc = read('feed-chat.js');
   assert.match(feedChatSrc, /profileCache\.clear\(\)/);
@@ -317,5 +320,6 @@ test('app.js, feed-chat.js, messages.js, and SQL migration enforce strict isolat
   assert.match(sqlSrc, /resolve_login_email/);
   assert.match(sqlSrc, /auth\.uid\(\) = id/);
   assert.match(sqlSrc, /storage\.foldername\(name\)\)\[1\]/);
+  assert.match(sqlSrc, /profiles_readable_by_authenticated_users/);
   assert.doesNotMatch(sqlSrc, /\bDROP TABLE\b|\bDELETE FROM\b|\bTRUNCATE\b/i);
 });

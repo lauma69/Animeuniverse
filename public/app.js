@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.71';
-import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.71';
+import { createUnifiedFeed } from './feed.js?v=2.99.72';
+import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.72';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -4188,7 +4188,7 @@ async function finalizeExternalSupabaseAuthSession({
 
   if (!metaAlreadyOnboarded) {
     const profResp = await fetchViaSupabaseTransport(
-      `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,avatar_key`,
+      `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,username,avatar_key,avatar_url`,
       'GET',
       undefined,
       accessToken,
@@ -5007,7 +5007,7 @@ function invalidateCloudSyncWatermark() {
   lastCloudSyncWatermark = { userId: '', sig: '', syncedAt: 0 };
 }
 
-function buildUserCloudWatermark(uaRows, homeRows, colRows, profRows = null) {
+function buildUserCloudWatermark(uaRows, homeRows, colRows, profRows = null, activeUserId = '') {
   const uaSig = Array.isArray(uaRows)
     ? uaRows.map((r) => `${Number(r.anime_id)}:${r.updated_at || ''}`).join(',')
     : 'err';
@@ -5021,7 +5021,9 @@ function buildUserCloudWatermark(uaRows, homeRows, colRows, profRows = null) {
   const colSig = Array.isArray(colRows)
     ? colRows.map((c) => `${c.id || ''}:${c.updated_at || ''}`).join(',')
     : 'err';
-  const p = Array.isArray(profRows) ? profRows[0] : (profRows && typeof profRows === 'object' ? profRows : null);
+  const p = Array.isArray(profRows)
+    ? (activeUserId ? profRows.find((row) => row && row.id === activeUserId) : profRows[0]) || null
+    : (profRows && typeof profRows === 'object' ? profRows : null);
   const profSig = p
     ? `${p.username || ''}:${p.avatar_key || ''}:${p.avatar_frame || ''}:${p.avatar_url || ''}:${p.comment_decoration_id || ''}:${Number(p.xp || 0)}`
     : 'noprof';
@@ -5076,11 +5078,11 @@ async function loadCloudData(silent = false) {
         supabaseRequest(`/rest/v1/user_anime?user_id=eq.${uid}&select=anime_id,updated_at&order=updated_at.desc`).catch(() => null),
         supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id`).catch(() => null),
         supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,updated_at&order=updated_at.desc`).catch(() => null),
-        supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=username,avatar_key,avatar_frame,avatar_url,comment_decoration_id,xp`).catch(() => null)
+        supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=id,username,avatar_key,avatar_frame,avatar_url,comment_decoration_id,xp`).catch(() => null)
       ]);
       if (requestEpoch !== activeAuthEpoch || !state.session || state.session.userId !== activeUserId) return;
       if (Array.isArray(wmUa) && Array.isArray(wmHome) && Array.isArray(wmCols) && Array.isArray(wmProf)) {
-        const currentSig = buildUserCloudWatermark(wmUa, wmHome, wmCols, wmProf);
+        const currentSig = buildUserCloudWatermark(wmUa, wmHome, wmCols, wmProf, activeUserId);
         if (currentSig === lastCloudSyncWatermark.sig) {
           schedulePostCloudSyncTasks(true, activeUserId);
           return;
@@ -5125,21 +5127,37 @@ async function loadCloudData(silent = false) {
       return all;
     };
 
+    const fetchOwnProfileRows = async () => {
+      try {
+        return await supabaseRequest(
+          `/rest/v1/profiles?id=eq.${uid}&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id,xp,bio,role`
+        );
+      } catch (err) {
+        const msg = String(err?.message || err || '');
+        if (/42703|PGRST204|column/i.test(msg)) {
+          return await supabaseRequest(
+            `/rest/v1/profiles?id=eq.${uid}&select=id,username,avatar_key,avatar_url,bio,role`
+          );
+        }
+        throw err;
+      }
+    };
+
     const [normRows, homeRows, colRows, prof, cmRows] = await Promise.all([
       fetchAllUserAnimeRows().catch(() => null),
       supabaseRequest(`/rest/v1/home_tracking?user_id=eq.${uid}&select=anime_id,airing_day_of_week`).catch(() => null),
       supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,creator_id,name,description,visibility,updated_at,collection_anime(anime_id)&order=updated_at.desc`).catch(() => null),
-      supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id,xp,bio,role,is_admin`).catch(() => null),
+      fetchOwnProfileRows().catch(() => null),
       supabaseRequest(`/rest/v1/community_members?user_id=eq.${uid}&select=status,role`).catch(() => [])
     ]);
 
     // Guard against session switching or stale request completion while in flight
     if (requestEpoch !== activeAuthEpoch || !state.session || state.session.userId !== activeUserId) return;
 
-    if (Array.isArray(normRows) && Array.isArray(homeRows) && Array.isArray(colRows)) {
+    if (Array.isArray(normRows) && Array.isArray(homeRows) && Array.isArray(colRows) && Array.isArray(prof)) {
       lastCloudSyncWatermark = {
         userId: activeUserId,
-        sig: buildUserCloudWatermark(normRows, homeRows, colRows, prof),
+        sig: buildUserCloudWatermark(normRows, homeRows, colRows, prof, activeUserId),
         syncedAt: Date.now()
       };
     }
@@ -27401,15 +27419,42 @@ function bindAppEvents() {
   if (btnSaveProf) {
     btnSaveProf.onclick = async () => {
       const u = document.getElementById('inp-prof-username')?.value?.trim();
-      if (u) {
+      if (!u || u.length < 2 || u.length > 32 || u.includes('@')) {
+        showToast('Enter a valid username (2–32 characters, no @).', true);
+        return;
+      }
+      const prevUsername = state.profile.username;
+      const myId = state.session?.userId || null;
+      const requestEpoch = activeAuthEpoch;
+      if (state.session && myId) {
+        const uid = encodeURIComponent(myId);
+        try {
+          await supabaseRequest(`/rest/v1/profiles?id=eq.${uid}`, 'PATCH', {
+            username: u,
+            updated_at: new Date().toISOString()
+          });
+          if (requestEpoch !== activeAuthEpoch || state.session?.userId !== myId) return;
+          // Keep Auth user_metadata aligned so future sign-ins on any device never show a stale username
+          supabaseRequest('/auth/v1/user', 'PUT', { data: { username: u } }).catch(() => {});
+          state.profile.username = u;
+          saveProfileCache();
+          saveSession({ ...state.session, username: u, onboardingCompleted: true }, { skipHydrate: true });
+          invalidateCloudSyncWatermark();
+          syncOwnAvatarAcrossViewsGlobal(state.profile.avatarKey || 'avatar_1', state.profile.avatarUrl);
+          state.showProfileEditModal = false;
+          showToast('Username updated!');
+          renderApp();
+        } catch (err) {
+          if (requestEpoch !== activeAuthEpoch || state.session?.userId !== myId) return;
+          state.profile.username = prevUsername;
+          const msg = String(err?.message || 'Could not update username.');
+          showToast(/duplicate|unique|23505/i.test(msg) ? 'That username is already taken.' : msg, true);
+        }
+      } else {
         state.profile.username = u;
         saveProfileCache();
-      }
-      state.showProfileEditModal = false;
-      renderApp();
-      if (state.session && u) {
-        const uid = encodeURIComponent(state.session.userId);
-        await supabaseRequest(`/rest/v1/profiles?id=eq.${uid}`, 'PATCH', { username: u }).catch(() => {});
+        state.showProfileEditModal = false;
+        renderApp();
       }
     };
   }
