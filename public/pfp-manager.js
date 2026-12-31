@@ -30,6 +30,57 @@ export function isSafeHttpsUrl(rawUrl) {
   }
 }
 
+export function extractPfpStoragePath(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || clean === 'null') return '';
+  const marker = `/storage/v1/object/public/${PFP_BUCKET}/`;
+  const idx = clean.indexOf(marker);
+  if (idx >= 0) {
+    const rest = clean.slice(idx + marker.length).split('?')[0].split('#')[0];
+    try {
+      return decodeURIComponent(rest).replace(/^\/+/, '');
+    } catch (_) {
+      return rest.replace(/^\/+/, '');
+    }
+  }
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/pfp_[A-Za-z0-9_-]{8,64}\.webp$/i.test(clean)) {
+    return clean;
+  }
+  return '';
+}
+
+export function normalizePfpUrlForCompare(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean || clean === 'null') return '';
+  const storagePath = extractPfpStoragePath(clean);
+  if (storagePath) return `pfp:${storagePath.toLowerCase()}`;
+  try {
+    const parsed = new URL(clean);
+    return `${parsed.origin.toLowerCase()}${parsed.pathname}`;
+  } catch (_) {
+    return clean.split('?')[0].split('#')[0];
+  }
+}
+
+export function isMatchingPfpUrl(urlA, urlB) {
+  const normA = normalizePfpUrlForCompare(urlA);
+  const normB = normalizePfpUrlForCompare(urlB);
+  return Boolean(normA && normB && normA === normB);
+}
+
+async function fetchWithTimeout(url, init = {}, timeoutMs = 8000) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {})
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function formatBytes(bytes) {
   const n = Math.max(0, Number(bytes) || 0);
   if (n < 1024) return `${n} B`;
@@ -313,6 +364,7 @@ export function createPfpManager(bridge) {
   let editorCleanup = null;
   let activeBusy = false;
   let edgeFnUnavailable = false;
+  let activeEpoch = 0;
 
   const esc = (s) =>
     typeof bridge.escapeHtml === 'function'
@@ -327,9 +379,16 @@ export function createPfpManager(bridge) {
     return bridge.getSession?.() || null;
   }
 
+  function isRequestStillCurrent(expectedUid, expectedEpoch) {
+    return Boolean(expectedUid && activeEpoch === expectedEpoch && getSession()?.userId === expectedUid);
+  }
+
   function ensureUserCacheFresh() {
     const uid = getSession()?.userId || null;
     if (cache.userId !== uid) {
+      activeEpoch += 1;
+      activeBusy = false;
+      closeEditor();
       cache = {
         userId: uid,
         history: [],
@@ -373,10 +432,12 @@ export function createPfpManager(bridge) {
     const msg = String(err?.message || err || '').toLowerCase();
     return (
       err?.name === 'TypeError' ||
+      err?.name === 'AbortError' ||
       msg.includes('failed to fetch') ||
       msg.includes('networkerror') ||
       msg.includes('load failed') ||
-      msg.includes('fetch failed')
+      msg.includes('fetch failed') ||
+      msg.includes('aborted')
     );
   }
 
@@ -392,16 +453,20 @@ export function createPfpManager(bridge) {
     return raw;
   }
 
-  async function proxySupabaseFetch(payload) {
+  async function proxySupabaseFetch(payload, timeoutMs = 15000) {
     const endpoints = getSupabaseProxyUrls();
     let lastErr = null;
     for (const ep of endpoints) {
       try {
-        const resp = await fetch(ep, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
+        const resp = await fetchWithTimeout(
+          ep,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          },
+          timeoutMs
+        );
         if (resp.status === 404 || resp.status === 405) {
           const cloneText = await resp.clone().text().catch(() => '');
           if (!cloneText.includes('"PGRST') && !cloneText.includes('"NOT_FOUND"')) {
@@ -416,11 +481,18 @@ export function createPfpManager(bridge) {
     throw lastErr || new Error('Could not reach the server.');
   }
 
-  async function restJson(baseUrl, apiKey, token, path, options = {}) {
+  async function restJson(baseUrl, apiKey, token, path, options = {}, allowRetry = true) {
     const method = options.method || 'GET';
     const prefer = options.headers?.Prefer || options.headers?.prefer || '';
     const parseResp = async (resp) => {
-      const text = await resp.text();
+      if (resp.status === 401 && allowRetry && typeof bridge.refreshSessionTokenIfNeeded === 'function') {
+        const refreshed = await bridge.refreshSessionTokenIfNeeded(true).catch(() => false);
+        const nextToken = getSession()?.accessToken;
+        if (refreshed && nextToken) {
+          return await restJson(baseUrl, apiKey, nextToken, path, options, false);
+        }
+      }
+      const text = resp.status === 204 || resp.status === 205 || resp.status === 304 ? '' : await resp.text();
       let data = null;
       if (text) {
         try { data = JSON.parse(text); } catch (_) { data = null; }
@@ -437,7 +509,7 @@ export function createPfpManager(bridge) {
 
     if (typeof bridge.fetchViaSupabaseTransport === 'function') {
       const resp = await bridge.fetchViaSupabaseTransport(path, method, options.body, token, prefer);
-      return parseResp(resp);
+      return await parseResp(resp);
     }
 
     const headers = {
@@ -447,11 +519,15 @@ export function createPfpManager(bridge) {
       ...(options.headers || {})
     };
     try {
-      const resp = await fetch(`${baseUrl}${path}`, {
-        method,
-        headers,
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined
-      });
+      const resp = await fetchWithTimeout(
+        `${baseUrl}${path}`,
+        {
+          method,
+          headers,
+          body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+        },
+        6000
+      );
       return await parseResp(resp);
     } catch (netErr) {
       if (!isNetworkOrMissingFnError(netErr)) throw netErr;
@@ -469,17 +545,21 @@ export function createPfpManager(bridge) {
   async function fetchOwnPfpsRest(baseUrl, apiKey, token, uid) {
     const q = `/rest/v1/user_pfps?select=id,user_id,storage_path,is_current,created_at&user_id=eq.${encodeURIComponent(uid)}&order=is_current.desc,created_at.desc`;
     const rows = await restJson(baseUrl, apiKey, token, q);
-    return Array.isArray(rows) ? rows : [];
+    return Array.isArray(rows) ? rows.filter((r) => r && r.user_id === uid) : [];
   }
 
   async function removeStorageObjectRest(baseUrl, apiKey, token, storagePath) {
     const objPath = `/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
     let resp;
     try {
-      resp = await fetch(`${baseUrl}${objPath}`, {
-        method: 'DELETE',
-        headers: { apikey: apiKey, Authorization: `Bearer ${token}` }
-      });
+      resp = await fetchWithTimeout(
+        `${baseUrl}${objPath}`,
+        {
+          method: 'DELETE',
+          headers: { apikey: apiKey, Authorization: `Bearer ${token}` }
+        },
+        6000
+      );
     } catch (netErr) {
       if (!isNetworkOrMissingFnError(netErr)) throw netErr;
       resp = await proxySupabaseFetch({
@@ -686,18 +766,29 @@ export function createPfpManager(bridge) {
         const resp =
           typeof bridge.fetchViaSupabaseTransport === 'function'
             ? await bridge.fetchViaSupabaseTransport('/functions/v1/manage-pfp', 'POST', payload, token)
-            : await fetch(`${baseUrl}/functions/v1/manage-pfp`, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  apikey: apiKey,
-                  Authorization: `Bearer ${token}`
+            : await fetchWithTimeout(
+                `${baseUrl}/functions/v1/manage-pfp`,
+                {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    apikey: apiKey,
+                    Authorization: `Bearer ${token}`
+                  },
+                  body: JSON.stringify(payload)
                 },
-                body: JSON.stringify(payload)
-              });
+                9000
+              );
 
         const data = await resp.json().catch(() => ({}));
         if (resp.ok) return data;
+        if (resp.status === 401 && typeof bridge.refreshSessionTokenIfNeeded === 'function') {
+          const refreshed = await bridge.refreshSessionTokenIfNeeded(true).catch(() => false);
+          const nextToken = getSession()?.accessToken;
+          if (refreshed && nextToken) {
+            return await callManagePfpRestOrEdge(payload, baseUrl, apiKey, nextToken, uid);
+          }
+        }
         if (resp.status !== 404) {
           throw new Error(data?.error || `Profile picture request failed (${resp.status}).`);
         }
@@ -713,17 +804,31 @@ export function createPfpManager(bridge) {
             method: 'POST',
             accessToken: token,
             body: payload
-          });
+          }, 12000);
           const pData = await pResp.json().catch(() => ({}));
           if (pResp.ok) return pData;
-          if (pResp.status !== 404) {
+          if (pResp.status === 404) {
+            edgeFnUnavailable = true;
+          } else {
             throw new Error(pData?.error || `Profile picture request failed (${pResp.status}).`);
           }
-        } catch (_) {}
-        edgeFnUnavailable = true;
+        } catch (proxyErr) {
+          if (!isNetworkOrMissingFnError(proxyErr)) {
+            throw proxyErr;
+          }
+          // Do not permanently disable Edge Function on a transient network glitch
+        }
       }
     }
 
+    try {
+      return await callManagePfpViaRest(payload, baseUrl, apiKey, getSession()?.accessToken || token, uid);
+    } catch (restErr) {
+      throw new Error(normalizePfpErrorMessage(restErr));
+    }
+  }
+
+  async function callManagePfpRestOrEdge(payload, baseUrl, apiKey, token, uid) {
     try {
       return await callManagePfpViaRest(payload, baseUrl, apiKey, token, uid);
     } catch (restErr) {
@@ -731,7 +836,7 @@ export function createPfpManager(bridge) {
     }
   }
 
-  async function uploadWebpToStorage(storagePath, blob) {
+  async function uploadWebpToStorage(storagePath, blob, allowRetry = true) {
     if (typeof bridge.refreshSessionTokenIfNeeded === 'function') {
       await bridge.refreshSessionTokenIfNeeded(false);
     }
@@ -746,17 +851,21 @@ export function createPfpManager(bridge) {
 
     let resp;
     try {
-      resp = await fetch(uploadUrl, {
-        method: 'POST',
-        headers: {
-          apikey: apiKey,
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'image/webp',
-          'x-upsert': 'false',
-          'cache-control': '31536000'
+      resp = await fetchWithTimeout(
+        uploadUrl,
+        {
+          method: 'POST',
+          headers: {
+            apikey: apiKey,
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'image/webp',
+            'x-upsert': 'false',
+            'cache-control': '31536000'
+          },
+          body: blob
         },
-        body: blob
-      });
+        9000
+      );
     } catch (netErr) {
       if (!isNetworkOrMissingFnError(netErr)) throw netErr;
       const arrBuf = await blob.arrayBuffer();
@@ -768,7 +877,14 @@ export function createPfpManager(bridge) {
         upsert: 'false',
         cacheControl: '31536000',
         bodyBase64: arrayBufferToBase64(arrBuf)
-      });
+      }, 20000);
+    }
+
+    if (resp.status === 401 && allowRetry && typeof bridge.refreshSessionTokenIfNeeded === 'function') {
+      const refreshed = await bridge.refreshSessionTokenIfNeeded(true).catch(() => false);
+      if (refreshed) {
+        return await uploadWebpToStorage(storagePath, blob, false);
+      }
     }
 
     if (!resp.ok) {
@@ -787,29 +903,36 @@ export function createPfpManager(bridge) {
       const apiKey = bridge.getVaultPublicKey?.() || '';
       const objPath = `/storage/v1/object/${PFP_BUCKET}/${storagePath}`;
       try {
-        await fetch(`${baseUrl}${objPath}`, {
-          method: 'DELETE',
-          headers: {
-            apikey: apiKey,
-            Authorization: `Bearer ${token}`
-          }
-        });
+        await fetchWithTimeout(
+          `${baseUrl}${objPath}`,
+          {
+            method: 'DELETE',
+            headers: {
+              apikey: apiKey,
+              Authorization: `Bearer ${token}`
+            }
+          },
+          5000
+        );
       } catch (_) {
         await proxySupabaseFetch({
           path: objPath,
           method: 'DELETE',
           accessToken: token
-        });
+        }, 8000);
       }
     } catch (_) {}
   }
 
-  function applyServerResult(data, shouldNotifyProfile = false) {
-    const uid = getSession()?.userId || null;
-    const history = Array.isArray(data?.history) ? data.history : [];
+  function applyServerResult(data, shouldNotifyProfile = false, expectedUid = null, expectedEpoch = null) {
+    const currentUid = getSession()?.userId || null;
+    if (expectedUid !== null && currentUid !== expectedUid) return false;
+    if (expectedEpoch !== null && activeEpoch !== expectedEpoch) return false;
+    const rawHistory = Array.isArray(data?.history) ? data.history : [];
+    const history = currentUid ? rawHistory.filter((r) => !r?.user_id || r.user_id === currentUid) : rawHistory;
     const current = data?.current || history.find((r) => r.is_current) || null;
     cache = {
-      userId: uid,
+      userId: currentUid,
       history,
       current,
       loadedAt: Date.now(),
@@ -824,12 +947,14 @@ export function createPfpManager(bridge) {
       bridge.onAvatarUrlChanged?.(nextUrl, { history, current });
     }
     bridge.onStateChange?.();
+    return true;
   }
 
   async function loadHistory({ force = false } = {}) {
     ensureUserCacheFresh();
     const uid = getSession()?.userId;
     if (!uid) return [];
+    const epoch = activeEpoch;
     if (!force && cache.loadedAt > 0 && Date.now() - cache.loadedAt < CACHE_TTL_MS) {
       return cache.history;
     }
@@ -840,9 +965,11 @@ export function createPfpManager(bridge) {
     bridge.onStateChange?.();
     try {
       const data = await callManagePfp({ action: 'list' });
-      applyServerResult(data, false);
+      if (!isRequestStillCurrent(uid, epoch)) return [];
+      applyServerResult(data, false, uid, epoch);
       return cache.history;
     } catch (err) {
+      if (!isRequestStillCurrent(uid, epoch)) return [];
       cache.loading = false;
       cache.error = normalizePfpErrorMessage(err);
       bridge.onStateChange?.();
@@ -852,24 +979,36 @@ export function createPfpManager(bridge) {
 
   async function restorePfp(pfpId) {
     if (!pfpId || activeBusy) return;
+    ensureUserCacheFresh();
+    const uid = getSession()?.userId;
+    if (!uid) return;
+    const epoch = activeEpoch;
     activeBusy = true;
     cache.error = '';
     bridge.onStateChange?.();
     try {
       const data = await callManagePfp({ action: 'restore', pfp_id: pfpId });
-      applyServerResult(data, true);
+      if (!isRequestStillCurrent(uid, epoch)) return;
+      applyServerResult(data, true, uid, epoch);
       bridge.showToast?.('Profile picture restored!');
     } catch (err) {
+      if (!isRequestStillCurrent(uid, epoch)) return;
       cache.error = String(err?.message || 'Could not restore profile picture.');
       bridge.showToast?.(cache.error, true);
     } finally {
-      activeBusy = false;
-      bridge.onStateChange?.();
+      if (isRequestStillCurrent(uid, epoch)) {
+        activeBusy = false;
+        bridge.onStateChange?.();
+      }
     }
   }
 
   async function deletePfp(pfpId) {
     if (!pfpId || activeBusy) return;
+    ensureUserCacheFresh();
+    const uid = getSession()?.userId;
+    if (!uid) return;
+    const epoch = activeEpoch;
     const item = cache.history.find((r) => r.id === pfpId);
     const label = item?.is_current
       ? 'Delete your current profile picture? Your avatar will fall back to your previous saved picture or royal portrait.'
@@ -883,16 +1022,20 @@ export function createPfpManager(bridge) {
     bridge.onStateChange?.();
     try {
       const data = await callManagePfp({ action: 'delete', pfp_id: pfpId });
-      applyServerResult(data, true);
+      if (!isRequestStillCurrent(uid, epoch)) return;
+      applyServerResult(data, true, uid, epoch);
       bridge.showToast?.(
         item?.is_current ? 'Current picture removed.' : 'Saved profile picture deleted.'
       );
     } catch (err) {
+      if (!isRequestStillCurrent(uid, epoch)) return;
       cache.error = String(err?.message || 'Could not delete profile picture.');
       bridge.showToast?.(cache.error, true);
     } finally {
-      activeBusy = false;
-      bridge.onStateChange?.();
+      if (isRequestStillCurrent(uid, epoch)) {
+        activeBusy = false;
+        bridge.onStateChange?.();
+      }
     }
   }
 
@@ -1183,17 +1326,21 @@ export function createPfpManager(bridge) {
       setSaving(true, 'Compressing...');
 
       let uploadedPath = '';
+      const uid = getSession()?.userId;
+      const epoch = activeEpoch;
       try {
+        if (!uid) throw new Error('Your session ended. Please sign in again.');
+
         // 1. Compress in browser to 512x512 WebP (~50-150 KB)
         const webpBlob = await renderOptimizedWebP(decoded, VIEWPORT_PX, editorState);
+        if (!isRequestStillCurrent(uid, epoch)) throw new Error('Your session changed. Please try again.');
 
         // 2. Upload optimized WebP under authenticated user UUID
-        const uid = getSession()?.userId;
-        if (!uid) throw new Error('Your session ended. Please sign in again.');
         uploadedPath = `${uid}/pfp_${generateUniqueId()}.webp`;
 
         setSaving(true, 'Uploading...');
         await uploadWebpToStorage(uploadedPath, webpBlob);
+        if (!isRequestStillCurrent(uid, epoch)) throw new Error('Your session changed. Please try again.');
 
         // 3. Commit atomically via Edge Function (validates WebP, rotates oldest if > 3, updates profile)
         setSaving(true, 'Saving...');
@@ -1202,16 +1349,19 @@ export function createPfpManager(bridge) {
           storage_path: uploadedPath
         });
         uploadedPath = ''; // committed — do not clean up!
-        applyServerResult(data, true);
+        if (!isRequestStillCurrent(uid, epoch)) return;
+        applyServerResult(data, true, uid, epoch);
         setSaving(false, 'Save Picture');
         closeEditor();
         bridge.showToast?.('Profile picture updated!');
       } catch (err) {
-        if (uploadedPath) {
+        if (uploadedPath && isRequestStillCurrent(uid, epoch)) {
           await tryCleanupOrphanStorageObject(uploadedPath);
         }
-        setSaving(false, 'Save Picture');
-        setError(String(err?.message || 'Failed to upload profile picture.'));
+        if (isRequestStillCurrent(uid, epoch)) {
+          setSaving(false, 'Save Picture');
+          setError(String(err?.message || 'Failed to upload profile picture.'));
+        }
       }
     });
 
@@ -1268,16 +1418,28 @@ export function createPfpManager(bridge) {
                   .map((item, idx) => {
                     const url = isSafeHttpsUrl(item.public_url) ? item.public_url : '';
                     const activeProfileUrl = bridge.getCurrentAvatarUrl?.() || null;
-                    const isCurrent = Boolean(item.is_current && (!activeProfileUrl ? false : activeProfileUrl === url));
                     const hasActiveCustom = items.some(
-                      (x) => x.is_current && activeProfileUrl && x.public_url === activeProfileUrl
+                      (x) =>
+                        x.is_current &&
+                        activeProfileUrl &&
+                        (isMatchingPfpUrl(x.public_url, activeProfileUrl) || isMatchingPfpUrl(x.storage_path, activeProfileUrl))
                     );
+                    const matchesActiveProfile = Boolean(
+                      activeProfileUrl &&
+                        (isMatchingPfpUrl(url, activeProfileUrl) || isMatchingPfpUrl(item.storage_path, activeProfileUrl))
+                    );
+                    // Never show Restore for the user's current active profile picture
+                    const isCurrent = Boolean(
+                      matchesActiveProfile || (item.is_current && !activeProfileUrl && !items.some((x) => !x.is_current && matchesActiveProfile))
+                    );
+                    const isServerCurrent = Boolean(item.is_current);
                     const slotLabel = isCurrent
                       ? 'Current'
                       : hasActiveCustom
                       ? `Previous ${idx}`
                       : `Saved ${idx + 1}`;
                     const proxyUrl = url ? buildImageProxyUrl(url) : '';
+                    const hideRestore = isCurrent || (isServerCurrent && (!activeProfileUrl || matchesActiveProfile));
                     return `
                       <div class="pfp-history-card ${isCurrent ? 'is-current' : ''}">
                         <div class="pfp-history-ring">
@@ -1291,8 +1453,8 @@ export function createPfpManager(bridge) {
                         <div class="pfp-history-label">${esc(slotLabel)}</div>
                         <div class="pfp-history-actions">
                           ${
-                            isCurrent
-                              ? `<span class="pfp-active-tag">Active</span>`
+                            hideRestore
+                              ? `<span class="pfp-active-tag">Current</span>`
                               : `<button type="button" class="pfp-mini-btn restore" data-pfp-restore="${esc(item.id)}" ${activeBusy ? 'disabled' : ''}>Restore</button>`
                           }
                           <button
@@ -1356,6 +1518,9 @@ export function createPfpManager(bridge) {
   }
 
   function invalidateCache() {
+    activeEpoch += 1;
+    activeBusy = false;
+    closeEditor();
     cache = {
       userId: null,
       history: [],

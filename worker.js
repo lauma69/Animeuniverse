@@ -140,11 +140,33 @@ async function handleSupabaseProxy(request, env) {
     }
 
     const upstream = await fetch(targetUrl.toString(), fetchInit);
+    const isNullBodyStatus =
+      upstream.status === 101 ||
+      upstream.status === 204 ||
+      upstream.status === 205 ||
+      upstream.status === 304;
+    const respHeaders = {
+      ...CORS_HEADERS,
+      'Access-Control-Expose-Headers': 'Content-Range'
+    };
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) {
+      respHeaders['Content-Range'] = contentRange;
+    }
+
+    if (isNullBodyStatus || method === 'HEAD') {
+      return new Response(null, {
+        status: upstream.status,
+        headers: respHeaders
+      });
+    }
+
     const text = await upstream.text();
-    const safeBody = text && text.trim() ? text : JSON.stringify({ ok: true, status: upstream.status });
-    return new Response(safeBody, {
+    const upstreamCt = upstream.headers.get('content-type');
+    respHeaders['Content-Type'] = upstreamCt && upstreamCt.trim() ? upstreamCt : 'application/json';
+    return new Response(text, {
       status: upstream.status,
-      headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+      headers: respHeaders
     });
   } catch (err) {
     return new Response(JSON.stringify({ error: err?.message || 'Supabase edge proxy error' }), {
@@ -310,14 +332,22 @@ async function handleImageProxy(request) {
     if (targetUrl.protocol !== 'https:' || !isAllowedImageHost(targetUrl.hostname)) {
       return new Response('Disallowed image host', { status: 403, headers: CORS_HEADERS });
     }
-    const upstream = await fetch(targetUrl.toString(), {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
-      }
-    });
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 10000);
+    let upstream;
+    try {
+      upstream = await fetch(targetUrl.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: ac.signal,
+        headers: {
+          Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!upstream.ok) {
       return new Response('Upstream image unavailable', { status: upstream.status, headers: CORS_HEADERS });
     }
@@ -334,7 +364,8 @@ async function handleImageProxy(request) {
       headers: {
         ...CORS_HEADERS,
         'Content-Type': contentType.startsWith('image/') ? contentType : 'image/jpeg',
-        'Cache-Control': 'public, max-age=86400'
+        'Cache-Control': 'public, max-age=86400, stale-while-revalidate=86400',
+        'X-Content-Type-Options': 'nosniff'
       }
     });
   } catch (err) {

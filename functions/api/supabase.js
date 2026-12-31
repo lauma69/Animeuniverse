@@ -118,19 +118,31 @@ export async function onRequestPost(context) {
     }
 
     const upstream = await fetch(targetUrl.toString(), fetchInit);
-    const text = await upstream.text();
+    const isNullBodyStatus =
+      upstream.status === 101 ||
+      upstream.status === 204 ||
+      upstream.status === 205 ||
+      upstream.status === 304;
     const respHeaders = {
       ...CORS_HEADERS,
-      'Access-Control-Expose-Headers': 'Content-Range',
-      'Content-Type': 'application/json'
+      'Access-Control-Expose-Headers': 'Content-Range'
     };
     const contentRange = upstream.headers.get('content-range');
     if (contentRange) {
       respHeaders['Content-Range'] = contentRange;
     }
 
-    const safeBody = text && text.trim() ? text : JSON.stringify({ ok: true, status: upstream.status });
-    return new Response(safeBody, {
+    if (isNullBodyStatus || method === 'HEAD') {
+      return new Response(null, {
+        status: upstream.status,
+        headers: respHeaders
+      });
+    }
+
+    const text = await upstream.text();
+    const upstreamCt = upstream.headers.get('content-type');
+    respHeaders['Content-Type'] = upstreamCt && upstreamCt.trim() ? upstreamCt : 'application/json';
+    return new Response(text, {
       status: upstream.status,
       headers: respHeaders
     });

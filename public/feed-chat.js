@@ -459,7 +459,7 @@ export function createFeedChatController(bridge) {
         `/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=id,username,avatar_key,avatar_url,avatar_frame,comment_decoration_id&limit=1`,
         'GET'
       );
-      const p = Array.isArray(rows) ? rows[0] : null;
+      const p = Array.isArray(rows) ? rows.find((row) => row && row.id === uid) : null;
       if (p) {
         const resolved = {
           username: p.username || 'Member',
@@ -468,7 +468,9 @@ export function createFeedChatController(bridge) {
           avatar_frame: p.avatar_frame || null,
           comment_decoration_id: normDecId(p.comment_decoration_id)
         };
-        profileCache.set(uid, resolved);
+        if (currentUserId() === me) {
+          profileCache.set(uid, resolved);
+        }
         return resolved;
       }
     } catch (_) {}
@@ -521,12 +523,13 @@ export function createFeedChatController(bridge) {
       if (Array.isArray(rows)) {
         for (const p of rows) {
           if (!p?.id) continue;
+          const prev = profileCache.get(p.id);
           profileCache.set(p.id, {
-            username: p.username || 'Member',
-            avatar_key: normalizeAvatarKey(p.avatar_key, p.avatar_url, p.avatar_frame),
-            avatar_url: p.avatar_url || null,
-            avatar_frame: p.avatar_frame || null,
-            comment_decoration_id: normDecId(p.comment_decoration_id)
+            username: p.username || prev?.username || 'Member',
+            avatar_key: normalizeAvatarKey(p.avatar_key, p.avatar_url !== undefined ? p.avatar_url : prev?.avatar_url, p.avatar_frame),
+            avatar_url: p.avatar_url !== undefined ? (p.avatar_url || null) : (prev?.avatar_url ?? null),
+            avatar_frame: p.avatar_frame !== undefined ? (p.avatar_frame || null) : (prev?.avatar_frame ?? null),
+            comment_decoration_id: p.comment_decoration_id !== undefined ? normDecId(p.comment_decoration_id) : (prev?.comment_decoration_id ?? null)
           });
         }
       }
@@ -3465,6 +3468,11 @@ export function createFeedChatController(bridge) {
       state.unreadCount = 0;
       state.savedScrollTop = null;
       state.hasSavedScroll = false;
+      state.blockedSet = new Set();
+      state.blockedUsers = [];
+      state.replyTo = null;
+      state.pendingJumpMessageId = null;
+      profileCache.clear();
       reelRefCache.clear();
       notifyUnread();
     },

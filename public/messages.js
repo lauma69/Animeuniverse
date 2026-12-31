@@ -11,7 +11,7 @@ import {
   makeClientNonce
 } from './messages-service.js?v=2.99.66';
 import { createDmE2eeEngine, E2EE_PROTOCOL, E2EE_VERSION } from './dm-e2ee.js?v=2.99.66';
-import { buildImageProxyUrl } from './pfp-manager.js?v=2.99.66';
+import { buildImageProxyUrl } from './pfp-manager.js?v=2.99.71';
 
 const DRAFTS_KEY = 'au_dm_drafts_v1';
 const GIF_KEY_STORAGE = 'au_giphy_api_key';
@@ -313,13 +313,19 @@ export function createMessagesController(bridge) {
 
   function rememberProfile(p) {
     if (!p?.id) return;
+    const prev = profileCache.get(p.id);
+    const nextUrl =
+      p.avatar_url !== undefined
+        ? (isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null)
+        : (prev?.avatar_url ?? null);
     profileCache.set(p.id, {
       id: p.id,
-      username: p.username || 'Member',
-      avatar_key: p.avatar_key || null,
-      avatar_url: p.avatar_url || null,
-      avatar_frame: p.avatar_frame || null,
-      comment_decoration_id: p.comment_decoration_id || null
+      username: p.username || prev?.username || 'Member',
+      avatar_key: p.avatar_key !== undefined ? (p.avatar_key || null) : (prev?.avatar_key ?? null),
+      avatar_url: nextUrl,
+      avatar_frame: p.avatar_frame !== undefined ? (p.avatar_frame || null) : (prev?.avatar_frame ?? null),
+      comment_decoration_id:
+        p.comment_decoration_id !== undefined ? (p.comment_decoration_id || null) : (prev?.comment_decoration_id ?? null)
     });
   }
 
@@ -4584,6 +4590,11 @@ export function createMessagesController(bridge) {
       state.requests = [];
       state.totalUnread = 0;
       state.inboxLoadedOnce = false;
+      state.unreadInitialized = false;
+      profileCache.clear();
+      mediaUrlMap.clear();
+      seenNotifIds.clear();
+      decryptedEnvelopeCache.clear();
       if (typeof document !== 'undefined') {
         document.documentElement.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');
         document.body.classList.remove('au-dm-chat-open', 'au-dm-keyboard-open');

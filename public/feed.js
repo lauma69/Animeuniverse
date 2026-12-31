@@ -5,8 +5,8 @@
 // ============================================================================
 
 import { createFeedReelsController, sanitizeReelThumbUrl } from './feed-reels.js?v=2.99.66';
-import { createFeedChatController } from './feed-chat.js?v=2.99.70';
-import { createMessagesController } from './messages.js?v=2.99.70';
+import { createFeedChatController } from './feed-chat.js?v=2.99.71';
+import { createMessagesController } from './messages.js?v=2.99.71';
 
 const SUBTAB_STORAGE_KEY = 'au_feed_active_subtab';
 

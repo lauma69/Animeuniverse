@@ -3,8 +3,8 @@
 // Exact visual & functional match to the 5 user screenshots + auto cloud sync
 // ============================================================================
 
-import { createUnifiedFeed } from './feed.js?v=2.99.70';
-import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.66';
+import { createUnifiedFeed } from './feed.js?v=2.99.71';
+import { createPfpManager, isSafeHttpsUrl, buildImageProxyUrl } from './pfp-manager.js?v=2.99.71';
 import { useAndroidBack, syncRouteFromAppRender, navigate } from './useAndroidBack.js?v=2.98.5';
 import {
   computeAnimeTasteProfile,
@@ -1246,7 +1246,46 @@ function isPlaceholderOrEmailName(name) {
   return !clean || clean.includes('@') || /^traveler_/i.test(clean);
 }
 
+// Decode JWT payload safely without external libraries
+function decodeJwtPayload(jwt) {
+  try {
+    const clean = String(jwt || '').trim();
+    const parts = clean.split('.');
+    if (!clean || parts.length < 2 || !parts[1]) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const jsonStr = atob(b64 + pad);
+    const payload = JSON.parse(jsonStr);
+    return payload && typeof payload === 'object' ? payload : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Extract authenticated Supabase Auth UUID (`sub`) from JWT access token
+function decodeJwtSub(jwt) {
+  const payload = decodeJwtPayload(jwt);
+  const sub = String(payload?.sub || '').trim();
+  return sub || '';
+}
+
+// Validate that session.userId strictly matches the authenticated JWT `sub` claim
+function validateSessionIdentity(rawSession) {
+  if (!rawSession || typeof rawSession !== 'object') return null;
+  const userId = String(rawSession.userId || rawSession.user_id || '').trim();
+  if (!userId) return null;
+  const accessToken = String(rawSession.accessToken || rawSession.access_token || '').trim();
+  if (accessToken && accessToken.split('.').length >= 2) {
+    const jwtSub = decodeJwtSub(accessToken);
+    if (!jwtSub || jwtSub !== userId) {
+      return null;
+    }
+  }
+  return { ...rawSession, userId };
+}
+
 function readScopedProfile(sessionObj, isGuest, guestId) {
+  const expectedOwnerId = sessionObj ? String(sessionObj.userId || '').trim() : String(guestId || '').trim();
   const key = getStorageKeyForIdentity('profile', sessionObj, isGuest, guestId);
   const safeSessionName = sessionObj && !isPlaceholderOrEmailName(sessionObj.username) ? sessionObj.username : 'Member';
   const defaultUsername = sessionObj
@@ -1270,10 +1309,24 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
   }
   try {
     const parsed = JSON.parse(localStorage.getItem(key) || '{}') || {};
+    if (parsed.userId && expectedOwnerId && String(parsed.userId) !== expectedOwnerId) {
+      return {
+        userId: expectedOwnerId || null,
+        username: defaultUsername,
+        avatarKey: 'avatar_1',
+        avatarUrl: null,
+        commentDecorationId: null,
+        xp: 0,
+        bio: '',
+        memberStatus: isGuest ? 'guest' : 'active',
+        role: isGuest ? 'guest' : 'member',
+        isAdmin: false
+      };
+    }
     const roleVal = String(parsed.role || (parsed.isAdmin ? 'admin' : (isGuest ? 'guest' : 'member'))).toLowerCase();
     const rawSavedUrl = parsed.avatarUrl || parsed.avatar_url || '';
     return {
-      userId: sessionObj ? sessionObj.userId : guestId,
+      userId: expectedOwnerId || null,
       username: parsed.username || defaultUsername,
       avatarKey: parsed.avatarKey || 'avatar_1',
       avatarUrl: isSafeHttpsUrl(rawSavedUrl) ? rawSavedUrl : null,
@@ -1286,7 +1339,7 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
     };
   } catch (_) {
     return {
-      userId: sessionObj ? sessionObj.userId : guestId,
+      userId: expectedOwnerId || null,
       username: defaultUsername,
       avatarKey: 'avatar_1',
       avatarUrl: null,
@@ -1302,9 +1355,17 @@ function readScopedProfile(sessionObj, isGuest, guestId) {
 
 // Persistent State (Strictly Scoped per User ID or Unique Guest ID)
 const savedPrefs = JSON.parse(localStorage.getItem('anime_universe_prefs') || '{}');
-const initialSession = JSON.parse(localStorage.getItem('anime_universe_session') || localStorage.getItem('auralog_session') || 'null');
+const rawInitialSession = JSON.parse(localStorage.getItem('anime_universe_session') || localStorage.getItem('auralog_session') || 'null');
+const initialSession = validateSessionIdentity(rawInitialSession);
+if (rawInitialSession && !initialSession) {
+  try {
+    localStorage.removeItem('anime_universe_session');
+    localStorage.removeItem('auralog_session');
+  } catch (_) {}
+}
 const initialGuestMode = !initialSession && localStorage.getItem('anime_universe_guest') === 'true';
 const initialGuestId = getOrCreateGuestId();
+let activeAuthEpoch = 0;
 
 const state = {
   session: initialSession,
@@ -1842,6 +1903,10 @@ function saveProfileCache() {
   const key = getStorageKeyForIdentity('profile', state.session, state.isGuestMode, state.guestId);
   if (!key) return;
   const ownerId = getActiveOwnerId();
+  if (!ownerId) return;
+  if (state.profile?.userId && String(state.profile.userId) !== String(ownerId)) {
+    return;
+  }
   state.profile = { ...state.profile, userId: ownerId };
   localStorage.setItem(key, JSON.stringify(state.profile));
 }
@@ -2180,6 +2245,7 @@ function saveHomeTrackingIds() {
 }
 
 function clearActiveUserMemoryState() {
+  activeAuthEpoch += 1;
   clearDetailRatingAutoSave();
   clearCommQuickRateAutoSave();
   detailUserTouchedRating = false;
@@ -2192,14 +2258,43 @@ function clearActiveUserMemoryState() {
   state.homeTrackingHydrated = false;
   state.communityReviews = [];
   state.communityQuickRate = null;
+  if (typeof lastCommunityLikesRefreshedAt !== 'undefined') lastCommunityLikesRefreshedAt = 0;
   if (typeof invalidateCloudSyncWatermark === 'function') invalidateCloudSyncWatermark();
   if (typeof invalidateCommunityNotesWatermark === 'function') invalidateCommunityNotesWatermark();
+  if (typeof DiscussionRealtimeManager !== 'undefined') {
+    DiscussionRealtimeManager.disconnect();
+    DiscussionRealtimeManager.profileCache.clear();
+  }
+  if (typeof pfpManagerInstance !== 'undefined' && pfpManagerInstance) {
+    pfpManagerInstance.invalidateCache();
+  }
+  if (state.discussion) {
+    state.discussion.animeId = null;
+    state.discussion.comments = [];
+    state.discussion.totalComments = 0;
+    state.discussion.hasMore = false;
+    state.discussion.draft = '';
+    state.discussion.commentTags = [];
+    state.discussion.activeReplyTarget = null;
+    state.discussion.replyDraft = '';
+    state.discussion.replyTags = [];
+    state.discussion.editingCommentId = null;
+    state.discussion.editingCommentDraft = '';
+    state.discussion.editingReplyId = null;
+    state.discussion.editingReplyDraft = '';
+    state.discussion.contextMenu = null;
+    state.discussion.highlightTarget = null;
+  }
   state.profile = {
     userId: null,
     username: 'Member',
     avatarKey: 'avatar_1',
+    avatarUrl: null,
+    commentDecorationId: null,
+    xp: 0,
     bio: '',
     memberStatus: 'active',
+    role: 'member',
     isAdmin: false
   };
   state.detailAnime = null;
@@ -2268,27 +2363,36 @@ let pendingGuestMigrationGuestId = null;
 
 function saveSession(session, options = {}) {
   const skipHydrate = Boolean(options && options.skipHydrate);
-  if (session && session.userId) {
+  const skipPersist = Boolean(options && options.skipPersist);
+  const validSession = session ? validateSessionIdentity(session) : null;
+  if (validSession && validSession.userId) {
     const prevUserId = state.session?.userId || null;
-    const isSameUser = Boolean(prevUserId && prevUserId === session.userId);
+    const isSameUser = Boolean(prevUserId && prevUserId === validSession.userId);
     // Never automatically migrate guest session items into an authenticated user's account
     pendingGuestMigrationItems = [];
     pendingGuestMigrationGuestId = null;
-    if (prevUserId && !isSameUser) {
+    if (!isSameUser) {
+      if (typeof NotificationRealtimeManager !== 'undefined') NotificationRealtimeManager.disconnect();
+      if (typeof NotificationSyncState !== 'undefined') NotificationSyncState.reset();
+      if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
+        unifiedFeedInstance.disconnectOnSignOut();
+      }
       clearActiveUserMemoryState();
     }
-    state.session = session;
-    try {
-      localStorage.setItem('anime_universe_session', JSON.stringify(session));
-      localStorage.setItem('auralog_session', JSON.stringify(session));
-      localStorage.removeItem('anime_universe_guest');
-    } catch (_) {}
+    state.session = validSession;
+    if (!skipPersist) {
+      try {
+        localStorage.setItem('anime_universe_session', JSON.stringify(validSession));
+        localStorage.setItem('auralog_session', JSON.stringify(validSession));
+        localStorage.removeItem('anime_universe_guest');
+      } catch (_) {}
+    }
     state.isGuestMode = false;
     if (!(skipHydrate && isSameUser)) {
       hydrateActiveIdentityState();
     }
     if (typeof NativeNotificationBridge !== 'undefined') {
-      NativeNotificationBridge.syncAuthToTauri(session);
+      NativeNotificationBridge.syncAuthToTauri(validSession);
       if (!(skipHydrate && isSameUser)) {
         NativeNotificationBridge.ensurePermissionSilently();
       }
@@ -2299,11 +2403,13 @@ function saveSession(session, options = {}) {
   } else {
     state.session = null;
     state.isGuestMode = false;
-    try {
-      localStorage.removeItem('anime_universe_session');
-      localStorage.removeItem('auralog_session');
-      localStorage.removeItem('anime_universe_guest');
-    } catch (_) {}
+    if (!skipPersist) {
+      try {
+        localStorage.removeItem('anime_universe_session');
+        localStorage.removeItem('auralog_session');
+        localStorage.removeItem('anime_universe_guest');
+      } catch (_) {}
+    }
     if (typeof NotificationRealtimeManager !== 'undefined') NotificationRealtimeManager.disconnect();
     if (typeof NotificationSyncState !== 'undefined') NotificationSyncState.reset();
     if (typeof NativeNotificationBridge !== 'undefined') NativeNotificationBridge.clearAuthInTauri();
@@ -3338,17 +3444,8 @@ async function fetchViaSupabaseTransport(path, method = 'GET', body = undefined,
 
 // Decode JWT expiration timestamp (seconds since epoch) without external libraries
 function decodeJwtExp(jwt) {
-  try {
-    const clean = String(jwt || '').trim();
-    if (!clean || clean.split('.').length < 2) return 0;
-    const b64 = clean.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
-    const jsonStr = atob(b64 + pad);
-    const payload = JSON.parse(jsonStr);
-    return Number(payload?.exp || 0) || 0;
-  } catch (_) {
-    return 0;
-  }
+  const payload = decodeJwtPayload(jwt);
+  return Number(payload?.exp || 0) || 0;
 }
 
 // Adopt any newer access/refresh token rotated by another tab (localStorage) or native worker
@@ -3357,7 +3454,10 @@ function applyRotatedSessionIfNewer(candidateObj, persistToLocalStorage = true) 
   const candidateUid = String(candidateObj.user_id || candidateObj.userId || '').trim();
   const candidateAccess = String(candidateObj.access_token || candidateObj.accessToken || '').trim();
   const candidateRefresh = String(candidateObj.refresh_token || candidateObj.refreshToken || '').trim();
-  if (!candidateAccess || (candidateUid && candidateUid !== state.session.userId)) return false;
+  if (!candidateAccess) return false;
+  if (candidateUid && candidateUid !== state.session.userId) return false;
+  const candidateSub = decodeJwtSub(candidateAccess);
+  if (!candidateSub || candidateSub !== state.session.userId) return false;
 
   const currentExp = decodeJwtExp(state.session.accessToken);
   const candidateExp = decodeJwtExp(candidateAccess);
@@ -4072,6 +4172,11 @@ async function finalizeExternalSupabaseAuthSession({
   }
 
   const userId = String(resolvedUser.id || '').trim();
+  const tokenSub = decodeJwtSub(accessToken);
+  if (!userId || (accessToken.split('.').length >= 2 && (!tokenSub || tokenSub !== userId))) {
+    saveSession(null);
+    throw new Error('Session identity mismatch. Please sign in again.');
+  }
   const userEmail = String(resolvedUser.email || '').trim().toLowerCase();
   const jwtExp = decodeJwtExp(accessToken) || (Math.floor(Date.now() / 1000) + (Number(expiresIn) || 3600));
   const metaUsername = String(resolvedUser?.user_metadata?.username || '').trim();
@@ -4093,7 +4198,7 @@ async function finalizeExternalSupabaseAuthSession({
     if (profResp && profResp.ok) {
       const rows = await profResp.json().catch(() => []);
       if (Array.isArray(rows) && rows.length > 0) {
-        existingProfileRow = rows[0];
+        existingProfileRow = rows.find((row) => row && row.id === userId) || null;
       }
     }
     const loadedProfileName = String(existingProfileRow?.username || '').trim();
@@ -4955,6 +5060,7 @@ function schedulePostCloudSyncTasks(silent, activeUserId) {
 async function loadCloudData(silent = false) {
   const activeUserId = state.session?.userId;
   if (!activeUserId) return;
+  const requestEpoch = activeAuthEpoch;
   try {
     const uid = encodeURIComponent(activeUserId);
 
@@ -4972,7 +5078,7 @@ async function loadCloudData(silent = false) {
         supabaseRequest(`/rest/v1/collections?creator_id=eq.${uid}&select=id,updated_at&order=updated_at.desc`).catch(() => null),
         supabaseRequest(`/rest/v1/profiles?id=eq.${uid}&select=username,avatar_key,avatar_frame,avatar_url,comment_decoration_id,xp`).catch(() => null)
       ]);
-      if (!state.session || state.session.userId !== activeUserId) return;
+      if (requestEpoch !== activeAuthEpoch || !state.session || state.session.userId !== activeUserId) return;
       if (Array.isArray(wmUa) && Array.isArray(wmHome) && Array.isArray(wmCols) && Array.isArray(wmProf)) {
         const currentSig = buildUserCloudWatermark(wmUa, wmHome, wmCols, wmProf);
         if (currentSig === lastCloudSyncWatermark.sig) {
@@ -5027,8 +5133,8 @@ async function loadCloudData(silent = false) {
       supabaseRequest(`/rest/v1/community_members?user_id=eq.${uid}&select=status,role`).catch(() => [])
     ]);
 
-    // Guard against session switching while request was in flight
-    if (!state.session || state.session.userId !== activeUserId) return;
+    // Guard against session switching or stale request completion while in flight
+    if (requestEpoch !== activeAuthEpoch || !state.session || state.session.userId !== activeUserId) return;
 
     if (Array.isArray(normRows) && Array.isArray(homeRows) && Array.isArray(colRows)) {
       lastCloudSyncWatermark = {
@@ -5186,41 +5292,44 @@ async function loadCloudData(silent = false) {
       saveCollections();
     }
 
+    if (requestEpoch !== activeAuthEpoch || !state.session || state.session.userId !== activeUserId) return;
     const cmStatus = Array.isArray(cmRows) && cmRows.length > 0 ? cmRows[0].status : '';
     const cmRole = Array.isArray(cmRows) && cmRows.length > 0 ? String(cmRows[0].role || '').trim().toLowerCase() : '';
     if (Array.isArray(prof) && prof.length > 0) {
-      const p = prof.find((row) => !row.id || row.id === activeUserId) || prof[0];
-      const loadedName = String(p.username || '').trim();
-      const effectiveRole = String(p.role || cmRole || 'member').trim().toLowerCase();
-      const needsProfileSetup = isPlaceholderOrEmailName(loadedName);
-      state.profile = {
-        userId: activeUserId,
-        username: isPlaceholderOrEmailName(loadedName) ? 'Member' : loadedName,
-        avatarKey: normalizeAvatarCompositeKey(p.avatar_key, p.avatar_url, p.avatar_frame),
-        avatarUrl: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
-        commentDecorationId: normalizeCommentDecorationId(p.comment_decoration_id),
-        xp: Math.max(0, Number(p.xp || 0)),
-        bio: p.bio || '',
-        memberStatus: cmStatus || p.member_status || 'active',
-        role: effectiveRole,
-        isAdmin: Boolean(p.is_admin) || effectiveRole === 'admin' || cmRole === 'admin'
-      };
-      saveProfileCache();
-      checkAndNotifyCustomizationUnlock(getUserXp());
-      if (needsProfileSetup && state.session) {
-        if (state.session.onboardingCompleted !== false) {
-          saveSession({ ...state.session, onboardingCompleted: false, username: '' });
+      const p = prof.find((row) => row && row.id === activeUserId);
+      if (p) {
+        const loadedName = String(p.username || '').trim();
+        const effectiveRole = String(p.role || cmRole || 'member').trim().toLowerCase();
+        const needsProfileSetup = isPlaceholderOrEmailName(loadedName);
+        state.profile = {
+          userId: activeUserId,
+          username: isPlaceholderOrEmailName(loadedName) ? 'Member' : loadedName,
+          avatarKey: normalizeAvatarCompositeKey(p.avatar_key, p.avatar_url, p.avatar_frame),
+          avatarUrl: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
+          commentDecorationId: normalizeCommentDecorationId(p.comment_decoration_id),
+          xp: Math.max(0, Number(p.xp || 0)),
+          bio: p.bio || '',
+          memberStatus: cmStatus || p.member_status || 'active',
+          role: effectiveRole,
+          isAdmin: Boolean(p.is_admin) || effectiveRole === 'admin' || cmRole === 'admin'
+        };
+        saveProfileCache();
+        checkAndNotifyCustomizationUnlock(getUserXp());
+        if (needsProfileSetup && state.session) {
+          if (state.session.onboardingCompleted !== false) {
+            saveSession({ ...state.session, onboardingCompleted: false, username: '' }, { skipHydrate: true });
+          }
+          if (state.authMode !== 'onboard_username' && state.authMode !== 'onboard_avatar') {
+            state.onboardUsername = '';
+            state.authMode = 'onboard_username';
+          }
+        } else if (state.session && !isPlaceholderOrEmailName(loadedName) && (state.session.username !== loadedName || state.session.onboardingCompleted === false)) {
+          saveSession({ ...state.session, username: loadedName, onboardingCompleted: true }, { skipHydrate: true });
         }
-        if (state.authMode !== 'onboard_username' && state.authMode !== 'onboard_avatar') {
-          state.onboardUsername = '';
-          state.authMode = 'onboard_username';
-        }
-      } else if (state.session && !isPlaceholderOrEmailName(loadedName) && (state.session.username !== loadedName || state.session.onboardingCompleted === false)) {
-        saveSession({ ...state.session, username: loadedName, onboardingCompleted: true });
       }
     } else if (Array.isArray(prof) && prof.length === 0 && state.session) {
       if (state.session.onboardingCompleted !== false) {
-        saveSession({ ...state.session, onboardingCompleted: false, username: '' });
+        saveSession({ ...state.session, onboardingCompleted: false, username: '' }, { skipHydrate: true });
       }
       if (state.authMode !== 'onboard_username' && state.authMode !== 'onboard_avatar') {
         state.onboardUsername = '';
@@ -5629,6 +5738,8 @@ function buildCommunityNotesWatermark(rows) {
 
 // Fetch Community Reviews — Exclusively from explicit public.community_notes (never mixes personal library user_anime)
 async function loadCommunityReviews({ force = false } = {}) {
+  const requestEpoch = activeAuthEpoch;
+  const requestUserId = state.session?.userId || null;
   lastCommunityReviewsFetchedAt = Date.now();
   try {
     const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -5636,6 +5747,7 @@ async function loadCommunityReviews({ force = false } = {}) {
     // Lightweight watermark gate: skip downloading 150 joined anime/profile rows when nothing in community_notes changed
     if (!force && Array.isArray(state.communityReviews) && state.communityReviews.length > 0 && lastCommunityNotesWatermark) {
       const wmRows = await supabaseRequest('/rest/v1/community_notes?select=id,updated_at&order=updated_at.desc&limit=150').catch(() => null);
+      if (requestEpoch !== activeAuthEpoch || (state.session?.userId || null) !== requestUserId) return;
       if (Array.isArray(wmRows) && buildCommunityNotesWatermark(wmRows) === lastCommunityNotesWatermark) {
         const isViewingCommunity = state.tab === 'community' || state.tab === 'detail' || state.tab === 'taste';
         if (isViewingCommunity && Date.now() - lastCommunityLikesRefreshedAt >= 300000) {
@@ -5646,6 +5758,7 @@ async function loadCommunityReviews({ force = false } = {}) {
             const likeRows = await supabaseRequest(
               `/rest/v1/community_note_likes?note_id=in.(${existingNoteIds.join(',')})&select=note_id,user_id`
             ).catch(() => null);
+            if (requestEpoch !== activeAuthEpoch || (state.session?.userId || null) !== requestUserId) return;
             if (Array.isArray(likeRows)) {
               lastCommunityLikesRefreshedAt = Date.now();
               const likesCountMap = {};
@@ -5734,24 +5847,27 @@ async function loadCommunityReviews({ force = false } = {}) {
         ? supabaseRequest(`/rest/v1/community_note_likes?note_id=in.(${noteIds.join(',')})&select=note_id,user_id`).catch(() => [])
         : Promise.resolve([])
     ]);
+    if (requestEpoch !== activeAuthEpoch || (state.session?.userId || null) !== requestUserId) return;
     lastCommunityLikesRefreshedAt = Date.now();
 
     const profMap = {};
     if (Array.isArray(profRows)) {
       profRows.forEach((p) => {
+        if (!p || !p.id) return;
         const resolvedComposite = normalizeAvatarCompositeKey(p.avatar_key, p.avatar_url, p.avatar_frame);
         const resolvedDec = normalizeCommentDecorationId(p.comment_decoration_id);
+        const safeUrl = isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null;
         profMap[p.id] = {
           username: p.username || 'Member',
           avatar_key: resolvedComposite,
-          avatar_url: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
+          avatar_url: safeUrl,
           comment_decoration_id: resolvedDec
         };
         if (typeof DiscussionRealtimeManager !== 'undefined' && p.id) {
           DiscussionRealtimeManager.profileCache.set(p.id, {
             username: p.username || 'Member',
             avatar_key: resolvedComposite,
-            avatar_url: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
+            avatar_url: safeUrl,
             comment_decoration_id: resolvedDec
           });
         }
@@ -14534,10 +14650,14 @@ const DiscussionRealtimeManager = {
         const keepExistingFrame =
           existing && extractAvatarFrameKey(existing.avatar_key) && !extractAvatarFrameKey(normalizedKey);
         const incomingDec = normalizeCommentDecorationId(m.comment_decoration_id || m.commentDecorationId);
+        const hasIncomingAvatarUrl = m.avatar_url !== undefined;
+        const resolvedAvatarUrl = hasIncomingAvatarUrl
+          ? (isSafeHttpsUrl(m.avatar_url) ? m.avatar_url : (existing?.avatar_url || null))
+          : (existing?.avatar_url || null);
         this.profileCache.set(m.user_id, {
           username: m.username,
           avatar_key: keepExistingFrame ? existing.avatar_key : normalizedKey,
-          avatar_url: m.avatar_url || null,
+          avatar_url: resolvedAvatarUrl,
           comment_decoration_id: incomingDec !== null ? incomingDec : (existing?.comment_decoration_id ?? null)
         });
       }
@@ -14545,6 +14665,7 @@ const DiscussionRealtimeManager = {
   },
 
   async hydrateProfilesForMessages(list) {
+    const requestEpoch = activeAuthEpoch;
     const msgs = Array.isArray(list) ? list : [];
     const userIdsSet = new Set();
     msgs.forEach((m) => {
@@ -14558,14 +14679,22 @@ const DiscussionRealtimeManager = {
           `/rest/v1/profiles?id=in.(${userIds.map((id) => encodeURIComponent(id)).join(',')})&select=*`,
           'GET'
         );
+        if (requestEpoch !== activeAuthEpoch) return msgs;
         if (Array.isArray(rows)) {
           rows.forEach((p) => {
             if (!p?.id) return;
+            const existing = this.profileCache.get(p.id);
+            const hasAvatarUrl = p.avatar_url !== undefined;
+            const resolvedAvatarUrl = hasAvatarUrl
+              ? (isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null)
+              : (existing?.avatar_url || null);
             this.profileCache.set(p.id, {
-              username: p.username || 'Member',
+              username: p.username || existing?.username || 'Member',
               avatar_key: normalizeAvatarCompositeKey(p.avatar_key, p.avatar_url, p.avatar_frame),
-              avatar_url: p.avatar_url || null,
-              comment_decoration_id: normalizeCommentDecorationId(p.comment_decoration_id)
+              avatar_url: resolvedAvatarUrl,
+              comment_decoration_id: p.comment_decoration_id !== undefined
+                ? normalizeCommentDecorationId(p.comment_decoration_id)
+                : (existing?.comment_decoration_id ?? null)
             });
           });
         }
@@ -14617,17 +14746,21 @@ const DiscussionRealtimeManager = {
       return own;
     }
     if (this.profileCache.has(userId)) return this.profileCache.get(userId);
+    const requestEpoch = activeAuthEpoch;
     try {
       const rows = await supabaseRequest(
         `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*&limit=1`,
         'GET'
       );
-      const p = Array.isArray(rows) ? rows[0] : null;
+      if (requestEpoch !== activeAuthEpoch) {
+        return { username: 'Member', avatar_key: 'avatar_1', avatar_url: null, comment_decoration_id: null };
+      }
+      const p = Array.isArray(rows) ? rows.find((row) => row && row.id === userId) : null;
       if (p) {
         const resolved = {
           username: p.username || 'Member',
           avatar_key: normalizeAvatarCompositeKey(p.avatar_key, p.avatar_url, p.avatar_frame),
-          avatar_url: p.avatar_url || null,
+          avatar_url: isSafeHttpsUrl(p.avatar_url) ? p.avatar_url : null,
           comment_decoration_id: normalizeCommentDecorationId(p.comment_decoration_id)
         };
         this.profileCache.set(userId, resolved);
@@ -27785,10 +27918,17 @@ const runPostPaintStartupFetches = async () => {
     return;
   }
   if (state.session) {
+    const startUserId = state.session.userId;
     adoptFresherNativeSession()
       .then(() => refreshSessionTokenIfNeeded(false))
       .then(() => {
-        if (!state.session) return;
+        const valid = validateSessionIdentity(state.session);
+        if (!valid) {
+          saveSession(null);
+          renderApp();
+          return;
+        }
+        if (valid.userId !== startUserId) return;
         loadCloudData(false).finally(() => {
           if (pendingAnimeDeepLinkId > 0) openAnimeDetail(pendingAnimeDeepLinkId);
         });
@@ -27800,11 +27940,15 @@ const runPostPaintStartupFetches = async () => {
         ensureYukiInitialized(false);
       })
       .catch(() => {
-        if (state.session) {
+        const valid = validateSessionIdentity(state.session);
+        if (valid && valid.userId === startUserId) {
           loadCloudData(false).finally(() => {
             if (pendingAnimeDeepLinkId > 0) openAnimeDetail(pendingAnimeDeepLinkId);
           });
           ensureYukiInitialized(false);
+        } else if (!valid && state.session) {
+          saveSession(null);
+          renderApp();
         }
       });
   } else {
@@ -29792,32 +29936,39 @@ setInterval(() => {
 }, 240000);
 
 if (typeof window !== 'undefined') {
-  // Keep multiple open tabs/windows strictly in sync when any tab rotates tokens or signs out
+  // Keep multiple open tabs/windows strictly in sync when any tab rotates tokens, switches accounts, or signs out
   window.addEventListener('storage', (e) => {
     if (e.key !== 'anime_universe_session' && e.key !== 'auralog_session') return;
     try {
       if (!e.newValue) {
         if (state.session) {
-          state.session = null;
-          state.isGuestMode = false;
-          if (typeof NotificationRealtimeManager !== 'undefined') NotificationRealtimeManager.disconnect();
-          if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
-            unifiedFeedInstance.disconnectOnSignOut();
-          }
-          clearActiveUserMemoryState();
+          saveSession(null, { skipPersist: true });
           state.authMode = 'signin';
           renderApp();
         }
         return;
       }
-      const nextSession = JSON.parse(e.newValue);
-      if (nextSession && state.session && nextSession.userId === state.session.userId) {
+      const nextSession = validateSessionIdentity(JSON.parse(e.newValue));
+      if (!nextSession) return;
+      if (state.session && nextSession.userId === state.session.userId) {
         if (applyRotatedSessionIfNewer(nextSession, false)) {
           NotificationRealtimeManager.forceReconnect();
           if (typeof unifiedFeedInstance !== 'undefined' && unifiedFeedInstance) {
             unifiedFeedInstance.syncAuthSession();
           }
         }
+      } else {
+        // Different account signed in (or signed in from signed-out/guest) in another tab:
+        // wipe previous user's memory/realtime/PFP caches and strictly re-hydrate for the new Auth UUID
+        saveSession(nextSession, { skipPersist: true });
+        state.authMode = 'signin';
+        renderApp();
+        loadCloudData(false).catch(() => {});
+        if (typeof NotificationRealtimeManager !== 'undefined') NotificationRealtimeManager.forceReconnect();
+        if (typeof refreshUnreadNotificationCount === 'function') {
+          refreshUnreadNotificationCount().then(() => updateCommunityRedDotsInPlace()).catch(() => {});
+        }
+        if (typeof ensureYukiInitialized === 'function') ensureYukiInitialized(false);
       }
     } catch (_) {}
   });

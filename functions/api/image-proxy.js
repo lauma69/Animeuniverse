@@ -75,14 +75,22 @@ export async function onRequestGet(context) {
       return new Response('Disallowed image host', { status: 403, headers: CORS_HEADERS });
     }
 
-    const upstream = await fetch(targetUrl.toString(), {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
-      }
-    });
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 10000);
+    let upstream;
+    try {
+      upstream = await fetch(targetUrl.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: ac.signal,
+        headers: {
+          Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (!upstream.ok) {
       return new Response('Upstream image unavailable', { status: upstream.status, headers: CORS_HEADERS });
@@ -103,7 +111,8 @@ export async function onRequestGet(context) {
       headers: {
         ...CORS_HEADERS,
         'Content-Type': contentType.startsWith('image/') ? contentType : 'image/jpeg',
-        'Cache-Control': 'public, max-age=86400'
+        'Cache-Control': 'public, max-age=86400, stale-while-revalidate=86400',
+        'X-Content-Type-Options': 'nosniff'
       }
     });
   } catch (err) {
